@@ -83,6 +83,9 @@ pub struct Start {
     /// What the skills and MCP servers the agent would load are held against,
     /// read by `__trust-check` as the agent.
     pub trust: Option<crate::sandbox::trust::InContainer>,
+    /// The gateway's MCP servers for a Claude Code agent, added to `argv` once
+    /// that check read what the agent has here.
+    pub claude_servers: streamscope_client_templates::run_mcp::Servers,
     /// A compose-based devcontainer's side services, started in the engine
     /// before the lifecycle commands.
     pub compose: Option<ComposeUp>,
@@ -207,7 +210,10 @@ pub fn main(path: &Path) -> Result<()> {
         .and_then(|found| {
             if signals.stop_pending(&mut engine) { bail!("the run was stopped before the agent started") } else { Ok(found) }
         })
-        .and_then(|found| Ok((spawn_agent(&start)?, found)))
+        .and_then(|mut found| {
+            let argv = given_argv(&start.argv, &start.claude_servers, found.as_mut())?;
+            Ok((spawn_agent(&start, &argv)?, found))
+        })
     {
         Ok(started) => started,
         Err(e) => {
@@ -334,6 +340,23 @@ fn check_trust(start: &Start, path: &Path, signals: &SignalSet, engine: &mut Opt
         0 => Ok(Some(found)),
         _ => bail!("the agent was not started"),
     }
+}
+
+/// The agent's `argv` with the gateway's `servers`, less those it has a server
+/// of its own for: what `found`, the check's answer, says.
+fn given_argv(argv: &[String], servers: &streamscope_client_templates::run_mcp::Servers, found: Option<&mut std::fs::File>) -> Result<Vec<String>> {
+    use std::io::Seek as _;
+    if servers.is_empty() {
+        return Ok(argv.to_vec());
+    }
+    let own = match found {
+        Some(file) => {
+            file.rewind().context("read what the check found")?;
+            serde_json::from_reader::<_, crate::sandbox::trust::Found>(&*file).context("read what the check found")?.servers
+        }
+        None => Vec::new(),
+    };
+    Ok(crate::sandbox::claude_run::give_in_container(argv, servers, &own))
 }
 
 /// Once the agent has ended, name the skills and MCP servers that are new or
@@ -1076,10 +1099,10 @@ fn spawn_error(e: std::io::Error, program: &str, cwd: &str) -> anyhow::Error {
 /// Start the agent as `uid:gid`, with the groups its image gives it, in
 /// `cwd` (entered as the agent, so one it cannot enter fails here), with the
 /// image's environment overlaid by the start file's.
-fn spawn_agent(start: &Start) -> Result<libc::pid_t> {
-    let mut cmd = agent_command(start, &start.argv, &start.cwd)?;
+fn spawn_agent(start: &Start, argv: &[String]) -> Result<libc::pid_t> {
+    let mut cmd = agent_command(start, argv, &start.cwd)?;
     cmd.envs(start.ui.iter().flatten().map(|(k, v)| (k, v)));
-    let child = cmd.spawn().map_err(|e| spawn_error(e, &start.argv[0], &start.cwd))?;
+    let child = cmd.spawn().map_err(|e| spawn_error(e, &argv[0], &start.cwd))?;
     Ok(child.id() as libc::pid_t)
 }
 
@@ -1142,6 +1165,7 @@ mod tests {
             ui: Some(vec![("OPENCODE_PASSWORD".into(), "p".into())]),
             opencode: None,
             trust: None,
+            claude_servers: Default::default(),
             compose: Some(ComposeUp {
                 config_argv: vec!["/opt/ssai-agent/compose/docker-compose".into(), "config".into()],
                 argv: vec!["/opt/ssai-agent/compose/docker-compose".into(), "up".into()],
@@ -1166,6 +1190,26 @@ mod tests {
         };
         let back: Start = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    /// The check's answer is read from its start, wherever its writer left it.
+    #[test]
+    fn the_agent_is_given_the_gateways_servers_but_those_it_has_its_own_for() {
+        use crate::sandbox::trust::{Found, FoundServer, Starts};
+        let argv = ["claude", "-p", "hi"].map(String::from);
+        let servers: streamscope_client_templates::run_mcp::Servers =
+            ["fs", "web"].iter().map(|n| (n.to_string(), serde_json::json!({"type": "http", "url": format!("https://gw.example.com/mcp/{n}")}))).collect();
+        let mine = FoundServer { name: "web".into(), places: vec![".mcp.json".into()], project: true, starts: Starts::Unread("test".into()) };
+        let path = std::env::temp_dir().join(format!("ssai-found-{}-{}", std::process::id(), rand::random::<u32>()));
+        let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        serde_json::to_writer(&mut file, &Found { servers: vec![mine], ..Default::default() }).unwrap();
+
+        let given = given_argv(&argv, &servers, Some(&mut file)).unwrap();
+        assert_eq!((given.len(), &given[0], &given[2..]), (4, &argv[0], &argv[1..]));
+        assert!(given[1].starts_with("--mcp-config=") && given[1].contains("/mcp/fs") && !given[1].contains("/mcp/web"), "{}", given[1]);
+        assert!(given_argv(&argv, &servers, None).unwrap()[1].contains("/mcp/web"));
+        assert_eq!(given_argv(&argv, &Default::default(), Some(&mut file)).unwrap(), argv);
     }
 
     /// Each forward's socket is made in the dir, owned as asked (here the
@@ -1254,6 +1298,7 @@ mod tests {
             ui: None,
             opencode: None,
             trust: None,
+            claude_servers: Default::default(),
             compose: None,
             state: vec![],
             layers: vec![],

@@ -1,7 +1,6 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractSettings } from '#lib/api-helpers.js';
   import { thref } from '#lib/tenant.js';
   import type { PageProps } from './$types';
 
@@ -42,7 +41,7 @@
   async function loadFailMode() {
     const { data } = await adminApi.GET('/api/v1/admin/settings');
     if (data) {
-      failMode = extractSettings(data).script_fail_mode === 'closed' ? 'closed' : 'open';
+      failMode = data.script_fail_mode;
     }
   }
 

@@ -145,6 +145,7 @@ mod tests {
             mcp_disabled: Default::default(),
             usable_as_tool: false,
             vendor_channels: Vec::new(),
+            run_mcp: None,
             body: String::new(),
         }
     }

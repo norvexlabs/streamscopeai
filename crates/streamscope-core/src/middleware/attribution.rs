@@ -194,7 +194,10 @@ impl Attribution {
         record.session_id = self
             .session_id
             .as_deref()
-            .map(|sid| crate::proxy::content::session_id_from_client(sid, record.tenant_id, record.user_id));
+            .map(|sid| {
+                let tenant = crate::config::TenantId::from_credential(record.tenant_id);
+                crate::proxy::content::session_id_from_client(sid, tenant, crate::ids::UserId::new(record.user_id))
+            });
     }
 }
 

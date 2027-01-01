@@ -465,6 +465,11 @@ fn has_launch(map: &Map<String, Value>) -> bool {
 /// Every setting that says what an entry starts.
 const LAUNCHES: &[&[&str]] = &[COMMAND, ADDRESS, VARIABLES, VARIABLE_NAMES, OTHER, HEADER_COMMANDS, &["args", "transport", "code"]];
 
+/// Whether `entry` is a server at the gateway: one the check leaves to it.
+pub fn is_gateways(entry: &Value, gateway: &[String]) -> bool {
+    entry.is_object() && starts(entry, gateway).is_none()
+}
+
 /// What `entry` starts; `None` when it starts nothing, or is the gateway's.
 /// Clients differ on which of a command, an address and a `transport` counts:
 /// an entry that gives two of them is not judged by either.

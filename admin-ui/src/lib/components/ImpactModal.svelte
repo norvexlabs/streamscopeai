@@ -59,17 +59,11 @@
       {/if}
     </div>
   {:else}
-    <p class="text-sm text-(--text-tertiary) mb-4 italic">{m.impact_none()}</p>
+    <p class="text-sm text-(--text-tertiary) mb-4">{m.impact_none()}</p>
   {/if}
 
-  <div class="flex justify-end gap-3">
-    <button
-      onclick={oncancel}
-      class="px-4 py-2 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:bg-(--bg-elevated) hover:text-(--text-primary) transition-colors"
-    >{m.common_cancel()}</button>
-    <button
-      onclick={onconfirm}
-      class="px-4 py-2 text-sm rounded-lg bg-(--error) text-(--error-fg) hover:bg-(--error)/85"
-    >{confirmLabel}</button>
+  <div class="flex justify-end gap-2">
+    <button type="button" onclick={oncancel} class="btn-secondary">{m.common_cancel()}</button>
+    <button type="button" onclick={onconfirm} class="btn-danger">{confirmLabel}</button>
   </div>
 </Modal>

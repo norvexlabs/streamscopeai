@@ -1,134 +1,119 @@
 import { describe, expect, it } from 'vitest';
 import {
-  inheritedNote,
+  LIMIT_METRICS,
   allowsInherit,
   asLimitBucket,
+  capsOf,
   compareToDefault,
-  decodeLimit,
-  isValidLimit,
   effectiveCap,
-  encodeLimit,
+  everyLimit,
   exceedsPool,
   exceptionDirections,
+  inheritedNote,
+  isValidLimit,
+  isValidSet,
   meterRatio,
   meterTone,
-  type LimitEncoding,
+  type LimitScope,
+  type LimitSet,
   type LimitState,
 } from './limits';
 
-const ENCODINGS: LimitEncoding[] = ['exception', 'pool_budget', 'pool_rate', 'member_default'];
+const set = (limits: Partial<LimitSet> = {}, rest: LimitState = { mode: 'unlimited' }): LimitSet => ({ ...everyLimit(rest), ...limits });
 
-describe('decodeLimit / encodeLimit', () => {
-  it('reads null as inherit only where the field can inherit', () => {
-    expect(decodeLimit(null, 'exception')).toEqual({ kind: 'inherit' });
-    expect(decodeLimit(undefined, 'pool_budget')).toEqual({ kind: 'inherit' });
-    expect(decodeLimit(null, 'pool_rate')).toEqual({ kind: 'unlimited' });
-    expect(decodeLimit(null, 'member_default')).toEqual({ kind: 'unlimited' });
+describe('allowsInherit', () => {
+  it('only where something stands above the limit', () => {
+    const offered = (scope: LimitScope) => LIMIT_METRICS.filter((x) => allowsInherit(scope, x)).map((x) => x.field);
+    expect(offered('pool')).toEqual(['daily_budget', 'monthly_budget']);
+    expect(offered('member_default')).toEqual([]);
+    expect(offered('exception')).toHaveLength(LIMIT_METRICS.length);
   });
+});
 
-  it('reads 0 as unlimited and a positive value as that value', () => {
-    for (const enc of ENCODINGS) {
-      expect(decodeLimit(0, enc)).toEqual({ kind: 'unlimited' });
-      expect(decodeLimit(60, enc)).toEqual({ kind: 'value', value: 60 });
-    }
+describe('capsOf', () => {
+  it('gives each limit its cap, an inherited one what stands above', () => {
+    const caps = capsOf(set({ requests_per_minute: { mode: 'value', value: 5 }, daily_budget: { mode: 'inherit' } }), { daily_budget: 9, monthly_budget: 90 });
+    expect(caps).toMatchObject({ requests_per_minute: 5, tokens_per_minute: null, daily_budget: 9, monthly_budget: null });
   });
+});
 
-  it('writes unlimited as 0 where null would mean inherit, else as null', () => {
-    expect(encodeLimit({ kind: 'unlimited' }, 'exception')).toBe(0);
-    expect(encodeLimit({ kind: 'unlimited' }, 'pool_budget')).toBe(0);
-    expect(encodeLimit({ kind: 'unlimited' }, 'pool_rate')).toBeNull();
-    expect(encodeLimit({ kind: 'unlimited' }, 'member_default')).toBeNull();
-    expect(encodeLimit({ kind: 'inherit' }, 'exception')).toBeNull();
-  });
-
-  it('round-trips every state a field can hold', () => {
-    for (const enc of ENCODINGS) {
-      const states: LimitState[] = [{ kind: 'unlimited' }, { kind: 'value', value: 5 }];
-      if (allowsInherit(enc)) states.push({ kind: 'inherit' });
-      for (const s of states) expect(decodeLimit(encodeLimit(s, enc), enc)).toEqual(s);
-    }
-  });
-
-  it('refuses to encode an invalid value rather than store it as unlimited', () => {
-    for (const enc of ENCODINGS) {
-      expect(() => encodeLimit({ kind: 'value', value: 0 }, enc)).toThrow();
-      expect(() => encodeLimit({ kind: 'value', value: -3 }, enc)).toThrow();
-      expect(() => encodeLimit({ kind: 'value', value: Number.NaN }, enc)).toThrow();
-    }
-    // Positive control: the smallest valid value is stored as itself.
-    expect(encodeLimit({ kind: 'value', value: 0.01 }, 'exception')).toBe(0.01);
+describe('isValidSet', () => {
+  it('is held back by one half-typed limit', () => {
+    expect(isValidSet(set({ monthly_budget: { mode: 'value', value: 1 } }))).toBe(true);
+    expect(isValidSet(set({ monthly_budget: { mode: 'value', value: 0 } }))).toBe(false);
   });
 });
 
 describe('isValidLimit', () => {
   it('accepts inherit, unlimited and a positive value; refuses an empty or non-positive value', () => {
-    expect(isValidLimit({ kind: 'inherit' })).toBe(true);
-    expect(isValidLimit({ kind: 'unlimited' })).toBe(true);
-    expect(isValidLimit({ kind: 'value', value: 0.01 })).toBe(true);
-    expect(isValidLimit({ kind: 'value', value: 0 })).toBe(false);
-    expect(isValidLimit({ kind: 'value', value: -1 })).toBe(false);
-    expect(isValidLimit({ kind: 'value', value: Number.NaN })).toBe(false);
+    expect(isValidLimit({ mode: 'inherit' })).toBe(true);
+    expect(isValidLimit({ mode: 'unlimited' })).toBe(true);
+    expect(isValidLimit({ mode: 'value', value: 0.01 })).toBe(true);
+    expect(isValidLimit({ mode: 'value', value: 0 })).toBe(false);
+    expect(isValidLimit({ mode: 'value', value: -1 })).toBe(false);
+    expect(isValidLimit({ mode: 'value', value: Number.NaN })).toBe(false);
   });
 });
 
 describe('effectiveCap', () => {
   it('resolves inherit to the inherited cap, and to unlimited when there is none', () => {
-    expect(effectiveCap({ kind: 'inherit' }, 60)).toBe(60);
-    expect(effectiveCap({ kind: 'inherit' }, 0)).toBeNull();
-    expect(effectiveCap({ kind: 'inherit' }, null)).toBeNull();
+    expect(effectiveCap({ mode: 'inherit' }, 60)).toBe(60);
+    expect(effectiveCap({ mode: 'inherit' }, 0)).toBeNull();
+    expect(effectiveCap({ mode: 'inherit' }, null)).toBeNull();
   });
   it('an explicit unlimited beats an inherited cap', () => {
-    expect(effectiveCap({ kind: 'unlimited' }, 60)).toBeNull();
+    expect(effectiveCap({ mode: 'unlimited' }, 60)).toBeNull();
   });
   it('a value wins', () => {
-    expect(effectiveCap({ kind: 'value', value: 5 }, 60)).toBe(5);
+    expect(effectiveCap({ mode: 'value', value: 5 }, 60)).toBe(5);
   });
   it('a half-typed value caps nothing', () => {
-    expect(effectiveCap({ kind: 'value', value: Number.NaN }, 60)).toBeNull();
-    expect(effectiveCap({ kind: 'value', value: 0 }, 60)).toBeNull();
+    expect(effectiveCap({ mode: 'value', value: Number.NaN }, 60)).toBeNull();
+    expect(effectiveCap({ mode: 'value', value: 0 }, 60)).toBeNull();
   });
 });
 
 describe('exceedsPool', () => {
   it('warns only for an exception past the pool cap, both sides of it', () => {
-    expect(exceedsPool({ kind: 'value', value: 101 }, 100)).toBe(true);
-    expect(exceedsPool({ kind: 'value', value: 100 }, 100)).toBe(false);
-    expect(exceedsPool({ kind: 'unlimited' }, 100)).toBe(true);
+    expect(exceedsPool({ mode: 'value', value: 101 }, 100)).toBe(true);
+    expect(exceedsPool({ mode: 'value', value: 100 }, 100)).toBe(false);
+    expect(exceedsPool({ mode: 'unlimited' }, 100)).toBe(true);
     // Inherit is the default's business; no pool cap, nothing to exceed.
-    expect(exceedsPool({ kind: 'inherit' }, 100)).toBe(false);
-    expect(exceedsPool({ kind: 'unlimited' }, null)).toBe(false);
-    expect(exceedsPool({ kind: 'value', value: 5 }, 0)).toBe(false);
+    expect(exceedsPool({ mode: 'inherit' }, 100)).toBe(false);
+    expect(exceedsPool({ mode: 'unlimited' }, null)).toBe(false);
+    expect(exceedsPool({ mode: 'value', value: 5 }, 0)).toBe(false);
   });
 });
 
 describe('compareToDefault', () => {
   it('names each relation to the default, both sides of it', () => {
-    expect(compareToDefault({ kind: 'inherit' }, 60)).toBe('inherits');
-    expect(compareToDefault({ kind: 'value', value: 120 }, 60)).toBe('raised');
-    expect(compareToDefault({ kind: 'value', value: 10 }, 60)).toBe('lowered');
-    expect(compareToDefault({ kind: 'value', value: 60 }, 60)).toBe('same');
-    expect(compareToDefault({ kind: 'unlimited' }, 60)).toBe('raised');
-    expect(compareToDefault({ kind: 'unlimited' }, null)).toBe('same');
-    expect(compareToDefault({ kind: 'value', value: 10 }, null)).toBe('lowered');
+    expect(compareToDefault({ mode: 'inherit' }, 60)).toBe('inherits');
+    expect(compareToDefault({ mode: 'value', value: 120 }, 60)).toBe('raised');
+    expect(compareToDefault({ mode: 'value', value: 10 }, 60)).toBe('lowered');
+    expect(compareToDefault({ mode: 'value', value: 60 }, 60)).toBe('same');
+    expect(compareToDefault({ mode: 'unlimited' }, 60)).toBe('raised');
+    expect(compareToDefault({ mode: 'unlimited' }, null)).toBe('same');
+    expect(compareToDefault({ mode: 'value', value: 10 }, null)).toBe('lowered');
   });
 });
 
 describe('exceptionDirections', () => {
-  const defaults = { requests_per_minute: 60, tokens_per_minute: 1000, daily_budget: 5, monthly_budget: 50 };
-  it('sees a change on any of the four fields, in each direction', () => {
-    expect(exceptionDirections({ tokens_per_minute: 5000 }, defaults)).toEqual({ raised: true, lowered: false });
-    expect(exceptionDirections({ monthly_budget: 10 }, defaults)).toEqual({ raised: false, lowered: true });
-    expect(exceptionDirections({ requests_per_minute: 10, monthly_budget: 0 }, defaults)).toEqual({ raised: true, lowered: true });
+  const defaults = capsOf(set({
+    requests_per_minute: { mode: 'value', value: 60 },
+    requests_per_minute_mcp: { mode: 'value', value: 300 },
+    daily_budget: { mode: 'value', value: 5 },
+  }));
+  const over = (limits: Partial<LimitSet>) => exceptionDirections(set(limits, { mode: 'inherit' }), defaults);
+  it.each(LIMIT_METRICS.map((x) => x.field))('sees a change of %s', (field) => {
+    expect(over({ [field]: { mode: 'value', value: 1 } })).toEqual({ raised: false, lowered: true });
   });
-  it('sees a change on each surface rate, in each direction', () => {
-    const surfaces = { ...defaults, requests_per_minute_mcp: 300, requests_per_minute_a2a: 60 };
-    expect(exceptionDirections({ requests_per_minute_mcp: 600 }, surfaces)).toEqual({ raised: true, lowered: false });
-    expect(exceptionDirections({ requests_per_minute_a2a: 5 }, surfaces)).toEqual({ raised: false, lowered: true });
-    expect(exceptionDirections({ requests_per_minute_mcp: 300, requests_per_minute_a2a: 60 }, surfaces)).toEqual({ raised: false, lowered: false });
+  it('sees a raise, and a raise beside a cut', () => {
+    expect(over({ requests_per_minute: { mode: 'unlimited' } })).toEqual({ raised: true, lowered: false });
+    expect(over({ requests_per_minute: { mode: 'value', value: 10 }, daily_budget: { mode: 'value', value: 6 } })).toEqual({ raised: true, lowered: true });
   });
-  it('an exception inheriting every field or matching the default shows neither', () => {
-    expect(exceptionDirections({}, defaults)).toEqual({ raised: false, lowered: false });
-    expect(exceptionDirections({ daily_budget: 5 }, defaults)).toEqual({ raised: false, lowered: false });
+  it('an exception inheriting every limit or matching the default shows neither', () => {
+    expect(over({})).toEqual({ raised: false, lowered: false });
+    expect(over({ daily_budget: { mode: 'value', value: 5 } })).toEqual({ raised: false, lowered: false });
   });
 });
 
@@ -143,6 +128,9 @@ describe('meterRatio / meterTone', () => {
     expect(meterTone(meterRatio(99.99, 100))).toBe('warning');
     expect(meterTone(meterRatio(100, 100))).toBe('error');
     expect(meterTone(null)).toBe('ok');
+    expect(meterTone(meterRatio(49.99, 100), 50)).toBe('ok');
+    expect(meterTone(meterRatio(50, 100), 50)).toBe('warning');
+    expect(meterTone(meterRatio(80, 100), 95)).toBe('ok');
   });
 });
 

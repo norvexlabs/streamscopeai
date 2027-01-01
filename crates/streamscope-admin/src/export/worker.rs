@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use streamscope_core::ids::WorkspaceId;
 use uuid::Uuid;
 
 use super::build::{build, pseudonym_key, Console, Wanted};
@@ -74,7 +75,7 @@ pub async fn run(pool: Db, token: tokio_util::sync::CancellationToken) {
     }
 }
 
-type Due = BTreeMap<(Uuid, Uuid), Vec<Delivery>>;
+type Due = BTreeMap<(TenantId, Uuid), Vec<Delivery>>;
 
 /// One pass over every organisation. Whether the worker's own steps all worked:
 /// what a destination refused is counted in [`DELIVERIES`].
@@ -85,8 +86,8 @@ async fn cycle(pool: &Db) -> bool {
     let read = crate::db::tenant::for_each_tenant(pool, |mut db| {
         let due = due.clone();
         async move {
-            let tenant = db.tenant_uuid();
-            if tenant == TenantId::SYSTEM.as_uuid() {
+            let tenant = db.tenant_id();
+            if tenant == TenantId::SYSTEM {
                 return Ok(());
             }
             // Most organisations have no destination, and then nothing at all.
@@ -94,7 +95,7 @@ async fn cycle(pool: &Db) -> bool {
                 "SELECT EXISTS (SELECT 1 FROM export_destinations WHERE tenant_id = $1), \
                         EXISTS (SELECT 1 FROM export_cursors WHERE tenant_id = $1)",
             )
-            .bind(tenant)
+            .bind(tenant.as_uuid())
             .fetch_one(db.conn())
             .await?;
             if !used && !read_before {
@@ -123,7 +124,7 @@ async fn cycle(pool: &Db) -> bool {
     }
     failed.fetch_or(!matches!(read, Ok(0)), Ordering::Relaxed);
     let due = std::mem::take(&mut *due.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut consoles: HashMap<Uuid, Console> = HashMap::new();
+    let mut consoles: HashMap<TenantId, Console> = HashMap::new();
     for (tenant, _) in due.keys() {
         if !consoles.contains_key(tenant) {
             consoles.insert(*tenant, console_of(pool, *tenant).await);
@@ -131,10 +132,10 @@ async fn cycle(pool: &Db) -> bool {
     }
     let consoles = &consoles;
     // Each cycle starts after the last destination the one before it reached.
-    static NEXT: Mutex<(Uuid, Uuid)> = Mutex::new((Uuid::nil(), Uuid::nil()));
+    static NEXT: Mutex<Option<(TenantId, Uuid)>> = Mutex::new(None);
     let from = *NEXT.lock().unwrap_or_else(|e| e.into_inner());
     let mut due: Vec<_> = due.into_iter().collect();
-    let first = due.iter().position(|(at, _)| *at > from).unwrap_or(0);
+    let first = due.iter().position(|(at, _)| Some(*at) > from).unwrap_or(0);
     due.rotate_left(first);
     let end = Instant::now() + CYCLE_BUDGET;
     futures::stream::iter(due)
@@ -142,7 +143,7 @@ async fn cycle(pool: &Db) -> bool {
             if Instant::now() >= end {
                 return;
             }
-            *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = (tenant, destination);
+            *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((tenant, destination));
             let console = consoles.get(&tenant).cloned().unwrap_or_default();
             let until = end.min(Instant::now() + DESTINATION_BUDGET);
             let round = Uuid::new_v4();
@@ -150,7 +151,7 @@ async fn cycle(pool: &Db) -> bool {
                 if Instant::now() >= until {
                     break;
                 }
-                match deliver(pool, TenantId::from_row(tenant), &console, &row, round).await {
+                match deliver(pool, tenant, &console, &row, round).await {
                     Ok(true) => {}
                     // The destination cannot be used: its other rows wait with it.
                     Ok(false) => break,
@@ -168,7 +169,7 @@ async fn cycle(pool: &Db) -> bool {
     !failed.load(Ordering::Relaxed)
 }
 
-async fn discover(db: &mut TenantConn, tenant: Uuid) -> anyhow::Result<()> {
+async fn discover(db: &mut TenantConn, tenant: TenantId) -> anyhow::Result<()> {
     let rules = TenantRules::load(db.conn()).await?;
     for _ in 0..PAGES {
         let mut tx = db.conn().begin().await?;
@@ -182,10 +183,10 @@ async fn discover(db: &mut TenantConn, tenant: Uuid) -> anyhow::Result<()> {
 }
 
 /// The console's address for an organisation's pages, when one is set.
-pub async fn console_of(pool: &Db, tenant: Uuid) -> Console {
+pub async fn console_of(pool: &Db, tenant: TenantId) -> Console {
     let base = crate::tenant_public_url::try_resolve_public_url(pool, tenant, crate::tenant_public_url::PublicUrlKey::Admin).await;
     let slug: sqlx::Result<Option<String>> =
-        sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1").bind(tenant).fetch_optional(pool.global(crate::db::Global::TenantRegistry)).await;
+        sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1").bind(tenant.as_uuid()).fetch_optional(pool.global(crate::db::Global::TenantRegistry)).await;
     match (base, slug) {
         (Ok(Some(base)), Ok(Some(slug))) => Console(Some(format!("{base}/t/{slug}"))),
         _ => Console(None),
@@ -286,7 +287,6 @@ async fn prepare(
     row: &Delivery,
 ) -> anyhow::Result<Option<Parcel>> {
     let tenant = db.tenant_id();
-    let tenant_id = db.tenant_uuid();
     // Its row goes with it.
     let Some(session) = exports::session(db.conn(), row.session_id).await? else { return Ok(None) };
     if session.by_agent {
@@ -321,12 +321,12 @@ async fn prepare(
         };
         return Ok(Some(Parcel::Event(Box::new(send::event_log(&event.0, about, chrono::Utc::now())))));
     }
-    let Some((level, reasons)) = rules.level(session.workspace_id, row.destination_id, &row.rule_ids, row.manual) else {
+    let Some((level, reasons)) = rules.level(WorkspaceId::new(session.workspace_id), row.destination_id, &row.rule_ids, row.manual) else {
         queue::unasked(db.conn(), row).await?;
         return Ok(None);
     };
     let wanted = Wanted {
-        tenant_id,
+        tenant_id: tenant,
         session_id: row.session_id,
         workspace_id: session.workspace_id,
         destination_id: row.destination_id,
@@ -370,7 +370,7 @@ async fn hand_over(
                 return Ok(Err(e));
             }
             let sent = serde_json::json!([{ "session_id": row.session_id, "event": row.event.as_ref().map(|e| &e.0.trigger) }]);
-            queue::audit(pool.tenant(tenant).await?.conn(), tenant.as_uuid(), round, row, name, sent).await?;
+            queue::audit(pool.tenant(tenant).await?.conn(), tenant, round, row, name, sent).await?;
         }
         Parcel::Session { requests, .. } => {
             for batch in requests {
@@ -383,7 +383,7 @@ async fn hand_over(
                 queue::holds(&mut tx, row.id, &target.url, &batch.ids).await?;
                 // A send by hand has the entry of who asked for it.
                 if !row.manual {
-                    queue::audit(&mut tx, tenant.as_uuid(), round, row, name, batch.sessions()).await?;
+                    queue::audit(&mut tx, tenant, round, row, name, batch.sessions()).await?;
                 }
                 tx.commit().await?;
             }

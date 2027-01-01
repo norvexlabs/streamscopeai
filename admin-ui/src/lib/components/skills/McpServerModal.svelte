@@ -7,10 +7,10 @@
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { blockOf } from '#lib/mcp/localServer.js';
   import { catalogFacts } from '#lib/mcp/serverJson.js';
   import { toast } from '#lib/toast.svelte.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
@@ -47,7 +47,6 @@
   const filled = $derived((launch?.env ?? []).filter((e) => e.secret === true || e.value === undefined || e.value === null).map((e) => e.name));
 
   let approving = $state(false);
-  let blocking = $state(false);
   let actionError = $state('');
 
   async function approve(profile: { id: string; name: string }, installed: boolean) {
@@ -87,9 +86,10 @@
   }
 
   const block = $derived(launch?.command ? blockOf(launch) : null);
-  async function confirmBlock() {
-    blocking = false;
+  async function blockEverywhere() {
     if (!block) return;
+    const message = 'package' in block ? m.skills_server_block_package({ name: block.package }) : m.skills_server_block_command();
+    if (!(await ask({ title: m.skills_server_block_title(), message, confirmLabel: m.common_block(), destructive: true }))) return;
     const { error } = await adminApi.POST('/api/v1/admin/local-mcp-blocks', { body: { server: block, reason: '' } });
     if (error) {
       toast.error(m.skills_server_block_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
@@ -106,7 +106,7 @@
     <div class="flex items-center gap-4">
       <button type="button" onclick={onremove} class="text-sm text-(--error-text) hover:underline">{m.skills_remove_from_library()}</button>
       {#if block}
-        <button type="button" onclick={() => (blocking = true)} class="text-sm text-(--error-text) hover:underline">{m.skills_block_everywhere()}</button>
+        <button type="button" onclick={() => void blockEverywhere()} class="text-sm text-(--error-text) hover:underline">{m.skills_block_everywhere()}</button>
       {/if}
     </div>
     {#if commandLine}
@@ -190,15 +190,3 @@
     <FormError message={actionError} />
   </div>
 </Modal>
-
-<ConfirmDialog
-  open={blocking}
-  title={m.skills_server_block_title()}
-  message={block && 'package' in block
-    ? m.skills_server_block_package({ name: block.package })
-    : m.skills_server_block_command()}
-  confirmLabel={m.common_block()}
-  destructive
-  onconfirm={confirmBlock}
-  oncancel={() => (blocking = false)}
-/>

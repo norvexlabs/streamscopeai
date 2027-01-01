@@ -5,13 +5,14 @@
   import { formatDateTime } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import type { Snippet } from 'svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import SignalBadge from './SignalBadge.svelte';
 
   interface Props {
     findings: readonly Finding[];
-    /** The list could not be read. */
-    failed?: boolean;
+    /** Why the list could not be read; empty once it was. */
+    failed?: string;
+    onretry?: () => void;
     /** Something was found, and the requests it was in are no longer kept. */
     gone?: boolean;
     /** More were found than are listed. */
@@ -25,7 +26,7 @@
     class?: string;
   }
 
-  let { findings, failed = false, gone = false, more = false, ongo, hrefOf, footer, class: cls = '' }: Props = $props();
+  let { findings, failed = '', onretry = () => {}, gone = false, more = false, ongo, hrefOf, footer, class: cls = '' }: Props = $props();
 
   const SHOWN = 5;
   let all = $state(false);
@@ -40,7 +41,7 @@
 </script>
 
 {#if failed}
-  <FormError class={cls} message={m.finding_list_failed()} />
+  <div class={cls}><ReadFailure title={m.finding_list_failed()} error={failed} {onretry} /></div>
 {:else if findings.length > 0}
   <section class="card {cls}" aria-label={m.finding_list_title()} data-testid="findings">
     <h2 class="px-4 pt-3 text-sm font-semibold text-(--text-primary)">{m.finding_list_title()}</h2>

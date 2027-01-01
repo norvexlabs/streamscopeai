@@ -37,14 +37,24 @@ pub async fn authenticate_edge_node(headers: &HeaderMap, db: &Db) -> Result<uuid
     found.ok_or_else(|| ApiError::unauthorized("invalid edge token").code(ApiErrorCode::EdgeTokenInvalid).into_response())
 }
 
-/// The `edge_instances.id` of `instance` on `edge_node_id`, created on first
-/// sight. The instance id is the edge's own, persisted with its store.
-pub async fn instance_id(db: &Db, edge_node_id: uuid::Uuid, instance: uuid::Uuid) -> Result<uuid::Uuid, sqlx::Error> {
+/// The edge process a request comes from.
+#[derive(Debug, Clone, Copy)]
+pub struct Sender {
+    /// The `edge_nodes.id` its token authenticated.
+    pub node_id: uuid::Uuid,
+    /// The instance id the edge gives itself, persisted with its store. Never an
+    /// `edge_instances.id`: [`instance_id`] answers with that one.
+    pub instance: uuid::Uuid,
+}
+
+/// The `edge_instances.id` of the sender's instance on its node, created on first
+/// sight.
+pub async fn instance_id(db: &Db, from: Sender) -> Result<uuid::Uuid, sqlx::Error> {
     // Read first: every poll names an instance that already exists.
     let known: Option<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM edge_instances WHERE edge_node_id = $1 AND instance_key = $2")
-            .bind(edge_node_id)
-            .bind(instance.to_string())
+            .bind(from.node_id)
+            .bind(from.instance.to_string())
             .fetch_optional(db.global(Global::Infra))
             .await?;
     if let Some(id) = known {
@@ -55,8 +65,8 @@ pub async fn instance_id(db: &Db, edge_node_id: uuid::Uuid, instance: uuid::Uuid
          ON CONFLICT (edge_node_id, instance_key) DO UPDATE SET instance_key = EXCLUDED.instance_key \
          RETURNING id",
     )
-    .bind(edge_node_id)
-    .bind(instance.to_string())
+    .bind(from.node_id)
+    .bind(from.instance.to_string())
     .fetch_one(db.global(Global::Infra))
     .await
 }

@@ -1,31 +1,33 @@
-<script lang="ts">
+<script lang="ts" module>
+  export interface ScopeOption<V extends string = string> {
+    value: V;
+    label: string;
+    description: string;
+    disabled?: boolean;
+  }
+</script>
+
+<script lang="ts" generics="T extends string">
   // Unified role/scope picker — the single "pick an authority level" control.
   // Used everywhere an account role or key scope is chosen (console role on the
   // Accounts tab, ak- key scope in the automation mint modal) so the levels
   // always read the same way: a stacked radio-card per option with the label
   // and a one-line description of what it grants.
-  export interface ScopeOption {
-    value: string;
-    label: string;
-    description: string;
-    disabled?: boolean;
-  }
-
   let {
     options,
     value = $bindable(),
     label,
   }: {
-    options: ScopeOption[];
-    value: string;
-    /** Optional uppercase field label above the cards. */
+    options: ScopeOption<T>[];
+    value: T;
+    /** The field's label above the cards. */
     label?: string;
   } = $props();
 </script>
 
 <div>
   {#if label}
-    <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{label}</span>
+    <span class="block text-xs font-medium text-(--text-secondary) mb-1">{label}</span>
   {/if}
   <div class="space-y-1.5" role="radiogroup" aria-label={label}>
     {#each options as opt (opt.value)}

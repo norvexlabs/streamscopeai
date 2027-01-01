@@ -6,16 +6,17 @@
 //! Either way an expert profile runs it. What is read while a request passes is a
 //! detector's ([`super::detectors`]).
 //!
-//! An expert that a profile uses is neither deleted nor switched off
-//! ([`refuse_in_use`]).
+//! An expert that a profile switches on is not deleted ([`profile_catalog::release`]).
 //!
 //! INVARIANT: an expert that asks and that a profile runs has a model, its own or
 //! the default. So a write that gives a profile such an expert, takes an expert's
 //! model away or clears the default does its check under
-//! `expert_profiles::lock_profiles`.
+//! [`profile_catalog::lock_profiles`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,9 +26,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::decision_questions::{default_model, refuse_unusable, set_default_model, valid_model, Area, AskedRow, Models};
+use super::profile_catalog::{self, Catalog, CatalogProfiles};
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
+use crate::AdminState;
 
 /// The input type of an expert that asks a question, its only one.
 pub(crate) const SESSION_INPUT: &str = "session_question";
@@ -88,20 +91,16 @@ pub struct ExpertQuestion {
     pub level: FindingLevel,
 }
 
-/// An expert profile that runs an expert.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct ExpertUse {
-    pub profile_id: Uuid,
-    pub profile_name: String,
-}
-
 /// The organisation's default models, and whether anything reads finished sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct ExpertSettings {
     /// The LLM of an expert that writes findings and names none, in a profile
     /// that names none. It is the Default expert profile's.
-    pub default_llm: String,
-    /// No enabled route of the Agent workspace serves it as an LLM: those experts wait.
+    /// `null`: none is chosen yet, and those experts wait.
+    #[schema(required)]
+    pub default_llm: Option<String>,
+    /// No enabled route of the Agent workspace serves it as an LLM any more: those
+    /// experts wait. `false` when none is chosen.
     pub default_llm_unusable: bool,
     /// The agent is on (`agent_enabled`). Off, no expert reads anything.
     pub reads_sessions: bool,
@@ -118,7 +117,7 @@ pub struct ExpertSettings {
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateExpertSettingsRequest {
-    /// Absent leaves it; `null` is refused, there is always one. Only an LLM the
+    /// Absent leaves it; `null` is refused: once chosen, there is always one. Only an LLM the
     /// Agent workspace may use.
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     #[schema(value_type = Option<String>)]
@@ -212,9 +211,9 @@ macro_rules! question_columns {
 }
 
 /// What one expert asks; `None` for one that runs a prompt.
-pub(crate) async fn load(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid) -> Result<Option<QuestionRow>, ApiError> {
+pub(crate) async fn load(conn: &mut Scoped, tenant_id: TenantId, expert: Uuid) -> Result<Option<QuestionRow>, ApiError> {
     sqlx::query_as(concat!("SELECT ", question_columns!(), " FROM expert_questions q WHERE q.tenant_id = $1 AND q.expert_id = $2"))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(expert)
         .fetch_optional(&mut *conn)
         .await
@@ -222,7 +221,7 @@ pub(crate) async fn load(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid) -> Re
 }
 
 /// What every expert that asks a question asks, as it is shown.
-pub(crate) async fn load_shown(conn: &mut Scoped, tenant_id: Uuid) -> Result<HashMap<Uuid, ExpertQuestion>, ApiError> {
+pub(crate) async fn load_shown(conn: &mut Scoped, tenant_id: TenantId) -> Result<HashMap<Uuid, ExpertQuestion>, ApiError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         expert_id: Uuid,
@@ -231,7 +230,7 @@ pub(crate) async fn load_shown(conn: &mut Scoped, tenant_id: Uuid) -> Result<Has
     }
     let rows: Vec<Row> =
         sqlx::query_as(concat!("SELECT q.expert_id, ", question_columns!(), " FROM expert_questions q WHERE q.tenant_id = $1"))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_all(&mut *conn)
             .await
             .map_err(failed("failed to load what the experts ask"))?;
@@ -240,7 +239,7 @@ pub(crate) async fn load_shown(conn: &mut Scoped, tenant_id: Uuid) -> Result<Has
 }
 
 /// Store what a new expert asks, in the transaction that creates it.
-pub(crate) async fn insert(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid, name: &str, q: &QuestionRow) -> Result<(), ApiError> {
+pub(crate) async fn insert(conn: &mut Scoped, tenant_id: TenantId, expert: Uuid, name: &str, q: &QuestionRow) -> Result<(), ApiError> {
     if let Some(model) = &q.asked.model {
         refuse_unusable(conn, model).await?;
     }
@@ -251,7 +250,7 @@ pub(crate) async fn insert(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid, nam
         "SELECT COUNT(*) FROM expert_questions q JOIN agent_experts e ON e.tenant_id = q.tenant_id AND e.id = q.expert_id \
           WHERE q.tenant_id = $1 AND NOT e.suppressed",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -263,7 +262,7 @@ pub(crate) async fn insert(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid, nam
            (tenant_id, expert_id, name, type, instructions, criteria, model, max_bytes, level) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(expert)
     .bind(name)
     .bind(&q.asked.kind)
@@ -279,10 +278,10 @@ pub(crate) async fn insert(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid, nam
 }
 
 /// Replace what an expert asks. `before` is what it asked. The caller holds
-/// `expert_profiles::lock_profiles`.
+/// [`profile_catalog::lock_profiles`].
 pub(crate) async fn replace(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     expert: Uuid,
     before: &QuestionRow,
     q: &QuestionRow,
@@ -291,14 +290,14 @@ pub(crate) async fn replace(
         refuse_unusable(conn, model).await?;
     }
     if before.asked.model.is_some() && q.asked.model.is_none() && default_model(conn, tenant_id, Area::Experts).await?.is_none() {
-        refuse_in_use(conn, tenant_id, expert, "be left with no model, as there is no default decision model").await?;
+        profile_catalog::refuse_in_use(conn, tenant_id, Catalog::Experts, expert, "be left with no model, as there is no default decision model").await?;
     }
     sqlx::query(
         "UPDATE expert_questions SET type = $3, instructions = $4, criteria = $5, model = $6, \
              max_bytes = $7, level = $8, updated_at = now() \
           WHERE tenant_id = $1 AND expert_id = $2",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(expert)
     .bind(&q.asked.kind)
     .bind(&q.asked.instructions)
@@ -312,21 +311,6 @@ pub(crate) async fn replace(
     Ok(())
 }
 
-/// Refuse to do `what` to an expert while a profile uses it: it is taken out of
-/// each profile first, where what is lost is seen. The caller holds the expert's
-/// row, which a new member of an expert profile takes too.
-pub(crate) async fn refuse_in_use(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid, what: &'static str) -> Result<(), ApiError> {
-    let uses = load_memberships(conn, tenant_id, Some(expert)).await?;
-    if uses.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = uses.into_iter().map(|m| m.profile_name).collect();
-    Err(ApiError::conflict(
-        format!("The expert cannot {what}: these expert profiles use it: {}. Take it out there first", names.join(", ")),
-        ApiErrorCode::ExpertInUse,
-    ))
-}
-
 /// The refusal to run an expert that has no model to ask.
 fn needs_a_model(name: &str) -> ApiError {
     ApiError::bad_request(format!(
@@ -337,12 +321,12 @@ fn needs_a_model(name: &str) -> ApiError {
 
 /// Refuse to add to an expert profile those of `experts` that have no model to
 /// ask, neither their own nor the default: they would read nothing. The caller
-/// holds `expert_profiles::lock_profiles`.
-pub(crate) async fn refuse_without_model(conn: &mut Scoped, tenant_id: Uuid, experts: &[Uuid]) -> Result<(), ApiError> {
+/// holds [`profile_catalog::lock_profiles`].
+pub(crate) async fn refuse_without_model(conn: &mut Scoped, tenant_id: TenantId, experts: &[Uuid]) -> Result<(), ApiError> {
     let first: Option<String> = sqlx::query_scalar(
         "SELECT name FROM expert_questions WHERE tenant_id = $1 AND expert_id = ANY($2) AND model IS NULL ORDER BY name LIMIT 1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(experts)
     .fetch_optional(&mut *conn)
     .await
@@ -355,16 +339,18 @@ pub(crate) async fn refuse_without_model(conn: &mut Scoped, tenant_id: Uuid, exp
 
 /// Refuse to leave no default decision model while an expert that has none of its
 /// own runs somewhere.
-async fn refuse_while_default_is_asked(conn: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
+async fn refuse_while_default_is_asked(conn: &mut Scoped, tenant_id: TenantId) -> Result<(), ApiError> {
     let asking: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT expert_id, name FROM expert_questions WHERE tenant_id = $1 AND model IS NULL ORDER BY name")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_all(&mut *conn)
             .await
             .map_err(failed("failed to read what asks the default decision model"))?;
-    let members = load_memberships(conn, tenant_id, None).await?;
-    let runs = |id: &Uuid| members.iter().any(|m| m.expert_id == *id);
-    let names: Vec<String> = asking.into_iter().filter(|(id, _)| runs(id)).map(|(_, name)| name).collect();
+    let running = CatalogProfiles::load(conn, tenant_id, Catalog::Experts)
+        .await
+        .map_err(failed("failed to load where the experts run"))?
+        .runs_somewhere();
+    let names: Vec<String> = asking.into_iter().filter(|(id, _)| running.contains(id)).map(|(_, name)| name).collect();
     if names.is_empty() {
         return Ok(());
     }
@@ -377,36 +363,6 @@ async fn refuse_while_default_is_asked(conn: &mut Scoped, tenant_id: Uuid) -> Re
     ))
 }
 
-#[derive(sqlx::FromRow)]
-struct Membership {
-    expert_id: Uuid,
-    profile_id: Uuid,
-    profile_name: String,
-}
-
-/// The expert profiles each expert is in.
-async fn load_memberships(conn: &mut Scoped, tenant_id: Uuid, expert: Option<Uuid>) -> Result<Vec<Membership>, ApiError> {
-    sqlx::query_as(
-        "SELECT m.expert_id, p.id AS profile_id, p.name AS profile_name FROM expert_profile_members m \
-           JOIN profiles p ON p.tenant_id = m.tenant_id AND p.id = m.profile_id \
-          WHERE m.tenant_id = $1 AND ($2::uuid IS NULL OR m.expert_id = $2) ORDER BY p.is_default DESC, p.name, p.id",
-    )
-    .bind(tenant_id)
-    .bind(expert)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(failed("failed to load where the experts run"))
-}
-
-/// The expert profiles that run each expert, in the order they are shown.
-pub(crate) async fn load_uses(conn: &mut Scoped, tenant_id: Uuid) -> Result<HashMap<Uuid, Vec<ExpertUse>>, ApiError> {
-    let mut uses: HashMap<Uuid, Vec<ExpertUse>> = HashMap::new();
-    for m in load_memberships(conn, tenant_id, None).await? {
-        uses.entry(m.expert_id).or_default().push(ExpertUse { profile_id: m.profile_id, profile_name: m.profile_name });
-    }
-    Ok(uses)
-}
-
 /// An expert that asks about finished sessions, for the analysis.
 pub(crate) struct SessionAsker {
     pub expert_id: Uuid,
@@ -415,8 +371,9 @@ pub(crate) struct SessionAsker {
     pub model: Option<String>,
 }
 
-/// Every expert that is on and asks about finished sessions.
-pub(crate) async fn session_askers(conn: &mut Scoped, tenant_id: Uuid) -> Result<Vec<SessionAsker>, ApiError> {
+/// Every expert that asks about finished sessions. Which ones run, and for whom, is
+/// the expert profiles'.
+pub(crate) async fn session_askers(conn: &mut Scoped, tenant_id: TenantId) -> Result<Vec<SessionAsker>, ApiError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         expert_id: Uuid,
@@ -427,9 +384,9 @@ pub(crate) async fn session_askers(conn: &mut Scoped, tenant_id: Uuid) -> Result
         "SELECT q.expert_id, ",
         question_columns!(),
         " FROM expert_questions q JOIN agent_experts e ON e.tenant_id = q.tenant_id AND e.id = q.expert_id \
-          WHERE q.tenant_id = $1 AND e.enabled AND NOT e.suppressed"
+          WHERE q.tenant_id = $1 AND NOT e.suppressed"
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load what the experts ask"))?;
@@ -446,14 +403,14 @@ pub(crate) async fn session_askers(conn: &mut Scoped, tenant_id: Uuid) -> Result
 /// An expert that asks a question as an audit diff records it: its own row and
 /// what it asks. `None` for one that runs a prompt, whose row the audit reads
 /// itself.
-pub(crate) async fn audited(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid) -> Result<Option<Value>, ApiError> {
+pub(crate) async fn audited(conn: &mut Scoped, tenant_id: TenantId, expert: Uuid) -> Result<Option<Value>, ApiError> {
     sqlx::query_scalar(
         "SELECT to_jsonb(e) - ARRAY['created_at', 'updated_at'] || jsonb_build_object('question', \
                 to_jsonb(q) - ARRAY['tenant_id', 'expert_id', 'name', 'updated_at']) \
            FROM agent_experts e JOIN expert_questions q ON q.tenant_id = e.tenant_id AND q.expert_id = e.id \
           WHERE e.tenant_id = $1 AND e.id = $2 AND NOT e.suppressed",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(expert)
     .fetch_optional(&mut *conn)
     .await
@@ -464,14 +421,17 @@ pub(crate) async fn audited(conn: &mut Scoped, tenant_id: Uuid, expert: Uuid) ->
 // The settings
 // ---------------------------------------------------------------------------
 
-async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<ExpertSettings, ApiError> {
+pub(crate) async fn load_settings(conn: &mut Scoped, tenant_id: TenantId) -> Result<ExpertSettings, ApiError> {
     let models = Models::load(conn, tenant_id, Area::Experts).await?;
     let default_llm = super::transforms::default_expert_profile_model(conn).await;
-    let default_llm_unusable = !super::callable_judge_model(conn, &default_llm).await?;
+    let default_llm_unusable = match &default_llm {
+        Some(model) => !super::callable_judge_model(conn, model).await?,
+        None => false,
+    };
     let reads_sessions: Option<Option<bool>> = sqlx::query_scalar(
         "SELECT CASE WHEN jsonb_typeof(value) = 'boolean' THEN value::text::boolean END FROM system_settings WHERE tenant_id = $1 AND key = 'agent_enabled'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(failed("failed to load the agent's settings"))?;
@@ -486,7 +446,7 @@ async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<ExpertSetti
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/settings",
+    path = "/settings",
     tag = "Experts",
     responses(
         (status = 200, description = "The models of the experts that name none", body = ExpertSettings),
@@ -496,13 +456,44 @@ async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<ExpertSetti
     security(("bearer_auth" = []))
 )]
 pub async fn get_expert_settings(mut db: TenantConn) -> Result<Json<ExpertSettings>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     Ok(Json(load_settings(db.conn(), tenant_id).await?))
+}
+
+/// Whether `after` holds the first model of one kind that the experts may ask.
+fn first_model(before: &ExpertSettings, after: &ExpertSettings) -> bool {
+    (before.default_llm.is_none() && after.default_llm.is_some())
+        || (before.default_decision_model.is_none() && after.default_decision_model.is_some())
+}
+
+/// Start a cycle now if the experts just got their first model: the cycle before it found
+/// nobody to ask, and the next is an interval away. A later change keeps the schedule.
+/// Call it once the choice is committed and no connection is held.
+pub(crate) async fn start_with_first_model(state: &AdminState, tenant_id: TenantId, before: &ExpertSettings, after: &ExpertSettings) {
+    if first_model(before, after)
+        && let Err(e) = crate::leader::insert_agent_trigger(&state.db, tenant_id).await
+    {
+        tracing::warn!(tenant_id = %tenant_id, "the experts start at their next cycle, not now: {e}");
+    }
+}
+
+/// Store the LLM of the experts: the Default expert profile's.
+pub(crate) async fn set_default_llm(conn: &mut Scoped, tenant_id: TenantId, model: &str) -> Result<(), ApiError> {
+    let set = sqlx::query("UPDATE profiles SET model = $2, updated_at = now() WHERE tenant_id = $1 AND kind = 'expert' AND is_default")
+        .bind(tenant_id.as_uuid())
+        .bind(model)
+        .execute(conn)
+        .await
+        .map_err(failed("failed to save the default models"))?;
+    if set.rows_affected() == 0 {
+        return Err(ApiError::not_found("the Default expert profile is missing", ApiErrorCode::ProfileNotFound));
+    }
+    Ok(())
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/experts/settings",
+    path = "/settings",
     tag = "Experts",
     request_body = UpdateExpertSettingsRequest,
     responses(
@@ -516,11 +507,12 @@ pub async fn get_expert_settings(mut db: TenantConn) -> Result<Json<ExpertSettin
     security(("bearer_auth" = []))
 )]
 pub async fn update_expert_settings(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Json(body): Json<UpdateExpertSettingsRequest>,
 ) -> Result<Json<ExpertSettings>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let before = load_settings(db.conn(), tenant_id).await?;
     let decision = match &body.default_decision_model {
         None => None,
@@ -533,9 +525,9 @@ pub async fn update_expert_settings(
     }
     if let Some(alias) = llm.as_ref() {
         let Some(alias) = alias else {
-            return Err(invalid("default_llm: the organisation always has one; choose another LLM instead"));
+            return Err(invalid("default_llm: once chosen, there is always one; choose another LLM instead"));
         };
-        if *alias != before.default_llm {
+        if Some(alias) != before.default_llm.as_ref() {
             super::refuse_unusable_judge_model(db.conn(), alias).await?;
         }
     }
@@ -544,24 +536,18 @@ pub async fn update_expert_settings(
     if let Some(model) = &decision {
         if model.is_none() {
             // They would read nothing.
-            super::expert_profiles::lock_profiles(&mut tx, tenant_id).await?;
+            profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Experts).await?;
             refuse_while_default_is_asked(&mut tx, tenant_id).await?;
         }
         set_default_model(&mut tx, tenant_id, Area::Experts, model.as_deref()).await?;
     }
     if let Some(Some(model)) = &llm {
-        let set = sqlx::query("UPDATE profiles SET model = $2, updated_at = now() WHERE tenant_id = $1 AND kind = 'expert' AND is_default")
-            .bind(tenant_id)
-            .bind(model)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed(what))?;
-        if set.rows_affected() == 0 {
-            return Err(ApiError::not_found("the Default expert profile is missing", ApiErrorCode::ProfileNotFound));
-        }
+        set_default_llm(&mut tx, tenant_id, model).await?;
     }
     tx.commit().await.map_err(failed(what))?;
     let after = load_settings(db.conn(), tenant_id).await?;
+    drop(db);
+    start_with_first_model(&state, tenant_id, &before, &after).await;
     audit_sink.record(Some(&before), Some(&after));
     Ok(Json(after))
 }
@@ -589,6 +575,26 @@ mod tests {
         assert!(settle(json!({ "answer": { "type": "noul", "problem_from": 0.0 } })).is_err(), "the question itself is checked");
         for (name, good) in [("x".repeat(MAX_NAME), true), ("x".repeat(MAX_NAME + 1), false), (" ".into(), false), ("a\nb".into(), false)] {
             assert_eq!(valid_name(&name).is_ok(), good);
+        }
+    }
+
+    #[test]
+    fn only_the_first_model_of_a_kind_starts_a_cycle() {
+        let with = |llm: Option<&str>, decision: Option<&str>| ExpertSettings {
+            default_llm: llm.map(Into::into),
+            default_llm_unusable: false,
+            reads_sessions: true,
+            default_decision_model: decision.map(Into::into),
+            default_unusable: false,
+        };
+        for (before, after, starts) in [
+            (with(None, None), with(Some("a"), None), true),
+            (with(Some("a"), None), with(Some("a"), Some("d")), true),
+            (with(Some("a"), Some("d")), with(Some("b"), Some("e")), false),
+            (with(Some("a"), Some("d")), with(Some("a"), None), false),
+            (with(None, None), with(None, None), false),
+        ] {
+            assert_eq!(first_model(&before, &after), starts, "{before:?} -> {after:?}");
         }
     }
 

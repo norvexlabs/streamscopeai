@@ -39,6 +39,7 @@ use super::checks::{Checkpoint, PiiRules};
 use super::settings::By;
 use super::{ClassifierProtocol, DetectorResult, GuardrailSettings, DetectorCheck, Reader};
 use crate::audit::badge::AuditBadge;
+use crate::config::TenantId;
 
 /// How many bytes of memory the record holds, every entry weighed by
 /// [`weight`].
@@ -245,7 +246,7 @@ fn digest(parts: &impl serde::Serialize) -> String {
 /// for one held for the tenant. The protocol is part of it: the same bytes
 /// read as different text on two protocols (a part one protocol reads as text,
 /// another does not), so a verdict holds for the protocol it was read on alone.
-fn entry(tenant: uuid::Uuid, fingerprint: &str, protocol: &str, item_key: &str, conversation: Option<uuid::Uuid>) -> String {
+fn entry(tenant: TenantId, fingerprint: &str, protocol: &str, item_key: &str, conversation: Option<uuid::Uuid>) -> String {
     match conversation {
         Some(c) => format!("{tenant}|{fingerprint}|{protocol}|{item_key}|{c}"),
         None => format!("{tenant}|{fingerprint}|{protocol}|{item_key}"),
@@ -253,7 +254,7 @@ fn entry(tenant: uuid::Uuid, fingerprint: &str, protocol: &str, item_key: &str, 
 }
 
 /// [`entry`] as the cache holds it: no spare capacity.
-fn held_entry(tenant: uuid::Uuid, fingerprint: &str, protocol: &str, item_key: &str, conversation: Option<uuid::Uuid>) -> String {
+fn held_entry(tenant: TenantId, fingerprint: &str, protocol: &str, item_key: &str, conversation: Option<uuid::Uuid>) -> String {
     let mut key = entry(tenant, fingerprint, protocol, item_key, conversation);
     key.shrink_to_fit();
     key
@@ -262,7 +263,7 @@ fn held_entry(tenant: uuid::Uuid, fingerprint: &str, protocol: &str, item_key: &
 /// What was done to this item, screened under these settings for this tenant
 /// on this client protocol: in this conversation, or as a fact of its text.
 pub fn get(
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     fingerprint: &str,
     protocol: &str,
     item_key: &str,
@@ -281,7 +282,7 @@ pub fn get(
 /// Answers the entry when what was found is only told: what was written in its
 /// place is written again, with its badge, on every later request.
 pub fn record(
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     fingerprint: &str,
     protocol: &str,
     item_key: &str,
@@ -314,7 +315,7 @@ impl Reported {
 /// ([`Self::release`], a drop) and the item is read again.
 #[derive(Debug)]
 pub struct Claim {
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     protocol: &'static str,
     item_key: String,
     conversation: uuid::Uuid,
@@ -328,7 +329,7 @@ pub struct Claim {
 /// to do again. `None` when another request has it. A verdict is recorded
 /// before its claim goes, so a request that claims an item looks for one again.
 pub fn claim(
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     claims: &str,
     protocol: &'static str,
     item_key: &str,
@@ -379,13 +380,14 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::UserId;
     use crate::guardrail::checks::{CheckKind, CheckMode};
     use crate::guardrail::settings::fixture;
     use crate::guardrail::detector::{Classifier, Detectors};
     use crate::guardrail::{GuardrailFailMode, VendorCredential};
 
     fn nobody() -> Reader {
-        Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil())
+        Reader::new(TenantId::from_credential(uuid::Uuid::nil()), UserId::new(uuid::Uuid::nil()))
     }
 
     /// Asked together, over and over: a look and an insert that are two steps
@@ -393,7 +395,7 @@ mod tests {
     #[test]
     fn one_request_of_many_at_once_has_the_claim() {
         const AT_ONCE: usize = 8;
-        let (tenant, conversation) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (tenant, conversation) = (TenantId::from_credential(uuid::Uuid::new_v4()), uuid::Uuid::new_v4());
         for round in 0..500 {
             let start = std::sync::Barrier::new(AT_ONCE);
             let ask = || {
@@ -410,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_claim_is_screened_to_others_and_gone_with_its_request() {
-        let (tenant, conversation) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (tenant, conversation) = (TenantId::from_credential(uuid::Uuid::new_v4()), uuid::Uuid::new_v4());
         let claimed = |masked: &Screened| claim(tenant, "c", "anthropic", "k", conversation, masked.clone());
         let held = || get(tenant, "c", "anthropic", "k", Some(conversation));
         let read = || get(tenant, "f", "anthropic", "k", Some(conversation));
@@ -570,7 +572,7 @@ mod tests {
         use crate::guardrail::question::testing::Scripted;
         use CheckMode::{Enforce, Observe};
         let judge = Scripted::new(|_, _, _| Ok(0.0));
-        let reader = judge.reader(uuid::Uuid::nil(), uuid::Uuid::nil());
+        let reader = judge.reader(TenantId::from_credential(uuid::Uuid::nil()), UserId::new(uuid::Uuid::nil()));
         let detector = fixture::at("http://deciding-questions.test");
         let on = |n: u128, at, mode| (CheckKind::Question(uuid::Uuid::from_u128(n)), at, mode, GuardrailFailMode::Open);
         let keys = |on: &[fixture::On]| {
@@ -597,7 +599,7 @@ mod tests {
 
     #[test]
     fn an_entry_weighs_what_it_occupies_not_only_its_text() {
-        let key = held_entry(uuid::Uuid::nil(), "f", "anthropic", "k", Some(uuid::Uuid::nil()));
+        let key = held_entry(TenantId::from_credential(uuid::Uuid::nil()), "f", "anthropic", "k", Some(uuid::Uuid::nil()));
         assert_eq!(key.capacity(), key.len(), "a held key keeps no spare capacity");
         let plain = weight(&key, &Screened::default()) as usize;
         assert_eq!(plain, key.capacity() + ENTRY_OVERHEAD_BYTES);

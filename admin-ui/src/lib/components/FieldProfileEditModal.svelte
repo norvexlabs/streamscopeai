@@ -200,7 +200,7 @@
   {form}
   {error}
   {saving}
-  saveLabel={isEdit ? m.common_save_changes() : m.field_profile_create()}
+  saveLabel={isEdit ? m.common_save() : m.common_create()}
   {onclose}
   onsave={save}
 >
@@ -227,15 +227,15 @@
     </div>
     {#if scopeKind === 'app'}
       <div class="mt-2"><TextInput bind:value={appFilter} placeholder={m.field_profile_eg_app()} mono /></div>
-      <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.field_profile_app_help()} /></p>
+      <p class="text-xs text-(--text-secondary) mt-1"><RichText text={m.field_profile_app_help()} /></p>
     {/if}
     {#if scopeKind === 'mcp'}
       <div class="mt-2"><TextInput bind:value={mcpServer} placeholder={m.field_profile_eg_mcp()} mono /></div>
-      <p class="text-[10px] text-(--text-secondary) mt-1"><RichText text={m.field_profile_mcp_help()} /></p>
+      <p class="text-xs text-(--text-secondary) mt-1"><RichText text={m.field_profile_mcp_help()} /></p>
     {/if}
     {#if scopeKind === 'server'}
       <div class="mt-2"><TextInput id="fp-server-type" suggestions={knownServerTypes.map((k) => ({ value: k.server_type, label: k.label }))} bind:value={serverType} placeholder={m.field_profile_eg_server()} mono /></div>
-      <p class="text-[10px] text-(--text-secondary) mt-1">
+      <p class="text-xs text-(--text-secondary) mt-1">
         <RichText text={m.field_profile_server_help()} />
       </p>
     {/if}
@@ -247,7 +247,7 @@
       {#snippet help()}<RichText text={m.field_profile_canonical_help()} />{/snippet}
     </FormField>
     <FormField label={m.field_profile_wire()} for="fp-wire">
-      {#snippet hint()}<span class="text-[10px] normal-case opacity-60">{m.common_optional_suffix()}</span>{/snippet}
+      {#snippet hint()}<span class="text-xs opacity-60">{m.common_optional_suffix()}</span>{/snippet}
       <TextInput id="fp-wire" bind:value={wireField} placeholder={m.field_profile_wire_placeholder()} mono />
       {#snippet help()}<RichText text={m.field_profile_wire_help()} />{/snippet}
     </FormField>

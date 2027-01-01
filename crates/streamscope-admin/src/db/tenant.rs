@@ -43,7 +43,7 @@ use crate::routes::portal_auth::PortalUser;
 ///
 /// `streamscope_core::config::TenantId` is the proxy's routing key with serde
 /// derives for the config-sync wire; both define `SYSTEM = UUID(1)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantId(Uuid);
 
 impl TenantId {
@@ -66,6 +66,13 @@ impl TenantId {
     /// replay). The edge is trusted for the tenants it serves; the record still
     /// lands under RLS for exactly that tenant.
     pub fn from_edge(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    /// A tenant id named by something not verified yet: a token's audience before its
+    /// signature is checked, the prefix of an OAuth `state`. It only selects what to
+    /// verify against, and what that finds decides; it proves nothing about the caller.
+    pub fn unverified(id: Uuid) -> Self {
         Self(id)
     }
 
@@ -396,6 +403,12 @@ impl TenantTx<'_> {
         Scoped::from_conn(&mut self.tx)
     }
 
+    /// Take `lock` until this transaction ends. Only a transaction can: on a plain
+    /// connection the lock is gone as soon as the statement ends.
+    pub(crate) async fn lock<L: TxLock>(&mut self, lock: L) -> Result<Locked<'_, L>, crate::routes::ApiError> {
+        Locked::take(self.conn(), lock).await
+    }
+
     /// Persist the transaction. The only way anything written in it lands.
     ///
     /// Refuses a transaction a failed statement aborted (see
@@ -434,6 +447,75 @@ impl std::ops::Deref for TenantTx<'_> {
 impl std::ops::DerefMut for TenantTx<'_> {
     fn deref_mut(&mut self) -> &mut Scoped {
         self.conn()
+    }
+}
+
+/// A lock that lasts until its transaction ends: rows a write must hold before it
+/// reads what it replaces, or an advisory lock of the transaction. The type that
+/// implements it names the lock, and is the only thing [`TenantTx::lock`] needs.
+pub(crate) trait TxLock: Send {
+    /// What is read under the lock.
+    type Read: Send;
+
+    /// Lock, then read: the read is a statement of its own, so it sees what the
+    /// holders before this one left.
+    fn take(&self, conn: &mut Scoped) -> impl Future<Output = Result<Self::Read, crate::routes::ApiError>> + Send;
+}
+
+/// A transaction that holds the lock `L`, with what was read under it.
+///
+/// Only [`TenantTx::lock`] and [`Locked::lock`] make one, so a function that asks
+/// for it cannot be reached without the lock. It borrows the transaction: every statement until the
+/// last use of the lock goes through it (it derefs to [`Scoped`]), and it cannot
+/// outlive the commit or the rollback that releases the lock.
+///
+/// A write that needs the lock is a method of `Locked<'_, TheLock>`, in the module
+/// of that lock.
+pub(crate) struct Locked<'t, L: TxLock> {
+    conn: &'t mut Scoped,
+    lock: L,
+    read: L::Read,
+}
+
+impl<'t, L: TxLock> Locked<'t, L> {
+    /// `conn` is in a transaction: both callers have one.
+    async fn take(conn: &'t mut Scoped, lock: L) -> Result<Self, crate::routes::ApiError> {
+        let read = lock.take(&mut *conn).await?;
+        Ok(Self { conn, lock, read })
+    }
+
+    /// Take another lock of the same transaction, after this one. This one stays
+    /// held, and can be used again once the other is no longer.
+    pub(crate) async fn lock<N: TxLock>(&mut self, lock: N) -> Result<Locked<'_, N>, crate::routes::ApiError> {
+        Locked::take(self.conn, lock).await
+    }
+
+    /// The lock that is held.
+    pub(crate) fn held(&self) -> &L {
+        &self.lock
+    }
+
+    /// What was read under the lock, with what was written since.
+    pub(crate) fn read(&self) -> &L::Read {
+        &self.read
+    }
+
+    /// The connection, and what was read, which a write keeps true.
+    pub(crate) fn parts(&mut self) -> (&mut Scoped, &mut L::Read) {
+        (self.conn, &mut self.read)
+    }
+}
+
+impl<L: TxLock> std::ops::Deref for Locked<'_, L> {
+    type Target = Scoped;
+    fn deref(&self) -> &Scoped {
+        self.conn
+    }
+}
+
+impl<L: TxLock> std::ops::DerefMut for Locked<'_, L> {
+    fn deref_mut(&mut self) -> &mut Scoped {
+        self.conn
     }
 }
 
@@ -488,7 +570,7 @@ where
 
         // Try portal user context first (portal routes).
         if let Some(portal_user) = parts.extensions.get::<PortalUser>() {
-            return TenantConn::acquire(&admin_state.db, TenantId::from_credential(portal_user.tenant_id))
+            return TenantConn::acquire(&admin_state.db, portal_user.tenant_id)
                 .await
                 .map_err(|e| {
                     tracing::error!("TenantConn acquire failed (portal): {e}");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RichText from '#lib/components/RichText.svelte';
   import CopyButton from './CopyButton.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -57,7 +58,7 @@
     </div>
   {/if}
   <div class="px-3 py-1.5 flex items-center justify-between bg-(--bg-secondary) border-b border-(--border)">
-    <div class="flex items-center gap-2 text-[10px] font-mono text-(--text-secondary)">
+    <div class="flex items-center gap-2 text-xs font-mono text-(--text-secondary)">
       {#if filename}
         <span class="truncate">{filename}</span>
         <span class="opacity-50">·</span>
@@ -73,7 +74,7 @@
   <pre class="px-3 py-2 m-0 text-[11px] leading-relaxed text-(--text-primary) overflow-x-auto whitespace-pre"><code>{body}</code></pre>
   {#if instructions}
     <div class="px-3 py-2 border-t border-(--border) text-[11px] text-(--text-secondary)">
-      {instructions}
+      <RichText text={instructions} />
     </div>
   {/if}
 </div>

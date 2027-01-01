@@ -491,12 +491,12 @@ mod tests {
     }
 
     /// A NIR that passes a card's checksum too, by `account`, whose `cc` the
-    /// detector takes for a card's word.
+    /// detector takes for a card's word. No card is numbered like it.
     #[test]
-    fn a_number_of_two_types_is_found_by_its_own_word() {
+    fn a_number_that_passes_two_checksums_is_what_it_can_be() {
         let nir = "295109912615054";
         assert_eq!(read(&json!({"note": format!("account holder, NIR {nir}")})), found(&["FR_NIR"]));
-        assert_eq!(read(&json!({"note": format!("card {nir}")})), found(&["CREDIT_CARD"]), "it is both");
+        assert_eq!(read(&json!({"note": format!("card {nir}")})), CLEAN, "no card starts like it");
         assert_eq!(read(&json!({"note": format!("account holder {nir}")})), CLEAN);
     }
 
@@ -565,7 +565,9 @@ mod tests {
             "manifest": "12345678Z",
             "midnight_run": "12345678Z",
             // A right checksum, under the key of an id.
-            "card_id": 3_458_764_517_517_818_866_u64,
+            "card_id": 5_500_000_000_000_004_u64,
+            // The same, and no card is numbered like it, whatever the key says.
+            "id_card": 3_458_764_517_517_818_866_u64,
             "limit": 50,
             "ratio": 0.123_456_789,
             "dry_run": true,

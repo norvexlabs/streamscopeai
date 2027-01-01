@@ -27,6 +27,8 @@ use tower::ServiceExt;
 
 use crate::authz::source_address::{Admitted, AddressPolicy};
 use crate::db::Db;
+use crate::db::tenant::TenantId;
+use streamscope_core::ids::UserId;
 use streamscope_core::middleware::ip_rate_limit::RateLimiter;
 use crate::{build_app, AdminState,
             PRE_AUTH_IP_LIMIT_CLEANUP_THRESHOLD};
@@ -1016,7 +1018,7 @@ async fn the_portal_plane_charges_a_key_it_could_not_check() {
 // ---------------------------------------------------------------------------
 
 /// `/api/v2/edge/ingest` is mounted and refuses a request without a valid edge
-/// token before its body is read (as do `/sync` and `/mcp-sse-replay`). The token check discriminates: a bearer
+/// token before its body is read (as do the other edge endpoints). The token check discriminates: a bearer
 /// gets past it to the edge-node lookup, which fails on the dead pool (500) —
 /// so the 401s are the check, not a route that refuses everything. A body
 /// above axum's 2 MiB default is still read (the route raises the limit to
@@ -1036,7 +1038,13 @@ async fn edge_ingest_is_mounted_behind_the_edge_token() {
     // The token is checked before a byte of the body is read: a body past
     // every limit, sent with no token, is refused as unauthenticated — never
     // buffered to find out it is too large.
-    for path in [uri, "/api/v2/edge/sync", "/api/v2/edge/mcp-sse-replay"] {
+    for path in [
+        uri,
+        "/api/v2/edge/sync",
+        "/api/v2/edge/mcp-sse-replay",
+        "/api/v2/edge/admit",
+        "/api/v2/edge/a2a-owner",
+    ] {
         let mut req = request("POST", path);
         *req.body_mut() = Body::from(vec![b' '; streamscope_edge_api::sync::SYNC_RESPONSE_MAX_BYTES + 1]);
         let resp = router(test_state(1000)).oneshot(req).await.unwrap();
@@ -1175,7 +1183,7 @@ async fn an_outage_never_reads_as_a_refused_session() {
         std::env::set_var("AUTH_SECRET", "test-router-auth-secret-long-enough-for-hs256");
     }
     let ring = crate::routes::admin_auth::keyring().expect("keyring from AUTH_SECRET");
-    let tenant = uuid::Uuid::new_v4();
+    let tenant = TenantId::mint();
     let console = crate::routes::admin_auth::generate_jwt(
         &ring,
         Admitted::for_test(tenant),
@@ -1187,7 +1195,7 @@ async fn an_outage_never_reads_as_a_refused_session() {
         chrono::Utc::now(),
     )
     .expect("console jwt");
-    let portal = crate::routes::portal_auth::generate_portal_jwt(&uuid::Uuid::new_v4(), "u@corp.test", tenant, chrono::Utc::now())
+    let portal = crate::routes::portal_auth::generate_portal_jwt(UserId::new(uuid::Uuid::new_v4()), "u@corp.test", tenant, chrono::Utc::now())
         .expect("portal jwt");
     let other = streamscope_mcp_auth::keys::Keyring::new("another-secret-entirely-long-enough-for-hs256", None)
         .expect("ring");
@@ -1388,11 +1396,11 @@ async fn an_automation_key_is_counted_once_where_it_is_decided() {
 #[tokio::test]
 async fn an_export_route_refuses_head() {
     let app = axum::Router::new()
-        .route("/admin/{session_id}", crate::routes::session_export::admin_export_route())
+        .merge(axum::Router::from(crate::routes::session_export::admin_api()))
         .route("/portal/{id}", crate::routes::session_export::portal_export_route())
         .with_state(test_state(0));
     let id = "00000000-0000-0000-0000-000000000000";
-    for path in [format!("/admin/{id}"), format!("/portal/{id}")] {
+    for path in [format!("/sessions/{id}/export"), format!("/portal/{id}")] {
         let resp = app.clone().oneshot(request("HEAD", &path)).await.expect("router responds");
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
         assert_eq!(resp.headers().get(header::ALLOW).and_then(|v| v.to_str().ok()), Some("GET"), "{path}");
@@ -1432,7 +1440,7 @@ fn with_bearer(mut req: Request<Body>, token: &str) -> Request<Body> {
 }
 
 /// A console session of `tenant` whose signature verifies.
-fn console_session(tenant: uuid::Uuid) -> String {
+fn console_session(tenant: TenantId) -> String {
     // SAFETY: every writer in this test binary stores this same value and all
     // env access here goes through Rust std (no FFI readers).
     unsafe {
@@ -1446,7 +1454,7 @@ fn console_session(tenant: uuid::Uuid) -> String {
         "a@corp.test",
         "admin",
         &tenant.to_string(),
-        tenant == crate::db::tenant::TenantId::SYSTEM.as_uuid(),
+        tenant == TenantId::SYSTEM,
         chrono::Utc::now(),
     )
     .expect("console jwt")
@@ -1470,8 +1478,8 @@ async fn answer(app: &axum::Router, req: Request<Body>) -> (StatusCode, bool) {
 #[tokio::test]
 async fn every_admin_route_judges_the_callers_address() {
     let app = listed_router();
-    let system = console_session(crate::db::tenant::TenantId::SYSTEM.as_uuid());
-    let organisation = console_session(uuid::Uuid::new_v4());
+    let system = console_session(TenantId::SYSTEM);
+    let organisation = console_session(TenantId::mint());
     let mut walked = 0;
     let mut controlled = std::collections::HashSet::new();
     let mut violations = Vec::new();
@@ -1528,9 +1536,9 @@ fn every_router_under_the_admin_prefix_is_behind_admin_auth() {
 #[tokio::test]
 async fn nothing_outside_administration_judges_the_address() {
     let app = listed_router();
-    let tenant = uuid::Uuid::new_v4();
+    let tenant = TenantId::mint();
     let console = console_session(tenant);
-    let portal = crate::routes::portal_auth::generate_portal_jwt(&uuid::Uuid::new_v4(), "u@corp.test", tenant, chrono::Utc::now())
+    let portal = crate::routes::portal_auth::generate_portal_jwt(UserId::new(uuid::Uuid::new_v4()), "u@corp.test", tenant, chrono::Utc::now())
         .expect("portal jwt");
     let mut walked = 0;
     for o in crate::api_conformance_tests::operations() {
@@ -1597,8 +1605,8 @@ async fn every_console_sign_in_judges_the_callers_address() {
             Some(SECRET),
         )
     };
-    let me = |tenant: uuid::Uuid| with_bearer(request("GET", "/api/v1/auth/me"), &console_session(tenant));
-    let system = crate::db::tenant::TenantId::SYSTEM.as_uuid();
+    let me = |tenant: TenantId| with_bearer(request("GET", "/api/v1/auth/me"), &console_session(tenant));
+    let system = TenantId::SYSTEM;
     let setup = || post_json("/api/v1/auth/setup", serde_json::json!({"email": "a@corp.test", "password": "long-enough"}), None);
     // With no `tenant_slug`, a sign-in is the platform's.
     let unnamed = || post_json("/api/v1/auth/login", serde_json::json!({"email": "a@corp.test", "password": "pw"}), None);
@@ -1607,8 +1615,13 @@ async fn every_console_sign_in_judges_the_callers_address() {
     let organisation: Vec<(&str, Make)> = vec![
         ("password", Box::new(|| login("acme"))),
         ("provider sign-in", Box::new(|| begin("acme", "admin", None))),
-        ("session check", Box::new(|| me(uuid::Uuid::new_v4()))),
+        ("session check", Box::new(|| me(TenantId::mint()))),
         ("invite", Box::new(|| request("GET", "/api/v1/invites/some-token"))),
+        // A token for each call: attempts are counted by token.
+        ("invite, accepted", Box::new(|| {
+            let body = serde_json::json!({"email": "a@corp.test", "password": "long-enough"});
+            post_json(&format!("/api/v1/invites/{}/accept", uuid::Uuid::new_v4()), body, None)
+        })),
     ];
     let platform: Vec<(&str, Make)> = vec![
         ("password", Box::new(|| login("system"))),
@@ -1647,7 +1660,7 @@ async fn an_unproven_browser_tier_administers_nothing_under_a_list() {
     let app = listed_router();
     let call = |tier: Option<&str>| {
         let mut req = relayed_from(
-            with_bearer(request("GET", "/api/v1/admin/users"), &console_session(uuid::Uuid::new_v4())),
+            with_bearer(request("GET", "/api/v1/admin/users"), &console_session(TenantId::mint())),
             OFFICE,
         );
         if let Some(value) = tier {

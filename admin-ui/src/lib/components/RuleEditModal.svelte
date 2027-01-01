@@ -1,5 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { m } from '#lib/paraglide/messages.js';
+  import { opsOf, placeOf, scopesOf } from '#lib/ruleChoices.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
@@ -10,6 +14,7 @@
   import TextArea from '#lib/components/forms/TextArea.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
+  import { CONFIG_USAGE_WINDOW_DAYS } from '#lib/constants.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { RISKS, RULE_ACTIONS } from '#lib/toolRuleWords.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -26,7 +31,7 @@
   import ToolDefEditor from '#lib/components/policy/ToolDefEditor.svelte';
   import InterceptKindEditor from '#lib/components/policy/InterceptKindEditor.svelte';
 
-  type ActionKind = 'classify' | 'block' | 'ask' | 'replace' | 'substitute' | 'intercept_only';
+  type ActionKind = components['schemas']['ActionKind'];
   const DEFAULT_TOOL_DEF: ToolDefValue = {
     name: '',
     description: null,
@@ -40,16 +45,13 @@
     open: boolean;
     /** When present, the form is in edit mode; when null, it's create mode. */
     initial: Rule | null;
-    /** Tool names from the tenant's current inventory — drives the live "matches N" counter. */
-    inventory: string[];
-    /** When creating from a profile-filtered view, stamp the new rule into that
-     * profile (otherwise the server assigns the tenant default profile). */
-    defaultProfileId?: string;
+    /** The profile a new rule belongs to. */
+    profileId: string;
     onclose: () => void;
     onsaved: (rule: Rule) => void;
   }
 
-  let { open, initial, inventory, defaultProfileId, onclose, onsaved }: Props = $props();
+  let { open, initial, profileId, onclose, onsaved }: Props = $props();
 
   // ── Form state ───────────────────────────────────────────────────────
   let idField = $state('');
@@ -113,68 +115,47 @@
     }
   });
 
-  // ── Phase × Scope matrix (mirrors backend `scope_allows_action`) ─────
-  // `resource_reads` (request + response) and `prompt_invocations`
-  // (request) cover MCP `resources/read` and `prompts/get` with the same
-  // rule shape as tool calls. `agent_calls` covers A2A: the request phase
-  // screens the message the caller sends to a remote agent, the response phase
-  // the agent's reply. It cannot block on the response — by then the remote
-  // agent has already done the work.
-  const SCOPES_BY_PHASE: Record<Phase, Scope[]> = {
-    request: ['tool_definitions', 'tool_results', 'resource_reads', 'prompt_invocations', 'agent_calls'],
-    response: ['tool_calls', 'resource_reads', 'agent_calls'],
-  };
-  // Mirrors the Rust matrix in `config/tool_rules.rs::scope_allows_action`, which is
-  // keyed on (phase, scope) — a scope's actions are NOT the same in both phases. The
-  // two scopes that appear in both: `resource_reads` and `agent_calls` can block on the
-  // request, but not on the response (the read already happened / the agent has already
-  // done the work). Offering `block` there would only earn a 400 on save.
-  const ACTIONS_BY_PHASE_SCOPE: Record<Phase, Partial<Record<Scope, ActionKind[]>>> = {
-    request: {
-      tool_definitions: ['classify', 'block', 'substitute', 'intercept_only'],
-      tool_results: ['classify', 'replace'],
-      resource_reads: ['classify', 'block', 'replace'],
-      prompt_invocations: ['classify', 'block', 'replace'],
-      agent_calls: ['classify', 'block', 'replace'],
-    },
-    response: {
-      tool_calls: ['classify', 'ask', 'block', 'replace'],
-      resource_reads: ['classify', 'replace'],
-      agent_calls: ['classify', 'replace'],
-    },
-  };
-  const CLASSIFY_ONLY: ActionKind[] = ['classify'];
-  let scopeActions = $derived<ActionKind[]>(ACTIONS_BY_PHASE_SCOPE[phase][scope] ?? CLASSIFY_ONLY);
-  // Rules pivot on a canonical id (`tool_id` / `resource_id` / `prompt_id`)
-  // instead of name globs. `any_arg` scans every canonical field the profile
-  // registry knows about for the tool — use it when one rule needs to match
-  // across multiple tools with different canonical fields (e.g. `shell_exec`
-  // `arg.command` OR `read_file` `arg.path`). `uri` and `prompt_id` cover the
-  // MCP scopes.
-  const TARGETS_BY_SCOPE: Record<Scope, string[]> = {
-    tool_definitions: ['tool_id'],
-    tool_results: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]', 'command', 'content'],
-    tool_calls: ['tool_id', 'any_arg', 'arg.<field>', 'argv', 'argv[<n>]', 'command'],
-    resource_reads: ['resource_id', 'uri', 'arg.<field>', 'content'],
-    prompt_invocations: ['prompt_id', 'arg.<field>'],
-    agent_calls: ['content', 'data'],
-  };
+  // ── What a rule can be made of: the engine's own answer, read once. The form
+  // waits for it, as every choice below depends on it.
+  let choices = $state.raw<components['schemas']['ToolRuleChoices'] | null>(null);
+  let unread = $state('');
+  async function readChoices() {
+    unread = '';
+    const { data, error: failed } = await adminApi.GET('/api/v1/admin/tool-rule-choices');
+    if (data) choices = data;
+    else unread = extractError(failed);
+  }
+  $effect(() => {
+    if (open && !untrack(() => choices)) void readChoices();
+  });
+  const place = $derived(placeOf(choices?.places ?? [], phase, scope));
+  const scopes = $derived(scopesOf(choices?.places ?? [], phase));
+  const scopeActions = $derived(place?.actions ?? []);
+  const detectors = $derived(choices?.detectors ?? []);
 
   // Normalise scope when phase changes — pick the first valid scope if
   // the current selection no longer applies.
   $effect(() => {
-    const valid = SCOPES_BY_PHASE[phase];
-    if (!valid.includes(scope)) scope = valid[0];
+    if (scopes.length > 0 && !scopes.includes(scope)) scope = scopes[0];
   });
   // Normalise actionKind when scope changes.
   $effect(() => {
-    const valid = scopeActions;
-    if (!valid.includes(actionKind)) actionKind = valid[0];
+    if (scopeActions.length > 0 && !scopeActions.includes(actionKind)) actionKind = scopeActions[0];
   });
 
   // ── Live "matches N of inventory" — server-side test endpoint, scope=tool_definitions only.
   // For other scopes the inventory has no example args/content to evaluate, so the counter
   // is hidden.
+  // The tools seen lately, read once when the dialog first opens. A failed read
+  // only leaves the count out: it is a help, not a part of the rule.
+  let inventory = $state<string[]>([]);
+  let inventoryAsked = false;
+  $effect(() => {
+    if (!open || inventoryAsked) return;
+    inventoryAsked = true;
+    void adminApi.GET('/api/v1/admin/analytics/tools', { params: { query: { days: CONFIG_USAGE_WINDOW_DAYS } } })
+      .then(({ data }) => (inventory = [...new Set((data?.tools ?? []).map((t) => t.tool_name))]));
+  });
   let inventoryMatchCount = $state<number | null>(null);
   let inventoryMatchError = $state<string | null>(null);
   let testDebounce: ReturnType<typeof setTimeout> | null = null;
@@ -377,27 +358,7 @@
     conditions = conditions.filter((_, j) => j !== i);
   }
 
-  type Detector = components['schemas']['ToolRuleDetector'];
-  /** Derived from the spec, never hand-listed — the engine owns the op set. */
   type ConditionOp = components['schemas']['Op'];
-
-  /** The detector registry, owned by the gateway — the editor holds no list of
-   *  its own, so a detector added to the engine shows up here on its own. */
-  let detectors = $state<Detector[]>([]);
-  $effect(() => {
-    if (!open || detectors.length > 0) return;
-    void (async () => {
-      const { data } = await adminApi.GET('/api/v1/admin/tool-rule-detectors', {});
-      if (data) detectors = data.detectors;
-    })();
-  });
-
-  /** `argv` / `argv[<n>]` — whole shell tokens, so they take the exact-match
-   *  ops as well as the pattern ones. Mirrors `parse_argv_target` server-side;
-   *  a malformed index is refused on save. */
-  function isArgvTarget(target: string): boolean {
-    return target === 'argv' || /^argv\[\d+\]$/.test(target);
-  }
 
   function setOp(i: number, op: ConditionOp) {
     const c = conditions[i];
@@ -419,26 +380,11 @@
     conditions[i] = { ...c, op, value: value as Record<string, never> };
   }
 
-  /** Which ops a target accepts, mirroring the server's validation matrix. */
-  function opsForTarget(target: string): ReadonlyArray<ConditionOp> {
-    const isCanonicalId =
-      target === 'tool_id' || target === 'resource_id' || target === 'prompt_id';
-    if (isCanonicalId) return ['equals', 'in'];
-    const patternOps: ConditionOp[] = [
-      'glob',
-      'regex',
-      'contains_any',
-      'contains_word_any',
-      'detector',
-    ];
-    return isArgvTarget(target) ? ['equals', 'in', ...patternOps] : patternOps;
-  }
-
   function setTarget(i: number, target: string) {
     const c = conditions[i];
     // Reset the op when switching target so the UI never saves an invalid
     // (target, op) pair.
-    const allowed = opsForTarget(target);
+    const allowed = opsOf(place, target);
     if (allowed.includes(c.op)) {
       conditions[i] = { ...c, target };
     } else {
@@ -527,7 +473,7 @@
           a2a_agent_filter: body.a2a_agent_filter,
           outside_sandbox_only: body.outside_sandbox_only,
           framework_refs: body.framework_refs,
-          profile_id: defaultProfileId,
+          profile_id: profileId,
         },
       });
       if (err) {
@@ -586,13 +532,18 @@
   {form}
   {error}
   {saving}
-  saveLabel={initial?.id ? m.common_save() : m.tool_rule_create()}
-  saveDisabled={!toolDefValid}
-  saveDisabledHint={m.tool_rule_fix_json()}
+  saveLabel={initial?.id ? m.common_save() : m.common_create()}
+  saveDisabled={!choices || !toolDefValid}
+  saveDisabledHint={choices ? m.tool_rule_fix_json() : undefined}
   maxWidth="max-w-3xl"
   {onclose}
   onsave={save}
 >
+  {#if unread}
+    <ReadFailure title={m.tool_rule_err_choices()} error={unread} onretry={() => void readChoices()} />
+  {:else if !choices}
+    <Skeleton variant="row" count={6} height="2.75rem" />
+  {:else}
     <!-- Identity -->
     <div class="grid grid-cols-3 gap-3">
       <FormField
@@ -629,7 +580,7 @@
       </FormField>
       <FormField label={m.tool_rule_scope()} for="rule-scope">
         <SelectInput id="rule-scope" bind:value={scope}>
-          {#each SCOPES_BY_PHASE[phase] as s}
+          {#each scopes as s (s)}
             <option value={s}>{s}</option>
           {/each}
         </SelectInput>
@@ -668,7 +619,7 @@
 
     {#if actionKind !== 'ask'}
       <FormField label={m.tool_rule_app_filter()} for="rule-app">
-        {#snippet hint()}<span class="text-[10px] normal-case opacity-60">{m.tool_rule_app_filter_hint()}</span>{/snippet}
+        {#snippet hint()}<span class="text-xs opacity-60">{m.tool_rule_app_filter_hint()}</span>{/snippet}
         <TextInput id="rule-app" bind:value={appFilter} placeholder={/* i18n-ok: example globs */ 'cursor-* | opencode | claude*'} mono />
         {#snippet help()}<RichText text={m.tool_rule_app_filter_help()} />{/snippet}
       </FormField>
@@ -707,11 +658,11 @@
     <!-- Match conditions -->
     <div class="border border-(--border) rounded-lg p-3">
       <div class="flex items-center justify-between mb-2">
-        <span class="text-xs uppercase tracking-wider text-(--text-secondary)">{m.tool_rule_conditions()}</span>
+        <span class="text-xs text-(--text-secondary)">{m.tool_rule_conditions()}</span>
         <button type="button" onclick={addCondition} class="text-xs text-(--accent) hover:underline">{m.tool_rule_condition_add()}</button>
       </div>
-      <p class="text-[10px] text-(--text-secondary) leading-relaxed mb-2">
-        <RichText text={m.tool_rule_conditions_help({ scope: `\`${scope}\``, targets: TARGETS_BY_SCOPE[scope].map((t) => `\`${t}\``).join(', ') })} />
+      <p class="text-xs text-(--text-secondary) leading-relaxed mb-2">
+        <RichText text={m.tool_rule_conditions_help({ scope: `\`${scope}\``, targets: (place?.targets ?? []).map((t) => `\`${t.target}\``).join(', ') })} />
       </p>
       <div class="space-y-2">
         {#each conditions as cond, i}
@@ -723,7 +674,7 @@
                 class="min-w-0 text-xs" />
               <SelectInput value={cond.op} onchange={(e) => setOp(i, (e.currentTarget as HTMLSelectElement).value as ConditionOp)}
                 fluid={false} class="text-xs shrink-0">
-                {#each opsForTarget(cond.target) as op (op)}
+                {#each opsOf(place, cond.target) as op (op)}
                   <option value={op}>{op}</option>
                 {/each}
               </SelectInput>
@@ -757,7 +708,7 @@
                 {/each}
               </SelectInput>
               {#if selected}
-                <p class="text-[10px] text-(--text-secondary) leading-relaxed">
+                <p class="text-xs text-(--text-secondary) leading-relaxed">
                   {selected.summary}
                 </p>
               {/if}
@@ -772,11 +723,11 @@
           </div>
         {/each}
         {#if conditions.length === 0}
-          <p class="text-[10px] text-(--text-secondary) italic">{m.tool_rule_no_conditions()}</p>
+          <p class="text-xs text-(--text-secondary) italic">{m.tool_rule_no_conditions()}</p>
         {/if}
       </div>
       {#if scope === 'tool_definitions' && hasToolIdTarget && inventory.length > 0}
-        <p class="text-[10px] text-(--text-secondary) mt-2">
+        <p class="text-xs text-(--text-secondary) mt-2">
           {#if inventoryMatchError}
             <span class="text-(--error)">— {inventoryMatchError}</span>
           {:else if inventoryMatchCount !== null}
@@ -788,8 +739,8 @@
 
     {#if actionKind === 'substitute'}
       <details class="border border-(--border) rounded-lg p-3" open>
-        <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          {m.tool_rule_replacement_def()} <span class="normal-case text-[10px]">{m.tool_rule_replacement_def_note()}</span>
+        <summary class="text-xs text-(--text-secondary) cursor-pointer">
+          {m.tool_rule_replacement_def()} <span class="text-xs">{m.tool_rule_replacement_def_note()}</span>
         </summary>
         <div class="mt-3">
           <ToolDefEditor initial={toolDef} onchange={(v) => toolDef = v} onvalidchange={(v) => toolDefValid = v} />
@@ -799,8 +750,8 @@
 
     {#if actionKind === 'substitute' || actionKind === 'intercept_only'}
       <details class="border border-(--border) rounded-lg p-3" open>
-        <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          {m.tool_rule_intercept_handler()} <span class="normal-case text-[10px]">{m.tool_rule_intercept_handler_note()}</span>
+        <summary class="text-xs text-(--text-secondary) cursor-pointer">
+          {m.tool_rule_intercept_handler()} <span class="text-xs">{m.tool_rule_intercept_handler_note()}</span>
         </summary>
         <div class="mt-3">
           <InterceptKindEditor initial={interceptKind} onchange={(v) => interceptKind = v} />
@@ -811,12 +762,12 @@
     <!-- Replace-specific fields -->
     {#if actionKind === 'replace'}
       <details class="border border-(--border) rounded-lg p-3" open>
-        <summary class="text-xs uppercase tracking-wider text-(--text-secondary) cursor-pointer">
-          {m.tool_rule_replace_details()} <span class="normal-case text-[10px] text-(--text-secondary)">{m.tool_rule_replace_details_note()}</span>
+        <summary class="text-xs text-(--text-secondary) cursor-pointer">
+          {m.tool_rule_replace_details()} <span class="text-xs text-(--text-secondary)">{m.tool_rule_replace_details_note()}</span>
         </summary>
         <div class="mt-3 space-y-3">
           <FormField label={m.tool_rule_regex()} for="rule-regex">
-            {#snippet hint()}<span class="normal-case text-[10px] text-(--text-secondary)">{m.tool_rule_regex_hint()}</span>{/snippet}
+            {#snippet hint()}<span class="text-xs text-(--text-secondary)">{m.tool_rule_regex_hint()}</span>{/snippet}
             <TextInput id="rule-regex" bind:value={replaceRegex} placeholder="sk-[A-Za-z0-9]+"
               disabled={replaceDrop} mono class="disabled:opacity-40" />
             {#snippet help()}<RichText text={m.tool_rule_regex_help()} />{/snippet}
@@ -839,11 +790,12 @@
                 mono />
             </FormField>
             {#if sampleText}
-              <p class="text-[10px] uppercase tracking-wider text-(--text-secondary) mt-2">{m.tool_rule_result()}</p>
+              <p class="text-xs text-(--text-secondary) mt-2">{m.tool_rule_result()}</p>
               <pre class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono whitespace-pre-wrap">{replacePreview || m.tool_rule_empty()}</pre>
             {/if}
           </div>
         </div>
       </details>
     {/if}
+  {/if}
 </FormModal>

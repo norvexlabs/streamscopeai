@@ -6,6 +6,7 @@
    * card is not rendered.
    */
   import type { HomeTodo } from '#lib/portalHome.js';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { formatDate, formatKeyLabel } from '#lib/formatters.js';
   import { pthref } from '#lib/tenant.js';
@@ -31,12 +32,12 @@
   <section class="card overflow-hidden" aria-label={m.portal_home_todo()} data-testid="home-todo">
     <header class="flex items-center gap-2 px-4 h-11 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_home_todo()}</h2>
-      <span class="px-1.5 min-w-5 text-center rounded-full text-[11px] font-semibold bg-(--warning-bg) text-(--warning)" data-testid="home-todo-count">{todos.length}</span>
+      <span data-testid="home-todo-count"><TagBadge color="amber">{todos.length}</TagBadge></span>
     </header>
     <ul class="divide-y divide-(--border)">
       {#each todos as t, i (i)}
         {const l = $derived(look(t))}
-        <li class="flex items-center gap-3 px-4 py-2 text-[13px] leading-5" data-testid="home-todo-item" data-kind={t.kind}>
+        <li class="flex items-center gap-3 px-4 py-2 text-sm" data-testid="home-todo-item" data-kind={t.kind}>
           <Icon name={l.icon} size="sm" tone={l.tone} />
           {#if t.kind === 'no_key'}
             <span class="flex-1 min-w-0 text-(--text-primary)">{m.portal_home_todo_no_key_title()}</span>

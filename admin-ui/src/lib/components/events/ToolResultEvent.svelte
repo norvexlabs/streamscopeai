@@ -1,6 +1,9 @@
 <script lang="ts">
   import { parseJsonObj, formatArgValue } from './tool-helpers';
   import { m } from '#lib/paraglide/messages.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import { guardrailsTone, type GuardrailInfo } from '#lib/badges.js';
   import GuardrailBanner from './GuardrailBanner.svelte';
   import GuardrailPill from './GuardrailPill.svelte';
@@ -68,26 +71,21 @@
         class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
       >
         <span
-          class="inline-block text-[10px] transition-transform {expanded ? 'rotate-90' : ''}"
+          class="inline-block text-xs transition-transform {expanded ? 'rotate-90' : ''}"
           style="color: {headerColor}"
         >&#9654;</span>
         <span style="color: {headerColor}">&#8626;</span>
-        <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {headerColor}">{m.event_result()}</span>
+        <span class="text-xs font-semibold" style="color: {headerColor}">{m.event_result()}</span>
         {#if isRedacted}
-          <span
-            class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase"
-            style="color: var(--warning); background: var(--warning-bg)"
-          >{event.redacted?.not_applied ? m.conv_not_applied() : m.event_redacted()}</span>
+          <StatusChip tone="warning" icon="errorCircle" label={event.redacted?.not_applied ? m.conv_not_applied() : m.event_redacted()} />
         {/if}
-        {#each guardrails as guardrail}
-          <GuardrailPill {guardrail} />
-        {/each}
+        <GuardrailPill {guardrails} />
         {#if event.tool_call_id}
-          <span class="text-[10px] font-mono text-(--text-secondary)">{event.tool_call_id}</span>
+          <span class="text-xs font-mono text-(--text-secondary)">{event.tool_call_id}</span>
         {/if}
-        <span class="text-[10px] text-(--text-secondary)">{m.event_n_chars({ count: (event.content ?? '').length })}</span>
+        <span class="text-xs text-(--text-secondary)">{m.event_n_chars({ count: (event.content ?? '').length })}</span>
         {#if event.is_new === false}
-          <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium">{m.event_prior()}</span>
+          <TagBadge>{m.event_prior()}</TagBadge>
         {/if}
       </button>
       {#if expanded}
@@ -114,22 +112,18 @@
         </div>
       {/if}
       {#if event.redacted}
-        <div class="flex items-start gap-2 px-4 py-2 border-t border-(--warning-border) bg-(--warning-bg)">
-          <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--warning) bg-(--warning-bg) border border-(--warning-border)">{event.redacted.rule_id}</span>
-          <div class="flex-1 text-[11px] leading-snug">
-            <span class="font-semibold text-(--warning)">{event.redacted.rule_name || m.event_redacted_by_policy()}</span>
-            <span class="text-(--warning)"> {event.redacted.not_applied ? m.event_result_rewrite_not_applied() : m.event_result_rewritten()}</span>
-            {#if event.redacted.reason}
-              <div class="text-[10px] text-(--warning) mt-0.5 wrap-break-word">{event.redacted.reason}</div>
-            {/if}
-          </div>
+        <FormError severity="warning" class="mx-4 my-2">
+          <TagBadge class="font-mono">{event.redacted.rule_id}</TagBadge>
+          <span class="font-semibold">{event.redacted.rule_name || m.event_redacted_by_policy()}</span>
+          {event.redacted.not_applied ? m.event_result_rewrite_not_applied() : m.event_result_rewritten()}
           <button
             type="button"
-            onclick={(e) => { e.stopPropagation(); showOriginal = !showOriginal; expanded = true; }}
-            class="text-[9px] uppercase tracking-wider text-(--warning) hover:text-(--warning-text) font-semibold border border-(--warning-border) px-1.5 py-0.5 rounded-sm"
+            onclick={() => { showOriginal = !showOriginal; expanded = true; }}
+            class="ml-1 underline hover:no-underline"
             title={m.event_toggle_redacted_original()}
           >{showOriginal === !event.redacted.not_applied ? m.event_show_redacted() : m.event_show_original()}</button>
-        </div>
+          {#if event.redacted.reason}<span class="mt-0.5 block">{event.redacted.reason}</span>{/if}
+        </FormError>
       {/if}
       {#each guardrails as guardrail}
         <GuardrailBanner {guardrail} />

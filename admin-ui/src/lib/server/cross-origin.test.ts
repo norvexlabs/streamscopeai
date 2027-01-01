@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isCrossOriginRequest } from './cross-origin.js';
+import { isCrossOriginRequest, ownLoopbackAddress } from './cross-origin.js';
 
 const ORIGIN = 'https://console.example.com';
 const h = (init: Record<string, string>) => new Headers(init);
@@ -49,5 +49,23 @@ describe('isCrossOriginRequest', () => {
 
   it('passes a request with neither header: no browser, no borrowed cookie', () => {
     expect(isCrossOriginRequest('POST', h({}), ORIGIN)).toBe(false);
+  });
+});
+
+describe('ownLoopbackAddress', () => {
+  const at = (host: string, over: { method?: string; accept?: string; url?: string } = {}) =>
+    ownLoopbackAddress(over.method ?? 'GET', new Headers({ host, accept: over.accept ?? 'text/html,*/*' }), new URL(over.url ?? 'http://localhost:3000/admin?a=1'));
+
+  it('sends a browser from another name of this computer to the console\'s own', () => {
+    for (const host of ['127.0.0.1:3000', '[::1]:3000']) expect(at(host)).toBe('http://localhost:3000/admin?a=1');
+    expect(at('localhost:3000', { url: 'http://127.0.0.1:3000/' })).toBe('http://127.0.0.1:3000/');
+    expect(at('127.0.0.1', { url: 'http://localhost/' })).toBe('http://localhost/');
+  });
+
+  it('leaves every other request where it is', () => {
+    for (const host of ['localhost:3000', 'LOCALHOST:3000', '127.0.0.1:3001', 'evil.example:3000', '127.0.0.1.evil.example:3000', '']) expect(at(host), host).toBeNull();
+    expect(at('127.0.0.1:3000', { accept: '*/*' }), 'curl').toBeNull();
+    expect(at('127.0.0.1:3000', { method: 'POST' })).toBeNull();
+    expect(at('127.0.0.1', { url: 'https://ai.example.com/' }), 'a console that is not on this computer').toBeNull();
   });
 });

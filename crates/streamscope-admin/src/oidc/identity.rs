@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 pub use streamscope_core::auth::email_assurance::{EmailAssurance, STANDARD_EMAIL_CLAIM, oidc_email_assurance};
 use uuid::Uuid;
 
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::routes::admin_auth::{
     admin_account_columns,
     counts_as_console_admin, derive_console_role, lock_tenant_admins, other_active_admins,
@@ -292,7 +292,7 @@ struct LinkedAdmin {
 /// a different identity.
 pub async fn provision_admin(
     db: &mut TenantConn,
-    tenant_uuid: Uuid,
+    tenant_uuid: TenantId,
     tenant_slug: &str,
     identity: &ConsoleIdentity<'_>,
 ) -> Result<AdminAccountResponse, ApiError> {
@@ -306,7 +306,7 @@ pub async fn provision_admin(
         let tenant_auth_mode: Option<String> = sqlx::query_scalar(
             "SELECT auth_mode FROM tenant_auth_configs WHERE tenant_id = $1",
         )
-        .bind(tenant_uuid)
+        .bind(tenant_uuid.as_uuid())
         .fetch_optional(db.conn())
         .await
         .map_err(|e| {
@@ -332,7 +332,7 @@ pub async fn provision_admin(
         let configured_issuer: Option<String> = sqlx::query_scalar(
             "SELECT oidc_issuer_url FROM tenant_auth_configs WHERE tenant_id = $1",
         )
-        .bind(tenant_uuid)
+        .bind(tenant_uuid.as_uuid())
         .fetch_optional(db.conn())
         .await
         .map_err(|e| {
@@ -501,7 +501,7 @@ pub async fn provision_admin(
     let (admin_group, readonly_group): (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT admin_group, readonly_group FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_uuid.as_uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
@@ -542,7 +542,7 @@ pub async fn provision_admin(
         return Err(link_held());
     }
     let is_super = existing_account.as_ref().map(|a| a.is_super_admin).unwrap_or(false);
-    let is_system = tenant_uuid == crate::db::tenant::TenantId::SYSTEM.as_uuid();
+    let is_system = tenant_uuid == TenantId::SYSTEM;
     // The last-admin guard protects only an account the count includes — on the
     // platform tenant one holding the grant — so it never keeps (and so grants)
     // what an account did not hold.
@@ -627,7 +627,7 @@ pub async fn provision_admin(
     let allowed_domains: Option<Vec<String>> = sqlx::query_scalar(
         "SELECT allowed_domains FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_uuid.as_uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
@@ -711,8 +711,8 @@ pub async fn provision_admin(
         let email = revoked_email.as_deref().unwrap_or(email);
         match source {
             IdentitySource::Oidc { person, client_id, signed_in_at } => sqlx::query_as::<_, AdminAccountResponse>(concat!(
-                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_sid, oidc_issuer, role, tenant_id, last_login, is_super_admin, oidc_client_id) \
-                 VALUES ($1, 'oidc', $2, $3, $4, $5, $6, NOW(), $7, $8) \
+                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_sid, oidc_issuer, role, tenant_id, last_login, is_super_admin, oidc_client_id, last_seen_version) \
+                 VALUES ($1, 'oidc', $2, $3, $4, $5, $6, NOW(), $7, $8, $10) \
                  ON CONFLICT (tenant_id, email) DO UPDATE SET \
                     last_login = NOW(), oidc_sub = EXCLUDED.oidc_sub, oidc_sid = EXCLUDED.oidc_sid, \
                     oidc_issuer = EXCLUDED.oidc_issuer, \
@@ -734,13 +734,14 @@ pub async fn provision_admin(
             .bind(person.sid)
             .bind(person.issuer)
             .bind(role_to_apply.as_str())
-            .bind(tenant_uuid)
+            .bind(tenant_uuid.as_uuid())
             .bind(super_to_apply)
             .bind(client_id)
-            .bind(last_revoked_at(signed_in_at)),
+            .bind(last_revoked_at(signed_in_at))
+            .bind(crate::routes::changelog::APP_VERSION),
             IdentitySource::ProxyHeader => sqlx::query_as::<_, AdminAccountResponse>(concat!(
-                "INSERT INTO admin_accounts (email, auth_source, role, tenant_id, last_login, is_super_admin) \
-                 VALUES ($1, 'header', $2, $3, NOW(), $4) \
+                "INSERT INTO admin_accounts (email, auth_source, role, tenant_id, last_login, is_super_admin, last_seen_version) \
+                 VALUES ($1, 'header', $2, $3, NOW(), $4, $5) \
                  ON CONFLICT (tenant_id, email) DO UPDATE SET \
                     last_login = NOW(), auth_source = 'header', password_hash = NULL, \
                     role = EXCLUDED.role, is_super_admin = EXCLUDED.is_super_admin, \
@@ -750,8 +751,9 @@ pub async fn provision_admin(
             ))
             .bind(email)
             .bind(role_to_apply.as_str())
-            .bind(tenant_uuid)
-            .bind(super_to_apply),
+            .bind(tenant_uuid.as_uuid())
+            .bind(super_to_apply)
+            .bind(crate::routes::changelog::APP_VERSION),
         }
         .fetch_optional(&mut *tx)
         .await
@@ -858,7 +860,7 @@ pub struct ProvisionedPortalUser {
 /// group-driven workspace join.
 pub async fn provision_portal_user(
     db: &mut TenantConn,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     email: &str,
     display_name: Option<&str>,
     claims: &BTreeMap<String, Vec<String>>,
@@ -871,7 +873,7 @@ pub async fn provision_portal_user(
     // The platform tenant holds no workload — no users, keys or sessions — so no
     // identity source may mint a portal user in it. Refused here, the one door
     // every portal provisioning path goes through, rather than per caller.
-    if tenant_id == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+    if tenant_id == TenantId::SYSTEM {
         tracing::warn!(%email, "portal provisioning: refused — the platform tenant has no portal users");
         return Err(ApiError::forbidden("the platform tenant has no portal")
             .code(ApiErrorCode::SystemTenantForbidden));
@@ -885,7 +887,7 @@ pub async fn provision_portal_user(
     let allowed_domains: Option<Vec<String>> = sqlx::query_scalar(
         "SELECT allowed_domains FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -949,7 +951,7 @@ pub async fn provision_portal_user(
         "SELECT id, oidc_claim_name FROM workspaces \
          WHERE tenant_id = $1 AND oidc_claim_name = ANY($2) AND oidc_claim_pattern IS NOT NULL",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&carried)
     .fetch_all(db.conn())
     .await;
@@ -981,7 +983,7 @@ pub async fn provision_portal_user(
                      ON CONFLICT (tenant_id, workspace_id, user_id) DO NOTHING"
                 ))
                 .bind(user.id)
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(workspace_id)
                 .bind(&claim_name)
                 .bind(&values)
@@ -1021,7 +1023,7 @@ fn require_vouched(email: &str, assurance: EmailAssurance) -> Result<(), ApiErro
 /// it, else the account's own, since anybody may claim one.
 async fn sign_in_linked(
     db: &mut TenantConn,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     identity: PortalSubject<'_>,
     email: &str,
     allowed_domains: &Option<Vec<String>>,
@@ -1034,7 +1036,7 @@ async fn sign_in_linked(
          WHERE tenant_id = $1 AND ", linked_to_sql!("users", "oidc_issuer = $2", "$3", "$4"),
         " ORDER BY oidc_sid NULLS LAST LIMIT 1"
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(person.issuer)
     .bind(person.subject)
     .bind(person.sid)
@@ -1056,7 +1058,7 @@ async fn sign_in_linked(
          WHERE tenant_id = $1 AND id = $2 AND is_active AND ",
         linked_to_sql!("users", "oidc_issuer = $3", "$4", "$5")
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(user.id)
     .bind(person.issuer)
     .bind(person.subject)
@@ -1088,7 +1090,7 @@ async fn sign_in_linked(
 /// these. A SID is the same for every client, so there the link holds.
 async fn sign_in_by_address(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     identity: Option<PortalSubject<'_>>,
     email: &str,
     display_name: Option<&str>,
@@ -1123,7 +1125,7 @@ async fn sign_in_by_address(
          RETURNING id, email, display_name, is_active"
     ))
     .bind(Uuid::new_v4())
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(email)
     .bind(display_name)
     .bind(identity.map(|i| i.person.issuer))
@@ -1141,7 +1143,7 @@ async fn sign_in_by_address(
     let existing: Option<(bool, bool)> = sqlx::query_as(
         "SELECT auth_source IS NOT DISTINCT FROM 'service', is_active FROM users WHERE tenant_id = $1 AND email = $2",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(email)
     .fetch_optional(&mut *conn)
     .await

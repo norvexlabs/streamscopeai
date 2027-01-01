@@ -1,6 +1,6 @@
 //! Session detection: which recorded turn a request continues.
 //!
-//! Every turn this replica served recently is kept per `(user, key)` with the
+//! Every turn this replica served recently is kept per `(user, credential)` with the
 //! link hashes of its history. A turn holds only the hashes its parent turn
 //! does not ([`Turn::own`]) and points at that parent, so a session's turns
 //! share one chain instead of each repeating every hash before it; matching
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::content::session_id_from_client;
+use crate::config::TenantId;
+use crate::ids::{CredentialId, UserId};
 
 /// A message's link hash in its 32 bytes, not its 64-character hex text: the
 /// detector keeps one per message of every recent turn. A lowercase hex hash
@@ -92,11 +94,15 @@ struct Turn {
 /// and its slot in its user's list.
 const TURN_OVERHEAD_BYTES: usize = std::mem::size_of::<Turn>() + 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Arc<Turn>>();
 
+/// Which turn it is, and the session it is a turn of.
+struct TurnIds {
+    request_id: Uuid,
+    session_id: Uuid,
+}
+
 impl Turn {
-    #[expect(clippy::too_many_arguments)]
     fn new(
-        request_id: Uuid,
-        session_id: Uuid,
+        ids: TurnIds,
         turn_number: i32,
         client_session_id: Option<Box<str>>,
         recorded_at: Instant,
@@ -105,8 +111,8 @@ impl Turn {
         held: &Arc<AtomicUsize>,
     ) -> Self {
         let turn = Self {
-            request_id,
-            session_id,
+            request_id: ids.request_id,
+            session_id: ids.session_id,
             turn_number,
             client_session_id,
             recorded_at,
@@ -192,8 +198,8 @@ impl Drop for Turn {
     }
 }
 
-/// What makes a request the same one sent again: its caller, the key it came
-/// on, its client session id, its protocol, model and streaming mode (a Gemini
+/// What makes a request the same one sent again: its caller, the credential it
+/// came with, its client session id, its protocol, model and streaming mode (a Gemini
 /// request names the last two in its URL), and its body exactly as sent. The
 /// session hashes are not enough — they leave out a Responses
 /// `previous_response_id`, an Anthropic `system`, tools and sampling
@@ -201,8 +207,8 @@ impl Drop for Turn {
 /// session detector ([`SessionDetector::detect_serving`]) and the dispatch gate
 /// (`GateRequest::resend_key`).
 pub fn request_key(
-    user_id: Uuid,
-    key_id: Uuid,
+    user_id: UserId,
+    credential: Option<CredentialId>,
     client_session_id: Option<&str>,
     protocol: &str,
     model: &str,
@@ -210,8 +216,8 @@ pub fn request_key(
     body: &[u8],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(user_id.as_bytes());
-    hasher.update(key_id.as_bytes());
+    hasher.update(user_id.uuid().as_bytes());
+    hasher.update(bare(credential).as_bytes());
     // Length-prefixed, so no two field splits hash alike.
     for field in [client_session_id.unwrap_or("").as_bytes(), protocol.as_bytes(), model.as_bytes()] {
         hasher.update((field.len() as u64).to_le_bytes());
@@ -228,11 +234,11 @@ pub fn request_key(
 /// session id two ids.
 ///
 /// [`RequestContent::thread_root`]: super::content::RequestContent::thread_root
-pub fn thread_session_id(client_id: &str, root: LinkHash, tenant_id: Uuid, user_id: Uuid) -> Uuid {
+pub fn thread_session_id(client_id: &str, root: LinkHash, tenant_id: TenantId, user_id: UserId) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(b"thread:");
-    hasher.update(tenant_id.as_bytes());
-    hasher.update(user_id.as_bytes());
+    hasher.update(tenant_id.uuid().as_bytes());
+    hasher.update(user_id.uuid().as_bytes());
     hasher.update(root.0);
     hasher.update(client_id.as_bytes());
     let hash = hasher.finalize();
@@ -330,8 +336,19 @@ fn list_weight(turns: &[Arc<Turn>]) -> usize {
     weight
 }
 
-/// The detector's shard: a user and the key it came on.
-type UserKey = (Uuid, Uuid);
+/// The detector's shard: a user and the credential it came with.
+type UserKey = (UserId, Option<CredentialId>);
+
+/// A credential as the snapshot and [`request_key`] carry it: its UUID, the nil
+/// one for none.
+fn bare(credential: Option<CredentialId>) -> Uuid {
+    credential.map_or(Uuid::nil(), CredentialId::uuid)
+}
+
+/// The credential [`bare`] wrote.
+fn from_bare(id: Uuid) -> Option<CredentialId> {
+    (!id.is_nil()).then(|| CredentialId::new(id))
+}
 
 /// What one session counter costs: its key and value, and a word for its slot
 /// in the map.
@@ -357,9 +374,9 @@ fn epoch_millis() -> u64 {
 
 /// In-memory session detector using message prefix matching.
 ///
-/// Sharded by `(user_id, key_id)` via DashMap — concurrent requests for
-/// different users or different API keys never contend, and a session of one
-/// key is never matched or continued by another.
+/// Sharded by user and credential via DashMap — concurrent requests for different users
+/// or different credentials never contend, and a session of one credential is
+/// never matched or continued by another.
 ///
 /// The content decides the session; a client's `X-Session-Id` only narrows
 /// which recorded turns a request may continue, and names a thread nothing
@@ -376,7 +393,7 @@ fn epoch_millis() -> u64 {
 /// (managed by the proxy binary). Zero per-request I/O — the DashMap is
 /// the only hot-path data structure.
 pub struct SessionDetector {
-    recent_turns: dashmap::DashMap<(Uuid, Uuid), Vec<Arc<Turn>>>,
+    recent_turns: dashmap::DashMap<UserKey, Vec<Arc<Turn>>>,
     max_entries_per_user: usize,
     /// The weight past which [`Self::shrink_to_low_water`] runs; 0 for none.
     max_bytes: usize,
@@ -485,9 +502,9 @@ impl SessionDetector {
     #[expect(clippy::too_many_arguments)]
     pub fn detect_serving(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
-        tenant_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
+        tenant_id: TenantId,
         current_hashes: &[LinkHash],
         thread_root: Option<LinkHash>,
         client_session_id: Option<&str>,
@@ -503,7 +520,7 @@ impl SessionDetector {
         let info = match original {
             Some(info) => info,
             None => {
-                let mut found = self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id);
+                let mut found = self.find(user_id, credential, tenant_id, current_hashes, thread_root, client_session_id);
                 if found.opens_unnamed(client_session_id)
                     && let Some((_, (session, at))) = named
                     && at.elapsed() < UNSERVED_TTL
@@ -535,9 +552,9 @@ impl SessionDetector {
     #[expect(clippy::too_many_arguments)]
     pub fn conversation_of_refused(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
-        tenant_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
+        tenant_id: TenantId,
         current_hashes: &[LinkHash],
         thread_root: Option<LinkHash>,
         client_session_id: Option<&str>,
@@ -546,7 +563,7 @@ impl SessionDetector {
         if let Some(serving) = self.in_flight.get(&request_key) {
             return serving.0.session_id;
         }
-        let mut found = self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id);
+        let mut found = self.find(user_id, credential, tenant_id, current_hashes, thread_root, client_session_id);
         if found.opens_unnamed(client_session_id) {
             if let Some(named) = self.unserved.get(&request_key).filter(|named| named.1.elapsed() < UNSERVED_TTL) {
                 found.session_id = named.0;
@@ -782,9 +799,9 @@ impl SessionDetector {
     /// decides, before its turn number is taken.
     fn find(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
-        tenant_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
+        tenant_id: TenantId,
         current: &[LinkHash],
         thread_root: Option<LinkHash>,
         client_session_id: Option<&str>,
@@ -806,7 +823,7 @@ impl SessionDetector {
             if current.is_empty() {
                 return fresh(session_id_from_client(csid, tenant_id, user_id));
             }
-            let latest = self.recent_turns.get(&(user_id, key_id)).and_then(|turns| {
+            let latest = self.recent_turns.get(&(user_id, credential)).and_then(|turns| {
                 turns
                     .iter()
                     .rev()
@@ -820,7 +837,7 @@ impl SessionDetector {
             });
             return latest.unwrap_or_else(|| fresh(session_id_from_client(csid, tenant_id, user_id)));
         };
-        let continued = self.recent_turns.get(&(user_id, key_id)).and_then(|turns| {
+        let continued = self.recent_turns.get(&(user_id, credential)).and_then(|turns| {
             // The longest recorded history this request extends, among the
             // turns of the same client session id (or of none): the header
             // narrows the candidates, the content decides.
@@ -842,7 +859,7 @@ impl SessionDetector {
             })
         });
         continued
-            .or_else(|| self.window_of(user_id, key_id, current, root, client_session_id, now))
+            .or_else(|| self.window_of(user_id, credential, current, root, client_session_id, now))
             .unwrap_or_else(|| {
                 // A thread nothing continues: under a client session id, the
                 // thread's own id (the same opening under the same id is the
@@ -861,8 +878,8 @@ impl SessionDetector {
     /// and only for a request that continues nothing under a client session id.
     fn window_of(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
         current: &[LinkHash],
         root: LinkHash,
         client_session_id: Option<&str>,
@@ -871,7 +888,7 @@ impl SessionDetector {
         client_session_id?;
         let at = current.iter().position(|h| *h == root)?;
         let pair = [*current.get(at)?, *current.get(at + 1)?];
-        let turns = self.recent_turns.get(&(user_id, key_id))?;
+        let turns = self.recent_turns.get(&(user_id, credential))?;
         let mut walked: std::collections::HashSet<*const Turn> = std::collections::HashSet::new();
         let found = turns.iter().rev().find(|turn| {
             now.duration_since(turn.recorded_at) < self.entry_ttl
@@ -917,14 +934,14 @@ impl SessionDetector {
     /// ([`Self::take_turn_number`]); a new random session's is 0.
     pub fn detect(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
-        tenant_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
+        tenant_id: TenantId,
         current_hashes: &[LinkHash],
         thread_root: Option<LinkHash>,
         client_session_id: Option<&str>,
     ) -> SessionInfo {
-        self.numbered(self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id), client_session_id)
+        self.numbered(self.find(user_id, credential, tenant_id, current_hashes, thread_root, client_session_id), client_session_id)
     }
 
     /// `info` with its turn number taken ([`Self::detect`]).
@@ -941,8 +958,8 @@ impl SessionDetector {
     /// Record a turn for future session detection.
     pub fn record(
         &self,
-        user_id: Uuid,
-        key_id: Uuid,
+        user_id: UserId,
+        credential: Option<CredentialId>,
         request_id: Uuid,
         info: &SessionInfo,
         message_hashes: &[LinkHash],
@@ -956,7 +973,7 @@ impl SessionDetector {
 
         let now = Instant::now();
         let ttl = self.entry_ttl;
-        let key = (user_id, key_id);
+        let key = (user_id, credential);
 
         self.dirty.store(true, Ordering::Relaxed);
         self.last_record_ms.store(epoch_millis(), Ordering::Relaxed);
@@ -979,8 +996,7 @@ impl SessionDetector {
         });
         let own = message_hashes[parent.as_ref().map_or(0, |p| p.len)..].into();
         let turn = Arc::new(Turn::new(
-            request_id,
-            info.session_id,
+            TurnIds { request_id, session_id: info.session_id },
             info.turn_number,
             client_session_id.map(Into::into),
             now,
@@ -1072,8 +1088,7 @@ impl SessionDetector {
                     let recorded_at = restored_at.checked_sub(age).unwrap_or(restored_at);
                     turns.push(Some((
                         Arc::new(Turn::new(
-                            t.request_id,
-                            t.session_id,
+                            TurnIds { request_id: t.request_id, session_id: t.session_id },
                             t.turn_number,
                             t.client_session_id,
                             recorded_at,
@@ -1096,7 +1111,7 @@ impl SessionDetector {
                     let live: Vec<Arc<Turn>> = listed.into_iter().filter(|(_, expired)| !expired).map(|(t, _)| t).collect();
                     let first = live.len().saturating_sub(self.max_entries_per_user);
                     if first < live.len() {
-                        users.push(((u.user_id, u.key_id), live[first..].to_vec()));
+                        users.push(((u.user_id, from_bare(u.key_id)), live[first..].to_vec()));
                     }
                     drop(live);
                     for entry in &mut turns[user_start..] {
@@ -1197,7 +1212,8 @@ struct SnapshotTurn {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SnapshotUser {
-    user_id: Uuid,
+    user_id: UserId,
+    /// The credential, as [`bare`] writes it.
     key_id: Uuid,
     turns: Vec<usize>,
 }
@@ -1222,7 +1238,7 @@ impl SessionExport {
             Ok(())
         };
         let mut counts = RestoreCounts { users: 0, turns: 0 };
-        for ((user_id, key_id), _, listed) in &self.users {
+        for ((user_id, credential), _, listed) in &self.users {
             let listed: Vec<Arc<Turn>> = listed.iter().filter_map(std::sync::Weak::upgrade).collect();
             if listed.is_empty() {
                 continue;
@@ -1262,7 +1278,7 @@ impl SessionExport {
             let turns = listed.iter().map(|t| written[&Arc::as_ptr(t)]).collect::<Vec<_>>();
             counts.users += 1;
             counts.turns += turns.len();
-            emit(&mut out, &SnapshotLineRef::User(&SnapshotUser { user_id: *user_id, key_id: *key_id, turns }))?;
+            emit(&mut out, &SnapshotLineRef::User(&SnapshotUser { user_id: *user_id, key_id: bare(*credential), turns }))?;
         }
         out.flush()?;
         Ok(counts)

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
+use streamscope_core::config::TenantId;
 use streamscope_edge_api::config::{ConfigResponse, GlobalConfig};
 use streamscope_edge_api::digest::{Digest, held_digest};
 use streamscope_edge_api::sync::{Event, EventId, Held, Nack, ResourceName, SyncRequest, SyncResponse};
@@ -59,7 +60,7 @@ pub struct SyncV2 {
     /// Refusals not yet reported.
     nacks: Vec<Nack>,
     /// Per tenant, the response-cache generations of the body last applied.
-    generations: HashMap<uuid::Uuid, Generations>,
+    generations: HashMap<TenantId, Generations>,
     /// An answer has left nothing unsent since the config on disk began.
     complete: bool,
     /// The last answer left work for the next poll at once: more bodies, or
@@ -144,7 +145,7 @@ impl SyncV2 {
                 }
                 for (t, c) in &snapshot.tenants {
                     let Ok(tenant) = uuid::Uuid::parse_str(t) else { continue };
-                    generations.insert(tenant, Generations::of(c));
+                    generations.insert(TenantId::from_config(tenant), Generations::of(c));
                     held.entry(ResourceName::Tenant(tenant)).or_insert_with(unheld);
                 }
             }
@@ -289,7 +290,7 @@ impl SyncV2 {
         // A tenant applied for the first time flushes nothing: there is no
         // older body whose generations could have moved.
         for (t, c) in &update.updates {
-            let Ok(tenant) = uuid::Uuid::parse_str(t) else { continue };
+            let Ok(tenant) = uuid::Uuid::parse_str(t).map(TenantId::from_config) else { continue };
             let next = Generations::of(c);
             if let Some(prev) = self.generations.get(&tenant) {
                 match prev.flushes(&next) {
@@ -308,7 +309,7 @@ impl SyncV2 {
             self.generations.insert(tenant, next);
         }
         for t in &update.removed_tenants {
-            if let Ok(tenant) = uuid::Uuid::parse_str(t) {
+            if let Ok(tenant) = uuid::Uuid::parse_str(t).map(TenantId::from_config) {
                 self.generations.remove(&tenant);
             }
         }
@@ -497,7 +498,6 @@ fn write_held(data_dir: &str, held: &HeldFile) -> Result<(), anyhow::Error> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use streamscope_core::config::TenantId;
     use streamscope_edge_api::digest::{canonical_value, digest_of};
     use streamscope_edge_api::sync::{Event, Resource};
 
@@ -546,7 +546,7 @@ mod tests {
         let global = resource(ResourceName::Global, serde_json::json!({ "log_level": null, "runtime_overrides": {}, "egress": {} }));
         s.apply(answer(vec![tenant.clone(), global.clone()], vec![])).await;
 
-        assert_eq!(t.tenant_registry.load().get(&TenantId(T)).map(|c| c.tenant_slug.clone()), Some("acme".into()));
+        assert_eq!(t.tenant_registry.load().get(&TenantId::from_config(T)).map(|c| c.tenant_slug.clone()), Some("acme".into()));
         assert!(t.config_ready.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(s.held.get(&ResourceName::Tenant(T)), Some(&tenant.digest));
 
@@ -567,7 +567,7 @@ mod tests {
         s.apply(answer(vec![bad.clone()], vec![])).await;
         assert_eq!(refused_bodies(), refused_before + 1, "the refusal is counted once");
         assert!(!s.held.contains_key(&ResourceName::Tenant(T)));
-        assert!(t.tenant_registry.load().get(&TenantId(T)).is_none());
+        assert!(t.tenant_registry.load().get(&TenantId::from_config(T)).is_none());
 
         let req = s.request(uuid::Uuid::nil(), 1, Ask::default());
         assert_eq!(req.nacks.len(), 1);
@@ -602,7 +602,7 @@ mod tests {
         let mut s = SyncV2::load(t.clone(), &dir);
         s.apply(answer(vec![resource(ResourceName::Tenant(T), tenant_body("acme"))], vec![])).await;
         s.apply(answer(vec![], vec![ResourceName::Tenant(T)])).await;
-        assert!(t.tenant_registry.load().get(&TenantId(T)).is_none());
+        assert!(t.tenant_registry.load().get(&TenantId::from_config(T)).is_none());
         assert!(s.held.is_empty());
         assert!(SyncV2::load(targets(), &dir).held.is_empty());
     }
@@ -644,11 +644,11 @@ mod tests {
             "id": "11111111-1111-1111-1111-111111111111", "cache_generation": 2,
         }))]);
         s.apply(answer(vec![resource(ResourceName::Tenant(T), body)], vec![])).await;
-        let g = s.generations.get(&T).expect("applied tenant tracked");
+        let g = s.generations.get(&TenantId::from_config(T)).expect("applied tenant tracked");
         assert_eq!(g.tenant, 3);
         assert_eq!(g.routes.get("11111111-1111-1111-1111-111111111111"), Some(&2));
         s.apply(answer(vec![], vec![ResourceName::Tenant(T)])).await;
-        assert!(!s.generations.contains_key(&T));
+        assert!(!s.generations.contains_key(&TenantId::from_config(T)));
     }
 
     #[tokio::test]
@@ -677,7 +677,7 @@ mod tests {
         resp.events_cursor = 7;
         s.apply(resp).await;
         let reloaded = SyncV2::load(targets(), &dir);
-        assert_eq!(reloaded.generations.get(&T).map(|g| g.tenant), Some(5));
+        assert_eq!(reloaded.generations.get(&TenantId::from_config(T)).map(|g| g.tenant), Some(5));
         assert_eq!(reloaded.events_after, 7);
     }
 

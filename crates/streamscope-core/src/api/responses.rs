@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::domain::{ResponseInput, Tool};
 
@@ -165,6 +165,32 @@ pub fn refusal_part_text(part: &Value) -> Option<&str> {
             .filter(|(change, _)| matches!(change.as_str(), "add" | "replace"))
             .filter_map(|(_, entries)| entries.as_array_mut())
             .collect()
+    }
+
+    /// Each function or custom tool the input defines, makes available again or
+    /// removes by its own name (the spec's `ToolUpdate` and `ToolReference`,
+    /// fetched 2026-12-29). Not a namespace's member: its name is its group's.
+    pub(crate) fn input_tools_by_name_mut(&mut self) -> Vec<&mut Map<String, Value>> {
+        let named = |i: &Option<&Value>| offers_tools(*i) || updates_tools(*i);
+        let held: Vec<&mut Value> = match &mut self.input {
+            ResponseInput::Text(_) => Vec::new(),
+            ResponseInput::Messages(items) => {
+                items.iter_mut().filter(|i| named(&i.extra.get("type"))).filter_map(|i| i.extra.get_mut("tools")).collect()
+            }
+            ResponseInput::Raw(items) => {
+                items.iter_mut().filter(|i| named(&i.get("type"))).filter_map(|i| i.get_mut("tools")).collect()
+            }
+        };
+        let entries = held.into_iter().flat_map(|tools| match tools {
+            Value::Array(list) => list.iter_mut().collect::<Vec<_>>(),
+            Value::Object(changes) => changes.values_mut().filter_map(Value::as_array_mut).flatten().collect(),
+            _ => Vec::new(),
+        });
+        let is_own = |tool: &Map<String, Value>| {
+            matches!(tool.get("type").and_then(Value::as_str), Some("function" | "custom"))
+                && tool.get("namespace").and_then(Value::as_str).is_none_or(str::is_empty)
+        };
+        entries.flat_map(updated_tools_mut).filter_map(|(_, tool)| tool.as_object_mut()).filter(|tool| is_own(tool)).collect()
     }
 
     /// What the input's items say of tools, in order: those they offer, and

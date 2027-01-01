@@ -2,7 +2,7 @@ import { onMount, onDestroy, tick, untrack } from 'svelte';
 import { consoleScope, periodFromFilters, periodToFilters, loadPersistedAuditFilters, persistAuditFilters, AUDIT_PERSIST_KEYS, type PeriodValue } from '#lib/scope.svelte.js';
 import { beforeNavigate, goto } from '$app/navigation';
 import { navigating, page } from '$app/state';
-import { getTabFromUrl, setTabParam } from '#lib/tabs.js';
+import { getTabFromUrl, pageAddress, setTabParam } from '#lib/tabs.js';
 import { PageReloads, QueuedScopeLoads } from '#lib/pageReloads.js';
 import { Pagination, type ClientList } from '#lib/pagination.svelte.js';
 export { Pagination, type ClientList };
@@ -311,7 +311,8 @@ export class UrlFilters<K extends string = string> {
 		// filters are written after it, if this view is still there.
 		const to = navigating.to;
 		if (to && (navigating.type !== 'goto' || to.url.pathname !== page.url.pathname)) return this.flushSoon();
-		const next = new URLSearchParams(page.url.search);
+		const at = pageAddress();
+		const next = new URLSearchParams(at.search);
 		for (const p of this.leaving) next.delete(p);
 		this.leaving.clear();
 		const defaults = this.defaults as Record<string, string | undefined>;
@@ -322,8 +323,8 @@ export class UrlFilters<K extends string = string> {
 			else next.delete(k);
 		}
 		const qs = next.toString();
-		const target = qs ? `${page.url.pathname}?${qs}` : page.url.pathname;
-		if (target !== `${page.url.pathname}${page.url.search}`) {
+		const target = qs ? `${at.pathname}?${qs}` : at.pathname;
+		if (target !== `${at.pathname}${at.search}`) {
 			void goto(target, { replace: true, reset: false });
 		}
 	}
@@ -537,7 +538,11 @@ export function useDirtyForm() {
 		/** Async discard prompt suitable for Modal.onCloseRequest and Cancel buttons. */
 		confirmDiscard: (): Promise<boolean> => (dirty ? ask() : Promise.resolve(true)),
 		/** Wire to ConfirmDialog.onconfirm — resolves the pending prompt as "discard". */
-		acceptDiscard: () => settle(true),
+		acceptDiscard: () => {
+			// Discarded: nothing is left to ask about, by the caller or on leaving the page.
+			dirty = false;
+			settle(true);
+		},
 		/** Wire to ConfirmDialog.oncancel — resolves the pending prompt as "keep editing". */
 		rejectDiscard: () => settle(false),
 	};
@@ -559,16 +564,13 @@ export function useDirtyForm() {
 export function useTabState<T extends string>(validIds: readonly T[], defaultId: T): { current: T } {
 	const initial = getTabFromUrl([...validIds] as T[], defaultId);
 	const state = $state<{ current: T }>({ current: initial });
-	// Track the URL's ?tab= so a cross-tab deep-link (e.g. a card navigating to
-	// ?tab=field-profiles) actually switches the tab. A
-	// query-only same-route navigation doesn't remount the page, so reading the
-	// URL once at init isn't enough. The ONLY tracked dependency must be
-	// `page.url`: a user tab-click writes via setTabParam (raw
-	// history.replaceState, which does NOT update `page`), so the read/write of
-	// state.current here is untracked — otherwise the click would re-fire this
-	// effect and snap the tab back to the now-stale URL value.
+	// A link to this page (a card, the menu, Ctrl+K) opens the tab it names, or the
+	// first when it names none: the page is not mounted again. Only `page.url` is
+	// tracked: a click changes the tab before the address, and must not re-run this
+	// on the address it leaves.
+	const home = untrack(() => page.url.pathname);
 	$effect(() => {
-		const fromUrl = page.url.searchParams.get('tab') as T | null;
+		const fromUrl = (page.url.searchParams.get('tab') ?? (page.url.pathname === home ? defaultId : null)) as T | null;
 		if (!fromUrl || !validIds.includes(fromUrl)) return;
 		untrack(() => {
 			if (fromUrl !== state.current) state.current = fromUrl;

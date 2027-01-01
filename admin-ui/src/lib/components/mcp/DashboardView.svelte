@@ -20,14 +20,10 @@
   import type { IconName } from '#lib/icons.js';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
 
-  type UpstreamRow = components['schemas']['McpUpstreamServerRow'];
-  type VirtualServerRow = components['schemas']['McpVirtualServerRow'];
   type Summary = components['schemas']['McpDashboardSummary'];
   type McpPanel = components['schemas']['McpDashboardPanel'];
   type TimeseriesResp = components['schemas']['McpTimeseriesResponse'];
   type ErrorsByMethod = components['schemas']['McpErrorsByMethodResponse'];
-
-  let { virtualServers, upstreams }: { virtualServers: VirtualServerRow[]; upstreams: UpstreamRow[] } = $props();
 
 
   let summary = $state<Summary | null>(null);
@@ -116,14 +112,8 @@
   });
 
   // ── Display helpers ────────────────────────────────────────────────────
-  function endpointName(uuid: string | null | undefined): string {
-    if (!uuid) return '--';
-    return virtualServers.find((v) => v.id === uuid)?.slug ?? uuid.slice(0, 8) + '…';
-  }
-  function upstreamName(uuid: string | null | undefined): string {
-    if (!uuid) return '--';
-    return upstreams.find((u) => u.id === uuid)?.name ?? uuid.slice(0, 8) + '…';
-  }
+  /** A server by its name; by its id once it is deleted. */
+  const serverName = (item: McpPanel['items'][number]) => item.name ?? `${item.key.slice(0, 8)}…`;
   /** The previous period, when all of it is still retained. */
   const before = $derived(summary?.previous_retained ? summary.previous : undefined);
 
@@ -289,8 +279,8 @@
     getKey={(item) => item.user_id ?? item.key}
     getValue={(item) => callValue(figures(item), sortBy)}
     getRow={(item) => ({
-      label: upstreamName(item.key),
-      ...callLink(item, sortBy, upstreamName(item.key)),
+      label: serverName(item),
+      ...callLink(item, sortBy, serverName(item)),
       mono: true,
       barColor: 'var(--chart-8)',
       ...callRow(figures(item), sortBy),
@@ -325,8 +315,8 @@
     getKey={(item) => item.user_id ?? item.key}
     getValue={(item) => callValue(figures(item), sortBy)}
     getRow={(item) => ({
-      label: endpointName(item.key),
-      ...callLink(item, sortBy, endpointName(item.key)),
+      label: serverName(item),
+      ...callLink(item, sortBy, serverName(item)),
       mono: true,
       barColor: 'var(--chart-9)',
       ...callRow(figures(item), sortBy),

@@ -201,15 +201,19 @@ pub const SYSTEM_ALLOWED_MUTATIONS: &[&str] = &[
     "admin-accounts",
     "admin-accounts/{id}",
     "admin-accounts/{id}/actions/unlink-sso",
+    // The same accounts by person (a gateway account is refused in the handler)
+    "people",
+    "people/{id}",
     // Operator / super_admin automation principals (scope re-checked in the handler)
     "service-accounts",
     "service-accounts/{id}",
     "service-accounts/{id}/actions/disable",
     "service-accounts/{id}/actions/enable",
     "service-accounts/{id}/actions/revoke",
-    "service-accounts/{id}/actions/rotate-agent-key",
+    "service-accounts/{id}/actions/rotate-key",
     "service-accounts/{id}/keys",
-    "service-accounts/{id}/keys/{key_id}/actions/revoke",
+    // The platform's own automation keys: it has no gateway key to revoke
+    "keys/{id}/actions/revoke",
     "service-accounts/{id}/keys/{key_id}/actions/rotate",
     // Platform-default settings (PATCH is further key-restricted in settings.rs)
     "settings",
@@ -353,10 +357,13 @@ mod tests {
             "config/actions/test",
             "admin-accounts",
             "admin-accounts/{id}",
+            "people",
+            "people/{id}",
             "admin-accounts/{id}/actions/unlink-sso",
             "service-accounts",
             "service-accounts/{id}/keys",
             "service-accounts/{id}/keys/{key_id}/actions/rotate",
+            "keys/{id}/actions/revoke",
             "settings",
             "changelog/actions/dismiss",
         ] {

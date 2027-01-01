@@ -5,7 +5,6 @@
   // `?workspace_id` (a teammate's session in a sharing workspace); the server
   // re-checks sharing and membership, and sends a member what experts found
   // only where the workspace's profile shows it.
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
@@ -17,13 +16,16 @@
   import { toast } from '#lib/toast.svelte.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
-  import { requestHref, sessionsHref } from '#lib/deeplinks.js';
+  import { auditHref, requestHref, sessionsHref } from '#lib/deeplinks.js';
   import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo } from '#lib/formatters.js';
   import { setPortalWorkspace, setSelfScoped, sessionHref } from '#lib/selfScoped.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
   import Icon from '#lib/components/Icon.svelte';
-  import { tagClasses } from '#lib/components/TagBadge.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import { linkageTag, linkBackLabel, linkEvidenceLabel, linkedSessionLabel } from '#lib/colormaps/linkage.js';
   import ConversationView from '#lib/components/ConversationView.svelte';
   import SessionAnswers from '#lib/components/experts/SessionAnswers.svelte';
@@ -41,6 +43,7 @@
   import SessionExportModal from '#lib/components/SessionExportModal.svelte';
   import ExportSendPanel from '#lib/components/export/ExportSendPanel.svelte';
   import { pageHidden } from '#lib/portalPages.svelte.js';
+  import { sessionRequestsWindow } from '#lib/browse/sessionRequests.js';
   import { m } from '#lib/paraglide/messages.js';
   import { pointAt, SPOTS, spotOf } from '#lib/pointAt.js';
 
@@ -77,6 +80,12 @@
   });
 
   let conversation = $state<ConversationResponse | null>(null);
+  /** Every request of this session in the audit list. */
+  const requestsHref = $derived.by(() => {
+    if (onopen || !conversation || pageHidden('requests', page.data)) return null;
+    const shown = sessionRequestsWindow(conversation.events ?? [], conversation.unanswered_left_out);
+    return scopeHref(slug, page.url.pathname, auditHref({ kind: 'all', session_id: sessionId, workspace_id: viewedWorkspace(), ...shown })); // drilldown-ok: a session's own requests, no figure
+  });
   let linkedData = $state<LinkedSessionsResponse | null>(null);
   // Children ConversationView placed inline (bound OUT): the Child Sessions
   // list shows only the rest, so each child appears once.
@@ -87,10 +96,12 @@
   const unpriced = $derived(conversation?.summary.spend?.amount === 0 && conversation.badge_codes.includes('unpriced'));
   let findings = $state<Finding[]>([]);
   let moreFindings = $state(false);
-  /** Reads that failed: said, never shown as "nothing". */
-  let findingsUnread = $state(false);
+  /** Why a read failed, empty once it succeeded: said, never shown as "nothing". */
+  let findingsUnread = $state('');
   let findingsRead = $state(false);
-  let answersUnread = $state(false);
+  let answersUnread = $state('');
+  let linkedUnread = $state('');
+  let issuesUnread = $state('');
   let flagging = $state(false);
   const canFlag = $derived(p.flags && page.data.user?.role !== 'read_only');
   let loading = $state(true);
@@ -102,19 +113,25 @@
   let exporting = $state(false);
 
   /** Web calls an LLM turn dispatched, by its `request_id`: `undefined` = not
-   *  asked yet, `null` = loading, a list once loaded (empty on failure). */
-  let webSearchesByRequest = $state<Record<string, WebAuditLogEntry[] | null | undefined>>({});
+   *  asked yet, `null` = loading, then the list, or why it could not be read. */
+  type WebCalls = WebAuditLogEntry[] | { failed: string } | null;
+  let webSearchesByRequest = $state<Record<string, WebCalls | undefined>>({});
 
+  /** Reads a turn's web calls once; those that failed are read again when asked. */
   async function loadWebCalls(requestId: string) {
-    if (webSearchesByRequest[requestId] !== undefined) return;
-    webSearchesByRequest = { ...webSearchesByRequest, [requestId]: null };
+    const kept = webSearchesByRequest[requestId];
+    if (kept === null || Array.isArray(kept)) return;
+    const session = sessionId;
+    const put = (calls: WebCalls) => {
+      // The answer of a session the page has left is dropped.
+      if (session === sessionId) webSearchesByRequest = { ...webSearchesByRequest, [requestId]: calls };
+    };
+    put(null);
     try {
       const { data, error: err } = await p.webCalls(requestId, viewedWorkspace());
-      if (err) console.warn('load web children:', extractError(err));
-      webSearchesByRequest = { ...webSearchesByRequest, [requestId]: data?.items ?? [] };
-    } catch (e) {
-      console.warn('load web children:', e);
-      webSearchesByRequest = { ...webSearchesByRequest, [requestId]: [] };
+      put(data ? data.items : { failed: extractError(err, m.common_load_failed()) });
+    } catch (e: unknown) {
+      put({ failed: extractError(e, m.common_load_failed()) });
     }
   }
 
@@ -205,18 +222,30 @@
       answers = [];
       findings = [];
       moreFindings = false;
-      findingsUnread = false;
+      findingsUnread = '';
       findingsRead = false;
-      answersUnread = false;
+      answersUnread = '';
+      linkedUnread = '';
+      issuesUnread = '';
+      webSearchesByRequest = {};
     }
     const ws = viewedWorkspace();
+    // One side panel's read: what it answers, and why it did not.
+    const side = async <T,>(read: Promise<{ data?: T; error?: unknown }>): Promise<{ data: T | null; unread: string }> => {
+      try {
+        const { data, error: err } = await read;
+        return data === undefined ? { data: null, unread: extractError(err, m.common_load_failed()) } : { data, unread: '' };
+      } catch (e: unknown) {
+        return { data: null, unread: extractError(e, m.common_load_failed()) };
+      }
+    };
     try {
       const [convRes, linkedRes, issuesRes, answersRes, findingsRes] = await Promise.all([
         p.conversation(sessionId, ws),
-        p.linked(sessionId, ws).then((r) => r.data ?? null).catch(() => null),
-        p.issues(sessionId).catch(() => null),
-        p.answers(sessionId).catch(() => null),
-        p.findings({ session: sessionId }, ws).then((r) => r.data ?? null).catch(() => null),
+        side(p.linked(sessionId, ws)),
+        side(p.issues(sessionId)),
+        side(p.answers(sessionId)),
+        side(p.findings({ session: sessionId }, ws)),
       ]);
       if (gen !== loadGen) return;
       if (convRes.error) {
@@ -230,16 +259,18 @@
         conversation = convRes.data ?? null;
       }
       // The side panels: a failed re-read keeps what they showed.
-      if (linkedRes || !reload) linkedData = linkedRes;
-      if (issuesRes || !reload) sessionIssues = issuesRes ?? [];
-      if (answersRes || !reload) answers = answersRes ?? [];
-      if (findingsRes || !reload) {
-        findings = findingsRes?.items ?? [];
-        moreFindings = findingsRes?.has_more ?? false;
+      if (linkedRes.data || !reload) linkedData = linkedRes.data;
+      if (issuesRes.data || !reload) sessionIssues = issuesRes.data?.items ?? [];
+      if (answersRes.data || !reload) answers = answersRes.data?.items ?? [];
+      if (findingsRes.data || !reload) {
+        findings = findingsRes.data?.items ?? [];
+        moreFindings = findingsRes.data?.has_more ?? false;
       }
-      findingsUnread = findingsRes === null;
-      findingsRead = findingsRes !== null;
-      answersUnread = answersRes === null;
+      findingsRead = findingsRes.data !== null;
+      findingsUnread = findingsRes.unread;
+      answersUnread = answersRes.unread;
+      linkedUnread = linkedRes.unread;
+      issuesUnread = issuesRes.unread;
     } catch (e: unknown) {
       if (gen !== loadGen) return;
       const message = extractError(e, m.browse_session_err_load());
@@ -315,7 +346,7 @@
           <button
             type="button"
             onclick={() => (flagging = true)}
-            class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+            class="btn-secondary inline-flex items-center gap-1.5"
             title={conversation.flag ? m.session_flag_change_hint() : m.session_flag_hint()}
             data-testid="session-flag-button"
           >
@@ -323,11 +354,22 @@
             {conversation.flag ? m.session_flag_flagged() : m.session_flag_action()}
           </button>
         {/if}
+        {#if requestsHref}
+          <a
+            href={requestsHref}
+            class="btn-secondary inline-flex items-center gap-1.5"
+            title={m.browse_session_requests_hint()}
+            data-testid="session-requests-link"
+          >
+            <Icon name="audit" size="sm" tone="neutral" />
+            {m.browse_session_requests()}
+          </a>
+        {/if}
         {#if exportAllowed}
           <button
             type="button"
             onclick={() => (exporting = true)}
-            class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+            class="btn-secondary inline-flex items-center gap-1.5"
             data-testid="session-export-button"
           >
             <Icon name="download" size="sm" tone="neutral" />
@@ -344,14 +386,14 @@
             <!-- A gateway-forwarded end user takes the identity slot; the
                  internal (inline AI) account follows in parentheses. -->
             <span class="truncate max-w-75" title={m.browse_session_end_user_title()}>
-              {conversation.end_user}{#if conversation.user_email} <span class="text-(--text-tertiary)">({conversation.user_email})</span>{/if}
+              {conversation.end_user}{#if conversation.user_email}{' '}<span class="text-(--text-tertiary)">({conversation.user_email})</span>{/if}
             </span>
           {:else if conversation.user_email}
             <span class="truncate max-w-50">{conversation.user_email}</span>
           {/if}
           {#if conversation.key_name || conversation.key_prefix}
             <span class="w-1 h-1 rounded-full bg-(--text-secondary) shrink-0"></span>
-            <span class="font-mono truncate max-w-45">{conversation.key_name || ''}{#if conversation.key_prefix} <code class="text-[10px] bg-(--bg-secondary) px-1 py-0.5 rounded-sm">{conversation.key_prefix}...</code>{/if}</span>
+            <span class="font-mono truncate max-w-45">{conversation.key_name || ''}{#if conversation.key_prefix}{' '}<code class="text-xs bg-(--bg-secondary) px-1 py-0.5 rounded-sm">{conversation.key_prefix}...</code>{/if}</span>
           {/if}
           {#if conversation.workspace_name}
             <span class="w-1 h-1 rounded-full bg-(--text-secondary) shrink-0"></span>
@@ -366,18 +408,18 @@
           <SessionBadges codes={conversation.badge_codes} />
         </div>
 
-        <div class="flex flex-wrap gap-2">
-          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs text-(--text-secondary)">
+        <div class="flex flex-wrap gap-x-4 gap-y-1">
+          <span class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)">
             {m.browse_session_turns({ count: conversation.summary.total_turns })}
           </span>
-          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs">
+          <span class="inline-flex items-center gap-1.5 text-xs">
             {#if unpriced}
               <span class="text-(--text-secondary)" title={m.badge_help_unpriced()}>{m.cost_unpriced()}</span>
             {:else}
               <span class="text-(--text-primary) font-medium font-mono">{formatSpend(conversation.summary.spend)}</span>
             {/if}
           </span>
-          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs text-(--text-secondary)">
+          <span class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)">
             {m.browse_session_tokens({ count: formatTokens(conversation.summary.total_tokens) })}{#if conversation.summary.total_input_tokens || conversation.summary.total_output_tokens}
               <span>&mdash;</span>
               {m.browse_session_in_out({ input: formatTokens(conversation.summary.total_input_tokens), output: formatTokens(conversation.summary.total_output_tokens) })}{/if}{#if (conversation.summary.total_cache_read_tokens ?? 0) > 0}
@@ -391,7 +433,7 @@
           <!-- When: the span the LLM turns covered, then how long it lasted;
                the exact instants on hover. -->
           <span
-            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs text-(--text-secondary)"
+            class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)"
             title={conversation.summary.started_at && conversation.summary.ended_at
               ? `${formatDateTime(conversation.summary.started_at)} → ${formatDateTime(conversation.summary.ended_at)}`
               : undefined}
@@ -409,10 +451,11 @@
     {/if}
   </div>
 
-  <FindingsList {findings} failed={findingsUnread && !!conversation} gone={findingsRead && !!conversation?.finding} more={moreFindings} ongo={goToFinding} hrefOf={findingHref} class="mb-4" />
+  <FindingsList {findings} failed={conversation ? findingsUnread : ''} onretry={() => loadConversation(true)} gone={findingsRead && !!conversation?.finding} more={moreFindings} ongo={goToFinding} hrefOf={findingHref} class="mb-4" />
 
-  {#if answersUnread}
-    <FormError class="mb-4" message={m.session_answers_unread()} />
+  <!-- Beside a conversation that was read: with none, its own failure says it. -->
+  {#if conversation && answersUnread}
+    <div class="mb-4"><ReadFailure title={m.session_answers_unread()} error={answersUnread} onretry={() => loadConversation(true)} /></div>
   {:else}
     <SessionAnswers {answers} />
   {/if}
@@ -428,9 +471,7 @@
         {linkBackLabel(link.kind)}
         <span class="text-(--accent) font-mono text-xs ml-1">{link.session_id.substring(0, 8)}...</span>
       </span>
-      <span class="px-2 py-0.5 text-[10px] font-semibold rounded-full border border-current/30 {tagClasses(linkageTag(link.evidence))}">
-        {linkEvidenceLabel(link.evidence)}
-      </span>
+      <TagBadge color={linkageTag(link.evidence)}>{linkEvidenceLabel(link.evidence)}</TagBadge>
       {#if link.spawned_at}
         <span class="text-xs text-(--text-secondary)">{m.browse_session_spawned_at({ turn: link.spawned_at.turn_number + 1 })}</span>
       {/if}
@@ -465,13 +506,17 @@
     </button>
   {/if}
 
+  {#if conversation && issuesUnread}
+    <div class="mb-4"><ReadFailure title={m.browse_session_issues_err_load()} error={issuesUnread} onretry={() => loadConversation(true)} /></div>
+  {/if}
+  {#if conversation && linkedUnread}
+    <div class="mb-4"><ReadFailure title={m.browse_session_linked_err_load()} error={linkedUnread} onretry={() => loadConversation(true)} /></div>
+  {/if}
   {#if sessionIssues.length > 0}
     <div class="card mb-4 px-4 py-3">
       <div class="flex items-center gap-2 mb-2.5">
         <Icon name="shield" tone="warning" size="sm" />
-        <span class="text-xs font-semibold uppercase tracking-wider text-(--text-secondary)">
-          {m.browse_session_issues({ count: sessionIssues.length })}
-        </span>
+        <h2 class="text-sm font-semibold text-(--text-primary)">{m.browse_session_issues({ count: sessionIssues.length })}</h2>
       </div>
       <div class="space-y-2">
         {#each sessionIssues as issue (issue.id)}
@@ -490,21 +535,15 @@
   {/if}
 
   {#if loading}
-    <div class="flex items-center gap-3 py-16 justify-center text-(--text-secondary)">
-      <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-      {m.browse_session_loading()}
-    </div>
+    <Skeleton variant="card" count={4} />
   {:else if error}
-    <div class="py-16 text-center">
-      <FormError message={error} />
-      <a href={sessionsList} class="text-sm text-(--accent) hover:underline mt-2 inline-block">{m.browse_session_back()}</a>
-    </div>
+    <ReadFailure title={m.browse_session_err_load()} {error} onretry={() => loadConversation()} />
   {:else if !conversation || !conversation.events || conversation.events.length === 0}
-    <div class="py-16 text-center">
-      <p class="text-(--text-secondary)">{m.browse_session_empty()}</p>
-      <a href={sessionsList} class="text-sm text-(--accent) hover:underline mt-2 inline-block">{m.browse_session_back()}</a>
-    </div>
+    <div class="card"><EmptyState title={m.browse_session_empty()} /></div>
   {:else}
+    {#if conversation.unanswered_left_out}
+      <p class="mb-3 text-xs text-(--text-secondary)" data-testid="unanswered-left-out">{m.browse_session_unanswered_left_out()}</p>
+    {/if}
     <ConversationView
       events={conversation.events}
       turnParams={conversation.turn_params}
@@ -565,22 +604,20 @@
                 </div>
                 <div class="flex items-center gap-2 mt-1 flex-wrap">
                   {#if child.app_id}
-                    <span class="text-[10px] text-(--accent)">{child.app_id}</span>
-                    <span class="text-[10px] text-(--text-secondary)">&middot;</span>
+                    <span class="text-xs text-(--accent)">{child.app_id}</span>
+                    <span class="text-xs text-(--text-secondary)">&middot;</span>
                   {/if}
                   <span class="text-xs text-(--text-secondary) font-mono">{child.model_used || '--'}</span>
-                  <span class="text-[10px] text-(--text-secondary)">&middot;</span>
-                  <span class="text-[10px] text-(--text-secondary)">{m.browse_session_child_turns({ count: child.turn_count })}</span>
+                  <span class="text-xs text-(--text-secondary)">&middot;</span>
+                  <span class="text-xs text-(--text-secondary)">{m.browse_session_child_turns({ count: child.turn_count })}</span>
                   {#if child.total_tokens}
-                    <span class="text-[10px] text-(--text-secondary)">&middot;</span>
-                    <span class="text-[10px] text-(--text-secondary) font-mono">{formatTokens(child.total_tokens)}</span>
+                    <span class="text-xs text-(--text-secondary)">&middot;</span>
+                    <span class="text-xs text-(--text-secondary) font-mono">{formatTokens(child.total_tokens)}</span>
                   {/if}
                   {#if child.link}
-                    <span class="text-[10px] text-(--text-secondary)">&middot;</span>
-                    <span class="text-[10px] text-(--text-secondary)">{linkedSessionLabel(child.link.kind)}</span>
-                    <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-full border border-current/30 {tagClasses(linkageTag(child.link.evidence))}">
-                      {linkEvidenceLabel(child.link.evidence)}
-                    </span>
+                    <span class="text-xs text-(--text-secondary)">&middot;</span>
+                    <span class="text-xs text-(--text-secondary)">{linkedSessionLabel(child.link.kind)}</span>
+                    <TagBadge color={linkageTag(child.link.evidence)}>{linkEvidenceLabel(child.link.evidence)}</TagBadge>
                   {/if}
                 </div>
               </div>

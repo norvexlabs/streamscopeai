@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use super::appliance::OptionalJson;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use streamscope_core::a2a::domain::{TextSlot, card_text_slots};
@@ -31,6 +33,7 @@ use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
 use crate::AdminState;
 use crate::db::Db;
 use crate::db::tenant::TenantConn;
+use crate::tenant_public_url::{PublicUrlKey, try_resolve_public_url};
 
 const VALID_AUTH_MODES: &[&str] = &["no_auth", "service_account"];
 
@@ -64,8 +67,104 @@ pub struct A2aAgentRow {
     pub has_credential: bool,
     pub credential_header: Option<String>,
     pub enabled: bool,
+    /// What the cached card says of the agent, read out of `agent_card`.
+    #[sqlx(skip)]
+    pub card: A2aCardFacts,
+    /// Where clients call the agent through the gateway; `null` while no public
+    /// URL of the gateway is set.
+    #[sqlx(skip)]
+    pub mount_url: Option<String>,
+    /// Where clients read the agent's card through the gateway; `null` as
+    /// `mount_url`.
+    #[sqlx(skip)]
+    pub public_card_url: Option<String>,
+    /// The agent's calls of the last 7 days, the ones of the Agent workspace left
+    /// out. Only on the list, and only when `usage=true` asks for them.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<A2aAgentUsage>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// The parts of an agent's card a person reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct A2aCardFacts {
+    /// The agent's own version.
+    pub version: Option<String>,
+    /// The A2A version of its JSON-RPC interface.
+    pub protocol_version: Option<String>,
+    pub streaming: bool,
+    pub skills: Vec<A2aCardSkill>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct A2aCardSkill {
+    /// The skill's name, else its id.
+    pub name: String,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// An agent's calls over a window. An agent nobody called has zeros.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct A2aAgentUsage {
+    pub calls: i64,
+    pub errors: i64,
+    pub p95_latency_ms: Option<f64>,
+    pub last_used: Option<DateTime<Utc>>,
+    /// The calls `calls` counts; absent when there are none.
+    pub drill_down: Option<super::drill::DrillDown>,
+}
+
+/// How far back [`A2aAgentUsage`] looks.
+const USAGE_DAYS: i32 = 7;
+
+impl A2aCardFacts {
+    /// Every field of a card is the agent's own text: one that is not of the
+    /// expected kind reads as absent.
+    fn read(card: &serde_json::Value) -> Self {
+        let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        let list = |v: &serde_json::Value, key: &str| v.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        Self {
+            version: text(card, "version"),
+            protocol_version: list(card, "supportedInterfaces")
+                .iter()
+                .find(|i| text(i, "protocolBinding").as_deref() == Some("JSONRPC"))
+                .and_then(|i| text(i, "protocolVersion")),
+            streaming: card.pointer("/capabilities/streaming").and_then(|v| v.as_bool()).unwrap_or(false),
+            skills: list(card, "skills")
+                .iter()
+                .filter_map(|s| {
+                    Some(A2aCardSkill {
+                        name: text(s, "name").or_else(|| text(s, "id"))?,
+                        description: text(s, "description"),
+                        tags: list(s, "tags").iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Rows as the API shows them: each with what its card says and the addresses
+/// clients use. Takes the connection to give it back: the public URL is read on
+/// its own.
+async fn shown(state: &AdminState, db: TenantConn, mut rows: Vec<A2aAgentRow>) -> Result<Vec<A2aAgentRow>, ApiError> {
+    let tenant_id = db.tenant_id();
+    drop(db);
+    let origin = try_resolve_public_url(&state.db, tenant_id, PublicUrlKey::Proxy).await?;
+    for row in &mut rows {
+        row.card = A2aCardFacts::read(&row.agent_card);
+        row.mount_url = origin.as_deref().map(|o| format!("{}/a2a/{}", o.trim_end_matches('/'), row.slug));
+        row.public_card_url = row.mount_url.as_ref().map(|m| format!("{m}/.well-known/agent-card.json"));
+    }
+    Ok(rows)
+}
+
+/// [`shown`] for one row.
+async fn shown_one(state: &AdminState, db: TenantConn, row: A2aAgentRow) -> Result<A2aAgentRow, ApiError> {
+    shown(state, db, vec![row]).await?.pop().ok_or_else(|| ApiError::internal("failed to load the A2A agent"))
 }
 
 const ROW_COLUMNS: &str = r#"id, name, description, slug, agent_url, card_url, agent_card,
@@ -120,6 +219,8 @@ pub struct UpdateA2aAgent {
 pub struct A2aAgentListQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Give each agent its `usage` too: its calls of the last 7 days.
+    pub usage: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +315,7 @@ async fn fetch_and_validate_card(card_url: &str) -> Result<FetchedCard, ApiError
 /// Takes the caller's connection and gives one back: the classifiers are asked
 /// with none held.
 async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) -> Result<TenantConn, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let settings = super::guardrail::load_default_resolved(db.conn(), tenant_id).await?;
     let checks = settings.reads(Checkpoint::AgentContent);
     let classifiers: Vec<_> = checks.iter().filter_map(|check| Some((check, check.classifier()?))).collect();
@@ -411,7 +512,7 @@ fn map_insert_error(e: sqlx::Error, action: &str) -> ApiError {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/agents",
+    path = "/a2a/agents",
     tag = "A2A Agents",
     params(A2aAgentListQuery),
     responses(
@@ -421,6 +522,7 @@ fn map_insert_error(e: sqlx::Error, action: &str) -> ApiError {
     security(("bearer_auth" = []))
 )]
 pub async fn list_a2a_agents(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Query(query): Query<A2aAgentListQuery>,
 ) -> Result<Json<TotalPage<A2aAgentRow>>, ApiError> {
@@ -433,7 +535,7 @@ pub async fn list_a2a_agents(
             tracing::error!("count a2a_upstream_agents: {e}");
             ApiError::internal("failed to list A2A agents")
         })?;
-    let rows = sqlx::query_as::<_, A2aAgentRow>(sqlx::AssertSqlSafe(format!(
+    let mut rows = sqlx::query_as::<_, A2aAgentRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {ROW_COLUMNS} FROM a2a_upstream_agents ORDER BY slug LIMIT $1 OFFSET $2"
     )))
     .bind(limit)
@@ -444,12 +546,20 @@ pub async fn list_a2a_agents(
         tracing::error!("list a2a_upstream_agents: {e}");
         ApiError::internal("failed to list A2A agents")
     })?;
+    if query.usage == Some(true) {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let mut usage = crate::audit_store::analytics::a2a::agents_usage(db.conn(), &ids, USAGE_DAYS).await?;
+        for row in &mut rows {
+            row.usage = Some(usage.remove(&row.id).unwrap_or_default());
+        }
+    }
+    let rows = shown(&state, db, rows).await?;
     Ok(Json(TotalPage::new(rows, limit, offset, total)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/agents/{id}",
+    path = "/a2a/agents/{id}",
     tag = "A2A Agents",
     params(("id" = Uuid, Path, description = "Agent ID")),
     responses(
@@ -459,10 +569,12 @@ pub async fn list_a2a_agents(
     security(("bearer_auth" = []))
 )]
 pub async fn get_a2a_agent(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<A2aAgentRow>, ApiError> {
-    fetch_agent(&mut db, id).await.map(Json)
+    let row = fetch_agent(&mut db, id).await?;
+    shown_one(&state, db, row).await.map(Json)
 }
 
 async fn fetch_agent(db: &mut TenantConn, id: Uuid) -> Result<A2aAgentRow, ApiError> {
@@ -481,7 +593,7 @@ async fn fetch_agent(db: &mut TenantConn, id: Uuid) -> Result<A2aAgentRow, ApiEr
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/a2a/agents",
+    path = "/a2a/agents",
     tag = "A2A Agents",
     request_body = CreateA2aAgent,
     responses(
@@ -496,6 +608,7 @@ pub async fn create_a2a_agent(
     db: TenantConn,
     Json(body): Json<CreateA2aAgent>,
 ) -> Result<(StatusCode, Json<A2aAgentRow>), ApiError> {
+    let name = super::given_name(&body.name)?;
     if !is_valid_slug(&body.slug) {
         return Err(ApiError::bad_request("slug must be at most 31 lowercase letters, digits or '-', start with a letter and end with a letter or a digit").code(ApiErrorCode::A2aAgentSlugInvalid));
     }
@@ -525,7 +638,7 @@ pub async fn create_a2a_agent(
            RETURNING {ROW_COLUMNS}"#
     )))
     .bind(db.tenant_uuid())
-    .bind(&body.name)
+    .bind(name)
     .bind(description)
     .bind(&body.slug)
     .bind(&fetched.agent_url)
@@ -539,12 +652,12 @@ pub async fn create_a2a_agent(
     .await
     .map_err(|e| map_insert_error(e, "create"))?;
 
-    Ok((StatusCode::CREATED, Json(row)))
+    Ok((StatusCode::CREATED, Json(shown_one(&state, db, row).await?)))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/a2a/agents/{id}",
+    path = "/a2a/agents/{id}",
     tag = "A2A Agents",
     params(("id" = Uuid, Path, description = "Agent ID")),
     request_body = UpdateA2aAgent,
@@ -562,6 +675,7 @@ pub async fn update_a2a_agent(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateA2aAgent>,
 ) -> Result<Json<A2aAgentRow>, ApiError> {
+    let name = body.name.as_deref().map(super::given_name).transpose()?;
     if let Some(slug) = &body.slug
         && !is_valid_slug(slug)
     {
@@ -637,7 +751,7 @@ pub async fn update_a2a_agent(
            RETURNING {ROW_COLUMNS}"#
     )))
     .bind(id)
-    .bind(&body.name)
+    .bind(name)
     .bind(description.clone().flatten())
     .bind(&body.slug)
     .bind(refreshed.as_ref().map(|(_, f)| f.agent_url.clone()))
@@ -657,12 +771,12 @@ pub async fn update_a2a_agent(
     .map_err(|e| map_insert_error(e, "update"))?
     .ok_or_else(agent_changed)?;
 
-    Ok(Json(row))
+    shown_one(&state, db, row).await.map(Json)
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/a2a/agents/{id}",
+    path = "/a2a/agents/{id}",
     tag = "A2A Agents",
     params(("id" = Uuid, Path, description = "Agent ID")),
     responses(
@@ -705,7 +819,7 @@ fn agent_changed() -> ApiError {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/a2a/agents/{id}/actions/refresh-card",
+    path = "/a2a/agents/{id}/actions/refresh-card",
     tag = "A2A Agents",
     params(("id" = Uuid, Path, description = "Agent ID")),
     request_body = Option<RefreshA2aCard>,
@@ -766,7 +880,17 @@ pub async fn refresh_a2a_agent_card(
     })?
     .ok_or_else(agent_changed)?;
 
-    Ok(Json(row))
+    shown_one(&state, db, row).await.map(Json)
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // The upstream agent registry behind /a2a/<slug>.
+        .routes(routes!(list_a2a_agents, create_a2a_agent))
+        .routes(routes!(get_a2a_agent, update_a2a_agent, delete_a2a_agent))
+        // Re-fetch + re-validate the upstream agent card in place.
+        .routes(routes!(refresh_a2a_agent_card))
 }
 
 #[cfg(test)]
@@ -774,6 +898,36 @@ mod tests {
     use streamscope_core::guardrail::{GuardrailCategory, Verdict};
 
     use super::*;
+
+    /// The card is the agent's own text: what is there is read, and a field of
+    /// another kind is absent, never a failure.
+    #[test]
+    fn a_cards_facts_are_read_and_a_wrong_kind_is_absent() {
+        let card = serde_json::json!({
+            "version": "2.1",
+            "capabilities": { "streaming": true },
+            "supportedInterfaces": [
+                { "protocolBinding": "GRPC", "protocolVersion": "9.9" },
+                { "protocolBinding": "JSONRPC", "protocolVersion": "1.0" },
+            ],
+            "skills": [
+                { "id": "sum", "name": "Summarise", "description": "Short text", "tags": ["text", 3] },
+                { "id": "only-id" },
+                { "description": "no name and no id" },
+            ],
+        });
+        let facts = A2aCardFacts::read(&card);
+        assert_eq!(facts.version.as_deref(), Some("2.1"));
+        assert_eq!(facts.protocol_version.as_deref(), Some("1.0"));
+        assert!(facts.streaming);
+        let names: Vec<&str> = facts.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Summarise", "only-id"]);
+        assert_eq!(facts.skills[0].tags, ["text"]);
+
+        for odd in [serde_json::json!(null), serde_json::json!({ "version": 2, "skills": "x", "capabilities": [] })] {
+            assert_eq!(A2aCardFacts::read(&odd), A2aCardFacts::default());
+        }
+    }
 
     fn slot(pointer: &str, text: &str) -> TextSlot {
         TextSlot {

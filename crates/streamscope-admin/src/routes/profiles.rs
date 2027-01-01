@@ -12,6 +12,7 @@
 //!
 //! A mutation reaches the proxies through the config change triggers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query};
@@ -20,12 +21,17 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::ProfileKind;
 use streamscope_core::config::tool_enforcement::ToolEnforcement;
+use streamscope_core::ids::ProfileId;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
-use super::tool_rules::load_rules;
+use super::tool_rules::{ActingRules, load_rules};
+use super::profile_catalog::{self, Catalog, running_counts};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use super::guardrail::GuardrailLock;
+use crate::db::tenant::{Scoped, TenantConn, TenantId, TenantTx};
 use crate::AdminState;
 
 // ---------------------------------------------------------------------------
@@ -57,6 +63,13 @@ pub struct ProfileRow {
     /// the Default's, else `observe`. `null` on other kinds.
     #[schema(value_type = Option<ToolEnforcement>)]
     pub effective_tool_enforcement: Option<String>,
+    /// Tool policy only: the mode the Default runs in, which a Layered profile may
+    /// follow. `null` on other kinds.
+    #[schema(value_type = Option<ToolEnforcement>)]
+    pub default_tool_enforcement: Option<String>,
+    /// The Default profile whose content this one adds to: a Layered profile's.
+    /// `null` on the Default and on a Standalone profile, which own all of theirs.
+    pub inherits_from: Option<Uuid>,
     /// Shipped with the product (tool policy only). It cannot be set as the
     /// Default; a copy of it can.
     pub ready_made: bool,
@@ -77,11 +90,54 @@ pub struct Profile {
     /// The Default guardrail profile locks a check, so no workspace can be turned
     /// Off for the guardrail. `false` on every other profile.
     pub guardrail_locked: bool,
+    /// The workspaces this profile applies to, by name. The Agent and Inline AI
+    /// workspaces are left out: they hold service keys, not a team.
+    pub used_by: Vec<ProfileWorkspace>,
+    /// A tool profile's rules that would act, the inherited ones included.
+    /// `null` for every other kind, and on the list, which does not count them.
+    pub acting_rules: Option<ActingRules>,
+}
+
+/// A workspace a profile applies to.
+#[derive(Serialize, ToSchema)]
+pub struct ProfileWorkspace {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// The workspaces each profile of `kind` applies to: the one a workspace is
+/// assigned, and the Default where none is. A workspace turned Off runs none,
+/// except for a kind that has no Off, where that reads as the Default.
+async fn used_by(conn: &mut Scoped, tenant_id: TenantId, kind: ProfileKind) -> Result<HashMap<Uuid, Vec<ProfileWorkspace>>, ApiError> {
+    let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT COALESCE(a.profile_id, d.id), w.id, w.name \
+         FROM workspaces w \
+         JOIN profiles d ON d.tenant_id = w.tenant_id AND d.kind = $2 AND d.is_default \
+         LEFT JOIN workspace_profile_assignments a \
+             ON a.tenant_id = w.tenant_id AND a.workspace_id = w.id AND a.kind = $2 \
+         WHERE w.tenant_id = $1 AND w.role NOT IN ('agent', 'inline') \
+           AND ($3 OR a.workspace_id IS NULL OR a.profile_id IS NOT NULL) \
+         ORDER BY w.name, w.id",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(kind.as_str())
+    .bind(kind.always_one_whole_profile())
+    .fetch_all(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("profiles used by: {e}");
+        ApiError::internal("failed to load profiles")
+    })?;
+    let mut by_profile: HashMap<Uuid, Vec<ProfileWorkspace>> = HashMap::new();
+    for (profile, id, name) in rows {
+        by_profile.entry(profile).or_default().push(ProfileWorkspace { id, name });
+    }
+    Ok(by_profile)
 }
 
 /// [`Profile::guardrail_locked`] for the profiles a response carries: the locks
 /// are read only when the Default guardrail profile is one of them.
-async fn guardrail_locked(conn: &mut Scoped, tenant_id: Uuid, rows: &[ProfileRow]) -> Result<bool, ApiError> {
+async fn guardrail_locked(conn: &mut Scoped, tenant_id: TenantId, rows: &[ProfileRow]) -> Result<bool, ApiError> {
     if !rows.iter().any(holds_guardrail_locks) {
         return Ok(false);
     }
@@ -101,6 +157,11 @@ macro_rules! profile_columns {
              CASE WHEN NOT standalone THEN (SELECT d.tool_enforcement FROM profiles d \
                  WHERE d.tenant_id = profiles.tenant_id AND d.kind = 'tools' AND d.is_default) END, \
              'observe') END AS effective_tool_enforcement, \
+         CASE WHEN kind = 'tools' THEN COALESCE((SELECT d.tool_enforcement FROM profiles d \
+             WHERE d.tenant_id = profiles.tenant_id AND d.kind = 'tools' AND d.is_default), \
+             'observe') END AS default_tool_enforcement, \
+         CASE WHEN NOT is_default AND NOT standalone THEN (SELECT d.id FROM profiles d \
+             WHERE d.tenant_id = profiles.tenant_id AND d.kind = profiles.kind AND d.is_default) END AS inherits_from, \
          EXISTS(SELECT 1 FROM seeded_profiles s \
              WHERE s.tenant_id = profiles.tenant_id AND s.profile_id = profiles.id) AS ready_made, \
          created_at, updated_at"
@@ -170,16 +231,12 @@ pub enum StartContent {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProfileRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     pub description: Option<Option<String>>,
-    /// The LLM of the profile's experts (`kind='expert'` only). Explicit `null` clears a
-    /// non-default profile back to inheriting the Default's model; the
-    /// Default profile's model cannot be cleared.
-    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
-    pub model: Option<Option<String>>,
     /// Tool policy only: `enforce` or `observe`. Explicit `null` sets a Layered
     /// profile back to following the Default; the Default and a Standalone
     /// profile always carry a mode.
@@ -197,13 +254,17 @@ pub(crate) fn choice_unsupported(message: &'static str) -> ApiError {
 /// ([`ProfileKind::always_one_whole_profile`]) is Standalone: there is no
 /// Default beneath it to layer on. A client-access profile also starts from a
 /// copy of another or from the seed: an empty one would offer its workspaces no
-/// client.
+/// client. A Layered tool profile never starts from the seed: it runs the built-in rules
+/// of the Default already, and would run each one twice.
 fn start_choice_allowed(kind: ProfileKind, standalone: bool, content: &StartContent) -> Result<(), ApiError> {
     if kind.always_one_whole_profile() && !standalone {
         return Err(choice_unsupported("a profile of this kind is always Standalone: it cannot be Layered on the Default"));
     }
     if kind == ProfileKind::ClientAccess && matches!(content, StartContent::Blank) {
         return Err(choice_unsupported("a client-access profile cannot start empty: copy another profile, or start from the built-in one"));
+    }
+    if kind == ProfileKind::Tools && !standalone && matches!(content, StartContent::Seed) {
+        return Err(choice_unsupported("a Layered tool profile has the built-in rules of the Default already: start it empty or from a copy, or make it Standalone"));
     }
     Ok(())
 }
@@ -237,11 +298,11 @@ fn parse_kind(s: &str) -> Result<ProfileKind, ApiError> {
 /// profile id that no workspace can select (or a profile of the wrong kind).
 pub(crate) async fn ensure_profile_exists(
     conn: &mut Scoped,
-    id: Uuid,
+    id: ProfileId,
     kind: ProfileKind,
 ) -> Result<(), ApiError> {
     let row_kind: Option<String> = sqlx::query_scalar("SELECT kind FROM profiles WHERE id = $1")
-        .bind(id)
+        .bind(id.uuid())
         .fetch_optional(conn)
         .await
         .map_err(|e| {
@@ -258,18 +319,19 @@ pub(crate) async fn ensure_profile_exists(
 /// one exists. The rule-write paths stamp builtins/forks against it.
 pub(crate) async fn default_profile_id(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     kind: ProfileKind,
-) -> Result<Option<Uuid>, ApiError> {
-    sqlx::query_scalar("SELECT id FROM profiles WHERE tenant_id = $1 AND kind = $2 AND is_default = true")
-        .bind(tenant_id)
+) -> Result<Option<ProfileId>, ApiError> {
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM profiles WHERE tenant_id = $1 AND kind = $2 AND is_default = true")
+        .bind(tenant_id.as_uuid())
         .bind(kind.as_str())
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
             tracing::error!("lookup default profile: {e}");
             ApiError::internal("failed to resolve default profile")
-        })
+        })?;
+    Ok(id.map(ProfileId::new))
 }
 
 /// `(is_default, standalone)` for a profile in this tenant, if it exists. A
@@ -277,10 +339,10 @@ pub(crate) async fn default_profile_id(
 /// its own.
 pub(crate) async fn profile_mode(
     conn: &mut Scoped,
-    id: Uuid,
+    id: ProfileId,
 ) -> Result<Option<(bool, bool)>, ApiError> {
     sqlx::query_as("SELECT is_default, standalone FROM profiles WHERE id = $1")
-        .bind(id)
+        .bind(id.uuid())
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
@@ -289,31 +351,64 @@ pub(crate) async fn profile_mode(
         })
 }
 
-/// Count of a profile's **own** content items (its diff for a Layered profile, its
-/// full set for the Default / a Standalone) — tool rules / transform programs /
-/// member experts; `0` for guardrail (a fixed set of checks).
+/// Whether `profile_id` is the tenant's Default profile of `kind`, read for a
+/// workspace assignment about to be written in the caller's transaction; 404 when it
+/// is no such profile of this tenant.
+///
+/// INVARIANT: no assignment row names the Default profile of its kind. The
+/// assignment stores "the Default" as no row, and a promotion deletes the rows
+/// naming the profile it promotes ([`release_assignments`]): left in place, one would
+/// hold its workspace to that profile after a later promotion of another. The read is
+/// `FOR SHARE` so the two cannot cross: the assignment takes its share lock
+/// before it writes its row, and the promotion, which updates that profile row
+/// before it deletes, takes no workspace or share lock of its own.
+pub(crate) async fn is_default_for_assignment(conn: &mut Scoped, kind: ProfileKind, profile_id: ProfileId) -> Result<bool, ApiError> {
+    let is_default: Option<bool> =
+        sqlx::query_scalar("SELECT is_default FROM profiles WHERE id = $1 AND kind = $2 FOR SHARE")
+            .bind(profile_id.uuid())
+            .bind(kind.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("read the profile to assign: {e}");
+                ApiError::internal("failed to assign profile")
+            })?;
+    is_default.ok_or_else(|| ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound))
+}
+
+/// Remove the assignments naming `profile_id`, the profile just promoted to
+/// Default: its workspaces now reach it by inheriting. Runs after the
+/// promotion's update of the profile row ([`is_default_for_assignment`]).
+async fn release_assignments(conn: &mut Scoped, tenant_id: TenantId, kind: ProfileKind, profile_id: ProfileId) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM workspace_profile_assignments WHERE tenant_id = $1 AND kind = $3 AND profile_id = $2")
+        .bind(tenant_id.as_uuid())
+        .bind(profile_id.uuid())
+        .bind(kind.as_str())
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("release assignments of the promoted profile: {e}");
+            ApiError::internal("failed to set default profile")
+        })?;
+    Ok(())
+}
+
+/// How many items a profile card counts: the tool or export rules it holds itself,
+/// the programs or experts it runs, the clients or skills it names; `0` for
+/// guardrail (a fixed set of checks).
 async fn rule_count_for(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     kind: ProfileKind,
-    id: Uuid,
+    id: ProfileId,
 ) -> Result<i64, ApiError> {
     match kind {
         ProfileKind::Tools => {
             let rules = load_rules(conn, tenant_id).await?;
-            Ok(rules.iter().filter(|r| r.profile_id == Some(id)).count() as i64)
+            Ok(rules.iter().filter(|r| r.profile_id == Some(id.uuid())).count() as i64)
         }
-        ProfileKind::Transform => sqlx::query_scalar(
-            "SELECT count(*) FROM transform_programs WHERE profile_id = $1 AND NOT suppressed",
-        )
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("count transform programs: {e}");
-            ApiError::internal("failed to count programs")
-        }),
-        ProfileKind::Expert => super::expert_profiles::member_count(conn, id).await,
+        ProfileKind::Transform => Ok(running_counts(conn, tenant_id, Catalog::Programs).await?.remove(&id.uuid()).unwrap_or(0)),
+        ProfileKind::Expert => Ok(running_counts(conn, tenant_id, Catalog::Experts).await?.remove(&id.uuid()).unwrap_or(0)),
         ProfileKind::ClientAccess => super::client_access_profiles::member_count(conn, id).await,
         ProfileKind::Export => super::export::rule_count(conn, id).await,
         ProfileKind::SkillsMcp => super::skills_mcp_profiles::approved_count(conn, id).await,
@@ -326,30 +421,35 @@ async fn rule_count_for(
 /// pristine shared base (original ids/names, `is_builtin`); `false` writes
 /// independent copies. Returns the count of items written.
 pub(crate) async fn apply_profile_seed(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
+    conn: &mut TenantTx<'_>,
+    tenant_id: TenantId,
     kind: ProfileKind,
-    profile_id: Uuid,
+    profile_id: ProfileId,
     as_default: bool,
 ) -> Result<i64, ApiError> {
     match kind {
         ProfileKind::Tools => {
+            if !as_default && let Some(default) = default_profile_id(&mut *conn, tenant_id, kind).await? {
+                super::tool_rules::return_shipped(conn, tenant_id, FromTo { from: profile_id, to: default }).await?;
+            }
             // A ready-made profile has a seed of its own.
             if let Some(own) = super::tool_rules::reset_seeded_profile(conn, tenant_id, profile_id).await? {
                 return Ok(own);
             }
             super::tool_rules::seed_rules_onto_profile(conn, tenant_id, profile_id, as_default).await
         }
+        // The seed runs none: the programs are the catalog's, and stay.
         ProfileKind::Transform => {
-            super::transforms::seed_programs_onto_profile(conn, tenant_id, profile_id, as_default)
-                .await
+            profile_catalog::lock_profiles(conn, tenant_id, Catalog::Programs).await?;
+            profile_catalog::store_all(conn, tenant_id, Catalog::Programs, profile_id, &Default::default()).await?;
+            Ok(0)
         }
         ProfileKind::Guardrail => {
-            super::guardrail::apply_seed(conn, tenant_id, profile_id).await?;
+            conn.lock(GuardrailLock(tenant_id)).await?.seed(profile_id).await?;
             Ok(0)
         }
         ProfileKind::Expert => {
-            super::expert_profiles::apply_seed_members(conn, tenant_id, profile_id).await
+            super::expert_profiles::apply_seed(conn, tenant_id, profile_id).await
         }
         ProfileKind::ClientAccess => {
             super::client_access_profiles::apply_seed(conn, tenant_id, profile_id).await
@@ -361,213 +461,124 @@ pub(crate) async fn apply_profile_seed(
     }
 }
 
-/// Deep-copy a source profile's **own** content onto `dest_id` (the per-kind copy
-/// adapter for create-from-copy). Tool rules / transform programs are cloned with
-/// fresh ids/names; guardrail copies the values without the locks; expert copies membership;
-/// client access copies its clients, destinations and sandbox settings.
+/// Two profiles of one kind: `to` is given what `from` holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FromTo {
+    pub from: ProfileId,
+    pub to: ProfileId,
+}
+
+/// `new` takes the place of `old` as the Default of their kind.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DefaultChange {
+    pub old: ProfileId,
+    pub new: ProfileId,
+}
+
+/// Whose rules a copy takes, for a kind whose rules belong to each profile.
+pub(crate) struct CopiedFrom {
+    /// The profiles, the Default before the profile that is built on it.
+    pub sources: Vec<Uuid>,
+    /// The Default the copy is built on: it runs those rules without a copy.
+    pub inherits: Option<Uuid>,
+}
+
+/// A profile to copy, and which of the copy and its source are built on the Default.
+struct CopyCase {
+    source: ProfileId,
+    source_layered: bool,
+    default: ProfileId,
+    dest_layered: bool,
+}
+
+/// A copy that stands alone runs what its source runs, what a Layered source
+/// inherits included. One built on the Default runs the rules of the Default and those of
+/// its source, no rule twice; an edited copy of a rule of the Default stands in for it.
+fn copy_sources(case: CopyCase) -> CopiedFrom {
+    let (source, default) = (case.source.uuid(), case.default.uuid());
+    let sources = match (case.dest_layered, case.source_layered) {
+        (true, _) if source == default => Vec::new(),
+        (false, true) => vec![default, source],
+        _ => vec![source],
+    };
+    CopiedFrom { sources, inherits: case.dest_layered.then_some(default) }
+}
+
+async fn copied_from(conn: &mut Scoped, tenant_id: TenantId, kind: ProfileKind, copy: FromTo) -> Result<CopiedFrom, ApiError> {
+    let missing = || ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound);
+    let default = default_profile_id(&mut *conn, tenant_id, kind).await?.ok_or_else(missing)?;
+    let layered = |mode: (bool, bool)| !mode.0 && !mode.1;
+    let source_layered = layered(profile_mode(&mut *conn, copy.from).await?.ok_or_else(missing)?);
+    let dest_layered = layered(profile_mode(&mut *conn, copy.to).await?.ok_or_else(missing)?);
+    Ok(copy_sources(CopyCase { source: copy.from, source_layered, default, dest_layered }))
+}
+
+/// Give the new profile `copy.to` what `copy.from` runs (the per-kind copy adapter for
+/// create-from-copy). A kind that picks among the items of a catalog gets the same
+/// switches ([`profile_catalog::copy_switches`]); a kind whose rules are each
+/// profile's own gets rules of its own ([`copy_sources`]); guardrail copies the
+/// values without the locks; client access and Skills & MCP copy the whole.
 /// Returns the count.
 async fn copy_profile_content(
-    tx: &mut Scoped,
-    tenant_id: Uuid,
+    tx: &mut TenantTx<'_>,
+    tenant_id: TenantId,
     kind: ProfileKind,
-    source_id: Uuid,
-    dest_id: Uuid,
+    copy: FromTo,
 ) -> Result<i64, ApiError> {
     match kind {
         ProfileKind::Tools => {
-            let res = sqlx::query(
-                "INSERT INTO tool_policy_rules \
-                   (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, \
-                    scope, conditions, action, priority, model_filter, app_filter, \
-                    mcp_server_filter, a2a_agent_filter, enabled, framework_refs, forked_from, \
-                    is_builtin, suppressed, outside_sandbox_only) \
-                 SELECT tenant_id, gen_random_uuid()::text, $3, \
-                        (SELECT COALESCE(MAX(seq), 0) FROM tool_policy_rules WHERE tenant_id = $1) \
-                          + 1024 * (row_number() OVER (ORDER BY seq, id))::bigint, \
-                        title, description, risk, phase, scope, conditions, action, priority, \
-                        model_filter, app_filter, mcp_server_filter, a2a_agent_filter, enabled, \
-                        framework_refs, NULL, false, false, outside_sandbox_only \
-                 FROM tool_policy_rules \
-                 WHERE tenant_id = $1 AND profile_id = $2 AND NOT suppressed",
-            )
-            .bind(tenant_id)
-            .bind(source_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("copy tool rules into new profile: {e}");
-                ApiError::internal("failed to copy profile rules")
-            })?;
-            Ok(res.rows_affected() as i64)
+            let from = copied_from(tx, tenant_id, kind, copy).await?;
+            super::tool_rules::copy_rules(tx, tenant_id, &from, copy.to).await
         }
         ProfileKind::Guardrail => {
-            super::guardrail::copy_policy(tx, tenant_id, source_id, dest_id).await?;
+            tx.lock(GuardrailLock(tenant_id)).await?.copy(copy).await?;
             Ok(0)
         }
-        ProfileKind::Transform => {
-            let res = sqlx::query(
-                "INSERT INTO transform_programs \
-                   (tenant_id, name, description, source, phase, scope, priority, enabled, \
-                    model_filter, app_filter, trigger_regex, match_mode, is_builtin, profile_id) \
-                 SELECT tenant_id, \
-                        name || ' (' || substr(replace($3::text, '-', ''), 1, 8) || ')', \
-                        description, source, phase, scope, priority, enabled, \
-                        model_filter, app_filter, trigger_regex, match_mode, false, $3 \
-                 FROM transform_programs \
-                 WHERE tenant_id = $1 AND profile_id = $2 AND NOT suppressed",
-            )
-            .bind(tenant_id)
-            .bind(source_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("create transform profile (copy programs): {e}");
-                ApiError::internal("failed to copy transform programs")
-            })?;
-            Ok(res.rows_affected() as i64)
-        }
-        ProfileKind::Expert => {
-            super::expert_profiles::copy_members(tx, tenant_id, source_id, dest_id).await
-        }
+        ProfileKind::Transform => profile_catalog::copy_switches(tx, tenant_id, Catalog::Programs, copy).await,
+        ProfileKind::Expert => profile_catalog::copy_switches(tx, tenant_id, Catalog::Experts, copy).await,
         ProfileKind::ClientAccess => {
-            super::client_access_profiles::copy_content(tx, tenant_id, source_id, dest_id).await
+            super::client_access_profiles::copy_content(tx, tenant_id, copy).await
         }
-        ProfileKind::Export => super::export::copy_rules(tx, tenant_id, source_id, dest_id).await,
-        ProfileKind::SkillsMcp => super::skills_mcp_profiles::copy_content(tx, tenant_id, source_id, dest_id).await,
+        ProfileKind::Export => {
+            let from = copied_from(tx, tenant_id, kind, copy).await?;
+            super::export::copy_rules(tx, tenant_id, &from, copy.to).await
+        }
+        ProfileKind::SkillsMcp => super::skills_mcp_profiles::copy_content(tx, tenant_id, copy).await,
     }
 }
 
-/// A failed absorb write onto the profile being promoted. A foreign-key
-/// violation there means that profile was deleted meanwhile: the 404 the
-/// promotion's own row count would have given.
-fn absorb_failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
-    move |e| {
-        if super::is_foreign_key_violation(&e) {
-            return ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound);
-        }
-        tracing::error!("absorb base ({what}): {e}");
-        ApiError::internal("failed to set default profile")
-    }
-}
-
-/// Absorb the outgoing Default's content into the profile being promoted, so the
-/// new Default is a complete, self-contained base. For tools/transform this
-/// **moves** the rows (re-stamps `profile_id`), preserving the canonical
-/// `rule_id`s / names and `is_builtin` flags — that keeps the "builtins live on
-/// the Default" invariant, so seed-sync continues to refresh builtins on (and
-/// land new builtins on) whatever profile is currently the Default. For
-/// expert there is no rule-id-keyed builtin set, so it copies; guardrail moves
-/// the locks and copies the values they hold; client access absorbs nothing. The
-/// outgoing Default is left holding only what the new Default already overrode
-/// (typically nothing) and is demoted to a Standalone by the caller.
+/// Make the profile being promoted a complete base: a Layered one takes what it ran
+/// from the outgoing Default; a Standalone one is complete, and becomes the Default
+/// as it stands. The rows themselves go to it, so the shipped rules stay on the
+/// Default, where a release refreshes them, and an export rule goes on where it
+/// was; the outgoing Default gets rules of its own in their place, and runs what it
+/// ran. Guardrail moves the locks and copies the values they hold; client access
+/// and Skills & MCP absorb nothing: what their administrator trimmed stays out.
 async fn absorb_base_into(
     tx: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     kind: ProfileKind,
-    base_id: Uuid,
-    dest_id: Uuid,
+    change: DefaultChange,
 ) -> Result<(), ApiError> {
+    let layered = profile_mode(&mut *tx, change.new).await?.is_some_and(|(_, standalone)| !standalone);
     match kind {
         ProfileKind::Tools => {
-            // The promoted profile's forks supersede the base rules they override
-            // → retire those base origins, then move the rest of the base's rows
-            // onto the promoted profile and turn its forks into plain base rules.
-            // An origin the seed shipped is hidden, never removed, or the next seed
-            // sync would put it back beside its fork; a user's origin is removed.
-            // `seq` ordering and `rule_id` uniqueness are preserved (base and own
-            // rule ids are disjoint per tenant).
-            sqlx::query(
-                "WITH origins AS ( \
-                   SELECT forked_from FROM tool_policy_rules \
-                   WHERE tenant_id = $1 AND profile_id = $3 AND forked_from IS NOT NULL), \
-                 hidden AS ( \
-                   UPDATE tool_policy_rules SET suppressed = true, updated_at = now() \
-                   WHERE tenant_id = $1 AND profile_id = $2 AND seeded \
-                     AND rule_id IN (SELECT forked_from FROM origins) \
-                   RETURNING 1) \
-                 DELETE FROM tool_policy_rules \
-                 WHERE tenant_id = $1 AND profile_id = $2 AND NOT seeded \
-                   AND rule_id IN (SELECT forked_from FROM origins)",
-            )
-            .bind(tenant_id)
-            .bind(base_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("absorb base (drop forked origins): {e}");
-                ApiError::internal("failed to set default profile")
-            })?;
-            sqlx::query(
-                "UPDATE tool_policy_rules SET profile_id = $3 \
-                 WHERE tenant_id = $1 AND profile_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(base_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(absorb_failed("move tool rules"))?;
-            sqlx::query(
-                "UPDATE tool_policy_rules SET forked_from = NULL \
-                 WHERE tenant_id = $1 AND profile_id = $2 AND forked_from IS NOT NULL",
-            )
-            .bind(tenant_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("absorb base (clear forks): {e}");
-                ApiError::internal("failed to set default profile")
-            })?;
-        }
-        ProfileKind::Transform => {
-            // Program names are tenant-unique, so base and own names are disjoint —
-            // a plain move can't collide.
-            sqlx::query(
-                "UPDATE transform_programs SET profile_id = $3 \
-                 WHERE tenant_id = $1 AND profile_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(base_id)
-            .bind(dest_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(absorb_failed("move transform programs"))?;
-        }
-        ProfileKind::Expert => {
-            sqlx::query(
-                "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
-                 SELECT $2, expert_id, $1 FROM expert_profile_members WHERE profile_id = $3 \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(tenant_id)
-            .bind(dest_id)
-            .bind(base_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(absorb_failed("copy expert members"))?;
-        }
-        // Nothing is absorbed: a client-access profile owns its whole content, so
-        // the promoted one becomes the Default as it stands. Merging the outgoing
-        // Default's clients or destinations into it would offer what its admin
-        // had trimmed.
-        ProfileKind::ClientAccess => {}
-        // The same: what the promoted profile approves is what its admin chose.
-        ProfileKind::SkillsMcp => {}
-        // A Layered profile already sent what the Default sends, and goes on; a
-        // Standalone one becomes the Default as it stands, as it sends more the
-        // moment anything is added to it.
-        ProfileKind::Export => {
-            if profile_mode(&mut *tx, dest_id).await?.is_some_and(|(_, standalone)| !standalone) {
-                super::export::move_rules(&mut *tx, base_id, dest_id).await?;
+            if layered {
+                super::tool_rules::move_base(tx, tenant_id, change).await?;
+            } else {
+                super::tool_rules::swap_shipped(tx, tenant_id, change).await?;
             }
         }
-        ProfileKind::Guardrail => {
-            super::guardrail::promote(tx, tenant_id, base_id, dest_id).await?;
+        // [`profile_catalog::promote`], which says what starts and stops.
+        ProfileKind::Transform | ProfileKind::Expert => {}
+        ProfileKind::ClientAccess | ProfileKind::SkillsMcp => {}
+        ProfileKind::Export => {
+            if layered {
+                super::export::move_rules(&mut *tx, change).await?;
+            }
         }
+        // `Locked<'_, GuardrailLock>::promote`, under the lock its caller took first.
+        ProfileKind::Guardrail => {}
     }
     Ok(())
 }
@@ -578,7 +589,7 @@ async fn absorb_base_into(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles",
+    path = "/",
     tag = "Profiles",
     params(KindQuery, PageQuery),
     responses(
@@ -595,7 +606,7 @@ pub async fn list_profiles(
 ) -> Result<Json<OffsetPage<Profile>>, ApiError> {
     let kind = parse_kind(&kq.kind)?;
     let (limit, offset) = page.resolve();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     let rows = sqlx::query_as::<_, ProfileRow>(
         concat!("SELECT ", profile_columns!(), " FROM profiles WHERE kind = $1 \
@@ -615,10 +626,10 @@ pub async fn list_profiles(
     // set for the Default / a Standalone). Tools → profile-tagged rule tally;
     // transform → profile-tagged program tally; expert → member count; guardrail
     // carries no per-profile item count (a fixed set of checks).
-    let counts: std::collections::HashMap<Uuid, i64> = match kind {
+    let counts: HashMap<Uuid, i64> = match kind {
         ProfileKind::Tools => {
             let rules = load_rules(db.conn(), tenant_id).await?;
-            let mut c = std::collections::HashMap::new();
+            let mut c = HashMap::new();
             for r in &rules {
                 if let Some(pid) = r.profile_id {
                     *c.entry(pid).or_insert(0) += 1;
@@ -626,33 +637,8 @@ pub async fn list_profiles(
             }
             c
         }
-        ProfileKind::Transform => {
-            let grouped: Vec<(Uuid, i64)> = sqlx::query_as(
-                "SELECT profile_id, count(*) FROM transform_programs \
-                 WHERE NOT suppressed GROUP BY profile_id",
-            )
-            .fetch_all(db.conn())
-            .await
-            .map_err(|e| {
-                tracing::error!("transform program counts: {e}");
-                ApiError::internal("failed to count programs")
-            })?;
-            grouped.into_iter().collect()
-        }
-        ProfileKind::Expert => {
-            let grouped: Vec<(Uuid, i64)> = sqlx::query_as(
-                "SELECT m.profile_id, count(*) FROM expert_profile_members m \
-                 JOIN agent_experts e ON e.id = m.expert_id AND NOT e.suppressed \
-                 GROUP BY m.profile_id",
-            )
-            .fetch_all(db.conn())
-            .await
-            .map_err(|e| {
-                tracing::error!("expert membership counts: {e}");
-                ApiError::internal("failed to count membership")
-            })?;
-            grouped.into_iter().collect()
-        }
+        ProfileKind::Transform => running_counts(db.conn(), tenant_id, Catalog::Programs).await?,
+        ProfileKind::Expert => running_counts(db.conn(), tenant_id, Catalog::Experts).await?,
         ProfileKind::ClientAccess => {
             let grouped: Vec<(Uuid, i64)> = sqlx::query_as(
                 "SELECT m.profile_id, count(*) FROM client_access_members m \
@@ -669,15 +655,17 @@ pub async fn list_profiles(
         }
         ProfileKind::Export => super::export::rule_counts(db.conn()).await?,
         ProfileKind::SkillsMcp => super::skills_mcp_profiles::approved_counts(db.conn()).await?,
-        ProfileKind::Guardrail => std::collections::HashMap::new(),
+        ProfileKind::Guardrail => HashMap::new(),
     };
     let locked = guardrail_locked(db.conn(), tenant_id, &rows).await?;
+    let mut used_by = used_by(db.conn(), tenant_id, kind).await?;
     let items: Vec<Profile> = rows
         .into_iter()
         .map(|profile| {
             let rule_count = counts.get(&profile.id).copied().unwrap_or(0);
             let guardrail_locked = locked && holds_guardrail_locks(&profile);
-            Profile { profile, rule_count, guardrail_locked }
+            let used_by = used_by.remove(&profile.id).unwrap_or_default();
+            Profile { profile, rule_count, guardrail_locked, used_by, acting_rules: None }
         })
         .collect();
 
@@ -686,7 +674,7 @@ pub async fn list_profiles(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/profiles",
+    path = "/",
     tag = "Profiles",
     request_body = CreateProfileRequest,
     responses(
@@ -702,13 +690,9 @@ pub async fn create_profile(
     Json(req): Json<CreateProfileRequest>,
 ) -> Result<(StatusCode, Json<Profile>), ApiError> {
     let kind = parse_kind(&req.kind)?;
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("name is required")
-            .code(ApiErrorCode::ValidationFailed));
-    }
+    let name = super::given_name(&req.name)?;
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Inheritance mode + initial content from the tagged choice.
     let (standalone, content) = match &req.start_from {
         ProfileStartChoice::Layered { content } => (false, content),
@@ -739,7 +723,7 @@ pub async fn create_profile(
             profile_columns!()
         ),
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(kind.as_str())
     .bind(name)
     .bind(&req.description)
@@ -760,12 +744,13 @@ pub async fn create_profile(
     let rule_count = match content {
         StartContent::Blank => 0,
         // A new profile is never the Default, so seeds are independent copies.
-        StartContent::Seed => apply_profile_seed(&mut tx, tenant_id, kind, row.id, false).await?,
+        StartContent::Seed => apply_profile_seed(&mut tx, tenant_id, kind, ProfileId::new(row.id), false).await?,
         StartContent::Copy { id: source_id } => {
+            let copy = FromTo { from: ProfileId::new(*source_id), to: ProfileId::new(row.id) };
             // The source must exist in this tenant and match the kind — else the
             // copy would silently produce an empty profile.
-            ensure_profile_exists(&mut tx, *source_id, kind).await?;
-            let copied = copy_profile_content(&mut tx, tenant_id, kind, *source_id, row.id).await?;
+            ensure_profile_exists(&mut tx, copy.from, kind).await?;
+            let copied = copy_profile_content(&mut tx, tenant_id, kind, copy).await?;
             // The LLM is profile config, not per-row content: a copy starts with
             // it. The Default's is the organisation's: a copy of the Default
             // follows it, as every profile that names none does.
@@ -791,13 +776,14 @@ pub async fn create_profile(
         ApiError::internal("failed to create profile")
     })?;
 
-    // A new profile is never the Default, which alone holds locks.
-    Ok((StatusCode::CREATED, Json(Profile { profile: row, rule_count, guardrail_locked: false })))
+    // A new profile is never the Default, which alone holds locks, and no
+    // workspace has it yet.
+    Ok((StatusCode::CREATED, Json(Profile { profile: row, rule_count, guardrail_locked: false, used_by: Vec::new(), acting_rules: None })))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles/{id}",
+    path = "/{id}",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
@@ -808,11 +794,12 @@ pub async fn create_profile(
     security(("bearer_auth" = []))
 )]
 pub async fn get_profile(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Profile>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
     let profile = sqlx::query_as::<_, ProfileRow>(
         concat!("SELECT ", profile_columns!(), " FROM profiles WHERE id = $1"),
     )
-    .bind(id)
+    .bind(id.uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -822,23 +809,33 @@ pub async fn get_profile(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Jso
     .ok_or_else(|| ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound))?;
 
     let kind = ProfileKind::parse(&profile.kind);
-    let rule_count = match kind {
-        Some(k) => rule_count_for(db.conn(), tenant_id, k, id).await?,
-        None => 0,
+    let (rule_count, used_by) = match kind {
+        Some(k) => (
+            rule_count_for(db.conn(), tenant_id, k, id).await?,
+            used_by(db.conn(), tenant_id, k).await?.remove(&id.uuid()).unwrap_or_default(),
+        ),
+        None => (0, Vec::new()),
     };
     let guardrail_locked = guardrail_locked(db.conn(), tenant_id, std::slice::from_ref(&profile)).await?;
-    Ok(Json(Profile { profile, rule_count, guardrail_locked }))
+    let acting_rules = match kind {
+        Some(ProfileKind::Tools) => {
+            let rules = load_rules(db.conn(), tenant_id).await?;
+            Some(super::tool_rules::acting_rules(&rules, id, profile.inherits_from.map(ProfileId::new)))
+        }
+        _ => None,
+    };
+    Ok(Json(Profile { profile, rule_count, guardrail_locked, used_by, acting_rules }))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/profiles/{id}",
+    path = "/{id}",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Profile id")),
     request_body = UpdateProfileRequest,
     responses(
         (status = 200, description = "Profile updated", body = ProfileRow),
-        (status = 400, description = "The LLM of the experts is not one the agent can use, or a mode the profile cannot take", body = ApiErrorResponse),
+        (status = 400, description = "A mode the profile cannot take", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -849,42 +846,7 @@ pub async fn update_profile(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateProfileRequest>,
 ) -> Result<Json<ProfileRow>, ApiError> {
-    // The judge model rides the expert kind only; clearing it back to
-    // inherit is a non-default-profile action (the Default IS the base).
-    if let Some(model) = &req.model {
-        let target: Option<(String, bool, Option<String>)> =
-            sqlx::query_as("SELECT kind, is_default, model FROM profiles WHERE id = $1")
-                .bind(id)
-                .fetch_optional(db.conn())
-                .await
-                .map_err(|e| {
-                    tracing::error!("update profile (kind check): {e}");
-                    ApiError::internal("failed to update profile")
-                })?;
-        let Some((kind, is_default, stored)) = target else {
-            return Err(ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound));
-        };
-        if kind != "expert" {
-            return Err(ApiError::bad_request(
-                "`model` applies only to expert profiles",
-            )
-            .code(ApiErrorCode::ProfileKindInvalid));
-        }
-        let cleared = model.as_deref().is_none_or(|m| m.trim().is_empty());
-        if is_default && cleared {
-            return Err(ApiError::bad_request(
-                "the Default expert profile must have a model, because other profiles use it: choose another model",
-            )
-            .code(ApiErrorCode::SettingInvalid));
-        }
-        // Only a change is judged: a model whose grant was since revoked does
-        // not block saving the rest of the profile.
-        if let Some(model) = model.as_deref().map(str::trim).filter(|m| !m.is_empty())
-            && stored.as_deref() != Some(model)
-        {
-            crate::routes::refuse_unusable_judge_model(db.conn(), model).await?;
-        }
-    }
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
     if let Some(mode) = &req.tool_enforcement {
         let target: Option<(String, bool, bool)> =
             sqlx::query_as("SELECT kind, is_default, standalone FROM profiles WHERE id = $1")
@@ -910,21 +872,18 @@ pub async fn update_profile(
             "UPDATE profiles SET \
                 name = COALESCE($2, name), \
                 description = CASE WHEN $3 THEN $4 ELSE description END, \
-                model = CASE WHEN $5 THEN NULLIF(TRIM($6), '') ELSE model END, \
-                tool_enforcement = CASE WHEN $7 THEN $8 ELSE tool_enforcement END, \
+                tool_enforcement = CASE WHEN $5 THEN $6 ELSE tool_enforcement END, \
                 updated_at = now() \
              WHERE id = $1 \
-               AND NOT ($7 AND $8 IS NULL AND (is_default OR standalone)) \
+               AND NOT ($5 AND $6 IS NULL AND (is_default OR standalone)) \
              RETURNING ",
             profile_columns!()
         ),
     )
     .bind(id)
-    .bind(req.name.as_deref().map(str::trim))
+    .bind(name)
     .bind(req.description.is_some())
     .bind(req.description.flatten())
-    .bind(req.model.is_some())
-    .bind(req.model.clone().flatten())
     .bind(req.tool_enforcement.is_some())
     .bind(req.tool_enforcement.flatten().map(ToolEnforcement::as_str))
     .fetch_optional(db.conn())
@@ -957,7 +916,7 @@ pub async fn update_profile(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/profiles/{id}",
+    path = "/{id}",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
@@ -972,9 +931,10 @@ pub async fn delete_profile(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    let id = ProfileId::new(id);
     let row: Option<(bool, String)> =
         sqlx::query_as("SELECT is_default, kind FROM profiles WHERE id = $1")
-            .bind(id)
+            .bind(id.uuid())
             .fetch_optional(db.conn())
             .await
             .map_err(|e| {
@@ -992,6 +952,7 @@ pub async fn delete_profile(
     // One transaction: the profile's per-kind content goes with its row.
     // Dependent assignments cascade (ON DELETE CASCADE), so workspaces revert
     // to the kind's default profile.
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("delete profile (begin): {e}");
         ApiError::internal("failed to delete profile")
@@ -1001,22 +962,22 @@ pub async fn delete_profile(
             // This profile's own rules — additions and forks (a fork only means
             // something inside its profile) — are dropped by the
             // `tool_policy_rules.profile_id` FK (ON DELETE CASCADE) when the profile
-            // row is deleted below. The Default profile's rules are untouched.
+            // row is deleted below. A shipped rule moved here goes back first.
+            let default = default_profile_id(&mut tx, tenant_id, kind).await?.ok_or_else(default_protected)?;
+            super::tool_rules::return_shipped(&mut tx, tenant_id, FromTo { from: id, to: default }).await?;
         }
         ProfileKind::Guardrail => {
             // Its checks and its policy row are dropped by their `profile_id`
             // FKs (ON DELETE CASCADE) when the row is deleted below. Deleting
             // them first would take their row locks before the profile's, the
-            // other way round from `guardrail::lock_profiles`.
+            // other way round from `GuardrailLock`.
         }
         ProfileKind::Transform => {
-            // This profile's programs are dropped by the `transform_programs.profile_id`
-            // FK (ON DELETE CASCADE) when the profile row is deleted below. The
-            // Default profile's programs are untouched.
+            // Its switches are dropped by their `profile_id` FK (ON DELETE
+            // CASCADE). The programs are the catalog's and stay.
         }
         ProfileKind::Expert => {
-            // Membership rows are dropped by the `expert_profile_members.profile_id`
-            // FK (ON DELETE CASCADE) when the profile row is deleted below.
+            // As the transform's: its switches go, the experts stay.
         }
         ProfileKind::ClientAccess => {
             // Its clients, destinations and settings are dropped by their
@@ -1037,7 +998,7 @@ pub async fn delete_profile(
     // would leave the kind with no Default. Nothing deleted: the profile is the
     // Default now, or gone — and returning here commits nothing.
     let deleted = sqlx::query("DELETE FROM profiles WHERE id = $1 AND NOT is_default")
-        .bind(id)
+        .bind(id.uuid())
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -1047,7 +1008,7 @@ pub async fn delete_profile(
         .rows_affected();
     if deleted == 0 {
         let still_there: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = $1)")
-            .bind(id)
+            .bind(id.uuid())
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| {
@@ -1070,7 +1031,7 @@ pub async fn delete_profile(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/profiles/{id}/actions/set-default",
+    path = "/{id}/actions/set-default",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
@@ -1087,10 +1048,11 @@ pub async fn set_default_profile(
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
 
     let kind_str: Option<String> = sqlx::query_scalar("SELECT kind FROM profiles WHERE id = $1")
-        .bind(id)
+        .bind(id.uuid())
         .fetch_optional(db.conn())
         .await
         .map_err(|e| {
@@ -1106,8 +1068,8 @@ pub async fn set_default_profile(
     let ready_made: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM seeded_profiles WHERE tenant_id = $1 AND profile_id = $2)",
     )
-    .bind(tenant_id)
-    .bind(id)
+    .bind(tenant_id.as_uuid())
+    .bind(id.uuid())
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -1128,22 +1090,26 @@ pub async fn set_default_profile(
         ApiError::internal("failed to set default profile")
     })?;
 
-    // Absorb the old Default's content into the new one so the new Default is a
-    // complete, self-contained base. For tools/transform this MOVES the rows
-    // (keeping the canonical `rule_id`s / `is_builtin` so seed-sync keeps
-    // refreshing builtins on the Default — the "builtins live on the Default"
-    // invariant); for expert it copies; for guardrail the locks move with the
-    // values they hold; client access absorbs nothing.
-    // Runs for any target (Layered or Standalone) so the builtin home always
-    // follows the Default.
-    //
-    // The guardrail lock comes first: which profile is the Default is read under
+    // The kind's lock comes first: which profile is the Default is read under
     // it, so no lock is set on the old one after its locks have moved.
     let guardrail_before = match kind {
-        ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
+        ProfileKind::Guardrail => {
+            let mut held = tx.lock(GuardrailLock(tenant_id)).await?;
+            let before = held.read().clone();
+            if let Some(old) = default_profile_id(&mut held, tenant_id, kind).await?
+                && old != id
+            {
+                held.promote(DefaultChange { old, new: id }).await?;
+            }
+            Some(before)
+        }
+        ProfileKind::Transform => {
+            profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Programs).await?;
+            None
+        }
         // The experts it takes over keep a model to ask until it holds them.
         ProfileKind::Expert => {
-            super::expert_profiles::lock_profiles(&mut tx, tenant_id).await?;
+            profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Experts).await?;
             None
         }
         _ => None,
@@ -1158,7 +1124,7 @@ pub async fn set_default_profile(
         (ProfileKind::Tools, Some(base_id)) => sqlx::query_scalar(
             "SELECT COALESCE(tool_enforcement, 'observe') FROM profiles WHERE id = $1 FOR UPDATE",
         )
-        .bind(base_id)
+        .bind(base_id.uuid())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
@@ -1171,7 +1137,7 @@ pub async fn set_default_profile(
     // the base to a profile that names none. Locked for the same reason.
     let base_model: Option<String> = match (kind, old_default) {
         (ProfileKind::Expert, Some(base_id)) => sqlx::query_scalar::<_, Option<String>>("SELECT model FROM profiles WHERE id = $1 FOR UPDATE")
-            .bind(base_id)
+            .bind(base_id.uuid())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| {
@@ -1191,7 +1157,7 @@ pub async fn set_default_profile(
              LEFT JOIN profiles d ON d.tenant_id = p.tenant_id AND d.kind = 'tools' AND d.is_default \
              WHERE p.id = $1",
         )
-        .bind(id)
+        .bind(id.uuid())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
@@ -1200,19 +1166,29 @@ pub async fn set_default_profile(
         })?,
         _ => None,
     };
+    let mut promotion = None;
     if let Some(base_id) = old_default
         && base_id != id
     {
-        absorb_base_into(&mut tx, tenant_id, kind, base_id, id).await?;
+        let change = DefaultChange { old: base_id, new: id };
+        absorb_base_into(&mut tx, tenant_id, kind, change).await?;
+        let catalog = match kind {
+            ProfileKind::Transform => Some(Catalog::Programs),
+            ProfileKind::Expert => Some(Catalog::Experts),
+            _ => None,
+        };
+        if let Some(catalog) = catalog {
+            promotion = Some(profile_catalog::promote(&mut tx, tenant_id, catalog, change).await?);
+        }
     }
 
     sqlx::query(
         "UPDATE profiles SET is_default = false, updated_at = now() \
          WHERE tenant_id = $1 AND kind = $2 AND is_default = true AND id <> $3",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&kind_str)
-    .bind(id)
+    .bind(id.uuid())
     .execute(&mut *tx)
     .await
     .map_err(|e| {
@@ -1226,7 +1202,7 @@ pub async fn set_default_profile(
             model = CASE WHEN kind = 'expert' THEN COALESCE(model, $3) ELSE model END, \
             updated_at = now() WHERE id = $1",
     )
-    .bind(id)
+    .bind(id.uuid())
     .bind(base_mode.as_deref())
     .bind(base_model.as_deref())
     .execute(&mut *tx)
@@ -1249,11 +1225,8 @@ pub async fn set_default_profile(
     if promoted == 0 {
         return Err(ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound));
     }
-    // The workspaces assigned the promoted profile now inherit it (no
-    // assignment row names the Default — `is_default_for_assignment`).
-    if kind.always_one_whole_profile() {
-        super::client_access_profiles::release_assignments(&mut tx, tenant_id, kind, id).await?;
-    }
+    // The workspaces assigned the promoted profile now inherit it.
+    release_assignments(&mut tx, tenant_id, kind, id).await?;
     let guardrail_after = match kind {
         ProfileKind::Guardrail => Some(super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?),
         _ => None,
@@ -1281,13 +1254,17 @@ pub async fn set_default_profile(
                 ))
                 .with_impact(super::ActionImpact { tool_enforcement: Some(mode), ..Default::default() }),
         )),
-        None => Ok(Json(ActionResponse::ok().with_message("default profile set"))),
+        None => Ok(Json(ActionResponse::ok().with_message("default profile set").with_impact(super::ActionImpact {
+            started: promotion.as_ref().map(|p| p.started.clone()),
+            stopped: promotion.map(|p| p.stopped),
+            ..Default::default()
+        }))),
     }
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/profiles/{id}/actions/reset-to-seed",
+    path = "/{id}/actions/reset-to-seed",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Profile id")),
     responses(
@@ -1303,10 +1280,11 @@ pub async fn reset_profile_to_seed(
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
     let row: Option<(String, bool, bool)> =
         sqlx::query_as("SELECT kind, is_default, standalone FROM profiles WHERE id = $1")
-            .bind(id)
+            .bind(id.uuid())
             .fetch_optional(db.conn())
             .await
             .map_err(|e| {
@@ -1336,10 +1314,19 @@ pub async fn reset_profile_to_seed(
         ApiError::internal("failed to reset profile")
     })?;
     let guardrail_before = match kind {
-        ProfileKind::Guardrail => Some(super::guardrail::lock_profiles(&mut tx, tenant_id).await?),
+        ProfileKind::Guardrail => {
+            let mut held = tx.lock(GuardrailLock(tenant_id)).await?;
+            let before = held.read().clone();
+            held.seed(id).await?;
+            Some(before)
+        }
         _ => None,
     };
-    let count = apply_profile_seed(&mut tx, tenant_id, kind, id, is_default).await?;
+    let count = match kind {
+        // Done above, under the one lock.
+        ProfileKind::Guardrail => 0,
+        _ => apply_profile_seed(&mut tx, tenant_id, kind, id, is_default).await?,
+    };
     let guardrail_after = match kind {
         ProfileKind::Guardrail => Some(super::guardrail::GuardrailProfiles::load(&mut tx, tenant_id).await?),
         _ => None,
@@ -1367,60 +1354,42 @@ pub async fn reset_profile_to_seed(
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn profiles_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, post};
-
-    axum::Router::new()
-        .route("/", get(list_profiles).post(create_profile))
-        .route(
-            "/{id}",
-            get(get_profile).patch(update_profile).delete(delete_profile),
-        )
-        .route("/{id}/actions/set-default", post(set_default_profile))
-        .route("/{id}/actions/reset-to-seed", post(reset_profile_to_seed))
-        .route(
-            "/{id}/analysis-start",
-            get(super::expert_profiles::get_analysis_start),
-        )
-        .route(
-            "/{id}/actions/set-analysis-start",
-            post(super::expert_profiles::set_analysis_start),
-        )
+pub fn profiles_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_profiles, create_profile))
+        .routes(routes!(get_profile, update_profile, delete_profile))
+        .routes(routes!(set_default_profile))
+        .routes(routes!(reset_profile_to_seed))
+        .routes(routes!(super::expert_profiles::get_analysis_start))
+        .routes(routes!(super::expert_profiles::set_analysis_start))
         // Per-profile guardrail policy sub-resource (content owned by the
         // guardrail module, validation reused).
-        .route(
-            "/{id}/guardrail",
-            get(super::guardrail::get_profile_guardrail_policy)
-                .patch(super::guardrail::update_profile_guardrail_policy),
-        )
+        .routes(routes!(
+            super::guardrail::get_profile_guardrail_policy,
+            super::guardrail::update_profile_guardrail_policy,
+        ))
         // Per-profile expert membership sub-resource (content owned by the
         // expert_profiles module — which experts the profile enables).
-        .route(
-            "/{id}/expert",
-            get(super::expert_profiles::get_profile_expert_membership)
-                .put(super::expert_profiles::update_profile_expert_membership),
-        )
+        .routes(routes!(
+            super::expert_profiles::get_expert_profile_content,
+            super::expert_profiles::update_expert_profile_content,
+        ))
+        // What a transform profile says of the programs of the catalog.
+        .routes(routes!(
+            super::transform_profiles::get_transform_profile_content,
+            super::transform_profiles::update_transform_profile_content,
+        ))
         // Per-profile client access (content owned by client_access_profiles:
         // the clients offered, the sandbox's destinations and settings).
-        .route(
-            "/{id}/client-access",
-            get(super::client_access_profiles::get_profile_client_access)
-                .patch(super::client_access_profiles::update_profile_client_access),
-        )
-        .route("/{id}/client-access/personal-keys", get(super::personal_keys::list))
-        .route(
-            "/{id}/client-access/actions/revoke-personal-keys",
-            post(super::personal_keys::revoke_all),
-        )
+        .routes(routes!(
+            super::client_access_profiles::get_profile_client_access,
+            super::client_access_profiles::update_profile_client_access,
+        ))
+        .routes(routes!(super::personal_keys::list))
+        .routes(routes!(super::personal_keys::revoke_all))
         // Per-profile export rules (content owned by the export module).
-        .route(
-            "/{id}/export",
-            get(super::export::get_profile_rules).put(super::export::replace_profile_rules),
-        )
-        .route(
-            "/{id}/actions/attach-developer-defaults",
-            post(super::client_access_profiles::attach_developer_defaults),
-        )
+        .routes(routes!(super::export::get_profile_rules, super::export::replace_profile_rules))
+        .routes(routes!(super::client_access_profiles::attach_developer_defaults))
 }
 
 #[cfg(test)]
@@ -1463,13 +1432,33 @@ mod tests {
     }
 
     #[test]
-    fn every_other_kind_takes_every_start() {
+    fn every_other_kind_takes_every_start_that_repeats_nothing() {
         for kind in [ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::Export] {
             for standalone in [false, true] {
                 for content in starts() {
-                    assert!(!refused(kind, standalone, &content), "{} standalone={standalone}", kind.as_str());
+                    // The Default beneath a Layered tool profile has the built-in rules already.
+                    let twice = kind == ProfileKind::Tools && !standalone && matches!(content, StartContent::Seed);
+                    assert_eq!(refused(kind, standalone, &content), twice, "{} standalone={standalone}", kind.as_str());
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_copy_takes_what_its_source_runs_and_no_rule_it_inherits_already() {
+        let [default, source] = [1u128, 2].map(Uuid::from_u128);
+        let of = |source, source_layered, dest_layered| {
+            let (source, default) = (ProfileId::new(source), ProfileId::new(default));
+            let from = copy_sources(CopyCase { source, source_layered, default, dest_layered });
+            (from.sources, from.inherits)
+        };
+        // Built on nothing: all of it, the inherited rules included.
+        assert_eq!(of(default, false, false), (vec![default], None));
+        assert_eq!(of(source, true, false), (vec![default, source], None));
+        assert_eq!(of(source, false, false), (vec![source], None));
+        // Built on the Default: only what the Default does not run.
+        assert_eq!(of(default, false, true), (vec![], Some(default)));
+        assert_eq!(of(source, true, true), (vec![source], Some(default)));
+        assert_eq!(of(source, false, true), (vec![source], Some(default)));
     }
 }

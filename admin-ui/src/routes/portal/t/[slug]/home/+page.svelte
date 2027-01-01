@@ -16,7 +16,7 @@
   import { drillLink } from '#lib/drillLinks.svelte.js';
   import { hiddenPages, pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
-  import Callout from '#lib/components/Callout.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
@@ -86,7 +86,7 @@
     });
     if (gen !== loadGen) return;
     if (err) {
-      error = extractError(err, m.portal_home_err_load());
+      error = extractError(err);
     } else {
       error = '';
       home = body;
@@ -111,9 +111,6 @@
   // The right column renders only what applies; with none of it the
   // sessions take the full width.
   const hasSide = $derived(!!home && (todos.length > 0 || !!home.limits || !!home.team));
-
-  const actionClass =
-    'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors';
 </script>
 
 <Page
@@ -127,29 +124,29 @@
     <nav class="flex flex-wrap items-center gap-2" aria-label={m.portal_home_actions()}>
       {#if personalKeys}
         <a href={pthref(params.slug, '/portal/keys')} data-testid="home-action-new-key"
-          class="{actionClass} bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover)">
+          class="btn-primary inline-flex items-center gap-1.5">
           <Icon name="plus" size="sm" color="currentColor" />{m.portal_home_action_new_key()}
         </a>
       {/if}
       <a href={pthref(params.slug, '/portal/quickstart')} data-testid="home-action-set-up"
-        class="{actionClass} border border-(--border) text-(--text-primary) hover:bg-(--bg-hover)">
+        class="btn-secondary inline-flex items-center gap-1.5">
         <Icon name="compass" size="sm" color="currentColor" />{m.portal_home_action_set_up_tool()}
       </a>
       <a href={pthref(params.slug, '/portal/mcp/test')} data-testid="home-action-try-mcp"
-        class="{actionClass} border border-(--border) text-(--text-primary) hover:bg-(--bg-hover)">
+        class="btn-secondary inline-flex items-center gap-1.5">
         <Icon name="wrench" size="sm" color="currentColor" />{m.portal_home_action_try_mcp()}
       </a>
     </nav>
   {/snippet}
 
   {#if error}
-    <Callout severity="error" title={error} />
+    <ReadFailure title={m.portal_home_err_load()} {error} onretry={() => void load(workspaceId, home !== null)} />
   {/if}
 
   <!-- The caller's own figures span every workspace they use: the header
        workspace scopes only the limits and the team block below. -->
   <section aria-label={m.portal_home_your_activity()}>
-    <h2 class="text-xs font-medium text-(--text-secondary) mb-2">{m.portal_home_your_activity()}</h2>
+    <h2 class="mb-2 text-sm font-semibold text-(--text-primary)">{m.portal_home_your_activity()}</h2>
     <MetricGrid columns="minmax(0,1fr) minmax(0,1fr) minmax(0,2fr)">
       <MetricCard label={m.portal_home_today()} value={spendOf(home?.today)} subtitle={requestsOf(home?.today)} icon="cost" loading={loading && !home} />
       <MetricCard label={m.portal_home_last_7_days()} value={spendOf(home?.last_7_days)} subtitle={requestsOf(home?.last_7_days)} icon="requests" loading={loading && !home} href={requestsHidden ? undefined : last7Days} />
@@ -199,8 +196,8 @@
             action={m.portal_home_action_manage()}
             actionHref="/portal/team">
             <div class="space-y-4">
-              <LimitMeter label={m.portal_home_team_today()} used={team.daily.used} cap={team.daily.cap} fmt={(n: number) => formatAmount(n, team.currency)} />
-              <LimitMeter label={m.portal_home_team_period()} used={team.monthly.used} cap={team.monthly.cap} fmt={(n: number) => formatAmount(n, team.currency)} />
+              <LimitMeter label={m.portal_home_team_today()} used={team.daily.used} cap={team.daily.cap} fmt={(n: number) => formatAmount(n, team.currency)} warnFrom={team.budget_alert_percent} />
+              <LimitMeter label={m.portal_home_team_period()} used={team.monthly.used} cap={team.monthly.cap} fmt={(n: number) => formatAmount(n, team.currency)} warnFrom={team.budget_alert_percent} />
             </div>
           </Panel>
         {/if}

@@ -23,7 +23,7 @@
         {const status = $derived(STATUSES[a.status])}
         <div class="py-2 first:pt-0 last:pb-0" data-testid="session-answer">
           <div class="flex items-center gap-2 flex-wrap">
-            <TagBadge color={status.color} class="text-[10px]">{status.label}</TagBadge>
+            <TagBadge color={status.color}>{status.label}</TagBadge>
             <span class="text-sm text-(--text-primary)">{a.expert}</span>
             <span class="text-xs text-(--text-secondary)">{formatTimeAgo(a.judged_at)}</span>
           </div>

@@ -556,6 +556,18 @@ async fn take_back(
             }
         }
     };
+    // The gateway's own servers the workspace gives to everyone join every selection
+    // too, and one it no longer offers leaves them: the gateway refuses a bundle that
+    // names it. A list that cannot be read changes no selection, and the sync goes on.
+    let (gateway_offered, given): (Option<BTreeSet<uuid::Uuid>>, Vec<uuid::Uuid>) =
+        match api.mcp_virtual_servers(workspace_id).await {
+            Ok(list) => {
+                let given = list.iter().filter(|s| s.installed).map(|s| s.id).collect();
+                (Some(list.into_iter().map(|s| s.id).collect()), given)
+            }
+            Err(e) if refused(&e) => return Err(e),
+            Err(_) => (None, Vec::new()),
+        };
     let kept_local = super::provision::split_offered_local(&ws.clients, selected, offered.as_ref());
     // Slugs by id, for the lines and the record: what is offered, and what
     // was recorded.
@@ -577,6 +589,13 @@ async fn take_back(
         })
         .collect();
 
+    for plan in plans.iter_mut().filter(|p| selected.contains(&p.client_id)) {
+        let gone = super::provision::drop_not_offered(plan, gateway_offered.as_ref());
+        if gone > 0 {
+            println!("{}: {gone} MCP server(s) are no longer offered to this workspace — left out", plan.client_id);
+        }
+    }
+
     // ----- The synced clients' templates -----
     // Read once per run for a synced client that has a local server or is to
     // have one (does its setup write one?) or has no server and no provider at all (is it
@@ -585,15 +604,18 @@ async fn take_back(
     let mut recorded_templates: Templates = BTreeMap::new();
     for c in ws.clients.iter().filter(|c| {
         selected.contains(&c.client_id)
-            && (!installed.is_empty() || !c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
+            && (!installed.is_empty() || !given.is_empty() || !c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
     }) {
         let profile = match api.client_profile(&c.client_id, workspace_id).await {
             Err(e) if refused(&e) => return Err(e),
             read => read.ok(),
         };
         if let Some(profile) = profile
-            && profile.templates.get(c.template_index).is_some()
+            && let Some(template) = profile.templates.get(c.template_index)
         {
+            if let Some(plan) = plans.iter_mut().find(|p| p.client_id == c.client_id) {
+                super::provision::add_given(&mut plan.mcp_server_ids, &given, template);
+            }
             recorded_templates.insert(c.client_id.clone(), profile.templates);
         }
     }
@@ -930,9 +952,10 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
     // The record as it now stands is what the writes below merge against.
     let ws = manifest.hosts.get(&entry_key).cloned().unwrap_or_default();
     let partial = selected.len() < ws.clients.len();
-    // Each client's sign-in flag as the gateway answered it this run, applied
-    // to the record at the end ([`crate::state::ManagedClient::sign_in`]).
-    let mut sign_in_seen: Vec<(String, bool)> = Vec::new();
+    // Each client's sign-in flag and the MCP servers `ssai run` gives it, as the
+    // gateway answered this run, applied to the record at the end
+    // ([`crate::state::ManagedClient::sign_in`], `run_mcp`).
+    let mut seen: Vec<(String, Option<bool>, streamscope_client_templates::run_mcp::Servers)> = Vec::new();
     let records = crate::state::FileRecords { ws: &ws, others: &others };
     let external_sha = keys.external.as_deref().map(|k| sha256_hex(k.as_bytes()));
 
@@ -969,6 +992,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         total_selected += selected_here.len();
         if idle(group, &plans, &recorded_templates) {
             println!("{}", super::provision::nothing_to_write_line(&group.client_id));
+            seen.push((group.client_id.clone(), None, Default::default()));
             continue;
         }
 
@@ -1126,7 +1150,8 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         // existed, by an older ssai, must not keep `ssai run` from reaching the
         // sign-in's renewal host just because the bundle did not move.
         for cb in &bundle.clients {
-            sign_in_seen.push((cb.client_id.clone(), matches!(cb.placeholders.get("sign_in"), Some(streamscope_client_templates::Value::Bool(true)))));
+            let sign_in = matches!(cb.placeholders.get("sign_in"), Some(streamscope_client_templates::Value::Bool(true)));
+            seen.push((cb.client_id.clone(), Some(sign_in), super::given_mcp::servers(cb, in_project)?));
         }
         let mut to_write: Vec<&ClientPlan> = selected_here.clone();
         if unchanged {
@@ -1222,9 +1247,10 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
 
     {
         let entry = manifest.hosts.entry(entry_key.clone()).or_default();
-        for (client_id, sign_in) in &sign_in_seen {
-            if let Some(c) = entry.clients.iter_mut().find(|c| &c.client_id == client_id) {
-                c.sign_in = *sign_in;
+        for (client_id, sign_in, run_mcp) in seen {
+            if let Some(c) = entry.clients.iter_mut().find(|c| c.client_id == client_id) {
+                c.sign_in = sign_in.unwrap_or(c.sign_in);
+                c.run_mcp = run_mcp;
             }
         }
         if !proxy_origins.is_empty() {

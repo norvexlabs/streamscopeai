@@ -27,17 +27,19 @@
   /** Mounted while it is open: the form starts from `saved` each time. */
   interface Props {
     saved: AgentExpert | null;
+    /** The expert a new one starts from. */
+    from?: AgentExpert;
     models: AgentModels;
     /** The organisation's default decision model; empty while none is chosen. */
     defaults: DefaultModels;
     onclose: () => void;
     onsaved: () => void | Promise<void>;
   }
-  let { saved, models, defaults, onclose, onsaved }: Props = $props();
+  let { saved, from, models, defaults, onclose, onsaved }: Props = $props();
 
   const form = useDirtyForm();
   // svelte-ignore state_referenced_locally
-  let draft = $state<ExpertForm>(saved ? formOf(saved) : blankForm());
+  let draft = $state<ExpertForm>(saved ? formOf(saved) : from ? { ...formOf(from), name: m.switch_copy_name({ name: expertName(from) }) } : blankForm());
   let saving = $state(false);
   let error = $state<string | null>(null);
 
@@ -81,7 +83,7 @@
   {form}
   {saving}
   {error}
-  saveLabel={saved ? m.common_save_changes() : m.expert_create()}
+  saveLabel={saved ? m.common_save() : m.common_create()}
   saveDisabled={problem !== null}
   saveDisabledHint={problem ?? ''}
   {onclose}

@@ -4,8 +4,8 @@
 -->
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
-  import { untrack } from 'svelte';
   import { profileLists } from '#lib/scope.svelte.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -27,7 +27,9 @@
   }
   let { installedIn, approvedIn, approvedLabel, availableOnly = false, disabled = false, approving, onapprove }: Props = $props();
 
-  let profileId = $state(untrack(() => profileLists.skillsMcp.find((p) => p.is_default)?.id ?? ''));
+  // The Default until another is picked: the list can arrive after this is shown.
+  let picked = $state<string | null>(null);
+  const profileId = $derived(picked ?? profileLists.skillsMcp.find((p) => p.is_default)?.id ?? '');
   const profile = $derived(profileLists.skillsMcp.find((p) => p.id === profileId));
   // What the chosen profile does with it now, until the administrator says
   // otherwise.
@@ -35,9 +37,12 @@
   const how = $derived<How>(chosen?.profile === profileId ? chosen.how : installedIn.includes(profileId) ? 'installed' : 'available');
 </script>
 
+{#if profileLists.error('skills_mcp')}
+  <div class="mb-3"><ReadFailure title={m.skills_profiles_unread()} error={profileLists.error('skills_mcp')} onretry={() => void profileLists.load('skills_mcp')} /></div>
+{/if}
 <div class="flex items-end gap-3 flex-wrap">
   <FormField label={m.common_profile()} for="approve-profile">
-    <SelectInput id="approve-profile" bind:value={profileId} fluid={false}>
+    <SelectInput id="approve-profile" bind:value={() => profileId, (next) => (picked = next)} fluid={false}>
       {#each profileLists.skillsMcp as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
     </SelectInput>
   </FormField>

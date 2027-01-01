@@ -22,8 +22,11 @@ use streamscope_client_templates::network_profile::{
 };
 use streamscope_client_templates::trust::behind_cmd;
 use streamscope_core::config::ProfileKind;
+use streamscope_core::ids::{ProfileId, UserId, VirtualServerId, WorkspaceId};
 use streamscope_core::mcp::local_server::{LocalLaunch, is_display_text};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::portal_auth::PortalUser;
@@ -34,7 +37,7 @@ use super::workspaces::{ExceptionSetter, LimitMetric, set_member_metric};
 use super::{client_access_profiles, destination_lists};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage};
 use crate::AdminState;
-use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn};
+use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn, TenantId};
 use crate::limits::{LimitBucket, StackViewer, effective_stack};
 use crate::middleware::{AuditDiffSink, PortalAuditTarget};
 use crate::notifications::{notify_rollup, NewNotification, NotificationKind};
@@ -734,7 +737,7 @@ const SELECT_REQUESTS: &str = concat!(
 );
 
 /// `user`'s own requests for `workspace`, as their `ssai` tells of them.
-pub(super) async fn own_requests(conn: &mut Scoped, user: Uuid, workspace: Uuid) -> Result<OwnRequests, ApiError> {
+pub(super) async fn own_requests(conn: &mut Scoped, user: UserId, workspace: WorkspaceId) -> Result<OwnRequests, ApiError> {
     let what = "failed to load the access requests";
     let rows: Vec<Row> = sqlx::query_as(concat!(
         "SELECT r.id, r.workspace_id, w.name AS workspace_name, r.user_id, u.email AS user_email, \
@@ -748,8 +751,8 @@ pub(super) async fn own_requests(conn: &mut Scoped, user: Uuid, workspace: Uuid)
         unseen!(),
         " ORDER BY r.decided_at, r.id LIMIT $3"
     ))
-    .bind(user)
-    .bind(workspace)
+    .bind(user.uuid())
+    .bind(workspace.uuid())
     .bind(MAX_TOLD)
     .fetch_all(&mut *conn)
     .await
@@ -881,7 +884,7 @@ async fn send(
     let Asked { content, key, skill } = asked;
     let key = if content.is_personal() { format!("{}\n{key}", user.user_id) } else { key };
     let reason = line(reason, "the reason", content.needs_reason())?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     // One person's requests are counted and written one after the other.
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
@@ -925,7 +928,7 @@ async fn send(
         "INSERT INTO access_requests (tenant_id, workspace_id, user_id, kind, content, content_key, reason, skill_version_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(member.workspace_id())
     .bind(user.user_id)
     .bind(content.kind())
@@ -944,28 +947,30 @@ async fn send(
     })?;
     let created = load_one(&mut tx, id).await?.request;
     tx.commit().await.map_err(failed(what))?;
-    tell_administrators(db.conn(), tenant_id).await;
+    tell_administrators(db.conn(), tenant_id, WorkspaceId::new(member.workspace_id())).await;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// One notification a day for the whole organisation, whose count grows. The
+/// One notification a day for each workspace, whose count grows. The
 /// request is stored already: a failure here is logged, never the caller's.
-async fn tell_administrators(conn: &mut Scoped, tenant_id: Uuid) {
+async fn tell_administrators(conn: &mut Scoped, tenant_id: TenantId, workspace_id: WorkspaceId) {
     let sent = async {
-        let (today, count): (chrono::NaiveDate, i64) = sqlx::query_as(
-            "SELECT (now() AT TIME ZONE 'UTC')::date, count(*) FROM access_requests \
-              WHERE created_at >= date_trunc('day', now(), 'UTC')",
+        let (today, count, workspace): (chrono::NaiveDate, i64, Option<String>) = sqlx::query_as(
+            "SELECT (now() AT TIME ZONE 'UTC')::date, count(*), (SELECT name FROM workspaces WHERE id = $1) FROM access_requests \
+              WHERE workspace_id = $1 AND created_at >= date_trunc('day', now(), 'UTC')",
         )
+        .bind(workspace_id.uuid())
         .fetch_one(&mut *conn)
         .await?;
+        let workspace = workspace.unwrap_or_default();
         let title = match count {
-            1 => "A developer asked for access".to_string(),
-            n => format!("Developers asked for access {n} times today"),
+            1 => format!("A developer of {workspace} asked for access"),
+            n => format!("Developers of {workspace} asked for access {n} times today"),
         };
         let n = NewNotification {
-            workspace_id: None,
+            workspace_id: Some(workspace_id.uuid()),
             kind: NotificationKind::AccessRequested,
-            dedup_key: format!("access_requested:{today}"),
+            dedup_key: format!("access_requested:{workspace_id}:{today}"),
             title,
             summary: "Answer in Governance → Access requests.".to_string(),
             target_kind: None,
@@ -1094,7 +1099,7 @@ pub async fn mark_seen(
 #[utoipa::path(
     get,
     operation_id = "list_access_requests",
-    path = "/api/v1/admin/access-requests",
+    path = "/access-requests",
     tag = "Access Requests",
     params(AccessRequestQuery),
     responses(
@@ -1114,7 +1119,7 @@ pub async fn list(
 #[utoipa::path(
     get,
     operation_id = "get_access_request",
-    path = "/api/v1/admin/access-requests/{id}",
+    path = "/access-requests/{id}",
     tag = "Access Requests",
     params(("id" = Uuid, Path, description = "The request")),
     responses(
@@ -1128,21 +1133,21 @@ pub async fn list(
 pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<AccessRequestDetail>, ApiError> {
     let request = load_one(db.conn(), id).await?;
     let what = "failed to load the access request";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let conn = db.conn();
     let (workspace_id, content) = (request.request.workspace_id, &request.request.content);
     let kind = content.profile_kind()?;
     let Some(kind) = kind else {
-        let review = review_grant(conn, tenant_id, workspace_id, request.user_id, content).await?;
+        let review = review_grant(conn, tenant_id, WorkspaceId::new(workspace_id), UserId::new(request.user_id), content).await?;
         return Ok(Json(AccessRequestDetail { request, profile_id: None, profile_name: None, other_workspaces: vec![], review }));
     };
-    let profile_id = client_access_profiles::profile_of_workspace(conn, workspace_id, kind).await?;
+    let profile_id = client_access_profiles::profile_of_workspace(conn, WorkspaceId::new(workspace_id), kind).await?;
     let profile_name: String = sqlx::query_scalar("SELECT name FROM profiles WHERE id = $1")
-        .bind(profile_id)
+        .bind(profile_id.uuid())
         .fetch_one(&mut *conn)
         .await
         .map_err(failed(what))?;
-    let other_workspaces = client_access_profiles::workspaces_on(conn, profile_id, kind, workspace_id).await?;
+    let other_workspaces = client_access_profiles::workspaces_on(conn, profile_id, kind, WorkspaceId::new(workspace_id)).await?;
     let review = match content {
         AccessRequestContent::Other
         | AccessRequestContent::Model { .. }
@@ -1155,7 +1160,7 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Ac
                         EXISTS (SELECT 1 FROM client_access_members m WHERE m.profile_id = $1 AND m.client_profile_id = c.id) AS granted \
                    FROM client_profiles c WHERE NOT c.suppressed ORDER BY asked DESC, lower(c.label), c.id",
             )
-            .bind(profile_id)
+            .bind(profile_id.uuid())
             .bind(name)
             .fetch_all(&mut *conn)
             .await
@@ -1184,7 +1189,7 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Ac
                 "SELECT m.version_id, l.source, m.installed FROM skills_mcp_skills m \
                    JOIN skill_library l ON l.id = m.skill_id AND NOT l.suppressed WHERE m.profile_id = $1 AND l.name = $2",
             )
-            .bind(profile_id)
+            .bind(profile_id.uuid())
             .bind(name)
             .fetch_optional(&mut *conn)
             .await
@@ -1203,7 +1208,7 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Ac
             let installed = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM skills_mcp_servers WHERE profile_id = $1 AND server_id = $2 AND installed)",
             )
-            .bind(profile_id)
+            .bind(profile_id.uuid())
             .bind(same.map(|(id, _)| id))
             .fetch_one(&mut *conn)
             .await
@@ -1220,7 +1225,7 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Ac
     };
     Ok(Json(AccessRequestDetail {
         request,
-        profile_id: Some(profile_id),
+        profile_id: Some(profile_id.uuid()),
         profile_name: Some(profile_name),
         other_workspaces,
         review,
@@ -1234,9 +1239,9 @@ const MODELS_NAMED: i64 = 20;
 /// and has it already or not.
 async fn review_grant(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
     content: &AccessRequestContent,
 ) -> Result<AccessRequestReview, ApiError> {
     let what = "failed to load the access request";
@@ -1257,7 +1262,7 @@ async fn review_grant(
                 live_passthrough_sql!("dp.byok", "s.enabled"),
                 " ORDER BY asked DESC, lower(dp.name), dp.id"
             ))
-            .bind(workspace_id)
+            .bind(workspace_id.uuid())
             .bind(name)
             .bind(MODELS_NAMED as i32)
             .fetch_all(&mut *conn)
@@ -1275,7 +1280,7 @@ async fn review_grant(
                         EXISTS (SELECT 1 FROM workspace_mcp_access a WHERE a.workspace_id = $1 AND a.virtual_server_id = v.id) AS granted \
                    FROM mcp_virtual_servers v WHERE v.id = ANY($3) ORDER BY asked DESC, lower(v.name), v.id",
             )
-            .bind(workspace_id)
+            .bind(workspace_id.uuid())
             .bind(name)
             .bind(&grantable)
             .fetch_all(&mut *conn)
@@ -1320,14 +1325,14 @@ fn lets_run(stored: &LocalLaunch, asked: &LocalLaunch) -> bool {
         && stored.env.iter().all(|e| e.secret || e.value.is_none())
 }
 
-async fn review_network(conn: &mut Scoped, profile_id: Uuid, entries: &[String]) -> Result<Vec<RequestedDestination>, ApiError> {
+async fn review_network(conn: &mut Scoped, profile_id: ProfileId, entries: &[String]) -> Result<Vec<RequestedDestination>, ApiError> {
     let what = "failed to load the access request";
     let attached: Vec<(String, String, sqlx::types::Json<Vec<String>>)> = sqlx::query_as(
         "SELECT l.name, d.mode, l.entries FROM client_access_destinations d \
            JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed \
           WHERE d.profile_id = $1 ORDER BY l.name",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -1396,7 +1401,7 @@ async fn lock_who_asked(conn: &mut Scoped, id: Uuid) -> Result<WhoAsked, ApiErro
         there.ok_or_else(not_found)?;
     }
     let role = if matches!(kind.as_str(), "limit" | "automation_key") {
-        Some(lock_membership(conn, workspace, user).await?.ok_or_else(|| {
+        Some(lock_membership(conn, WorkspaceId::new(workspace), UserId::new(user)).await?.ok_or_else(|| {
             ApiError::not_found("the person who asked is not in this workspace any more", ApiErrorCode::WorkspaceMembershipRequired)
         })?)
     } else {
@@ -1406,10 +1411,10 @@ async fn lock_who_asked(conn: &mut Scoped, id: Uuid) -> Result<WhoAsked, ApiErro
 }
 
 /// The person's role in the workspace, held until the caller's transaction ends.
-async fn lock_membership(conn: &mut Scoped, workspace: Uuid, user: Uuid) -> Result<Option<String>, ApiError> {
+async fn lock_membership(conn: &mut Scoped, workspace: WorkspaceId, user: UserId) -> Result<Option<String>, ApiError> {
     sqlx::query_scalar("SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE")
-        .bind(workspace)
-        .bind(user)
+        .bind(workspace.uuid())
+        .bind(user.uuid())
         .fetch_optional(&mut *conn)
         .await
         .map_err(failed("failed to read the membership"))
@@ -1505,12 +1510,12 @@ async fn forget_skills(conn: &mut Scoped, ids: &[Uuid]) -> Result<(), ApiError> 
 /// that is being deleted, and the files that came with them: the rows go with
 /// it, and nothing else would name those files. The caller holds the row it
 /// deletes, so no request joins these meanwhile.
-pub(super) async fn forget_requests(conn: &mut Scoped, user: Option<Uuid>, workspace: Option<Uuid>) -> Result<(), ApiError> {
+pub(super) async fn forget_requests(conn: &mut Scoped, user: Option<UserId>, workspace: Option<WorkspaceId>) -> Result<(), ApiError> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE access_requests SET status = 'withdrawn' WHERE status = 'open' AND (user_id = $1 OR workspace_id = $2) RETURNING id",
     )
-    .bind(user)
-    .bind(workspace)
+    .bind(user.map(UserId::uuid))
+    .bind(workspace.map(WorkspaceId::uuid))
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to take back the access requests"))?;
@@ -1540,8 +1545,8 @@ impl Changed {
 /// Approve the skill that came with `request`, at that version.
 async fn approve_skill(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile: Uuid,
+    tenant_id: TenantId,
+    profile: ProfileId,
     request: Uuid,
     installed: Option<bool>,
 ) -> Result<Changed, ApiError> {
@@ -1570,8 +1575,8 @@ async fn approve_skill(
 /// Approve the server asked for: the one that starts this way, or a new one.
 async fn approve_server(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile: Uuid,
+    tenant_id: TenantId,
+    profile: ProfileId,
     name: &str,
     launch: &LocalLaunch,
     installed: Option<bool>,
@@ -1599,7 +1604,7 @@ async fn approve_server(
 #[utoipa::path(
     post,
     operation_id = "approve_access_request",
-    path = "/api/v1/admin/access-requests/{id}/actions/approve",
+    path = "/access-requests/{id}/actions/approve",
     tag = "Access Requests",
     params(("id" = Uuid, Path, description = "The request")),
     request_body = ApproveAccessRequest,
@@ -1622,16 +1627,16 @@ pub async fn approve(
 ) -> Result<Json<AdminAccessRequest>, ApiError> {
     let what = "failed to answer the access request";
     let answer = line(&req.answer, "the answer", false)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let who = lock_who_asked(&mut tx, id).await?;
     let (before, same) = lock_same(&mut tx, id).await?;
     let (content, workspace) = (&before.request.content, before.request.workspace_id);
     let profile = match content.profile_kind()? {
-        Some(kind) => Some(client_access_profiles::profile_of_workspace(&mut tx, workspace, kind).await?),
+        Some(kind) => Some(client_access_profiles::profile_of_workspace(&mut tx, WorkspaceId::new(workspace), kind).await?),
         None => None,
     };
-    if profile != req.profile_id {
+    if profile.map(ProfileId::uuid) != req.profile_id {
         return Err(ApiError::conflict(
             "this workspace is on another profile now: open the request again to see what an approval changes",
             ApiErrorCode::ProfileChanged,
@@ -1666,22 +1671,22 @@ pub async fn approve(
             client_access_profiles::offer_preset(&mut tx, tenant_id, profile, name, document.clone()).await?.into()
         }
         (AccessRequestContent::Model { .. }, AccessApproval::Model { provider_id }, None) => {
-            let had = super::workspaces::grant_provider(&mut tx, tenant_id, workspace, *provider_id).await?;
+            let had = super::workspaces::grant_provider(&mut tx, tenant_id, WorkspaceId::new(workspace), *provider_id).await?;
             Changed::grant(serde_json::json!({ "workspace_id": workspace, "downstream_provider_id": provider_id }), had)
         }
         (AccessRequestContent::McpServer { .. }, AccessApproval::McpServer { server_id }, None) => {
-            let had = super::workspaces::grant_mcp_server(&mut tx, tenant_id, workspace, *server_id).await?;
+            let had = super::workspaces::grant_mcp_server(&mut tx, tenant_id, WorkspaceId::new(workspace), VirtualServerId::new(*server_id)).await?;
             Changed::grant(serde_json::json!({ "workspace_id": workspace, "virtual_server_id": server_id }), had)
         }
         (AccessRequestContent::Limit { metric, amount }, AccessApproval::Limit {}, None) => {
             let email = crate::routes::workspaces::actor_email(&mut tx, &ctx).await?;
             let setter = ExceptionSetter { via: "admin", email };
-            let (was, now) = set_member_metric(&mut tx, tenant_id, workspace, who.user, *metric, *amount, setter).await?;
+            let (was, now) = set_member_metric(&mut tx, tenant_id, WorkspaceId::new(workspace), UserId::new(who.user), *metric, *amount, setter).await?;
             Changed { list_id: None, before: serde_json::json!(was), after: serde_json::json!(now) }
         }
         (AccessRequestContent::AutomationKey { name, .. }, AccessApproval::AutomationKey {}, None) => {
             // A plain member: a manager's rights are not what a program asks for.
-            let account = super::portal_automation::make_account(&mut tx, tenant_id, workspace, name, "member").await?;
+            let account = super::portal_automation::make_account(&mut tx, tenant_id, WorkspaceId::new(workspace), name, "member").await?;
             sqlx::query("UPDATE access_requests SET made_account_id = $2 WHERE id = $1")
                 .bind(id)
                 .bind(account.id)
@@ -1709,7 +1714,7 @@ pub async fn approve(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/access-requests/{id}/actions/decline",
+    path = "/access-requests/{id}/actions/decline",
     tag = "Access Requests",
     params(("id" = Uuid, Path, description = "The request")),
     request_body = DeclineAccessRequest,
@@ -1788,7 +1793,7 @@ pub async fn collect_key(
     let what = "failed to make the key";
     person(&user)?;
     let gone = || ApiError::not_found("the account of this key is gone: ask for a new one", ApiErrorCode::UserNotFound);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let of: Option<(Uuid, Option<Uuid>)> =
         sqlx::query_as("SELECT workspace_id, made_account_id FROM access_requests WHERE id = $1 AND user_id = $2")
@@ -1811,7 +1816,7 @@ pub async fn collect_key(
         .execute(&mut *tx)
         .await
         .map_err(failed(what))?;
-    lock_membership(&mut tx, workspace, user.user_id).await?.ok_or_else(super::portal_manager::not_a_member)?;
+    lock_membership(&mut tx, WorkspaceId::new(workspace), UserId::new(user.user_id)).await?.ok_or_else(super::portal_manager::not_a_member)?;
     // Held until the key is made: a second call waits, then finds it taken.
     let locked: Option<(sqlx::types::Json<AccessRequestContent>, String, bool)> =
         sqlx::query_as("SELECT content, status, collected_at IS NOT NULL FROM access_requests WHERE id = $1 FOR UPDATE")
@@ -1960,23 +1965,24 @@ pub async fn list_for_manager(
 async fn answer_as_manager(
     db: &mut TenantConn,
     user: &PortalUser,
-    (workspace_id, id): (Uuid, Uuid),
+    workspace_id: WorkspaceId,
+    id: Uuid,
     answer: &str,
     approve: bool,
     audit: (&PortalAuditTarget, &AuditDiffSink),
 ) -> Result<MemberLimitRequest, ApiError> {
     let what = "failed to answer the access request";
     person(user)?;
-    verify_workspace_manager(db, user, workspace_id).await?;
+    verify_workspace_manager(db, user, workspace_id.uuid()).await?;
     let answer = line(answer, "the answer", false)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     // Another workspace's request, and one of another kind, are not this
     // manager's to know of.
     let theirs: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM access_requests WHERE id = $1 AND workspace_id = $2 AND kind = 'limit')")
             .bind(id)
-            .bind(workspace_id)
+            .bind(workspace_id.uuid())
             .fetch_one(&mut *tx)
             .await
             .map_err(failed(what))?;
@@ -1993,14 +1999,14 @@ async fn answer_as_manager(
     let mut changed = Changed { list_id: None, before: serde_json::Value::Null, after: serde_json::Value::Null };
     if approve {
         // Read under the lock every write to these limits takes.
-        let stack = effective_stack(&mut tx, tenant_id, workspace_id, who.user, StackViewer::Manager).await.map_err(failed(what))?;
+        let stack = effective_stack(&mut tx, tenant_id, workspace_id, UserId::new(who.user), StackViewer::Manager).await.map_err(failed(what))?;
         let pool = stack.layers.iter().find(|l| l.bucket == LimitBucket::Workspace).and_then(|l| metric.of(l));
         if pool.is_some_and(|pool| amount > pool) {
             return Err(ApiError::forbidden("this is more than the whole workspace has: an administrator answers this request")
                 .code(ApiErrorCode::AccessRequestAbovePool));
         }
         let setter = ExceptionSetter { via: "manager", email: Some(user.email.clone()) };
-        let (was, now) = set_member_metric(&mut tx, tenant_id, workspace_id, who.user, metric, amount, setter).await?;
+        let (was, now) = set_member_metric(&mut tx, tenant_id, workspace_id, UserId::new(who.user), metric, amount, setter).await?;
         changed = Changed { list_id: None, before: serde_json::json!(was), after: serde_json::json!(now) };
     }
     let status = if approve { AccessRequestStatus::Approved } else { AccessRequestStatus::Declined };
@@ -2038,10 +2044,10 @@ pub async fn approve_as_manager(
     Extension(user): Extension<PortalUser>,
     Extension(audit_target): Extension<PortalAuditTarget>,
     Extension(audit_sink): Extension<AuditDiffSink>,
-    Path(which): Path<(Uuid, Uuid)>,
+    Path((id, request_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AnswerLimitRequest>,
 ) -> Result<Json<MemberLimitRequest>, ApiError> {
-    answer_as_manager(&mut db, &user, which, &req.answer, true, (&audit_target, &audit_sink)).await.map(Json)
+    answer_as_manager(&mut db, &user, WorkspaceId::new(id), request_id, &req.answer, true, (&audit_target, &audit_sink)).await.map(Json)
 }
 
 #[utoipa::path(
@@ -2068,10 +2074,19 @@ pub async fn decline_as_manager(
     Extension(user): Extension<PortalUser>,
     Extension(audit_target): Extension<PortalAuditTarget>,
     Extension(audit_sink): Extension<AuditDiffSink>,
-    Path(which): Path<(Uuid, Uuid)>,
+    Path((id, request_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AnswerLimitRequest>,
 ) -> Result<Json<MemberLimitRequest>, ApiError> {
-    answer_as_manager(&mut db, &user, which, &req.answer, false, (&audit_target, &audit_sink)).await.map(Json)
+    answer_as_manager(&mut db, &user, WorkspaceId::new(id), request_id, &req.answer, false, (&audit_target, &audit_sink)).await.map(Json)
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list))
+        .routes(routes!(get_one))
+        .routes(routes!(approve))
+        .routes(routes!(decline))
 }
 
 #[cfg(test)]

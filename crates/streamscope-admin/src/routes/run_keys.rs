@@ -20,6 +20,7 @@ use super::portal_auth::PortalUser;
 use super::portal_manager::require_workspace_member;
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::db::tenant::TenantConn;
+use streamscope_core::ids::KeyId;
 
 /// How long a key lives for a client that asks for a new one by itself.
 const REFRESHED_LIFETIME_HOURS: i64 = 1;
@@ -92,7 +93,7 @@ pub async fn create_run_key(
         return Err(ApiError::forbidden("only a signed-in ssai asks for a run key")
             .code(ApiErrorCode::ProvisionScopeForbidden));
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let member = require_workspace_member(db.conn(), &user, body.workspace_id).await?;
     let settings = super::client_access_profiles::effective_sandbox_settings(db.conn(), member).await?;
     if body.sandbox == RunSandbox::Docker && !settings.docker_tier {
@@ -147,7 +148,7 @@ pub async fn create_run_key(
         tracing::error!("run key: begin: {e}");
         ApiError::internal("failed to issue the run key")
     })?;
-    super::cli_oauth::key_follows_login(&mut tx, tenant_id, body.key_id, &login).await?;
+    tx.lock(super::cli_oauth::LiveLogin(&login)).await?.adopt_key(tenant_id, KeyId::new(body.key_id)).await?;
     tx.commit().await.map_err(|e| {
         tracing::error!("run key: commit: {e}");
         ApiError::internal("failed to issue the run key")
@@ -163,7 +164,7 @@ pub async fn create_run_key(
         typ: run_key::RUN_KEY_TYP.to_string(),
         surface: run_key::RUN_KEY_TYP.to_string(),
         sub: user.user_id,
-        tenant_id,
+        tenant_id: tenant_id.as_uuid(),
         workspace_id: body.workspace_id,
         parent,
         run: body.run_id,

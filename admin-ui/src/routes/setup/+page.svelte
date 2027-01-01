@@ -1,5 +1,7 @@
 <script lang="ts">
   import FormError from '#lib/components/forms/FormError.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
   import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import '../../app.css';
@@ -25,9 +27,7 @@
       <h2 class="text-lg font-semibold text-(--text-primary) mb-2">{m.setup_heading()}</h2>
       <p class="text-sm text-(--text-secondary) mb-6">{m.setup_intro()}</p>
 
-      {#if form?.error}
-        <FormError message={form.error} class="mb-4" />
-      {/if}
+      <FormError message={form?.error} class="mb-4" />
 
       <form
         method="POST"
@@ -40,38 +40,19 @@
         })}
       >
         <div class="space-y-4">
-          <div>
-            <label for="email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.login_email()}</label>
-            <input id="email" name="email" type="email" required autocomplete="email"
-              value={form?.email || ''}
-              class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                     text-(--text-primary) text-sm
-                     focus:outline-hidden focus:border-(--accent)
-                     transition-colors" />
-          </div>
+          <FormField label={m.login_email()} for="email">
+            <TextInput id="email" name="email" type="email" required autocomplete="email" value={form?.email || ''} />
+          </FormField>
 
-          <div>
-            <label for="password" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.login_password()}</label>
-            <input id="password" name="password" type="password" required autocomplete="new-password"
-              class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                     text-(--text-primary) text-sm
-                     focus:outline-hidden focus:border-(--accent)
-                     transition-colors" />
-          </div>
+          <FormField label={m.login_password()} for="password">
+            <TextInput id="password" name="password" type="password" required autocomplete="new-password" />
+          </FormField>
 
-          <div>
-            <label for="confirm" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.account_password_confirm()}</label>
-            <input id="confirm" name="confirm" type="password" required autocomplete="new-password"
-              class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                     text-(--text-primary) text-sm
-                     focus:outline-hidden focus:border-(--accent)
-                     transition-colors" />
-          </div>
+          <FormField label={m.account_password_confirm()} for="confirm">
+            <TextInput id="confirm" name="confirm" type="password" required autocomplete="new-password" />
+          </FormField>
 
-          <button type="submit" disabled={loading}
-            class="w-full py-2.5 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-                   hover:bg-(--accent-hover) transition-colors
-                   disabled:opacity-50 disabled:cursor-not-allowed">
+          <button type="submit" disabled={loading} class="btn-primary w-full">
             {#if loading}{m.account_creating()}{:else}{m.account_create()}{/if}
           </button>
         </div>

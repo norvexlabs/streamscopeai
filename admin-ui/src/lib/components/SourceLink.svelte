@@ -8,7 +8,7 @@
 
 <!-- The version, and the offer of its source and licence: under the expanded
      sidebars and on the pages outside the console shell (sign-in, setup, invitation). -->
-<p class="text-[10px] text-(--text-secondary) text-center">
+<p class="text-xs text-(--text-secondary) text-center">
   v{__APP_VERSION__} ·
   <a href={source} target="_blank" rel="noopener noreferrer" class="hover:text-(--text-primary) underline-offset-2 hover:underline">{m.product_source_code()}</a>
   ·

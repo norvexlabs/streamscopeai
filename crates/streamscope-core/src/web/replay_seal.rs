@@ -30,6 +30,9 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::config::TenantId;
+use crate::ids::UserId;
+
 /// The prefix every seal starts with; a value without it is not opened.
 pub const SEAL_PREFIX: &str = "ssw1.";
 
@@ -41,7 +44,7 @@ pub struct SealedCall {
     pub round: u32,
     /// The call's place in its round.
     pub ordinal: u32,
-    /// The tool name the upstream model called (the substitute's).
+    /// The name the tool was sent to the upstream model by (the substitute's).
     pub name: String,
     /// The call's arguments, as the upstream sent them.
     pub arguments: String,
@@ -55,8 +58,8 @@ pub struct SealedCall {
 /// who the request authenticated as.
 #[derive(Debug, Clone, Copy)]
 pub struct SealBinding<'a> {
-    pub tenant_id: uuid::Uuid,
-    pub user_id: uuid::Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
     /// The `server_tool_use.id` the client was given.
     pub tool_use_id: &'a str,
     /// The `server_tool_use.name` the client was given (`web_search`).
@@ -67,8 +70,8 @@ impl SealBinding<'_> {
     fn aad(&self) -> Vec<u8> {
         let mut aad = Vec::with_capacity(64 + self.tool_use_id.len() + self.tool_name.len());
         for part in [
-            self.tenant_id.as_bytes().as_slice(),
-            self.user_id.as_bytes().as_slice(),
+            self.tenant_id.uuid().as_bytes().as_slice(),
+            self.user_id.uuid().as_bytes().as_slice(),
             self.tool_use_id.as_bytes(),
             self.tool_name.as_bytes(),
         ] {
@@ -79,10 +82,10 @@ impl SealBinding<'_> {
     }
 }
 
-fn tenant_key(master: &[u8; 32], tenant_id: uuid::Uuid) -> [u8; 32] {
+fn tenant_key(master: &[u8; 32], tenant_id: TenantId) -> [u8; 32] {
     let hk = Hkdf::<Sha256>::new(None, master);
     let mut info = b"streamscope-web-replay-v1".to_vec();
-    info.extend_from_slice(tenant_id.as_bytes());
+    info.extend_from_slice(tenant_id.uuid().as_bytes());
     let mut okm = [0u8; 32];
     hk.expand(&info, &mut okm)
         .expect("HKDF expand: 32 bytes is always valid for SHA-256");
@@ -155,8 +158,8 @@ mod tests {
 
     fn binding<'a>(t: u128, u: u128, id: &'a str, name: &'a str) -> SealBinding<'a> {
         SealBinding {
-            tenant_id: uuid::Uuid::from_u128(t),
-            user_id: uuid::Uuid::from_u128(u),
+            tenant_id: TenantId::from_credential(uuid::Uuid::from_u128(t)),
+            user_id: UserId::new(uuid::Uuid::from_u128(u)),
             tool_use_id: id,
             tool_name: name,
         }

@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 
 use super::outcome::ProviderLabel;
+use crate::config::TenantId;
 use serde::{Deserialize, Serialize};
 
 /// A breaker health transition worth surfacing to operators. Emitted by the
@@ -155,7 +156,7 @@ pub struct EndpointState {
 /// The last attempt this gateway made at a replica endpoint.
 #[derive(Clone, Debug)]
 struct Reached {
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     endpoint_id: uuid::Uuid,
     url: String,
     at: Instant,
@@ -255,7 +256,7 @@ pub struct CircuitBreaker {
     /// across tenants and URLs, while what admin hangs a stand on is one
     /// tenant's server. A tenant's few URLs are a list, so the request path
     /// finds its entry by the borrowed URL, allocating nothing.
-    passed_through: DashMap<uuid::Uuid, Vec<PassedThrough>>,
+    passed_through: DashMap<TenantId, Vec<PassedThrough>>,
     enabled: bool,
     failure_threshold: u32,
     cooldown: Duration,
@@ -350,7 +351,7 @@ impl CircuitBreaker {
 
     /// Note an attempt at replica endpoint `endpoint_id`, under breaker `key`,
     /// that reached it — answered or not.
-    pub fn note_reached(&self, key: &str, tenant_id: uuid::Uuid, endpoint_id: uuid::Uuid, url: &str) {
+    pub fn note_reached(&self, key: &str, tenant_id: TenantId, endpoint_id: uuid::Uuid, url: &str) {
         let now = Instant::now();
         // Updated under the guard `get_mut` holds: an `insert` while it is
         // alive would wait on the same shard lock for ever.
@@ -368,7 +369,7 @@ impl CircuitBreaker {
 
     /// Note an attempt at pass-through target `url` of `tenant_id`, under
     /// breaker `key`, that reached it — answered or not.
-    pub fn note_passed_through(&self, key: &str, tenant_id: uuid::Uuid, url: &str) {
+    pub fn note_passed_through(&self, key: &str, tenant_id: TenantId, url: &str) {
         let now = Instant::now();
         // Updated under the shard guard `entry` holds, found by the borrowed URL.
         let mut targets = self.passed_through.entry(tenant_id).or_default();
@@ -404,7 +405,7 @@ impl CircuitBreaker {
             !targets.is_empty()
         });
         let endpoints = self.reached.iter().map(|r| EndpointState {
-            tenant_id: r.tenant_id,
+            tenant_id: r.tenant_id.uuid(),
             endpoint_id: Some(r.endpoint_id),
             url: r.url.clone(),
             breaker: self.state_of(r.key()),
@@ -412,7 +413,7 @@ impl CircuitBreaker {
         let mut states: Vec<EndpointState> = endpoints.collect();
         for targets in self.passed_through.iter() {
             states.extend(targets.iter().map(|p| EndpointState {
-                tenant_id: *targets.key(),
+                tenant_id: targets.key().uuid(),
                 endpoint_id: None,
                 url: p.url.clone(),
                 breaker: self.state_of(&p.key),
@@ -621,7 +622,7 @@ mod tests {
     fn a_gateway_states_what_it_routes_to_and_what_it_holds_out() {
         // No cooldown, so the window is the one asked for.
         let b = CircuitBreaker::new(true, 3, Duration::ZERO);
-        let t = uuid::Uuid::new_v4();
+        let t = TenantId::from_config(uuid::Uuid::new_v4());
         let (reached, open_idle, forgotten) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         b.note_reached("reached", t, reached, "http://old");
         // The URL an endpoint is reached at now is the one stated.
@@ -636,7 +637,7 @@ mod tests {
         assert_eq!(
             b.endpoint_states(Duration::from_millis(20)),
             vec![EndpointState {
-                tenant_id: t,
+                tenant_id: t.uuid(),
                 endpoint_id: Some(reached),
                 url: "http://new".into(),
                 breaker: BreakerState::Closed
@@ -666,7 +667,7 @@ mod tests {
     #[test]
     fn a_claimed_trial_is_stated_half_open_and_resolves_either_way() {
         let b = breaker();
-        let t = uuid::Uuid::new_v4();
+        let t = TenantId::from_config(uuid::Uuid::new_v4());
         let e = uuid::Uuid::new_v4();
         let key = e.to_string();
         let stated = |b: &CircuitBreaker| {
@@ -697,7 +698,7 @@ mod tests {
     #[test]
     fn a_pass_through_is_stated_once_per_tenant_and_url_under_its_hosts_breaker() {
         let b = CircuitBreaker::new(true, 1, Duration::ZERO);
-        let (t1, t2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (t1, t2) = (TenantId::from_config(uuid::Uuid::new_v4()), TenantId::from_config(uuid::Uuid::new_v4()));
         let url = "https://api.example.com/v1";
         let key = target_key(None, url);
         assert_eq!(key, target_key(None, "https://api.example.com/other"), "one host, one breaker");
@@ -707,8 +708,8 @@ mod tests {
         b.record_failure(&key, P);
         let mut states = b.endpoint_states(Duration::from_secs(60));
         states.sort_by_key(|s| s.tenant_id);
-        let mut want = [t1, t2].map(|tenant_id| EndpointState {
-            tenant_id,
+        let mut want = [t1, t2].map(|tenant| EndpointState {
+            tenant_id: tenant.uuid(),
             endpoint_id: None,
             url: url.into(),
             breaker: BreakerState::Open,
@@ -725,7 +726,7 @@ mod tests {
     #[test]
     fn a_tenants_pass_through_urls_are_stated_and_forgotten_each_on_its_own() {
         let b = CircuitBreaker::new(true, 1, Duration::ZERO);
-        let t = uuid::Uuid::new_v4();
+        let t = TenantId::from_config(uuid::Uuid::new_v4());
         let (a, c) = ("https://a.example.com/v1", "https://c.example.com/v1");
         b.note_passed_through("old", t, a);
         b.note_passed_through(&target_key(None, a), t, a);
@@ -733,7 +734,7 @@ mod tests {
         b.record_failure(&target_key(None, c), P);
         let mut states = b.endpoint_states(Duration::from_secs(60));
         states.sort_by(|x, y| x.url.cmp(&y.url));
-        let state = |url: &str, breaker| EndpointState { tenant_id: t, endpoint_id: None, url: url.into(), breaker };
+        let state = |url: &str, breaker| EndpointState { tenant_id: t.uuid(), endpoint_id: None, url: url.into(), breaker };
         assert_eq!(states, [state(a, BreakerState::Closed), state(c, BreakerState::Open)], "the latest key, per URL");
         std::thread::sleep(Duration::from_millis(30));
         b.note_passed_through(&target_key(None, a), t, a);
@@ -746,7 +747,7 @@ mod tests {
     #[test]
     fn an_endpoint_held_out_is_stated_while_it_cools() {
         let b = CircuitBreaker::new(true, 1, Duration::from_secs(3600));
-        let t = uuid::Uuid::new_v4();
+        let t = TenantId::from_config(uuid::Uuid::new_v4());
         let e = uuid::Uuid::new_v4();
         b.note_reached("e", t, e, "http://e");
         b.record_failure("e", P);

@@ -1,64 +1,69 @@
 <script lang="ts">
-  import type { UserResponse, KeyListItem } from '#lib/api-types.js';
-  import { formatCount, formatSpend, type Spend } from '#lib/formatters.js';
+  // One key owner of the Keys page, opened in place on its keys. The account
+  // itself (turn off, revoke) is managed on the Auth page.
+  import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
-  import KeyCard from '#lib/components/KeyCard.svelte';
+  import type { UserResponse, KeyListItem } from '#lib/api-types.js';
   import CreateKeyForm from '#lib/components/CreateKeyForm.svelte';
-  import KeyBudgetModal from '#lib/components/KeyBudgetModal.svelte';
-  import Modal from '#lib/components/Modal.svelte';
-  import MintAutomationKeyModal from '#lib/components/MintAutomationKeyModal.svelte';
-  import Icon from '#lib/components/Icon.svelte';
-  import TagBadge from '#lib/components/TagBadge.svelte';
-  import { toast } from '#lib/toast.svelte.js';
-  import { page } from '$app/state';
-  import { thref } from '#lib/tenant.js';
-  import type { KeyBudget } from '#lib/keyBudget.js';
-
-  let slug = $derived(page.params.slug ?? '');
-  import { ownerKindLabel } from '#lib/keyScopes.js';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import KeyBudgetModal from '#lib/components/KeyBudgetModal.svelte';
+  import KeyCard from '#lib/components/KeyCard.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import MintAutomationKeyModal from '#lib/components/MintAutomationKeyModal.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import OwnerNameModal from '#lib/components/OwnerNameModal.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import { formatCount, formatSpend } from '#lib/formatters.js';
+  import type { KeyBudget } from '#lib/keyBudget.js';
+  import { ownerKindLabel } from '#lib/keyScopes.js';
+  import type { KeyTraffic } from '#lib/keyTraffic.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { thref } from '#lib/tenant.js';
+  import { toast } from '#lib/toast.svelte.js';
 
   interface Props {
-    user: UserResponse;
+    user: Pick<UserResponse, 'id' | 'email' | 'display_name' | 'is_active'>;
     /** `user` (human) | `service` (service account) | `agent` (built-in agent).
-     *  Non-human owners mint via the automation modal and manage their account
-     *  lifecycle on the Auth → Service Accounts tab, not here. */
+     *  Non-human owners mint via the automation modal. */
     ownerKind?: 'user' | 'service' | 'agent';
     userKeys: KeyListItem[];
-    usageData: { request_count: number; spend: Spend | null } | null;
-    keyUsageMap: Record<string, { total_requests: number; spend: Spend | null; last_used_at: string | null }>;
+    /** What all the owner's keys did in the last days. */
+    usage: KeyTraffic | null;
     expanded: boolean;
     onToggleExpand: () => void;
-    onUserUpdate: (id: string, data: { email?: string; display_name?: string }) => Promise<void>;
-    onKeyCreate: (result: { key: string; id: string; name: string | null }) => void;
+    /** Stores the display name, `null` for none; throws when it was refused. */
+    onRename: (id: string, name: string | null) => Promise<void>;
+    /** A key was made or changed: read the list again. */
+    onKeysChanged: () => void;
     onKeyRevoke: (key: KeyListItem) => void;
-    onKeyUpdate?: () => void;
     /** Rotate a service-account key (transactional server action). */
-    onKeyRotate?: (key: KeyListItem) => void;
+    onKeyRotate: (key: KeyListItem) => void;
   }
 
   let {
     user,
     ownerKind = 'user',
     userKeys,
-    usageData,
-    keyUsageMap,
+    usage,
     expanded,
     onToggleExpand,
-    onUserUpdate,
-    onKeyCreate,
+    onRename,
+    onKeysChanged,
     onKeyRevoke,
-    onKeyUpdate,
     onKeyRotate,
   }: Props = $props();
 
+  const slug = $derived(page.params.slug ?? '');
   const isHuman = $derived(ownerKind === 'user');
   const isSystemTenant = $derived(page.data?.user?.tenant_slug === 'system');
+  const liveKeys = $derived(userKeys.filter((k) => !k.revoked_at).length);
+
+  let renaming = $state(false);
   let showMintAutomation = $state(false);
 
-  // Edit-budget modal for an existing key.
   let budgetKey = $state<KeyListItem | null>(null);
   async function saveKeyBudget(budget: KeyBudget | null) {
     if (!budgetKey) return;
@@ -69,58 +74,50 @@
     });
     if (err) throw new Error(extractError(err, m.user_card_err_budget()));
     toast.success(m.user_card_budget_updated());
-    onKeyUpdate?.();
+    onKeysChanged();
   }
 
-  let editing = $state(false);
-  let editValue = $state('');
-  let editSaving = $state(false);
+  // ---- New key of a person ----
   let showCreateKey = $state(false);
-  let workspaces = $state<{ id: string; name: string }[]>([]);
-  let workspacesError = $state('');
-
-  async function openCreateKey() {
-    workspacesError = '';
-    // The key is pinned to a workspace the user belongs to.
-    const { data, error: err } = await adminApi.GET('/api/v1/admin/users/{id}', {
-      params: { path: { id: user.id } },
-    });
-    if (err || !data) {
-      workspacesError = extractError(err, m.mcp_grant_load_failed());
-      return;
-    }
-    workspaces = data.workspace_memberships.map((ws) => ({
-      id: ws.workspace_id,
-      name: ws.workspace_name,
-    }));
-    showCreateKey = true;
-  }
-
+  let preparing = $state(false);
+  let prepareError = $state('');
+  let workspaces = $state<{ id: string; name: string; noPersonalKeys: boolean }[]>([]);
   /** The tenant's priority classes, for the key form's picker. An admin may put
    *  a key on any of them; the API records an elevation above the workspace. */
   let qosClasses = $state<{ id: string; name: string }[]>([]);
-  $effect(() => {
-    if (!showCreateKey || qosClasses.length > 0) return;
-    void adminApi.GET('/api/v1/admin/qos-classes', {}).then(({ data }) => {
-      qosClasses = (data?.items ?? []).map((c) => ({ id: c.id, name: c.name }));
-    });
-  });
+  let qosError = $state('');
 
-  /** An administrator can still make a key where people cannot. A read that
-   *  fails warns of nothing. */
-  async function keyWarning(workspaceId: string): Promise<string> {
-    const { data } = await adminApi.GET('/api/v1/admin/workspaces/{id}', { params: { path: { id: workspaceId } } });
-    return data?.no_personal_keys
-      ? m.user_card_no_personal_keys()
-      : '';
+  async function openCreateKey() {
+    preparing = true;
+    prepareError = '';
+    // The key is pinned to a workspace the user belongs to.
+    const [owner, qos] = await Promise.all([
+      adminApi.GET('/api/v1/admin/users/{id}', { params: { path: { id: user.id } } }),
+      adminApi.GET('/api/v1/admin/qos-classes', {}),
+    ]);
+    preparing = false;
+    if (owner.error || !owner.data) {
+      prepareError = extractError(owner.error, m.mcp_grant_load_failed());
+      return;
+    }
+    workspaces = owner.data.workspace_memberships.map((ws) => ({ id: ws.workspace_id, name: ws.workspace_name, noPersonalKeys: ws.no_personal_keys }));
+    // The key can be made without choosing a class: it says so, and goes on.
+    qosClasses = (qos.data?.items ?? []).map((c) => ({ id: c.id, name: c.name }));
+    qosError = qos.error ? m.user_card_qos_unread({ reason: extractError(qos.error) }) : '';
+    showCreateKey = true;
   }
+
+  /** What to know before a key is made in this workspace: an administrator can
+   *  still make one where people cannot. */
+  const keyWarning = (workspaceId: string) =>
+    workspaces.find((ws) => ws.id === workspaceId)?.noPersonalKeys ? m.user_card_no_personal_keys() : '';
 
   async function handleCreateKeySubmit(body: {
     name: string;
     workspace_id: string;
     forward_auth: boolean;
     expires_at?: string;
-    budget?: { daily_budget?: number | null; monthly_budget?: number | null; budget_mode: string };
+    budget?: KeyBudget;
     qos_class_id?: string;
   }): Promise<{ id: string; key: string; name: string | null; proxy_base_url?: string | null }> {
     const { data, error: err } = await adminApi.POST('/api/v1/admin/keys', {
@@ -135,231 +132,108 @@
       },
     });
     if (err || !data) throw new Error(extractError(err, m.portal_comp_failed_create_key()));
-    onKeyCreate({ key: data.key, id: data.id, name: data.name ?? null });
+    onKeysChanged();
     return { id: data.id, key: data.key, name: data.name ?? null, proxy_base_url: data.proxy_base_url };
   }
-
-  const avatarLetter = $derived((user.email || '?')[0].toUpperCase());
-  const activeKeyCount = $derived(userKeys.filter((k: KeyListItem) => !k.revoked_at).length);
-
-  function startEdit() {
-    editValue = user.display_name || '';
-    editing = true;
-  }
-
-  function cancelEdit() {
-    editing = false;
-  }
-
-  async function saveEdit() {
-    if (editSaving) return;
-    const trimmed = editValue.trim();
-    if (trimmed === (user.display_name || '')) {
-      editing = false;
-      return;
-    }
-    editSaving = true;
-    try {
-      await onUserUpdate(user.id, { email: user.email, display_name: trimmed || undefined });
-      editing = false;
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : m.user_card_err_name());
-    } finally {
-      editSaving = false;
-    }
-  }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter') {
-      saveEdit();
-    } else if (e.key === 'Escape') {
-      cancelEdit();
-    }
-  }
-
 </script>
 
-<div class="hover:bg-(--bg-elevated) transition-colors">
-  <!-- Row is mouse-click shortcut; chevron button is the sole focus target so the
-       row-wide focus ring (giant blue rectangle) never appears. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="px-4 py-3 flex items-center gap-3 cursor-pointer" onclick={onToggleExpand}>
-    <!-- Avatar -->
-    <div class="w-8 h-8 rounded-full bg-(--accent)/10 flex items-center justify-center text-xs font-medium text-(--accent) shrink-0">
-      {avatarLetter}
-    </div>
-
-    <!-- Info -->
-    <div class="flex-1 min-w-0">
-      <div class="flex items-center gap-2">
-        <span class="text-sm text-(--text-primary) font-medium truncate">
-          {user.email}
-        </span>
-        {#if user.display_name}
-          <span class="text-xs text-(--text-secondary) truncate">({user.display_name})</span>
-        {/if}
-        {#if ownerKind !== 'user'}
-          <TagBadge color={ownerKind === 'agent' ? 'cyan' : 'violet'}>{ownerKindLabel(ownerKind)}</TagBadge>
-        {/if}
-      </div>
-      <div class="flex items-center gap-2 mt-0.5 text-[10px] text-(--text-secondary)">
-        <span class="px-1.5 py-0.5 rounded-full font-medium shrink-0
-          {user.is_active
-            ? 'bg-(--success)/10 text-(--success) border border-(--success)'
-            : 'bg-(--error)/10 text-(--error) border border-(--error)'}">
-          {user.is_active ? m.common_active() : m.common_disabled()}
-        </span>
-        <span class="opacity-40">&middot;</span>
-        <span class="font-mono tabular-nums">{activeKeyCount === 1 ? m.automation_keys_one() : m.automation_keys_many({ count: activeKeyCount })}</span>
-        {#if usageData}
-          <span class="opacity-40">&middot;</span>
-          <span class="font-mono tabular-nums">{m.user_card_requests({ count: formatCount(usageData.request_count) })}</span>
-          <span class="opacity-40">&middot;</span>
-          <span class="font-mono tabular-nums">{formatSpend(usageData.spend)}</span>
-        {/if}
-      </div>
-    </div>
-
-    <!-- Chevron — the official disclosure button and sole focus target -->
-    <button
-      type="button"
-      class="shrink-0 p-1 text-(--text-secondary) hover:text-(--text-primary) rounded-sm"
-      aria-expanded={expanded}
-      aria-label={expanded ? m.user_card_collapse({ email: user.email }) : m.user_card_expand({ email: user.email })}
-      onclick={(e) => { e.stopPropagation(); onToggleExpand(); }}
-    >
-      <span class="inline-flex transition-transform duration-200 {expanded ? 'rotate-180' : ''}">
-        <Icon name="chevronDown" size="sm" tone="neutral" />
-      </span>
-    </button>
-  </div>
-
-  <!-- Expanded details -->
-  {#if expanded}
-    <div class="border-t border-(--border) px-4 py-4 space-y-4">
-      <!-- User info: display name + status toggle -->
-      <div class="flex items-center justify-between gap-4">
-        <div class="flex items-center gap-2 text-sm min-w-0">
-          <span class="text-(--text-secondary) shrink-0">{m.user_card_display_name()}</span>
-          {#if editing}
-            <input
-              bind:value={editValue}
-              class="px-2 py-1 bg-(--bg-primary) border border-(--accent) rounded-sm text-sm text-(--text-primary) focus:outline-hidden"
-              onkeydown={handleKeydown}
-              onblur={saveEdit}
-            />
-          {:else}
-            <span
-              class="cursor-pointer hover:text-(--accent) text-(--text-primary) truncate transition-colors"
-              onclick={startEdit}
-              role="button"
-              tabindex="0"
-              onkeydown={(e) => { if (e.key === 'Enter') startEdit(); }}
-            >
-              {user.display_name || m.user_card_no_name()}
-            </span>
-          {/if}
-        </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <!-- Account LIFECYCLE (disable/enable/revoke) lives on the Auth page —
-               this page manages keys only. -->
-          {#if isHuman}
-            <a href={thref(slug, '/auth?tab=accounts')} class="text-xs text-(--accent) hover:underline">
-              {m.user_card_manage_account()}
-            </a>
-          {:else}
-            <a href={thref(slug, '/auth?tab=service-accounts')} class="text-xs text-(--accent) hover:underline">
-              {m.user_card_manage_service()}
-            </a>
+<ListRow testid="key-owner" name={user.email} description={user.display_name} {expanded} ontoggle={onToggleExpand}>
+  {#snippet badges()}
+    {#if ownerKind !== 'user'}<TagBadge color={ownerKind === 'agent' ? 'cyan' : 'violet'}>{ownerKindLabel(ownerKind)}</TagBadge>{/if}
+    {#if !user.is_active}<StatusChip label={m.common_disabled()} icon="blocked" tone="neutral" status="disabled" />{/if}
+  {/snippet}
+  {#snippet figures()}
+    <span>{liveKeys === 1 ? m.automation_keys_one() : m.automation_keys_many({ count: liveKeys })}</span>
+    {#if usage}
+      <span>{m.user_card_requests({ count: formatCount(usage.requests) })}</span>
+      <span>{formatSpend(usage.spend)}</span>
+    {/if}
+  {/snippet}
+  {#snippet details()}
+    <div class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <h3 class="text-sm font-medium text-(--text-primary)">{m.user_card_keys({ count: userKeys.length })}</h3>
+        <div class="flex items-center gap-4">
+          <button type="button" onclick={() => (renaming = true)} class="text-xs text-(--accent) hover:underline">{m.user_card_rename()}</button>
+          <a href={thref(slug, isHuman ? '/auth?tab=accounts' : '/auth?tab=service-accounts')} class="text-xs text-(--accent) hover:underline">
+            {isHuman ? m.user_card_manage_account() : m.user_card_manage_service()}
+          </a>
+          {#if ownerKind !== 'agent' && !(isHuman && isSystemTenant)}
+            <button type="button" onclick={() => (isHuman ? void openCreateKey() : (showMintAutomation = true))} disabled={preparing} class="btn-secondary py-1.5">
+              {m.user_card_new_key()}
+            </button>
           {/if}
         </div>
       </div>
 
-      <!-- Keys section -->
-      <div>
-        <div class="flex items-center justify-between mb-3">
-          <span class="text-sm font-medium text-(--text-primary)">
-            {m.user_card_keys({ count: userKeys.length })}
-          </span>
-        </div>
+      {#if ownerKind === 'agent'}
+        <p class="text-xs text-(--text-secondary)">{m.user_card_agent_key()}</p>
+      {:else if isHuman && isSystemTenant}
+        <p class="text-xs text-(--text-secondary)">{m.user_card_system_no_keys()}</p>
+      {/if}
+      <FormError message={prepareError} />
 
-        {#if userKeys.length > 0}
-          <div class="space-y-2">
-            {#each userKeys as key (key.id)}
-              <KeyCard
-                key_data={key}
-                usage={keyUsageMap[key.id] || null}
-                onRevoke={onKeyRevoke}
-                onEditBudget={(k) => { budgetKey = k; }}
-                onRotate={ownerKind === 'service' ? onKeyRotate : undefined}
-                builtIn={ownerKind === 'agent'}
-              />
-            {/each}
-          </div>
-        {:else}
-          <p class="text-xs text-(--text-secondary) py-2">{m.user_card_no_keys()}</p>
-        {/if}
-
-        {#if ownerKind === 'agent'}
-          <p class="mt-3 text-xs text-(--text-secondary)">
-            {m.user_card_agent_key()}
-          </p>
-        {:else if isHuman && isSystemTenant}
-          <p class="mt-3 text-xs text-(--text-secondary)">
-            {m.user_card_system_no_keys()}
-          </p>
-        {:else}
-          <button
-            class="mt-3 flex items-center gap-1.5 text-xs text-(--accent) hover:text-(--accent-hover) transition-colors font-medium"
-            onclick={() => (isHuman ? openCreateKey() : (showMintAutomation = true))}
-          >
-            <Icon name="plus" size="sm" tone="neutral" />
-            {m.user_card_new_key()}
-          </button>
-        {/if}
-        {#if workspacesError}
-          <div class="mt-2"><FormError message={workspacesError} /></div>
-        {/if}
-      </div>
+      <ListCard empty={userKeys.length === 0} emptyTitle={m.user_card_no_keys()}>
+        {#each userKeys as key (key.id)}
+          <KeyCard
+            key_data={key}
+            onRevoke={onKeyRevoke}
+            onEditBudget={(k) => (budgetKey = k)}
+            onRotate={ownerKind === 'service' ? onKeyRotate : undefined}
+            builtIn={ownerKind === 'agent'}
+          />
+        {/each}
+      </ListCard>
     </div>
-  {/if}
-</div>
+  {/snippet}
+</ListRow>
 
-<Modal open={showCreateKey} title={m.user_card_create_key()} onclose={() => showCreateKey = false} maxWidth="max-w-lg">
+{#if renaming}
+  <OwnerNameModal
+    email={user.email}
+    name={user.display_name ?? ''}
+    onsave={(name) => onRename(user.id, name)}
+    onclose={() => (renaming = false)}
+  />
+{/if}
+
+<Modal open={showCreateKey} title={m.user_card_create_key()} onclose={() => (showCreateKey = false)} maxWidth="max-w-lg">
   {#if workspaces.length === 0}
-    <p class="text-sm text-(--text-secondary)">
-      {m.user_card_no_workspace()}
-    </p>
+    <p class="text-sm text-(--text-secondary)">{m.user_card_no_workspace()}</p>
   {:else}
+    <FormError message={qosError} severity="warning" class="mb-4" />
     <CreateKeyForm
       {workspaces}
       {qosClasses}
       allowBudget={true}
       warningFor={keyWarning}
       onSubmit={handleCreateKeySubmit}
-      onDone={() => showCreateKey = false}
+      onDone={() => (showCreateKey = false)}
     />
   {/if}
 </Modal>
 
-<MintAutomationKeyModal
-  open={showMintAutomation}
-  serviceAccountId={user.id}
-  serviceAccountName={user.display_name || user.email}
-  onClose={() => (showMintAutomation = false)}
-  onMinted={() => onKeyUpdate?.()}
-/>
+{#if !isHuman}
+  <MintAutomationKeyModal
+    open={showMintAutomation}
+    serviceAccountId={user.id}
+    serviceAccountName={user.display_name || user.email}
+    onClose={() => (showMintAutomation = false)}
+    onMinted={onKeysChanged}
+  />
+{/if}
 
-<KeyBudgetModal
-  open={budgetKey !== null}
-  keyId={budgetKey?.id ?? null}
-  keyName={budgetKey?.name ?? null}
-  daily={budgetKey?.daily_budget}
-  monthly={budgetKey?.monthly_budget}
-  mode={budgetKey?.budget_mode}
-  dailySpent={budgetKey?.daily_spent}
-  monthlySpent={budgetKey?.monthly_spent}
-  onSave={saveKeyBudget}
-  onClose={() => { budgetKey = null; }}
-/>
+{#if budgetKey}
+  <KeyBudgetModal
+    open
+    keyId={budgetKey.id}
+    keyName={budgetKey.name ?? null}
+    daily={budgetKey.daily_budget}
+    monthly={budgetKey.monthly_budget}
+    mode={budgetKey.budget_mode}
+    dailySpent={budgetKey.daily_spent}
+    monthlySpent={budgetKey.monthly_spent}
+    onSave={saveKeyBudget}
+    onClose={() => (budgetKey = null)}
+  />
+{/if}

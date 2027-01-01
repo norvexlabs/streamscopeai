@@ -142,7 +142,8 @@ pub enum McpDisabledForm {
     /// false`).
     Member,
     /// A list of server names beside the servers (Gemini CLI's
-    /// `mcp.excluded`).
+    /// `mcp.excluded`). Where the template has no file for the servers and
+    /// `ssai run` gives them, one held off is not given.
     List,
     /// A list written only in a file of a project scope: Claude Code's
     /// `disabledMcpjsonServers` in `.claude/settings.json`, beside the server
@@ -306,6 +307,14 @@ pub struct ClientProfileTemplate {
     /// (checked when the profile is saved). Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendor_channels: Vec<ChannelId>,
+    /// The MCP servers `ssai run` gives the client at each start, for a
+    /// client that has no file the gateway may write them in outside a
+    /// project ([`crate::run_mcp`]): a JSON `{"mcpServers": {…}}`, rendered
+    /// with the gateway's servers that are on. A companion with no path is
+    /// then the same servers for a start without `ssai run`. Omitted from the
+    /// wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_mcp: Option<String>,
     pub body: String,
 }
 

@@ -1,4 +1,4 @@
-//! Per-(tenant, user, virtual_server) broadcast bus for MCP server-initiated events.
+//! Per-(tenant, account, virtual_server) broadcast bus for MCP server-initiated events.
 //!
 //! Backs the long-lived `GET /mcp/<slug>` SSE channel. Sources of events:
 //!
@@ -36,20 +36,21 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use streamscope_core::config::TenantId;
+use streamscope_core::ids::{McpAccount, VirtualServerId};
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 /// Wire bytes for one SSE event. Already encoded as `event: ... \ndata: ...\n\n`
 /// so the GET handler can pass it through verbatim.
 #[derive(Clone)]
 pub struct UserEvent(pub Bytes);
 
-/// Per-(tenant, user, virtual_server) broadcast bus. One sender lazily created
+/// Per-(tenant, account, virtual_server) broadcast bus. One sender lazily created
 /// per active user×VS. Senders with zero subscribers stay alive until
 /// `prune_idle()` runs; publish to a channel with no subscribers is a fast no-op.
 pub struct PerUserEventBus {
     capacity: usize,
-    senders: DashMap<(Uuid, Uuid, Uuid), broadcast::Sender<UserEvent>>,
+    senders: DashMap<(TenantId, McpAccount, VirtualServerId), broadcast::Sender<UserEvent>>,
 }
 
 impl PerUserEventBus {
@@ -60,20 +61,20 @@ impl PerUserEventBus {
         })
     }
 
-    /// Subscribe to events for `(tenant_id, user_id, virtual_server_id)`. The
+    /// Subscribe to events for `(tenant_id, account, virtual_server_id)`. The
     /// returned receiver stays open until dropped or until it lags more than
     /// `capacity` events behind; on lag it surfaces `RecvError::Lagged` and
     /// the GET handler drops the connection so the client can reconnect from
     /// a clean state.
     pub fn subscribe(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        virtual_server_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        virtual_server_id: VirtualServerId,
     ) -> broadcast::Receiver<UserEvent> {
         let entry = self
             .senders
-            .entry((tenant_id, user_id, virtual_server_id))
+            .entry((tenant_id, account, virtual_server_id))
             .or_insert_with(|| {
                 let (tx, _rx) = broadcast::channel(self.capacity);
                 tx
@@ -86,12 +87,12 @@ impl PerUserEventBus {
     /// (the audit row is the durable record).
     pub fn publish(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        virtual_server_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        virtual_server_id: VirtualServerId,
         ev: UserEvent,
     ) -> usize {
-        let key = (tenant_id, user_id, virtual_server_id);
+        let key = (tenant_id, account, virtual_server_id);
         let Some(tx) = self.senders.get(&key) else {
             return 0;
         };
@@ -124,13 +125,18 @@ impl PerUserEventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
 
     #[tokio::test]
     async fn subscribe_then_publish_delivers() {
         let bus = PerUserEventBus::new(16);
-        let t = Uuid::new_v4();
-        let u = Uuid::new_v4();
-        let v = Uuid::new_v4();
+        let t = a_tenant();
+        let u = McpAccount::new(Uuid::new_v4());
+        let v = VirtualServerId::new(Uuid::new_v4());
         let mut rx = bus.subscribe(t, u, v);
         let n = bus.publish(t, u, v, UserEvent(Bytes::from_static(b"data: hi\n\n")));
         assert_eq!(n, 1);
@@ -141,10 +147,10 @@ mod tests {
     #[tokio::test]
     async fn cross_user_isolation() {
         let bus = PerUserEventBus::new(16);
-        let t = Uuid::new_v4();
-        let v = Uuid::new_v4();
-        let u1 = Uuid::new_v4();
-        let u2 = Uuid::new_v4();
+        let t = a_tenant();
+        let v = VirtualServerId::new(Uuid::new_v4());
+        let u1 = McpAccount::new(Uuid::new_v4());
+        let u2 = McpAccount::new(Uuid::new_v4());
         let _rx1 = bus.subscribe(t, u1, v);
         let mut rx2 = bus.subscribe(t, u2, v);
         let _ = bus.publish(t, u1, v, UserEvent(Bytes::from_static(b"u1\n\n")));
@@ -156,10 +162,10 @@ mod tests {
     #[tokio::test]
     async fn cross_tenant_isolation() {
         let bus = PerUserEventBus::new(16);
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
-        let u = Uuid::new_v4();
-        let v = Uuid::new_v4();
+        let t1 = a_tenant();
+        let t2 = a_tenant();
+        let u = McpAccount::new(Uuid::new_v4());
+        let v = VirtualServerId::new(Uuid::new_v4());
         let _rx1 = bus.subscribe(t1, u, v);
         let mut rx2 = bus.subscribe(t2, u, v);
         let _ = bus.publish(t1, u, v, UserEvent(Bytes::from_static(b"t1\n\n")));
@@ -175,10 +181,10 @@ mod tests {
         // see the module-level "Why the key includes `virtual_server_id`"
         // section.
         let bus = PerUserEventBus::new(16);
-        let t = Uuid::new_v4();
-        let u = Uuid::new_v4();
-        let v1 = Uuid::new_v4();
-        let v2 = Uuid::new_v4();
+        let t = a_tenant();
+        let u = McpAccount::new(Uuid::new_v4());
+        let v1 = VirtualServerId::new(Uuid::new_v4());
+        let v2 = VirtualServerId::new(Uuid::new_v4());
         let mut rx_v1 = bus.subscribe(t, u, v1);
         let mut rx_v2 = bus.subscribe(t, u, v2);
         // Publish to v1 only.
@@ -199,9 +205,9 @@ mod tests {
     async fn no_subscribers_is_zero() {
         let bus = PerUserEventBus::new(16);
         let n = bus.publish(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
+            a_tenant(),
+            McpAccount::new(Uuid::new_v4()),
+            VirtualServerId::new(Uuid::new_v4()),
             UserEvent(Bytes::from_static(b"x\n\n")),
         );
         assert_eq!(n, 0);
@@ -210,9 +216,9 @@ mod tests {
     #[tokio::test]
     async fn prune_drops_idle_entries() {
         let bus = PerUserEventBus::new(16);
-        let t = Uuid::new_v4();
-        let u = Uuid::new_v4();
-        let v = Uuid::new_v4();
+        let t = a_tenant();
+        let u = McpAccount::new(Uuid::new_v4());
+        let v = VirtualServerId::new(Uuid::new_v4());
         {
             let _rx = bus.subscribe(t, u, v);
         }

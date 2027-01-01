@@ -13,6 +13,7 @@
   import EntityPicker, { type PickerItem } from '#lib/components/EntityPicker.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
@@ -51,7 +52,7 @@
     loadError = '';
     const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}/skills-mcp', { params: { path: { id } } });
     if (gen !== loadGen) return;
-    if (error || !data) loadError = extractError(error, m.skills_profile_load_failed());
+    if (error || !data) loadError = extractError(error);
     else show(data);
   }
   $effect(() => void load(profileId));
@@ -68,6 +69,7 @@
   }
 
   async function save() {
+    const shown = loadGen;
     saving = true;
     const { data, error } = await adminApi.PATCH('/api/v1/admin/profiles/{id}/skills-mcp', {
       params: { path: { id: profileId } },
@@ -75,11 +77,12 @@
     });
     saving = false;
     if (error || !data) {
-      if (extractErrorCode(error) === 'profile_changed') outdated = true;
+      if (extractErrorCode(error) === 'profile_changed' && shown === loadGen) outdated = true;
       else toast.error(m.skills_profile_save_failed(), { body: extractError(error) });
       return;
     }
-    show(data);
+    // The answer of a profile that was left stands under no other.
+    if (shown === loadGen) show(data);
     toast.success(m.skills_profile_saved());
   }
 
@@ -93,17 +96,17 @@
   let pickedServer = $state<PickerItem | null>(null);
 
   async function searchSkills(search: string): Promise<PickerItem[]> {
-    const { data } = await adminApi.GET('/api/v1/admin/skills', { params: { query: { search: search || undefined, limit: 20 } } });
-    foundSkills = new Map((data?.items ?? []).map((s) => [s.id, s]));
-    return (data?.items ?? []).map((s) => ({ id: s.id, label: s.name, sublabel: s.publisher || sourceLabel(s) }));
+    const { data, error } = await adminApi.GET('/api/v1/admin/skills', { params: { query: { search: search || undefined, limit: 20 } } });
+    if (error) throw new Error(extractError(error));
+    foundSkills = new Map(data.items.map((s) => [s.id, s]));
+    return data.items.map((s) => ({ id: s.id, label: s.name, sublabel: s.publisher || sourceLabel(s) }));
   }
 
   async function searchServers(search: string): Promise<PickerItem[]> {
-    const { data } = await adminApi.GET('/api/v1/admin/local-mcp-servers', { params: { query: { limit: 200 } } });
-    foundServers = new Map((data?.items ?? []).map((s) => [s.id, s]));
-    const q = search.trim().toLowerCase();
-    return (data?.items ?? [])
-      .filter((s) => `${s.name} ${s.slug}`.toLowerCase().includes(q))
+    const { data, error } = await adminApi.GET('/api/v1/admin/local-mcp-servers', { params: { query: { limit: 20, search } } });
+    if (error) throw new Error(extractError(error));
+    foundServers = new Map(data.items.map((s) => [s.id, s]));
+    return data.items
       .map((s) => ({ id: s.id, label: s.name, sublabel: s.slug }));
   }
 
@@ -153,7 +156,7 @@
 {/snippet}
 
 {#if loadError}
-  <FormError message={loadError} />
+  <ReadFailure title={m.skills_profile_load_failed()} error={loadError} onretry={() => void load(profileId)} />
 {:else if !now}
   <Skeleton variant="card" />
 {:else}

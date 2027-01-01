@@ -1,4 +1,31 @@
-//! Request-id minting.
+//! The ids of the things a request names, each a type of its own, and request-id minting.
+//!
+//! # One type for each thing
+//!
+//! A user, a workspace and a key are all UUIDs, and a function taking two bare ones
+//! compiles with them swapped. Each type here is one kind of id: a function that
+//! takes them refuses the wrong one, or the right ones in the wrong order.
+//!
+//! ```
+//! use streamscope_core::ids::{UserId, WorkspaceId};
+//! fn member(workspace: WorkspaceId, user: UserId) {}
+//! let (workspace, user) = (WorkspaceId::new(uuid::Uuid::nil()), UserId::new(uuid::Uuid::nil()));
+//! member(workspace, user);
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use streamscope_core::ids::{UserId, WorkspaceId};
+//! fn member(workspace: WorkspaceId, user: UserId) {}
+//! let (workspace, user) = (WorkspaceId::new(uuid::Uuid::nil()), UserId::new(uuid::Uuid::nil()));
+//! member(user, workspace);
+//! ```
+//!
+//! They are written, read and logged exactly as the UUID they hold. `new` is a claim
+//! about what the UUID names, so it belongs where the id is read (a row, a
+//! credential, a config body), never at a call that asks for one. There is no `From`
+//! or `Into`: a conversion that needs no name would let the swap back in.
+//!
+//! # Request ids
 //!
 //! Every fact row's `request_id` (LLM, media, analyze, MCP, A2A, web) and the
 //! admin plane's correlation id are minted here, as UUIDv7: the leading 48 bits
@@ -17,7 +44,75 @@
 //! translated response's or message's id, a minted tool-call id — carries the
 //! whole id, through [`client_id`].
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+macro_rules! id_types {
+    ($($(#[$doc:meta])* $name:ident;)*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            pub const fn new(id: Uuid) -> Self {
+                Self(id)
+            }
+
+            /// The UUID, for a record, a bind or a wire that carries it bare.
+            pub const fn uuid(self) -> Uuid {
+                self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(&self.0, f)
+            }
+        }
+
+        // As the UUID prints, so a log line reads the same whichever of the two it is given.
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Debug::fmt(&self.0, f)
+            }
+        }
+    )*};
+}
+
+id_types! {
+    /// A user of an organisation (`users.id`).
+    UserId;
+    /// A workspace of an organisation (`workspaces.id`).
+    WorkspaceId;
+    /// An API key (`api_keys.id`).
+    KeyId;
+    /// What a request authenticated with: an API key, an app or an MCP token, by its
+    /// own id ([`crate::auth::UserContext::credential`]). It keeps two credentials
+    /// apart, and is a [`KeyId`] only where it is known to be a key.
+    CredentialId;
+    /// A profile of any kind (`profiles.id`): tools, guardrail, transform, expert, client access,
+    /// skills and MCP.
+    ProfileId;
+    /// A QoS class of an organisation (`qos_classes.id`).
+    QosClassId;
+    /// A server that models are reached on (`upstream_servers.id`), never an MCP one.
+    ServerId;
+    /// An MCP virtual server, the one a client connects to.
+    VirtualServerId;
+    /// An MCP server behind a virtual one.
+    UpstreamId;
+    /// Whose stored MCP sign-ins and live MCP state a credential uses: its user's, or a
+    /// key's own ([`crate::auth::UserContext::account`]). Never a stand-in for a
+    /// [`UserId`]: audit rows and limits name the user.
+    McpAccount;
+    /// An A2A agent behind the gateway (`a2a_upstream_agents.id`).
+    A2aAgentId;
+    /// Whose A2A tasks a credential reaches: a service account's user, else its
+    /// [`McpAccount`]. The two differ for a service account's key, so neither
+    /// stands in for the other.
+    A2aAccount;
+}
 
 /// Mint a fresh request id (UUIDv7) for a fact row or an admin correlation id.
 ///
@@ -37,6 +132,18 @@ pub fn client_id(request_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_id_is_written_read_and_logged_as_its_uuid() {
+        let raw = Uuid::from_u128(0x1234);
+        let id = UserId::new(raw);
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, serde_json::to_string(&raw).unwrap());
+        assert_eq!(serde_json::from_str::<UserId>(&json).unwrap(), id);
+        assert_eq!(format!("{id} {id:?} {:?}", Some(id)), format!("{raw} {raw:?} {:?}", Some(raw)));
+        let keyed = std::collections::HashMap::from([(id, 1)]);
+        assert_eq!(serde_json::to_string(&keyed).unwrap(), format!("{{\"{raw}\":1}}"));
+    }
 
     /// `Uuid::now_v7` draws from one process-wide context, so ids are
     /// strictly increasing across every thread of a process — never across

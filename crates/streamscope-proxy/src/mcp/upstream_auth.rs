@@ -26,7 +26,7 @@ use streamscope_core::config::mcp::{McpAuthMode, McpUpstreamServer, McpUserInput
 use streamscope_core::mcp::header_inputs::{
     self, Filler, InputSpec, InputValues, ResolveError, UpstreamAuth,
 };
-use uuid::Uuid;
+use streamscope_core::ids::{McpAccount, UpstreamId};
 
 use super::upstream::UpstreamError;
 
@@ -88,10 +88,10 @@ pub fn pass_through_only(upstreams: &[McpUpstreamServer]) -> bool {
 /// kept for neither (the admin API refuses that binding; a snapshot that
 /// shows one anyway fails closed here).
 pub fn capture_client_inputs(inbound: &HeaderMap, upstreams: &[McpUpstreamServer]) -> HeaderMap {
-    let mut claims: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut claims: BTreeMap<String, BTreeSet<UpstreamId>> = BTreeMap::new();
     for u in upstreams {
         for name in client_header_names(u) {
-            claims.entry(name).or_default().insert(u.id);
+            claims.entry(name).or_default().insert(u.typed_id());
         }
     }
     let mut out = HeaderMap::new();
@@ -159,9 +159,9 @@ fn decrypt_values(
 /// No `Debug`: it holds plaintext.
 struct Decrypted {
     /// What the entry was decrypted from: the upstream's admin-input version
-    /// and the user whose values these are.
+    /// and the account whose values these are.
     cred_version: i64,
-    user_id: Option<Uuid>,
+    account: Option<McpAccount>,
     admin: Option<HashMap<String, String>>,
     user: Option<HashMap<String, String>>,
 }
@@ -173,7 +173,7 @@ struct Decrypted {
 /// request. An entry is read only for the admin-input version and user it was
 /// decrypted for. No `Debug`: it holds plaintext.
 #[derive(Default)]
-pub struct InputsMemo(Mutex<HashMap<Uuid, Arc<Decrypted>>>);
+pub struct InputsMemo(Mutex<HashMap<UpstreamId, Arc<Decrypted>>>);
 
 impl InputsMemo {
     /// Build the declared headers for one request to `upstream`: the admin's
@@ -232,13 +232,13 @@ impl InputsMemo {
         user: Option<&McpUserInputs>,
         log: Log,
     ) -> Arc<Decrypted> {
-        let user_id = user.map(|u| u.user_id);
+        let account = user.map(|u| McpAccount::new(u.user_id));
         let held = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&upstream.id)
-            .filter(|d| d.cred_version == upstream.cred_version && d.user_id == user_id)
+            .get(&upstream.typed_id())
+            .filter(|d| d.cred_version == upstream.cred_version && d.account == account)
             .cloned();
         if let Some(d) = held
             && (log == Log::Quiet || (d.admin.is_some() && d.user.is_some()))
@@ -249,7 +249,7 @@ impl InputsMemo {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(upstream.id, entry.clone());
+            .insert(upstream.typed_id(), entry.clone());
         entry
     }
 }
@@ -273,7 +273,7 @@ fn decrypt_for(upstream: &McpUpstreamServer, user: Option<&McpUserInputs>, log: 
     let admin = admin_values(upstream, log);
     Arc::new(Decrypted {
         cred_version: upstream.cred_version,
-        user_id: user.map(|u| u.user_id),
+        account: user.map(|u| McpAccount::new(u.user_id)),
         // The user's values are not read once the admin's fail: the request
         // stops at the admin's.
         user: admin.as_ref().and_then(|_| user_values(upstream, user, log)),
@@ -420,6 +420,7 @@ pub fn inputs_fingerprint(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use uuid::Uuid;
 
     /// An upstream declaring `headers` (a `server.json` `headers` array) with
     /// `fillers` (input id → filler).
@@ -477,6 +478,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::assert_matches;
+    use uuid::Uuid;
 
     fn one(name: &str, required: bool, secret: bool) -> serde_json::Value {
         json!({ "name": name, "isRequired": required, "isSecret": secret })

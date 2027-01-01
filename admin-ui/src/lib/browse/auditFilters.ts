@@ -7,6 +7,7 @@
 
 import type { AuditKind } from '#lib/api-types.js';
 import type { AuditFilterQuery } from '#lib/browse/planes.js';
+import { isIpAddress } from '#lib/browse/ipAddress.js';
 import { RESULT_FILTERS } from '#lib/detectorResults.js';
 import { LEVELS, oneOf, yesOrNo } from '#lib/filter-values.js';
 
@@ -56,6 +57,10 @@ export function auditFilterFields(v: FilterValues, kind: AuditKind, contentHidde
     app_id: v.app_id || undefined,
     app: v.app || undefined,
     run_id: v.run_id || undefined,
+    session_id: v.session_id?.trim() || undefined,
+    // One that is no address is left out (the API refuses it): the bar says so.
+    client_ip: v.client_ip && isIpAddress(v.client_ip.trim()) ? v.client_ip.trim() : undefined,
+    end_user: v.end_user?.trim() || undefined,
     surface: when(['web'], v.surface),
     operation: when(['web'], v.operation),
     host: content(when(['web'], v.host)),

@@ -22,12 +22,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use uuid::Uuid;
+use streamscope_core::config::TenantId;
 
 /// Per-(tenant, mcp_session) sequence allocator. Cheap; backed by `DashMap`
 /// for lock-free `fetch_add` semantics under concurrent SSE pumps.
 pub struct McpSseSequenceMap {
-    entries: DashMap<(Uuid, String), Entry>,
+    entries: DashMap<(TenantId, String), Entry>,
 }
 
 struct Entry {
@@ -54,7 +54,7 @@ impl McpSseSequenceMap {
 
     /// Allocate the next sequence number for `(tenant_id, session_id)`.
     /// Returns 0 for the first call, 1 for the second, etc.
-    pub fn next(&self, tenant_id: Uuid, session_id: &str) -> u64 {
+    pub fn next(&self, tenant_id: TenantId, session_id: &str) -> u64 {
         let key = (tenant_id, session_id.to_string());
         let mut entry = self
             .entries
@@ -95,11 +95,16 @@ impl McpSseSequenceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
 
     #[test]
     fn sequence_monotonic_per_session() {
         let map = McpSseSequenceMap::empty();
-        let t = Uuid::new_v4();
+        let t = a_tenant();
         assert_eq!(map.next(t, "s1"), 0);
         assert_eq!(map.next(t, "s1"), 1);
         assert_eq!(map.next(t, "s1"), 2);
@@ -108,7 +113,7 @@ mod tests {
     #[test]
     fn sessions_are_isolated() {
         let map = McpSseSequenceMap::empty();
-        let t = Uuid::new_v4();
+        let t = a_tenant();
         assert_eq!(map.next(t, "s1"), 0);
         assert_eq!(map.next(t, "s2"), 0);
         assert_eq!(map.next(t, "s1"), 1);
@@ -118,8 +123,8 @@ mod tests {
     #[test]
     fn tenants_are_isolated() {
         let map = McpSseSequenceMap::empty();
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
+        let t1 = a_tenant();
+        let t2 = a_tenant();
         assert_eq!(map.next(t1, "s"), 0);
         assert_eq!(map.next(t2, "s"), 0);
         assert_eq!(map.next(t1, "s"), 1);
@@ -129,7 +134,7 @@ mod tests {
     #[test]
     fn prune_drops_idle_entries() {
         let map = McpSseSequenceMap::empty();
-        let t = Uuid::new_v4();
+        let t = a_tenant();
         let _ = map.next(t, "s1");
         assert_eq!(map.len(), 1);
         // Sleep is ugly but the map's clock is `Instant`; test the boundary
@@ -143,7 +148,7 @@ mod tests {
     #[test]
     fn prune_keeps_recent_entries() {
         let map = McpSseSequenceMap::empty();
-        let t = Uuid::new_v4();
+        let t = a_tenant();
         let _ = map.next(t, "s1");
         let n = map.prune_idle(Duration::from_secs(60));
         assert_eq!(n, 0);

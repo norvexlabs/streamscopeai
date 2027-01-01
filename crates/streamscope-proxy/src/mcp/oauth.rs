@@ -33,10 +33,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use oauth2::{RefreshToken, Scope};
+use streamscope_core::config::TenantId;
 use streamscope_core::config::mcp::{McpAuthMode, McpUpstreamServer, McpUserCredential};
+use streamscope_core::ids::{McpAccount, UpstreamId};
 use streamscope_core::mcp::oauth_client;
 use streamscope_core::mcp::oauth_http::GuardedOauthHttpClient;
-use uuid::Uuid;
 
 use super::upstream::UpstreamError;
 
@@ -47,12 +48,12 @@ fn expiry_safety_margin_secs() -> i64 {
     crate::settings::proxy_settings().mcp_oauth_expiry_safety_margin_secs
 }
 
-type OverlayMap = DashMap<(Uuid, Uuid, Uuid), McpUserCredential>;
-/// Refresh-lock key. `tenant_id` participates for defense-in-depth: a `user_id`
+type OverlayMap = DashMap<(TenantId, McpAccount, UpstreamId), McpUserCredential>;
+/// Refresh-lock key. `tenant_id` participates for defense-in-depth: an account
 /// is already tenant-bound at admin-api, so a cross-tenant collision requires
 /// a UUID collision (impossible) — but every per-process map keyed on
 /// tenant-derived data must include `tenant_id` explicitly.
-type RefreshLockMap = DashMap<(Uuid, Uuid, Uuid), Arc<tokio::sync::Mutex<()>>>;
+type RefreshLockMap = DashMap<(TenantId, McpAccount, UpstreamId), Arc<tokio::sync::Mutex<()>>>;
 
 /// Per-process state for per-user OAuth — the single-flight refresh lock
 /// map plus a write-through overlay that bridges the gap between a
@@ -60,12 +61,12 @@ type RefreshLockMap = DashMap<(Uuid, Uuid, Uuid), Arc<tokio::sync::Mutex<()>>>;
 /// credential.
 #[derive(Default, Clone)]
 pub struct OauthState {
-    /// `(tenant_id, user_id, upstream_id) → most recently refreshed credential`.
+    /// `(tenant_id, account, upstream_id) → most recently refreshed credential`.
     /// Populated on refresh; consulted before the snapshot. Snapshot wins
     /// when its `expires_at` is the same or newer (rotation has propagated
     /// through the DB).
     pub overlay: Arc<OverlayMap>,
-    /// `(user_id, upstream_id) → mutex` used to serialize concurrent refresh
+    /// `(tenant_id, account, upstream_id) → mutex` used to serialize concurrent refresh
     /// attempts within a single proxy. Tokio mutex (async-aware).
     pub refresh_locks: Arc<RefreshLockMap>,
 }
@@ -81,12 +82,12 @@ impl OauthState {
     /// renewed token goes with it.
     pub fn lookup(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
         snapshot: Option<&McpUserCredential>,
     ) -> Option<McpUserCredential> {
-        let key = (tenant_id, user_id, upstream_id);
+        let key = (tenant_id, account, upstream_id);
         let Some(snap) = snapshot else {
             self.overlay.remove(&key);
             return None;
@@ -110,24 +111,24 @@ impl OauthState {
     /// Insert or replace a refreshed credential into the overlay.
     pub fn record_rotation(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
         cred: McpUserCredential,
     ) {
-        self.overlay.insert((tenant_id, user_id, upstream_id), cred);
+        self.overlay.insert((tenant_id, account, upstream_id), cred);
     }
 
     /// Acquire the single-flight refresh lock for `(tenant, user, upstream)`.
     /// Other concurrent requests for the same triple wait on the same mutex.
     pub fn refresh_lock_for(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
     ) -> Arc<tokio::sync::Mutex<()>> {
         self.refresh_locks
-            .entry((tenant_id, user_id, upstream_id))
+            .entry((tenant_id, account, upstream_id))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -153,8 +154,8 @@ pub fn is_expired(cred: &McpUserCredential) -> bool {
 /// the lock and re-check the overlay before triggering another refresh.
 pub async fn resolve_user_bearer(
     state: &Arc<OauthState>,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
     upstream: &McpUpstreamServer,
     snapshot_cred: Option<&McpUserCredential>,
     rotation_sink: Option<&Arc<dyn RotationSink>>,
@@ -162,7 +163,7 @@ pub async fn resolve_user_bearer(
     debug_assert_matches!(upstream.auth_mode, McpAuthMode::PerUserOauth);
 
     let cred = state
-        .lookup(tenant_id, user_id, upstream.id, snapshot_cred)
+        .lookup(tenant_id, account, upstream.typed_id(), snapshot_cred)
         .ok_or(UpstreamError::UserCredentialMissing)?;
 
     if !is_expired(&cred) {
@@ -171,13 +172,13 @@ pub async fn resolve_user_bearer(
 
     // Single-flight: serialize concurrent refreshes for the same triple. Waited
     // for here, so a caller that leaves also leaves the queue.
-    let lock = state.refresh_lock_for(tenant_id, user_id, upstream.id);
+    let lock = state.refresh_lock_for(tenant_id, account, upstream.typed_id());
     let guard = lock.lock_owned().await;
 
     // Re-check after acquiring the lock — another task may have refreshed
     // already and recorded the rotation in the overlay.
     let cred = state
-        .lookup(tenant_id, user_id, upstream.id, snapshot_cred)
+        .lookup(tenant_id, account, upstream.typed_id(), snapshot_cred)
         .ok_or(UpstreamError::UserCredentialMissing)?;
     if !is_expired(&cred) {
         return decrypt_access_token(&cred);
@@ -202,7 +203,8 @@ async fn renew_user_bearer(
     rotation_sink: Option<Arc<dyn RotationSink>>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<String, UpstreamError> {
-    let (tenant_id, user_id) = (cred.tenant_id, cred.user_id);
+    // The `user_id` of a stored credential is the account it was looked up for.
+    let (tenant_id, account) = (TenantId::from_config(cred.tenant_id), McpAccount::new(cred.user_id));
     let refresh_token = decrypt_refresh_token(&cred)?;
     let refreshed = call_token_endpoint(&upstream, &refresh_token).await?;
 
@@ -218,8 +220,8 @@ async fn renew_user_bearer(
         None => cred.encrypted_refresh_token.clone(),
     };
     let new_cred = McpUserCredential {
-        tenant_id,
-        user_id,
+        tenant_id: tenant_id.uuid(),
+        user_id: account.uuid(),
         upstream_server_id: upstream.id,
         encrypted_access_token: encrypted_access,
         encrypted_refresh_token: encrypted_refresh,
@@ -230,7 +232,7 @@ async fn renew_user_bearer(
 
     // Local overlay first — guarantees the next request in this process sees
     // the new credential immediately, before the snapshot push lands.
-    state.record_rotation(tenant_id, user_id, upstream.id, new_cred.clone());
+    state.record_rotation(tenant_id, account, upstream.typed_id(), new_cred.clone());
 
     // Write-back to admin-api through the edge outbox. Fire-and-forget — the
     // overlay covers the gap until the tenant's next config body. If the sink is missing
@@ -389,6 +391,11 @@ async fn call_token_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
 
     fn cred(expires_at: Option<DateTime<Utc>>) -> McpUserCredential {
         McpUserCredential {
@@ -429,13 +436,13 @@ mod tests {
     #[test]
     fn a_disconnected_account_takes_its_renewed_token_with_it() {
         let state = OauthState::new();
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let user = McpAccount::new(Uuid::new_v4());
+        let upstream = UpstreamId::new(Uuid::new_v4());
         let mut c = cred(None);
-        c.tenant_id = tenant;
-        c.user_id = user;
-        c.upstream_server_id = upstream;
+        c.tenant_id = tenant.uuid();
+        c.user_id = user.uuid();
+        c.upstream_server_id = upstream.uuid();
         let mut stored = c.clone();
         stored.expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
         stored.encrypted_access_token = "stored".into();
@@ -452,7 +459,8 @@ mod tests {
     #[test]
     fn a_renewed_token_never_outlives_the_connection_it_renewed() {
         let state = OauthState::new();
-        let (tenant, user, upstream) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (tenant, user, upstream) =
+            (a_tenant(), McpAccount::new(Uuid::new_v4()), UpstreamId::new(Uuid::new_v4()));
         let mut renewed = cred(Some(Utc::now() + chrono::Duration::seconds(3600)));
         renewed.connected_at = Some(Utc::now() - chrono::Duration::days(1));
         state.record_rotation(tenant, user, upstream, renewed);
@@ -467,22 +475,22 @@ mod tests {
     #[test]
     fn snapshot_with_newer_expires_at_replaces_overlay() {
         let state = OauthState::new();
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let user = McpAccount::new(Uuid::new_v4());
+        let upstream = UpstreamId::new(Uuid::new_v4());
         let old_overlay = {
             let mut c = cred(Some(Utc::now() + chrono::Duration::seconds(60)));
-            c.tenant_id = tenant;
-            c.user_id = user;
-            c.upstream_server_id = upstream;
+            c.tenant_id = tenant.uuid();
+            c.user_id = user.uuid();
+            c.upstream_server_id = upstream.uuid();
             c.encrypted_access_token = "overlay".into();
             c
         };
         let newer_snap = {
             let mut c = cred(Some(Utc::now() + chrono::Duration::seconds(3600)));
-            c.tenant_id = tenant;
-            c.user_id = user;
-            c.upstream_server_id = upstream;
+            c.tenant_id = tenant.uuid();
+            c.user_id = user.uuid();
+            c.upstream_server_id = upstream.uuid();
             c.encrypted_access_token = "snapshot".into();
             c
         };
@@ -498,9 +506,9 @@ mod tests {
     #[test]
     fn refresh_lock_returns_same_arc_for_same_triple() {
         let state = OauthState::new();
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let user = McpAccount::new(Uuid::new_v4());
+        let upstream = UpstreamId::new(Uuid::new_v4());
         let l1 = state.refresh_lock_for(tenant, user, upstream);
         let l2 = state.refresh_lock_for(tenant, user, upstream);
         assert!(Arc::ptr_eq(&l1, &l2));
@@ -514,10 +522,10 @@ mod tests {
         // `tenant_id` for defense-in-depth).
         // Different tenants must NOT share a refresh lock.
         let state = OauthState::new();
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let t1 = a_tenant();
+        let t2 = a_tenant();
+        let user = McpAccount::new(Uuid::new_v4());
+        let upstream = UpstreamId::new(Uuid::new_v4());
         let l1 = state.refresh_lock_for(t1, user, upstream);
         let l2 = state.refresh_lock_for(t2, user, upstream);
         assert!(!Arc::ptr_eq(&l1, &l2));

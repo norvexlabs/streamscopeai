@@ -8,19 +8,23 @@
    * absent from the MCP tokens view, which renders a virtual server and an
    * audience a CLI login does not have.
    */
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatTimeAgo } from '#lib/formatters.js';
+  import type { IconName, Tone } from '#lib/icons.js';
+  import { LatestRead } from '#lib/latestRead.js';
   import { Pagination as PaginationState } from '#lib/hooks.svelte.js';
   import Pagination from '#lib/components/Pagination.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
-  import Spinner from '#lib/components/Spinner.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -32,7 +36,7 @@
   const pager = new PaginationState({ limit: 50 });
 
   let rows = $state<CliSessionRow[]>([]);
-  let loading = $state(false);
+  let loading = $state(true);
   let error = $state('');
   let status = $state<StatusFilter>('active');
   let pendingRevoke = $state<CliSessionRow | null>(null);
@@ -43,28 +47,29 @@
     pendingRevoke = session;
   }
 
+  const reads = new LatestRead();
   async function load() {
-    loading = true;
-    error = '';
+    const landed = reads.begin(null);
     const { data, error: err } = await adminApi.GET('/api/v1/admin/cli/sessions', {
       params: { query: { limit: pager.limit, offset: pager.offset, status } },
     });
-    if (err) {
-      error = extractError(err);
-      rows = [];
-    } else {
-      rows = pager.absorbOffset(data);
-    }
+    if (!landed()) return;
     loading = false;
+    error = err ? extractError(err) : '';
+    if (data) rows = pager.absorbOffset(data);
   }
 
+  // Only the filter starts the list again: a page chosen in the pager is read by
+  // the pager's own `onchange`.
   $effect(() => {
     if (!activate) return;
     void status;
-    // A filter change must land on page 1 — keeping a page-3 offset across it
-    // renders an empty page that reads as "no sessions of this kind".
-    pager.reset();
-    void load();
+    untrack(() => {
+      rows = [];
+      loading = true;
+      pager.reset();
+      void load();
+    });
   });
 
   async function confirmRevoke() {
@@ -86,105 +91,71 @@
     void load();
   }
 
-  /** Lifecycle of one row, as a dot colour plus the phrase next to it. */
+  const CHIP: Record<'active' | 'revoked' | 'expired', { icon: IconName; tone: Tone }> = {
+    active: { icon: 'checkCircle', tone: 'success' },
+    revoked: { icon: 'blocked', tone: 'error' },
+    expired: { icon: 'clock', tone: 'neutral' },
+  };
+  /** Where a sign-in is in its life. */
   function lifecycle(s: CliSessionRow): { kind: 'active' | 'revoked' | 'expired'; label: string } {
-    if (s.revoked_at) return { kind: 'revoked', label: m.cli_sess_revoked() };
+    if (s.revoked_at) return { kind: 'revoked', label: m.cli_sess_filter_revoked() };
     const left = new Date(s.expires_at).getTime() - Date.now();
-    if (left <= 0) return { kind: 'expired', label: m.cli_sess_expired() };
+    if (left <= 0) return { kind: 'expired', label: m.cli_sess_filter_expired() };
     const hours = left / 3_600_000;
     if (hours >= 24) return { kind: 'active', label: m.portal_keys_status_days_left({ days: Math.round(hours / 24) }) };
     if (hours >= 1) return { kind: 'active', label: m.cli_sess_hours_left({ count: Math.round(hours) }) };
     return { kind: 'active', label: m.cli_sess_minutes_left({ count: Math.round(left / 60_000) }) };
   }
-
-  const DOT: Record<'active' | 'revoked' | 'expired', string> = {
-    active: 'bg-(--success)',
-    revoked: 'bg-(--error)',
-    expired: 'bg-(--text-secondary)',
-  };
 </script>
 
-<div class="space-y-4">
-  <div class="card p-4">
-    <div class="flex flex-wrap gap-3 items-end justify-between">
-      <p class="text-sm text-(--text-secondary) max-w-2xl">
-        <RichText text={m.cli_sess_intro()} codeClass="font-mono text-(--text-primary)" />
-      </p>
-      <FilterField label={m.common_status()} class="min-w-35">
-        <SelectInput bind:value={status}>
-          <option value="active">{m.cli_sess_filter_active()}</option>
-          <option value="revoked">{m.cli_sess_filter_revoked()}</option>
-          <option value="expired">{m.cli_sess_filter_expired()}</option>
-          <option value="all">{m.cli_sess_filter_all()}</option>
-        </SelectInput>
-      </FilterField>
-    </div>
-  </div>
+<p class="mb-3 max-w-3xl text-sm text-(--text-secondary)"><RichText text={m.cli_sess_intro()} /></p>
 
-  <FormError message={error} />
+<FilterBar class="mb-3">
+  <FilterField label={m.common_status()} class="min-w-36">
+    <SelectInput bind:value={status}>
+      <option value="active">{m.cli_sess_filter_active()}</option>
+      <option value="revoked">{m.cli_sess_filter_revoked()}</option>
+      <option value="expired">{m.cli_sess_filter_expired()}</option>
+      <option value="all">{m.cli_sess_filter_all()}</option>
+    </SelectInput>
+  </FilterField>
+</FilterBar>
 
-  <div class="card overflow-hidden">
-    {#if loading && rows.length === 0}
-      <div class="px-5 py-12 flex justify-center"><Spinner /></div>
-    {:else if rows.length === 0}
-      <EmptyState
-        title={m.cli_sess_empty()}
-        body={m.cli_sess_empty_body()}
-      />
-    {:else}
-      <div class="overflow-x-auto">
-        <table class="w-full text-sm">
-          <thead>
-            <tr class="border-b border-(--border) bg-(--bg-primary)">
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_device()}</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_user()}</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_signed_in()}</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.cli_sess_last_active()}</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title={m.cli_sess_keys_help()}>{m.common_keys()}</th>
-              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_status()}</th>
-              <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each rows as session (session.id)}
-              {const lc = $derived(lifecycle(session))}
-              <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
-                <td class="px-5 py-2.5 text-(--text-primary)">
-                  {session.device_name ?? m.cli_sess_unnamed()}
-                  <span class="ml-2 font-mono text-xs text-(--text-secondary)">{session.id.slice(0, 8)}…</span>
-                </td>
-                <td class="px-5 py-2.5 text-xs">{session.user_display_name ?? session.user_email}</td>
-                <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{formatTimeAgo(session.signed_in_at)}</td>
-                <td
-                  class="px-5 py-2.5 text-xs text-(--text-secondary)"
-                  title={session.last_used_at
-                    ? m.cli_sess_last_active_help()
-                    : m.cli_sess_no_activity()}
-                >{session.last_used_at ? formatTimeAgo(session.last_used_at) : '—'}</td>
-                <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{session.live_keys}</td>
-                <td class="px-5 py-2.5">
-                  <span class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)">
-                    <span class="w-1.5 h-1.5 rounded-full {DOT[lc.kind]}"></span>
-                    {lc.label}
-                  </span>
-                </td>
-                <td class="px-5 py-2.5 text-right">
-                  {#if !session.revoked_at || session.live_keys > 0}
-                    <button
-                      onclick={() => askRevoke(session)}
-                      class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm"
-                    >{m.common_revoke()}</button>
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-      <Pagination state={pager} onchange={load} itemsShown={rows.length} />
-    {/if}
-  </div>
-</div>
+<ListCard
+  {loading}
+  {error}
+  errorTitle={m.cli_sess_err_load()}
+  onretry={() => void load()}
+  empty={rows.length === 0}
+  emptyTitle={m.cli_sess_empty()}
+  emptyBody={m.cli_sess_empty_body()}
+>
+  {#each rows as session (session.id)}
+    {const lc = $derived(lifecycle(session))}
+    <ListRow
+      testid="cli-session-row"
+      name={session.device_name ?? m.cli_sess_unnamed()}
+      code={session.id.slice(0, 8)}
+      codeTitle={session.id}
+      description={session.user_display_name ? `${session.user_display_name} · ${session.user_email}` : session.user_email}
+    >
+      {#snippet badges()}
+        <StatusChip label={lc.label} icon={CHIP[lc.kind].icon} tone={CHIP[lc.kind].tone} status={lc.kind} />
+      {/snippet}
+      {#snippet figures()}
+        <span>{m.cli_sess_signed_in()} {formatTimeAgo(session.signed_in_at)}</span>
+        <span title={session.last_used_at ? m.cli_sess_last_active_help() : m.cli_sess_no_activity()}>{m.cli_sess_last_active()} {formatTimeAgo(session.last_used_at)}</span>
+        <span title={m.cli_sess_keys_help()}>{m.common_keys()} {session.live_keys}</span>
+      {/snippet}
+      {#snippet actions()}
+        {#if !session.revoked_at || session.live_keys > 0}
+          <button type="button" onclick={() => askRevoke(session)} class="text-xs text-(--error-text) hover:underline">{m.common_revoke()}</button>
+        {/if}
+      {/snippet}
+    </ListRow>
+  {/each}
+</ListCard>
+{#if !error}<Pagination state={pager} onchange={load} itemsShown={rows.length} />{/if}
 
 <ConfirmDialog
   open={pendingRevoke !== null}

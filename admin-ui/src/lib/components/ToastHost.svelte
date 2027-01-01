@@ -56,7 +56,7 @@
           <p class="text-xs mt-0.5 opacity-90 wrap-break-word">{t.body}</p>
         {/if}
         {#if t.code}
-          <p class="text-[10px] mt-1 font-mono opacity-70 uppercase tracking-wider">{t.code}</p>
+          <p class="text-xs mt-1 font-mono opacity-70">{t.code}</p>
         {/if}
       </div>
       <button

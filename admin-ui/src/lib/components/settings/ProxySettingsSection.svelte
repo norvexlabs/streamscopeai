@@ -10,8 +10,8 @@
   import { useSettingsForm } from '#lib/settingsForm.svelte.js';
   import { onMount } from 'svelte';
 
-  const form = useSettingsForm(m.settings_proxy_name(), { healing_enabled: true, debug_mode: false, stream_idle_timeout_secs: 300 });
-  const timeoutError = $derived(form.range('stream_idle_timeout_secs', { min: 1 }));
+  const form = useSettingsForm(m.settings_proxy_name(), ['healing_enabled', 'debug_mode', 'stream_idle_timeout_secs']);
+  const timeoutError = $derived(form.range('stream_idle_timeout_secs'));
 
   onMount(form.load);
 </script>
@@ -46,7 +46,7 @@
         {#snippet hint()}
           <HelpTooltip body={m.settings_proxy_idle_hint()} />
         {/snippet}
-        <NumberInput id="stream-idle-timeout" bind:value={form.value.stream_idle_timeout_secs} min={1} />
+        <NumberInput id="stream-idle-timeout" bind:value={form.value.stream_idle_timeout_secs} {...form.ranges?.stream_idle_timeout_secs} />
       </FormField>
     </div>
 

@@ -5,13 +5,16 @@
    * administrator's to give; the server refuses it too.
    */
   import { portalApi } from '#lib/portal-client.js';
-  import { extractError } from '#lib/api-helpers.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import { formatDate, formatTimeAgo } from '#lib/formatters.js';
   import { onRefresh, useDirtyForm } from '#lib/hooks.svelte.js';
   import { askedText, type LimitMetric } from '#lib/portalAccess.js';
   import { m } from '#lib/paraglide/messages.js';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import { toast } from '#lib/toast.svelte.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -38,15 +41,19 @@
   let reads = 0;
   async function load(ws: string) {
     const read = ++reads;
-    const { data, error } = await portalApi.GET('/api/v1/portal/workspaces/{id}/access-requests', {
-      params: { path: { id: ws }, query: { limit: 200 } },
-    });
-    if (read !== reads) return;
-    loadError = error ? extractError(error, m.portal_team_requests_err()) : '';
-    if (data) requests = data.items;
+    try {
+      const all = await fetchAllPages<Request>((offset, limit) =>
+        portalApi.GET('/api/v1/portal/workspaces/{id}/access-requests', { params: { path: { id: ws }, query: { limit, offset } } }));
+      if (read !== reads) return;
+      loadError = '';
+      requests = all;
+    } catch (e: unknown) {
+      if (read === reads) loadError = extractError(e);
+    }
   }
   $effect(() => {
     requests = [];
+    loadError = '';
     answering = null;
     void load(workspaceId);
   });
@@ -79,6 +86,7 @@
       saveError = extractError(error, m.portal_team_requests_err_answer());
       return;
     }
+    toast.success(approve ? m.portal_team_requests_approved() : m.portal_team_requests_declined());
     form.markClean();
     answering = null;
     await load(workspaceId);
@@ -87,35 +95,34 @@
 </script>
 
 {#if loadError}
-  <div class="mt-6"><FormError message={loadError} /></div>
+  <div class="mt-6"><ReadFailure title={m.portal_team_requests_err()} error={loadError} onretry={() => void load(workspaceId)} /></div>
 {/if}
 {#if requests.length > 0}
-  <div class="card mt-6" data-testid="team-requests">
-    <div class="px-6 py-4 border-b border-(--border) space-y-1">
+  <section class="mt-6 space-y-3" data-testid="team-requests">
+    <div class="space-y-1">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_team_requests()}</h2>
       <p class="text-xs text-(--text-secondary)">{m.portal_team_requests_blurb()}</p>
     </div>
-    <div class="divide-y divide-(--border)">
+    <ListCard empty={false} emptyTitle="" label={m.portal_team_requests()}>
       {#each requests as r (r.id)}
         {const high = $derived(above(r.content))}
-        <div class="px-6 py-3 flex items-center justify-between gap-4" data-testid="team-request">
-          <div class="min-w-0">
-            <p class="text-sm text-(--text-primary) wrap-break-word">{askedText(r.content, accountingCurrency())}</p>
-            <p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">
+        <ListRow testid="team-request" name={askedText(r.content, accountingCurrency())}>
+          {#snippet about()}
+            <p class="mt-0.5 text-xs text-(--text-secondary) wrap-break-word">
               {r.user_email} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span> {#if r.reason}· {r.reason}{/if}
             </p>
-            {#if high}<p class="text-xs text-(--warning-text) mt-0.5">{m.portal_team_requests_above()}</p>{/if}
-          </div>
-          <div class="flex items-center gap-3 shrink-0">
+            {#if high}<p class="mt-0.5 text-xs text-(--warning-text)">{m.portal_team_requests_above()}</p>{/if}
+          {/snippet}
+          {#snippet actions()}
             {#if !high}
-              <button type="button" onclick={() => open(r, true)} class="text-xs text-(--accent) hover:underline">{m.portal_team_requests_approve()}</button>
+              <button type="button" onclick={() => open(r, true)} class="btn-secondary">{m.portal_team_requests_approve()}</button>
             {/if}
-            <button type="button" onclick={() => open(r, false)} class="text-xs text-(--error) hover:underline">{m.portal_team_requests_decline()}</button>
-          </div>
-        </div>
+            <button type="button" onclick={() => open(r, false)} class="text-xs text-(--accent) hover:underline">{m.portal_team_requests_decline()}</button>
+          {/snippet}
+        </ListRow>
       {/each}
-    </div>
-  </div>
+    </ListCard>
+  </section>
 {/if}
 
 <FormModal

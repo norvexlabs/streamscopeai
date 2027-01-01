@@ -17,7 +17,7 @@ use streamscope_mcp_auth::ssrf::Egress;
 /// list lists it. Never per-tenant. IMDS stays refused whatever the list says.
 pub(crate) const A2A_EGRESS: Egress = Egress::Surface(Surface::A2a);
 
-const NOT_LISTED: &str = "the agent's address is not on the platform's a2a egress list";
+const NOT_LISTED: &str = "the agent's address is private, and the platform does not allow it yet. A platform administrator can add it under Settings → Egress → A2A agents";
 
 /// The client a call to `agent` goes through, vetted against the lists as
 /// they stand now. Over https: the pooled guarded client (`streaming` picks
@@ -60,7 +60,7 @@ async fn agent_client(agent: &A2aUpstreamAgent, streaming: bool) -> Result<reqwe
                     "a2a upstream refused: plain http reaches only a private address on the a2a egress list"
                 );
                 AppError::EgressRefused(
-                    "plain http reaches only a private address on the platform's a2a egress list".to_string(),
+                    "plain http is only for a private address that the platform allows. A platform administrator can add it under Settings → Egress → A2A agents".to_string(),
                 )
             }
             e => refused(&e),

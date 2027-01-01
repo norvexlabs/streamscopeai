@@ -10,8 +10,9 @@ describe('profileCount', () => {
 		});
 		// The Default and a Standalone own their whole content.
 		expect(profileCount(PROFILE_KINDS.tools, { ...layered, is_default: true })?.text).toBe('2 items');
-		expect(profileCount(PROFILE_KINDS.transform, { ...layered, standalone: true })?.text).toBe('2 items');
-		// A kind that does not layer counts the same whatever the mode.
+		expect(profileCount(PROFILE_KINDS.export, { ...layered, standalone: true })?.text).toBe('2 rules');
+		// A catalog's profile counts what runs in it, whatever the mode.
+		expect(profileCount(PROFILE_KINDS.transform, layered)?.text).toBe('2 programs');
 		expect(profileCount(PROFILE_KINDS.expert, layered)?.text).toBe('2 experts');
 	});
 

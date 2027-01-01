@@ -6,7 +6,7 @@
   import AccountsTab from '#lib/components/auth/AccountsTab.svelte';
   import ServiceAccountsTab from '#lib/components/auth/ServiceAccountsTab.svelte';
   import AppsTab from '#lib/components/auth/AppsTab.svelte';
-  import { getTabFromUrl } from '#lib/tabs.js';
+  import { useTabState } from '#lib/hooks.svelte.js';
   import type { PageProps } from './$types';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -21,22 +21,22 @@
     { id: 'apps', label: m.auth_tab_apps() },
   ];
 
-  let activeTab = $state<TabId>(getTabFromUrl(TAB_IDS, 'settings'));
+  const tab = useTabState<TabId>(TAB_IDS, 'settings');
 </script>
 
 <TabbedPage
   title={m.auth_page_title()}
   subtitle={m.auth_page_subtitle()}
   {tabs}
-  {activeTab}
-  onTabChange={(next) => (activeTab = next)}
+  activeTab={tab.current}
+  onTabChange={(next) => (tab.current = next)}
 >
-  {#snippet children(tab)}
-    {#if tab === 'settings'}
+  {#snippet children(active)}
+    {#if active === 'settings'}
       <AuthSettingsTab registration={data.oidcRegistration} />
-    {:else if tab === 'accounts'}
+    {:else if active === 'accounts'}
       <AccountsTab />
-    {:else if tab === 'service-accounts'}
+    {:else if active === 'service-accounts'}
       <ServiceAccountsTab />
     {:else}
       <AppsTab />

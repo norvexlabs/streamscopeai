@@ -17,8 +17,9 @@
 //! (`agent@streamscope.internal`) is the canonical instance; its provider-wildcard
 //! + `source='agent'` behaviour stays keyed off the agent email constant.
 
+use streamscope_core::ids::{UserId, WorkspaceId};
 use uuid::Uuid;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// The `auth_source` marker that identifies a non-human service-account `users`
 /// row. Kept distinct from `'oidc'`/`'header'`/NULL human provenance so human
@@ -33,8 +34,8 @@ pub const SERVICE_AUTH_SOURCE: &str = "service";
 /// the limit by making one.
 pub fn member_kind(
     auth_source: Option<&str>,
-    made_in: Option<Uuid>,
-    workspace_id: Uuid,
+    made_in: Option<WorkspaceId>,
+    workspace_id: WorkspaceId,
 ) -> streamscope_core::auth::member_limits::MemberKind {
     use streamscope_core::auth::member_limits::MemberKind;
     if auth_source == Some(SERVICE_AUTH_SOURCE) && made_in != Some(workspace_id) {
@@ -86,25 +87,25 @@ pub fn slugify(s: &str) -> String {
 /// portal; `None` for an administrator's. Returns the service account's `user_id`.
 pub async fn create_service_account(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     email: &str,
     display_name: &str,
-    made_in: Option<Uuid>,
-) -> Result<Uuid, sqlx::Error> {
+    made_in: Option<WorkspaceId>,
+) -> Result<UserId, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active, made_in_workspace_id) \
          VALUES ($1, $2, $3, $4, $5, true, $6)",
     )
     .bind(id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(email)
     .bind(display_name)
     .bind(SERVICE_AUTH_SOURCE)
-    .bind(made_in)
+    .bind(made_in.map(WorkspaceId::uuid))
     .execute(&mut *conn)
     .await?;
-    Ok(id)
+    Ok(UserId::new(id))
 }
 
 /// Ensure a platform-owned service account exists at `email`, creating it on
@@ -114,7 +115,7 @@ pub async fn create_service_account(
 /// [`create_service_account`], which refuses a taken one.
 pub async fn ensure_service_account(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     email: &str,
     display_name: &str,
 ) -> Result<(), sqlx::Error> {
@@ -124,7 +125,7 @@ pub async fn ensure_service_account(
          ON CONFLICT (tenant_id, email) DO NOTHING",
     )
     .bind(Uuid::new_v4())
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(email)
     .bind(display_name)
     .bind(SERVICE_AUTH_SOURCE)
@@ -138,23 +139,23 @@ pub async fn ensure_service_account(
 /// Idempotent. Adds as a plain `member`.
 pub async fn ensure_workspace_membership(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    workspace_id: Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
+    workspace_id: WorkspaceId,
 ) -> Result<(), sqlx::Error> {
     ensure_workspace_membership_role(conn, tenant_id, user_id, workspace_id, "member").await
 }
 
 /// Ensure the service account is a member of `workspace_id` with the given
 /// `role` (`member` | `manager`). Idempotent; upgrades the role on conflict so a
-/// portal automation account always reaches `manager`. Used when a workspace
-/// manager provisions a portal automation account that must carry manager
+/// portal service account always reaches `manager`. Used when a workspace
+/// manager provisions a portal service account that must carry manager
 /// authority over exactly that one workspace.
 pub async fn ensure_workspace_membership_role(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    workspace_id: Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
+    workspace_id: WorkspaceId,
     role: &str,
 ) -> Result<(), sqlx::Error> {
     // Upgrade-only on conflict: a `manager` is never silently downgraded to
@@ -166,9 +167,9 @@ pub async fn ensure_workspace_membership_role(
          ON CONFLICT (tenant_id, workspace_id, user_id) DO UPDATE SET role = EXCLUDED.role \
             WHERE workspace_members.role <> 'manager' AND EXCLUDED.role = 'manager'",
     )
-    .bind(workspace_id)
-    .bind(user_id)
-    .bind(tenant_id)
+    .bind(workspace_id.uuid())
+    .bind(user_id.uuid())
+    .bind(tenant_id.as_uuid())
     .bind(role)
     .execute(&mut *conn)
     .await?;
@@ -182,7 +183,7 @@ mod member_kind_tests {
 
     #[test]
     fn only_the_service_marker_is_a_service_account() {
-        let ws = Uuid::from_u128(1);
+        let ws = WorkspaceId::new(Uuid::from_u128(1));
         assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), None, ws), MemberKind::ServiceAccount);
         for person in [None, Some("oidc"), Some("header"), Some(""), Some("Service")] {
             assert_eq!(member_kind(person, None, ws), MemberKind::Person, "{person:?}");
@@ -192,7 +193,7 @@ mod member_kind_tests {
     /// Held to the default where its manager made it, and only there.
     #[test]
     fn an_account_a_manager_made_takes_the_default_of_that_workspace_alone() {
-        let (ws, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (ws, other) = (WorkspaceId::new(Uuid::from_u128(1)), WorkspaceId::new(Uuid::from_u128(2)));
         assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), Some(ws), ws), MemberKind::Person);
         assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), Some(ws), other), MemberKind::ServiceAccount);
     }

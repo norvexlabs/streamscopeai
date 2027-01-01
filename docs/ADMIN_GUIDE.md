@@ -20,7 +20,9 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
 - [How it works](#how-it-works)
   - [Sign in to the right organization](#sign-in-to-the-right-organization)
 
-- [Getting started](#getting-started)
+- [Getting started](#getting-started) — [the three steps](#the-three-steps), [what is on from the start](#what-is-on-from-the-start),
+  [what waits until you add something](#what-waits-until-you-add-something), [from Observe to Block](#from-observe-to-block),
+  [try it on one computer](#try-it-on-one-computer)
 
 - [A. Platform super-admin (SYSTEM tenant)](#a-platform-super-admin-system-tenant)
   - [Allow private destinations](#allow-private-destinations)
@@ -28,7 +30,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
 
 - [B. Tenant administration](#b-tenant-administration)
   - [1. Choose how people sign in](#1-choose-how-people-sign-in)
-  - [2. Providers — LLM Gateway page](#2-providers--llm-gateway-page)
+  - [2. Providers — LLM gateway page](#2-providers--llm-gateway-page)
   - [3. Workspaces — Governance → Workspaces page](#3-workspaces--governance--workspaces-page)
   - [4. Issue and review keys](#4-issue-and-review-keys)
   - [5. Connect tools and agents](#5-connect-tools-and-agents)
@@ -58,6 +60,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [4c. Automation recipes (curl)](#4c-automation-recipes-curl)
   - [Remote MCP servers](#remote-mcp-servers)
   - [Search and call: many MCP tools in one connection](#search-and-call-many-mcp-tools-in-one-connection)
+  - [Give an MCP server to everyone](#give-an-mcp-server-to-everyone)
   - [Run code: one program for many tool calls](#run-code-one-program-for-many-tool-calls)
   - [Skills and local servers you trust](#skills-and-local-servers-you-trust)
   - [How much developers do alone](#how-much-developers-do-alone)
@@ -79,6 +82,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [What a client sees when a request is refused](#what-a-client-sees-when-a-request-is-refused)
   - [MCP protocol versions behind a virtual server](#mcp-protocol-versions-behind-a-virtual-server)
 
+  - [Send notifications to Slack, Mattermost or a webhook](#send-notifications-to-slack-mattermost-or-a-webhook)
 - [Appendix — UI pages & routes](#appendix--ui-pages--routes)
 
 - [Troubleshooting](#troubleshooting)
@@ -108,7 +112,7 @@ gateway checks Engineering's permissions. A provider available only to Support s
 
 The client sends a request to the gateway. The gateway checks the key, the workspace grants,
 the rate limits and the available budget. It selects a route for the requested alias and applies
-the relevant policies. You can review the result in **Audit Log**.
+the relevant policies. You can review the result in **Audit log**.
 
 The gateway can translate between OpenAI Chat Completions, OpenAI Responses, Anthropic Messages
 and Google Gemini. [Protocol translation](#protocol-translation) explains what changes when
@@ -147,29 +151,205 @@ Older browsers may display incorrect colours or omit styles.
 
 ## Getting started
 
-Your first task is to send one request and find it in the audit log. You need a tenant administrator
-account, a provider that supports model discovery, its API key and a client you can use for a test.
-Allow about 30 minutes. If you have no organization yet, start with [platform setup](#a-platform-super-admin-system-tenant).
+A new organization is ready for safe work from the start. You add three things: a provider, a person, and that person's
+computer. Then the person works, and you see what they do. Everything else on this page is optional.
 
-1. Open your invitation and set a password, or use the initial credentials from your operator.
-   Sign in at `/login/acme`. Check the organization in the dashboard address.
-2. Open **Configuration → Gateways → LLM**. Select **+ Add Server**, choose your provider
-   and enter its key. Leave **Discover and mirror this server's models** selected. Finish the wizard and check that models appear.
-   For a private server, ask the platform administrator to [allow its address](#allow-private-destinations) first.
-3. Open **Governance → Workspaces → Default → Access**. Under **LLM providers**, select
-   **+ Add** and choose the provider. Check that it appears in the list.
-4. Open **Auth → Accounts**. Give your test user gateway access. Add that user to **Default**
-   in **Workspaces**. Console access alone does not give you a gateway key.
-5. In **Governance → Keys**, expand the user and create a gateway key for **Default**.
-   Copy it now. You can only see the full key once.
-6. Set the client's base URL to the gateway address from your operator. Use the gateway key
-   and a model alias from step 2. Send a short message. For client settings, see
-   [Configure a client by hand](PORTAL_GUIDE.md#configure-a-client-by-hand).
-7. Open **Observability → Audit Log**. Find the request by user and time. Check its status
-   and model. Open **Dashboard** for usage and **Sessions** for the conversation.
+You need an administrator account of the organization, and the API key of one provider. If you have no organization yet,
+start with [platform setup](#a-platform-super-admin-system-tenant).
 
-If the request fails, [check the key and workspace](#troubleshooting) before creating another key.
-Changes can take a few seconds to reach the gateway.
+> **An organization that exists already keeps its settings.** What this section says about the start is for an organization
+> created with version 2027.1.1 or later. An update changes none of your choices.
+
+### The list "Finish setting up"
+
+The **Overview** shows a list of what your organization still lacks. A step is **Done** when the organization has the thing,
+wherever you added it. **Set up** opens the right page, or lets you choose the model.
+
+| Step | Needed? |
+|---|---|
+| **Provider**, that the **Default** workspace can use | Required |
+| **First person**, in the **Default** workspace | Required |
+| **LLM for the experts** | Optional |
+| **Decision model** | Optional |
+| **Classifier** | Optional |
+| **Search engine** | Optional |
+
+When the two required steps are done, select **Finish setup**. The list goes away for good, also if you remove a provider or a
+model later. You can still add each part on its own page. You may finish earlier: do it if you do not need a step, for example
+when only an inline gateway reports to Streamscope. Another workspace counts too, when it has both a provider
+and a person. A provider without a model, a pass-through provider and a service account do not count.
+
+### The three steps
+
+**Step 1. Add a provider, and give it to the Default workspace.**
+
+1. Open your invitation and set a password, or use the first password from your operator. Sign in at `/login/acme`.
+2. Open **Configuration → Gateways → LLM**. Select **+ Add server**, choose your provider and enter its key. Leave
+   **Discover and mirror this server's models** selected. For a server with a private address, the platform administrator
+   must [allow the address](#allow-private-destinations) first.
+3. On the last step, **Who can use it** already has the **Default** workspace. Keep it, finish, and check that models appear.
+
+**Do you host the model yourself? Look at its context window.** A coding tool sends its own instructions and the list of its tools
+with each request, before the first word of the person. We tried a small model with a window of 32,000 tokens: every tool worked for
+short questions, but Claude Code had to shorten the conversation early and sometimes lost the question. Use a larger window for real work.
+
+**Step 2. Add a person to the Default workspace.**
+
+1. Open **Auth → Accounts** and choose **+ New account**. Enter the person's email address and choose **Gateway user**.
+   Set a password, if people do not sign in with your company's single sign-on.
+2. Under **Workspaces**, **Default** is already selected. Keep it: a person in no workspace can use nothing.
+3. Send them the portal address, for example `https://ai.example.com/portal/login/acme`.
+
+You make no key for them. The `ssai` tool gets the keys that their AI tools need, and nobody has to copy one.
+
+**Step 3. The person sets up their tools and starts one.** On their own computer:
+
+```bash
+curl -fsSL https://ai.example.com/api/v1/cli/install.sh | sh
+ssai login https://ai.example.com/portal/t/acme
+ssai provision
+cd ~/projects/my-app
+ssai run claude-code
+```
+
+`ssai provision` writes the settings and says how to start each tool:
+
+```console
+$ ssai provision --client claude-code
+Your workspace gives these MCP servers to everyone: web
+
+✓ Claude Code provisioned → ~/.claude/settings.json
+  Run: ssai run claude-code
+  MCP servers: web (given at each `ssai run claude-code`)
+  default model: team-model
+
+✓ Done. Your tools now talk to the gateway — try one, then check usage in the portal.
+```
+
+The [Quick start](PORTAL_GUIDE.md#quick-start-your-first-session) of the Portal Guide explains each command, for Windows too.
+
+**Look at the result.** Open **Observability → Sessions**: the conversation is there, with its model, its tokens and its
+cost. In **Audit log**, the request shows the sandbox that it came from.
+
+If a request fails, see [Troubleshooting](#troubleshooting). A change can take a few seconds to reach the gateway.
+
+> **Do you try the product on your own computer, with an address that starts with `http://localhost`?** The same three steps
+> work. See [Try it on one computer](#try-it-on-one-computer).
+
+### What is on from the start
+
+| Area | At the start | What it means | Where you change it |
+|---|---|---|---|
+| **Keys** | **No personal API keys** is on | Nobody makes a key by hand. `ssai` gets a short key for each run. Service accounts have keys as usual | **Portal & clients**, the profile, **Sandbox**. See [No personal API keys](#no-personal-api-keys) |
+| **Sandbox** | **Enforce** | A person's tool works only when it is started with `ssai run`. A request from outside is refused | The same tab. See [Ask for the sandbox](#ask-for-the-sandbox) |
+| **Network of the sandbox** | The internet is open. **Internal networks** and **Paste and file-sharing sites** are blocked. Developers add no network profile of their own | An agent can read documentation and install packages. It cannot reach your internal servers | The same tab, and [Destinations](#9c-portal--clients-and-destinations--governance--portal--clients--destinations) |
+| **AI clients** | Every tool that `ssai run` can start is offered | A tool with its own window, such as Cursor, cannot run in the sandbox | The same profile, **Clients** |
+| **Tool rules** | The Default workspace uses the profile **In a sandbox**. Every other workspace uses the **Default** profile. Both **block** | Normal work goes on. What leaves the sandbox is stopped, also `git push`, publishing and deploying | [Two ready-made tool profiles](#two-ready-made-tool-profiles) |
+| **Web pages** | The server **web** is given to everyone in the Default workspace | Each tool can read web pages through the gateway. There is no search until you add a search engine | The workspace, **Access**. See [Web search and fetch](#web-search-and-fetch) |
+| **Personal information** | Card numbers, IBANs, the French NIR and the Italian Codice Fiscale are looked for in what people write, in **Observe** | A number is recorded, and the request is sent as it is. In **Block**, the model gets `[REDACTED:CREDIT_CARD]`. An e-mail or an IP address is ordinary work, and is not looked for | **Guardrail → Profiles**. See [Personal information](#personal-information) |
+| **Skills and local MCP servers** | **Locked** | A tool does not start with one that you did not approve | [Skills and local servers you trust](#skills-and-local-servers-you-trust) |
+| **Limits** | 120 LLM, 300 MCP and 60 A2A requests a minute for each member. No budget | One agent in a loop cannot use everything | The workspace, **Limits** |
+| **Records** | Requests and conversations are kept for 30 days | You can read each session | [Organization settings](#organization-settings) |
+
+**When a person needs more, they ask.** The refusal gives them the command, for example
+`ssai request network downloads.example.com`. You answer in **Governance → Access requests**
+([Access requests](#access-requests)).
+
+**The two things that surprise people first:**
+
+| What they see | Why | What you can do |
+|---|---|---|
+| Their agent cannot run `git push` | The profile **In a sandbox** stops what leaves the sandbox | The person pushes from their own terminal. Or open the profile and switch off the rule **git push** |
+| Their tool does not start because of a skill in the project's repository | Skills are **Locked**, and the skills of a project count too | Approve the skill, or choose **Guided** |
+
+### What waits until you add something
+
+These parts are switched on, but each one needs something that only you can give. Until then it does nothing: no request is
+slower, nothing fails, and no notification comes. With no classifier, web pages and MCP results pass without this check.
+
+| You add | What starts to work |
+|---|---|
+| A **decision model** for the guardrail | The question **Outside the request?** records each tool call that goes beyond what the user asked for |
+| An **LLM** for the experts | Six experts read each session after it is finished: security, tool policy, cost, compliance, quality and session linkage |
+| A **classifier** | It records the web pages, the MCP results and the results of the user's own tools that hide instructions |
+| A **search engine** | The tool `web_search` appears beside `web_fetch` |
+
+**Add an LLM and a decision model (optional).** The gateway asks them as the **Agent** workspace.
+
+1. Add the server of the model, as in step 1. For a decision model, see [Decision models](#decision-models).
+2. On the **Overview**, in **Finish setting up**, select **Set up** beside **LLM for the experts** or **Decision model**, and choose
+   the model. The **Agent** workspace gets access to its provider. The decision model serves the guardrail and the experts.
+
+Did you finish the setup already? Then do it on these pages:
+
+1. Open **Governance → Workspaces → Agent → Access**, and give it the provider.
+2. For the experts, open **Governance → Experts → Definitions**. In the card **Default models**, choose the **LLM**.
+3. For the guardrail, open **Governance → Guardrail → Definitions**. In the card **Default decision model**, choose the model.
+
+The experts start within a minute, then read every hour. A session is read when it had no request for 30 minutes (the **session
+cooldown**), so the session you just made is not there at once. They also read the sessions that finished before you chose the
+LLM. The calls cost money: set a budget on the **Agent** workspace first, if you have many sessions.
+
+**Add a classifier (optional).** Your operator can install one
+(Operator Guide, *Extensions*), or you can use a hosted service. Open **Governance → Guardrail → Definitions**, choose **+ New detector**,
+then **A classifier**. Your **first** classifier starts to read by itself, in the Default profile:
+
+| Text | An example |
+|---|---|
+| **Web pages** | A page that hides an instruction for the model |
+| **MCP results** | An issue or a ticket that an MCP server returns |
+| **Tool results from the client** | A file that the AI tool reads, or the output of a command such as `cat` |
+
+It starts in **Observe**: it records what it finds and blocks nothing, because a mistake would hide a page or a file that a
+person needs. Look at what is recorded for some days. When it is right, make it block: see
+[From Observe to Block](#from-observe-to-block).
+
+Press **Test** on its card. Any later classifier reads nothing until you add it to a text. See [Screen content](#screen-content).
+
+**Add a search engine (optional).** Open **Gateways → MCP → Web**, choose a search service and use **Test search**. See
+[Web search and fetch](#web-search-and-fetch).
+
+### From Observe to Block
+
+**The idea.** What acts on a person's **actions** blocks from the start: the sandbox, its network and the tool rules. What reads
+**texts** only records at the start: a mistake would hide a page, a file or a number that a person needs for their work.
+
+**Example.** An AI tool runs `cat README.md` in a project that somebody else wrote. The file hides an instruction for the model. Your
+classifier finds it, and you see it on the request. In **Observe**, the model still reads the file. In **Block**, it reads a notice in
+place of the file.
+
+To make a detector act:
+
+1. Open **Observability → Audit log** and look at the requests with a finding. Are they real problems?
+2. Open **Governance → Guardrail → Profiles**, then the **Default** profile.
+3. Click the detector on the text, for example your classifier on **Web pages**. Set **Mode** to **Block**, and save.
+
+Do it for one text at a time. This is a good order:
+
+| Order | Text | What Block does |
+|---|---|---|
+| 1 | **Web pages** | The model reads a notice in place of the page |
+| 2 | **MCP results** | The model reads a tool error in place of the result |
+| 3 | **Personal information** on **User messages** | The model gets `[REDACTED:CREDIT_CARD]` in place of the number |
+| 4 | **Tool results from the client** | The model reads a notice in place of the file or of the output of the command |
+
+**Personal information** does not read the results of tools: a card number in a file that a tool reads goes to the model, in both modes.
+To keep a file from the model, use a [tool rule](#tool-rules).
+
+If the classifier stops answering, texts pass without this check. To stop them instead, choose **Block** and set **If there is no
+answer** to **Stop it**.
+
+### Try it on one computer
+
+A gateway on your own computer has an address such as `http://localhost:8080`, without HTTPS. Nothing needs to be switched off for
+it: follow [the three steps](#the-three-steps), with yourself as the person.
+
+| You want | What to know |
+|---|---|
+| **To start an AI tool** | `ssai run` works with this address on Linux and macOS, for example with Claude Code, OpenCode, Codex and Qwen Code |
+| **To send one request by hand** | Use a service account: it is never asked for the sandbox. Create it as in [Service accounts](#service-accounts), and give it a gateway key for the **Default** workspace. See [Configure a client by hand](PORTAL_GUIDE.md#configure-a-client-by-hand) |
+
+For other people, install the gateway with HTTPS: without it, passwords and keys cross the network in clear text.
 
 ## A. Platform super-admin (SYSTEM tenant)
 
@@ -180,7 +360,7 @@ their initial passwords in `credentials.txt`. For another organization, start at
    an email address and password. Sign in through `/system`.
 2. Check any [private destinations](#allow-private-destinations) the organization needs.
    Run experts and test requests in the customer tenant. SYSTEM is for administration only.
-3. Open **Platform → Tenants → + Create Tenant**. Enter the name and **Admin email**.
+3. Open **Platform → Tenants → + New tenant**. Enter the name and **Admin email**.
    Check the slug. It becomes part of the sign-in address. Streamscope creates the initial
    policy, scripts, experts, pricing, application registry and agent account.
 4. Copy the invitation link now. The console displays it once. Send it privately to the
@@ -193,9 +373,9 @@ their initial passwords in `credentials.txt`. For another organization, start at
 **Emergency**. This switches the organization back to internal sign-in and keeps the OIDC settings.
 The administrator accepts with their OIDC email address and corrects the configuration.
 
-**Destroy Tenant** permanently deletes the organization's users, keys, sessions, audit records,
+**Destroy tenant** permanently deletes the organization's users, keys, sessions, audit records,
 transforms, experts and configuration. If you intend to delete the organization, verify its name
-on the tenant page before you select **Destroy Tenant** and type the slug to confirm.
+on the tenant page before you select **Destroy tenant** and type the slug to confirm.
 
 ### Allow private destinations
 
@@ -209,6 +389,7 @@ Allowing a private network there can let users or outside callers reach it.
 | An OIDC service | **Identity providers** |
 | A search backend or classifier | **Extensions** |
 | A product your organizations send sessions to | **Session export** |
+| A chat server or a service your organizations send notifications to | **Notification channels** |
 | A token service | **Upstream token endpoints** |
 | Private pages or client metadata | **Web fetch** or **Client metadata documents** |
 
@@ -224,7 +405,7 @@ Open **Platform** in SYSTEM. Choose the page for the task you need.
 - **Overview** (`/admin/overview`) — platform-wide edge infrastructure: throughput, the gateway's
   own p95 latency overhead, and resource/memory pressure across edge instances.
 - **Tenants** (`/admin/tenants`) — create and manage customer tenants and their invites (steps 3–4).
-- **Edge Nodes** (`/admin/edge`) — the gateway (proxy) nodes, how many replicas of each are
+- **Edge nodes** (`/admin/edge`) — the gateway (proxy) nodes, how many replicas of each are
   syncing, whether every replica holds the current config, when each last synced, and the global
   proxy log level — confirm the fleet is in sync after a config change. (The single-VM appliance
   shows one node; a scaled Kubernetes deploy shows several replicas.) Each replica keeps audit
@@ -331,7 +512,8 @@ Your operator can also limit the networks administrators connect from. If the co
 available from your network address, your account is fine: connect from an allowed network or ask the
 operator. The portal stays open from everywhere.
 
-In **Accounts**, choose **+ Add** or **Edit**. One email address can have either or both kinds of access.
+In **Accounts**, choose **+ New account**, or the name of a person to change them. One email address can have
+either or both kinds of access.
 
 | Access | What it allows |
 |---|---|
@@ -376,7 +558,7 @@ is refused. Dana's console access, keys, sessions and budget stay out of reach.
 | A linked person's address changes at the provider | They keep their account. Its address here stays the old one until you change it in **Accounts → Edit**. [Apps](#3c-apps-applications-your-people-already-sign-in-to) keep finding the person too. |
 | Another person signs in with the address of a linked account | Refused. |
 | Nobody is linked to the account yet | The first sign-in with its address links it. |
-| You change the **Issuer URL** | Every account, **portal** and **console**, is linked again by the next sign-in with its address. So first bring changed addresses up to date, and remove the accounts of people who left: their `ssai` and MCP sign-ins go with the account. For a **console** account, the person must also be in your **Admin Group** or **Read-only Group**: otherwise their sign-in is refused. Add them to the group at your provider. The last active administrator must be in the **Admin Group**. When you have set no group, every such sign-in is refused until you choose **Unlink**, so set an **Admin Group** before you save the new URL. The first sign-in at the new URL ends the earlier console sessions of the account. Accounts that use the Primary SID keep their link, on both, when the new URL is the same AD FS under another name: another person of the same Windows domain is refused, also with the same address. Add the **Primary SID** rule at the new address first: without it, AD FS sign-ins to these accounts are refused. Keep the [emergency invite](#a-platform-super-admin-system-tenant) at hand before such a change. The platform organization has no emergency invite: there, check the addresses and the groups before you save the new URL, and set an **Admin Group** if you have none. |
+| You change the **Issuer URL** | Every account, **portal** and **console**, is linked again by the next sign-in with its address. So first bring changed addresses up to date, and remove the accounts of people who left: their `ssai` and MCP sign-ins go with the account. For a **console** account, the person must also be in your **Admin group** or **Read-only group**: otherwise their sign-in is refused. Add them to the group at your provider. The last active administrator must be in the **Admin group**. When you have set no group, every such sign-in is refused until you choose **Unlink**, so set an **Admin group** before you save the new URL. The first sign-in at the new URL ends the earlier console sessions of the account. Accounts that use the Primary SID keep their link, on both, when the new URL is the same AD FS under another name: another person of the same Windows domain is refused, also with the same address. Add the **Primary SID** rule at the new address first: without it, AD FS sign-ins to these accounts are refused. Keep the [emergency invite](#a-platform-super-admin-system-tenant) at hand before such a change. The platform organization has no emergency invite: there, check the addresses and the groups before you save the new URL, and set an **Admin group** if you have none. |
 | You change the **Client ID** | Every account is linked again by address, as above, with the same condition for **console** accounts. Some providers (Microsoft Entra ID, and AD FS without the **Primary SID** rule) give each person a new identifier for each client, so the old link says nothing. Accounts that use the Primary SID keep their link, on both. |
 | An administrator disabled the account | Refused, also when the person's address changed. With AD FS, a new person who got the user name is refused too while the disabled account has no Primary SID: remove that account. |
 
@@ -397,12 +579,12 @@ Remove the accounts of people who leave, above all those who have not signed in 
 2026.12.47: nobody is linked to them yet. Sign-in through a reverse proxy receives only an address, so it still finds a
 person by it.
 
-### 2. Providers — **LLM Gateway** page
+### 2. Providers — **LLM gateway** page
 
 Open **Configuration → Gateways → LLM**. An upstream server supplies models. The downstream
 provider is what you grant to a workspace.
 
-1. Choose **+ Add Server**. Under **Provider**, name the server and select the service.
+1. Choose **+ Add server**. Under **Provider**, name the server and select the service.
    Choose whether you supply the credential or [clients bring their own](#byok-pass-through-providers).
 2. Under **Connection**, check the address and credential. The protocol determines the message
    format. The transport determines the address and how the credential travels.
@@ -421,13 +603,15 @@ provider is what you grant to a workspace.
 
 ### 3. Workspaces — **Governance → Workspaces** page
 
-1. Open **Default** for a first test. Choose **+ New Workspace** if a team needs different
+1. Open **Default** for a first test. Choose **+ New workspace** if a team needs different
    permissions, limits or policies.
 2. Open **Access**. Under **LLM providers**, choose **+ Add** and select the downstream provider.
    Grant **MCP servers** and **A2A agents** separately. Local MCP servers and skills come from the
    workspace's profile ([Skills and local servers you trust](#skills-and-local-servers-you-trust)).
    If a team uses many MCP tools, set its MCP servers to **Search and call**
-   ([why and how](#search-and-call-many-mcp-tools-in-one-connection)). For work that needs many
+   ([why and how](#search-and-call-many-mcp-tools-in-one-connection)). Turn on **Installed for everyone** beside a server
+   that each member needs: `ssai` then sets it up in their tools and asks nobody
+   ([how](#give-an-mcp-server-to-everyone)). For work that needs many
    tool calls, you can also let models
    [run code with these tools](#run-code-one-program-for-many-tool-calls).
 
@@ -437,8 +621,8 @@ provider is what you grant to a workspace.
    usually within two seconds. The keys remain valid for other grants. For a pass-through provider,
    the confirmation shows how many keys will stop working until you restore the grant.
 
-4. **Add members.** Choose **member** for people who manage their own keys. Choose **manager**
-   for people who also manage teammates' keys and review the roster and individual usage.
+4. **Add members.** Choose **member** for people who use the workspace. Choose **manager**
+   for people who also manage teammates' limits, and their keys where the workspace has personal keys, and review the roster and individual usage.
    Only administrators change membership. Removing a member revokes their keys in this workspace.
    The revoked keys remain visible so you can identify past requests.
 5. **Decide whether to share activity.** Leave **Share activity between members** off to keep
@@ -450,7 +634,7 @@ provider is what you grant to a workspace.
 7. **Choose priority.** If the model is busy, decide who waits. See [Priority under load](#priority-under-load).
 8. **Set up automatic membership** if your directory supplies group names.
    [Workspace membership rules](#workspace-membership-rules) add matching users at sign-in.
-9. **Choose profiles** on **Access**. For Tool Policy, Guardrail, Transforms and Experts, use
+9. **Choose profiles** on **Access**. For Tool policy, Guardrail, Transforms and Experts, use
    **Default**, select a team profile or choose **Off**. **Manage →** opens the editor.
    Guardrail cannot be **Off** while the Default profile [locks a detector](#guardrail-profiles-and-locks).
    Use **Portal & clients** to choose client and sandbox settings. This profile always applies.
@@ -461,6 +645,11 @@ For applications that your people already sign in to, see
 [Apps](#3c-apps-applications-your-people-already-sign-in-to).
 
 ### 4. Issue and review keys
+
+In a new organization, people have no personal keys: `ssai` gets the keys that their tools need, and you issue none
+([No personal API keys](#no-personal-api-keys)). A key that you make for a person works only inside `ssai run`. For a
+program, a pipeline or a server, create a [service account](#service-accounts). The steps below are for a workspace
+with personal keys.
 
 1. In **Auth → Accounts**, check the person's gateway access. An OIDC user can appear after
    their first sign-in. For internal sign-in, set a password if needed.
@@ -473,7 +662,7 @@ For applications that your people already sign in to, see
 |---|---|
 | `sk-` | A client using the provider credential you configured |
 | `vk-` | A client forwarding its own provider credential |
-| `ak-` | A service account calling the administration API or a manager’s automation account calling the portal API for one workspace |
+| `ak-` | A service account calling the administration API or a service account of a manager calling the portal API for one workspace |
 
 For a job that must continue when someone leaves, [create a service account](#service-accounts)
 and check the [automation examples](#4c-automation-recipes-curl).
@@ -520,25 +709,26 @@ can use it. A model grant alone gives no access to tools or agents.
 ### 6. Choose web access
 
 Open **Gateways → MCP → Web**. The built-in **web** server can fetch pages without a search
-service. For search, [choose a backend](#web-search-and-fetch) and use **Test Search**.
-Review the destination lists before granting **web** to the workspace.
+service. For search, [choose a backend](#web-search-and-fetch) and use **Test search**.
+In a new organization, the **Default** workspace has **web** from the start, and `ssai` sets it up in each tool. Grant it to
+your other workspaces yourself. Review the destination lists first.
 
 To keep the team off the web through these tools, also check the substitution rules.
 They can run a web tool even without a direct grant.
 
 ### 7. Check rules before enforcing them
 
-1. Open **Governance → Tool Policy** and select the profile your workspace uses. To start from a
+1. Open **Governance → Tool policy** and select the profile your workspace uses. To start from a
    ready-made set of blocks, see [Two ready-made tool profiles](#two-ready-made-tool-profiles).
-2. Start in **Observe**. Review **Tool Calls** for matches. Check legitimate calls that would
+2. In a new organization, the tool rules **block** from the start. To look at a new rule first, choose **Observe**. Review **Tool calls** for matches. Check legitimate calls that would
    have been blocked or changed.
 3. Review every workspace using this profile before selecting **Block**. Matching block, ask
    and rewrite rules will now change what clients can do. For an MCP tool that is useful but should
    not run unseen, a rule can ask the user first. See
    [Ask the user before a tool runs](#ask-the-user-before-a-tool-runs). Classification and web substitution
    work in both modes. See [Tool rules](#tool-rules).
-4. Open **Governance → Guardrail**. The guardrail reads texts before a model does. At the start it only records personal
-   information in what users write. To look for hidden instructions, make a detector, then add it to a text in a profile. Assign a
+4. Open **Governance → Guardrail**. The guardrail reads texts before a model does. At the start it records card
+   numbers and three other personal numbers in what users write, and blocks nothing (see [From Observe to Block](#from-observe-to-block)). To look for hidden instructions, make a classifier: the first one reads web pages, MCP results and the results of the users' tools by itself. Assign a
    profile under **Workspaces → Access**. See [Screen content](#screen-content).
 
 ### 8. Review settings and automation
@@ -557,8 +747,8 @@ Start in **Observability**. Read-only users can investigate here too.
 | Question | Where to look |
 |---|---|
 | Has spending or latency changed? | In **Dashboard**, select the workspace and time period. [Read the charts](#dashboard-and-usage). |
-| Why did a request fail? | Filter **Audit Log** by user, time and status. [Inspect the trace](#request-and-session-history) and [compare the client error](#what-a-client-sees-when-a-request-is-refused). |
-| What did the agent do next? | Open **Sessions** and review the turns. Use **Tool Calls** to identify the matching rule. |
+| Why did a request fail? | Filter **Audit log** by user, time and status. [Inspect the trace](#request-and-session-history) and [compare the client error](#what-a-client-sees-when-a-request-is-refused). |
+| What did the agent do next? | Open **Sessions** and review the turns. Use **Tool calls** to identify the matching rule. |
 | Who changed the configuration? | Open **Configuration → Audit**. Check the actor, address and changes. |
 | Which application sent it? | Check [client detection and CLI sessions](#9b-clients--clients-page). |
 
@@ -571,10 +761,10 @@ security finding. Do it by hand, or let a rule do it. See
 1. Check membership and provider grants. Choose [clients and destinations](#9c-portal--clients-and-destinations--governance--portal--clients--destinations)
    for the workspace. Check the sandbox network permissions and visible portal pages.
 2. Give members the portal address, such as `https://ai.example.com/portal/login/acme`,
-   and the [Portal Guide](PORTAL_GUIDE.md). They can use **Quickstart** to configure their client.
+   and the [Portal Guide](PORTAL_GUIDE.md). In the portal, **Quickstart** shows them the commands of `ssai`.
 3. If you distribute the Windows CLI through Group Policy or Intune, see
    [The Windows CLI's signature](PORTAL_GUIDE.md#the-windows-clis-signature).
-4. To delegate key management, open **Governance → Workspaces** and change a member's role
+4. To let someone manage a team's limits and keys, open **Governance → Workspaces** and change a member's role
    to **manager**. Ask them to sign in again. Managers cannot promote themselves or others.
    See [Run your team](PORTAL_GUIDE.md#11-run-your-team-workspace-managers).
 
@@ -591,13 +781,13 @@ Choose a topic when you need to change a default, connect another service or inv
 **Before you switch**, confirm that a platform administrator can issue an emergency invite.
 Check the issuer against the identity provider’s discovery document. Only a trailing slash may differ.
 
-1. Open **Auth → Settings**. Under **Authentication Mode**, select **OIDC** to display the
+1. Open **Auth → Settings**. Under **Authentication mode**, select **OIDC** to display the
    provider fields. Wait to save until you have checked the configuration.
 2. Register the sign-in and sign-out addresses shown on the page with your identity provider (IdP).
-3. Enter **Issuer URL**, **Client ID**, **Client Secret** and **Scopes**. Select **Test** to
+3. Enter **Issuer URL**, **Client ID**, **Client secret** and **Scopes**. Select **Test** to
    check the issuer. A private issuer needs a platform grant under **Identity providers**.
    Cloud metadata addresses are always refused.
-4. Check the claims and groups below. **Save Configuration** disables password sign-in.
+4. Check the claims and groups below. **Save** disables password sign-in.
    Test a new sign-in before closing your current session.
 
 - **Register at your identity provider** — the Auth page lists, ready to copy, the exact URLs your
@@ -612,9 +802,9 @@ Check the issuer against the identity provider’s discovery document. Only a tr
 - **Response mode** — how the IdP returns the sign-in: *Query* (default) or *Form post*. AD FS
   needs *Form post*: it puts the claims its rules issue (email, groups) into the ID token only
   then. The redirect URI is the same in both modes.
-- **Claim Mapping** — which ID-token claims a sign-in reads:
-  - **Groups claim** (default `groups`) — its values are matched against *Admin Group* and
-    *Read-only Group*. It may hold one value or a list. A sign-in whose token does not carry the
+- **Claim mapping** — which ID-token claims a sign-in reads:
+  - **Groups claim** (default `groups`) — its values are matched against *Admin group* and
+    *Read-only group*. It may hold one value or a list. A sign-in whose token does not carry the
     claim counts as a member of **no** group — many IdPs omit it for a user without groups — so
     a wrong name here (or AD FS left on the *Query* response mode) revokes each admin's console
     role at their next sign-in; only the last admin is kept.
@@ -628,9 +818,9 @@ Check the issuer against the identity provider’s discovery document. Only a tr
   - **Accept addresses the provider does not mark as verified** (off by default) — see the
     email-verification rules below.
 
-- **Admin Group / Read-only Group** — the console role is driven by IdP group membership and
-  **recomputed on every login**: a member of *Admin Group* signs in as Admin, a member of
-  *Read-only Group* as Read-only (Admin Group wins if both match).
+- **Admin group / Read-only group** — the console role is driven by IdP group membership and
+  **recomputed on every login**: a member of *Admin group* signs in as Admin, a member of
+  *Read-only group* as Read-only (Admin group wins if both match).
 
   A user in **neither** group has no console access — signing in on the **admin** login page shows
   an *access denied* message (they are not silently sent to the portal; portal users sign in on
@@ -641,13 +831,13 @@ Check the issuer against the identity provider’s discovery document. Only a tr
   managed by these groups.
 
   The last remaining admin is never revoked or demoted this way. **On the platform (SYSTEM)
-  organization** the groups decide platform access itself: a member of *Admin Group* signs in as a
-  platform super-admin, a member of *Read-only Group* as a read-only account without platform
+  organization** the groups decide platform access itself: a member of *Admin group* signs in as a
+  platform super-admin, a member of *Read-only group* as a read-only account without platform
   access, re-checked at every sign-in like the role — so there, a super-admin who leaves the admin
   group loses the grant, unless no other active super-admin remains (then the account is kept as
   it is).
 
-  An account without the grant never gains it this way except by signing in from *Admin Group*. An
+  An account without the grant never gains it this way except by signing in from *Admin group*. An
   account in neither group is disabled at its next sign-in, as in any organization.
 - At sign-in, [workspace membership rules](#workspace-membership-rules) add users whose claims match.
 
@@ -705,7 +895,7 @@ ID token by default, and never sends `email_verified`, so it needs these steps:
 1. **Application group** — create one from the *Server application accessing a web API*
    template. The server application's identifier is the **Client ID**; add the **redirect URI**
    and both **post-logout redirect URIs** from the Auth page as redirect URIs, and generate a
-   **shared secret** (the **Client Secret**). Give the web API the Client ID as its identifier.
+   **shared secret** (the **Client secret**). Give the web API the Client ID as its identifier.
 2. **Permissions** — on the web API, permit the client the scopes `openid`, `email`, `profile`
    and `allatclaims`. `allatclaims` is what copies the claims below into the ID token.
 3. **Issuance transform rules** (on the web API) — one *Send LDAP Attributes as Claims* rule
@@ -729,7 +919,7 @@ ID token by default, and never sends `email_verified`, so it needs these steps:
    mailbox (otherwise `upn`), and turn on **Accept addresses the provider does not mark as
    verified**.
 
-   Enter *Admin Group* / *Read-only Group* exactly as AD FS sends them — plain group names with the
+   Enter *Admin group* / *Read-only group* exactly as AD FS sends them — plain group names with the
    rule above, case included.
 5. **Workspace auto-membership** — set the workspace's **OIDC claim name** to `group` (or the name
    a claim rule of yours gives it), and its pattern to the group exactly as AD FS sends it: the
@@ -746,7 +936,7 @@ setting that accepts unverified addresses stays off.
 1. **Client** — create an OpenID Connect client. Its name is the **Client ID**. Turn **Client
    authentication** on, and keep **Standard flow**. Copy the **redirect URI** from the Auth page to
    **Valid redirect URIs**, and both **post-logout redirect URIs** to **Valid post logout redirect
-   URIs**. The **Client Secret** is on the client's **Credentials** tab.
+   URIs**. The **Client secret** is on the client's **Credentials** tab.
 2. **Groups** — in the client, open **Client scopes**, then its dedicated scope, and add the mapper
    **Group Membership** with the token claim name `groups`. Turn **Full group path** off: while it is
    on, Keycloak sends `/it-admins` and not `it-admins`, and the names you enter in Streamscope must
@@ -853,8 +1043,8 @@ Each model in the mirror has a route you can turn on or off.
 | Action | Result |
 |---|---|
 | **Auto-sync** (default) | Checks every 24 hours by default. Adds new models, refreshes capabilities and prices, and removes retired models. Check the counts or failure reason beside the switch. Turn it off to keep the current mirror without further automatic changes. |
-| **Sync now** | Updates the mirror immediately. |
-| **Review** | Shows new, existing and removed models so you can select what to import. |
+| **Sync now** (in the server's **…** menu) | Updates the mirror immediately. |
+| **Review** (in the same menu) | Shows new, existing and removed models so you can select what to import. |
 
 Select the server name or **Edit**. You can use four tabs to manage the server. Open **Server**
 (name, provider, credential, transport, protocol, model discovery, and deleting it), **Endpoints**,
@@ -1124,17 +1314,18 @@ The editor's **Inherited catalog model** picker shows which catalog entry a mode
 matched automatically from the model name, or pick one yourself to override the match (and clear it
 to return to automatic matching).
 
-Deleting a catalog entry — on its own, with **Remove Built-in**, or by a **Reset** — returns every
+Deleting a catalog entry — on its own, with **Remove built-in**, or by a **Reset** — returns every
 model picked onto it to automatic matching; a deleted entry cannot be picked. A shipped entry you
 delete — edited first or not — stays deleted across restarts and upgrades; only a list's own reset
-of its built-ins, where it has one, brings shipped entries back.
+of its built-ins (**Restore built-in** for transforms and experts), where it has one, brings shipped entries back.
 
 The same holds for every built-in list (MCP catalog, transform programs, experts, tool rules and
-field profiles, client profiles, priority classes, the app registry). Creating a rule, profile,
-catalog entry or app with a deleted one's name makes it yours.
+field profiles, client profiles, priority classes, the app registry). Creating a field or client profile, a
+catalog entry or an app with a deleted one's name makes it yours.
 
-A deleted expert's, priority class's or program's name stays taken, and a list with no reset cannot
-bring a deleted shipped entry back.
+Some names stay taken after a delete: those of an expert, a priority class or a program, and the id of a
+built-in tool rule, or of any rule that a profile still has a copy of. A list with no reset cannot bring a
+deleted shipped entry back.
 
 A catalog entry's **Applies to** field is either *All servers* (the default) or one upstream server,
 shown as a column in the catalog listing. An entry for one server wins over the all-servers entry
@@ -1194,7 +1385,7 @@ The rejection above still applies when no model on the alias can serve the reque
 protocol or media type — those are the model's, and an alias advertises the **bound model's** real
 window (swap the model behind an alias and the advertised limits follow it).
 
-The separate *Client Context Window* field on the route only adjusts when self-compacting agents
+The separate *Client context window* field on the route only adjusts when self-compacting agents
 trim their history, and does not change a model's real capacity — set it for a backend-independent
 advertised window.
 
@@ -1275,8 +1466,8 @@ gateway already applies the new preset.
 **fast** one for background work (titles, search, commit messages, thread summaries) and a **plan**
 one for planning.
 
-Edit a route and pick its **Client Slots** — Fast, Plan or both — and every generated config whose
-client the route is offered to (its **Client Tags**) names that alias there, as long as every target
+Edit a route and pick its **Client slots** — Fast, Plan or both — and every generated config whose
+client the route is offered to (its **Client tags**) names that alias there, as long as every target
 of the alias serves a chat model (an embedding or image alias is skipped) (which client reads which:
 the Portal Guide's [Model slots and provider
 names](PORTAL_GUIDE.md#model-slots-and-provider-names)); a client the route is not offered to, and a
@@ -1318,7 +1509,7 @@ model.
 **Example.** For a repeated classification prompt, use Observe first. Compare potential savings with the cost of checking for similar questions.
 
 You define the policy once as a named **cache preset** under **Settings → Response cache**, then
-pick that preset in the route's **Cache Preset** field. Change the preset and every alias using it
+pick that preset in the route's **Cache preset** field. Change the preset and every alias using it
 follows, so there is one place to tune. A preset carries:
 
 - **Mode** — *Observe* records the answers that *would* have been served, without serving any;
@@ -1350,7 +1541,7 @@ When the numbers look right, switch the preset to Exact or Semantic once and eve
 follows.
 
 **Setting up Semantic.** Comparing questions by meaning needs a model that can do the comparing, so
-under **Settings → Response cache** point **Embedding Alias** at one of your own embedding aliases —
+under **Settings → Response cache** point **Embedding alias** at one of your own embedding aliases —
 the same name a client would send as the model — and it is called through the same routing and
 credentials as any other request.
 
@@ -1435,9 +1626,9 @@ tenant's maximum cached-response size. The audit row says which of these applied
 never accumulates cached answers tells you why rather than looking silently broken.
 
 **Clearing.** A client can skip the cache for one request with a standard `Cache-Control: no-cache`
-header. You can drop stored answers for a single alias (**Flush now** in the route editor) or for
-the whole tenant (**Flush All Cached Responses** under Settings → Response cache) at any time —
-nothing is interrupted, the next request simply recomputes.
+header. You can delete the stored answers of one alias (**Flush now** in the route editor) or of
+the whole organization (**Flush all cached responses**, in the card **Stored answers** under Settings →
+Response cache; the console asks first). Nothing is interrupted: the next request asks the model again.
 
 Swapping an alias's model or editing its invocation preset invalidates its stored answers
 automatically.
@@ -1483,7 +1674,7 @@ That distinction matters: an alias that silently stopped matching semantically l
 one whose prompts nobody repeats. If you see it, raise the time limit under Settings → Response
 cache or check the embedding provider.
 
-**What each edge is holding** (super-admins). The Platform Overview carries a *Response Cache* panel
+**What each edge is holding** (super-admins). The Platform overview carries a *Response cache* panel
 with one row per edge: how many answers it holds, how much memory they occupy **against that edge's
 ceiling**, its **hit ratio** — the requests under a cache policy it could answer from the cache
 (answers served, and matches under *observe* that were deliberately not served) out of those it
@@ -1498,7 +1689,7 @@ Raising that edge's cache size is the fix. The discard total is the lifetime cou
 keeps rising until the edge restarts and is history rather than current state.
 
 **Whether every request reached the audit trail** (super-admins). When an edge cannot record audit as
-fast as it serves, the Platform Overview says so above its charts, per edge, for the period shown:
+fast as it serves, the Platform overview says so above its charts, per edge, for the period shown:
 - **Audit records lost** (red): records **dropped** because the edge's audit queue was full — a
   request's record while the audit fail mode is *open*, an MCP server's event in either mode — and
   records **evicted** from the edge's audit buffer because it reached its size ceiling before the
@@ -1550,8 +1741,8 @@ request records a zero cost **and is flagged**, so an unmeasurable call never qu
 free one.
 
 **BYOK** variants forward the client's own credential at `/fwd/{vk-key}/v1/...`. To retain the
-actual binaries (generated images, TTS audio, uploaded files) for review, enable **media blob
-storage** in Settings (off by default; capped by a max-size setting held to the platform's media
+actual binaries (generated images, TTS audio, uploaded files) for review, keep **Store media blobs**
+on in Settings (on by default; capped by a max-size setting held to the platform's media
 limit — 32 MB unless your operator set another — and oversized payloads are recorded as a stripped
 placeholder rather than dropped).
 
@@ -1580,7 +1771,7 @@ The gateway can also ask a decision model by itself:
 3. Add the model, and give its provider to a workspace.
 4. Set its price. No price is known for these models, so its requests are marked **unpriced** until you set one.
 
-If one server has both chat models and decision models, keep the server's protocol. Set **Upstream Protocol** on the
+If one server has both chat models and decision models, keep the server's protocol. Set **Upstream protocol** on the
 decision model only.
 
 **With llama.cpp or llama-swap, the gateway does this for you.** These servers say which of their models are decision
@@ -1601,7 +1792,7 @@ llama-swap does not say when a decision model can also write text. If you use su
 **Chat Completions** before the next sync: a decision model refuses chat requests.
 
 A sync never takes a protocol away. If you later serve a chat model under the same name, open the model and choose
-**Same as the server** under **Upstream Protocol**.
+**Same as the server** under **Upstream protocol**.
 
 **Ask it:**
 
@@ -1663,7 +1854,7 @@ A question has one of these types:
 
 When the server is busy or does not answer, the gateway asks the next target of the alias.
 
-**See what was asked.** In the **Audit Log**, choose the kind **Decision**. Click a row to see the text, each question, and
+**See what was asked.** In the **Audit log**, choose the kind **Decision**. Click a row to see the text, each question, and
 how likely the model found each answer. When you do not record content, the row has only the model, the tokens, the cost
 and the time.
 
@@ -1726,7 +1917,7 @@ from use, turn it off, or un-grant it from the workspaces that hold it.
   still go to the provider itself, and the member's key for a different provider is never sent to
   an override server that has no key of its own.
 - **Custom / self-hosted.** Create your own BYOK provider for any endpoint (Azure OpenAI, a
-  self-hosted model). In the LLM gateway's **Add Server** wizard, set **Authentication** to **BYOK
+  self-hosted model). In the LLM gateway's **Add server** wizard, set **Authentication** to **BYOK
   pass-through** (instead of **API key (managed)**) on the first step and give the address to
   forward to on the second — no key is needed, and there's no model discovery.
 
@@ -1769,7 +1960,7 @@ from use, turn it off, or un-grant it from the workspaces that hold it.
   workspace its own.
 - **How members use it.** Once granted, a member picks the BYOK provider in the portal
   **quickstart** wizard (it sets the client up host-only — only the base URL changes) or binds a
-  **BYOK (`vk-`) key** to it on the **Create API Key** form.
+  **BYOK (`vk-`) key** to it on the **New API key** form.
 
   From the `ssai` CLI they choose per client: `--mode claude-code=byok --provider
   claude-code="Anthropic Pass-through"` while another client stays on a managed gateway key — one
@@ -1845,7 +2036,7 @@ then `[DONE]`, a Responses `error` event, a Gemini `DEADLINE_EXCEEDED`), and the
 as timed out.
 
 A stall after the answer has finished is not an error: the client is sent the stream's end, and the
-request is recorded as answered once its usage had arrived. Open the **Protocol Translated** chip in the audit record. Its tooltip lists settings and content that could not be carried across.
+request is recorded as answered once its usage had arrived. Open the **Protocol translated** chip in the audit record. Its tooltip lists settings and content that could not be carried across.
 
 | Item | What to check |
 |---|---|
@@ -1872,7 +2063,7 @@ the conversation itself, for example while it runs a web tool for the client.
 
 Every request to Anthropic is sent the API revision the gateway reads answers in (`2023-06-01`),
 whatever revision the client names, with the client's betas as sent. When a request goes to a
-provider that does not speak the Messages API, the **Protocol Translated** chip names the client's
+provider that does not speak the Messages API, the **Protocol translated** chip names the client's
 betas, which have no meaning there.
 
 The user-profile and workspace headers (`anthropic-user-profile-id`, `anthropic-workspace-id`) are
@@ -1930,12 +2121,12 @@ leave its LLM rate at 60.
   requests a minute and $5 a day each), so one person cannot use up the whole pool. A person who
   belongs to two workspaces has a separate limit, and separate usage, in each.
 
-  A workspace you create starts with a member default of **120 LLM, 300 MCP and 60 A2A requests a
+  A workspace you create, and the **Default** workspace of a new organization, start with a member default of **120 LLM, 300 MCP and 60 A2A requests a
   minute** (no token rate, no budget); change or clear it like any other value. The default
-  applies to people, and to the automation accounts that the workspace's managers make in the
-  portal. A **service account** that an administrator made is not covered by it: it is held only by
+  applies to people, and to the **service accounts** that the workspace's managers make in the
+  portal. A service account that an administrator made is not covered by it: it is held only by
   the workspace pool, the organization ceiling and an exception you set for it. Each account has a
-  limit of its own, so a manager with several automation accounts has several limits: set a pool to
+  limit of its own, so a manager with several service accounts has several limits: set a pool to
   bound the whole workspace.
 
   The Agent and Inline AI workspaces take no member default — one service member carries all their
@@ -1960,7 +2151,7 @@ leave its LLM rate at 60.
 A refused request says which limit refused it: the 429 response carries `bucket` (`organisation`,
 `workspace`, `member` or `key`) beside the message — on an MCP call, as `error.data.bucket` of the
 JSON-RPC error — and the request's audit entry records the same, shown in the console and in the
-member's **My Requests**.
+member's **My requests**.
 
 A request-rate refusal also carries `surface` (`llm`, `mcp` or `a2a`; `error.data.surface` on an MCP
 call), and its message names the surface ("your member MCP requests-per-minute limit reached"). When a
@@ -2037,20 +2228,23 @@ Off takes that workspace out of the ceiling **both ways**: its spend does not ad
 organization total, and it is never refused because the organization total is exhausted. Its own
 workspace ceiling, member overrides and per-key budgets still apply exactly as before.
 
-When the organization, a workspace, a member, or a key crosses ~80% (approaching) or reaches 100%
-(breached) of its budget for the current window, the gateway records an operator notification — once
-per crossing, so you're alerted when a budget gets tight, not on every check.
+When the organization, a workspace, a member, or a key comes near its budget (approaching) or reaches 100%
+(breached) of it for the current window, the gateway records an operator notification — once
+per crossing, so you're alerted when a budget gets tight, not on every check. "Near" is 80% of the budget. You can choose
+another level, from 1% to 99%, under **Settings → Budget → Budget alert**. It applies to every budget of the organization.
 
 Major session alerts from the review agent, **keys within 7 days of expiry** — users' keys and
 service accounts' automation keys alike, a key made to last a week or less excepted (so you can
 rotate before they break; the Keys page's **Expired or expiring keys** status lists them), **keys
-whose maker has left** ([Keys of people who left](#keys-of-people-who-left)), and **MCP
+whose maker has left** ([Keys of people who left](#keys-of-people-who-left)), **provider credentials
+that end within 7 days** (enter the date in the provider's settings, **Credential expires on**), and **MCP
 servers every call fails on** (an administrator value missing or unreadable, an incomplete OAuth
 client) are recorded the same way.
 
 These notifications surface in the **Notifications feed on the dashboard Overview** (scoped to the
-selected workspace, newest first; each row links to where you act on it) and in the operator log;
-deliverable channels (webhook, email) are on the roadmap.
+selected workspace, newest first; each row links to where you act on it) and in the operator log.
+You can also have them sent to a chat channel or to your own service:
+see [Send notifications to Slack, Mattermost or a webhook](#send-notifications-to-slack-mattermost-or-a-webhook).
 
 **Agent loop guard.** An agent can get stuck calling the same tool with the same arguments
 and getting the same result, turn after turn, spending tokens without progress. The gateway
@@ -2073,7 +2267,7 @@ refusal.
 
 A status check whose answer stays the same (a build still pending) does count as a repeat: for
 agents that wait on long jobs, keep *Observe* or *Nudge*, or raise the refusal threshold. The
-organization default is set under **Settings → Budget → Agent Loop Guard**, saved as a whole; a
+organization default is set under **Settings → Budget → Agent loop guard**, saved as a whole; a
 workspace runs it unless it sets its own under **Agent loop guard** on its **Limits** tab, where
 *Inherit organization default* shows what it would run.
 
@@ -2632,7 +2826,7 @@ Open **Auth → Apps** and click **+ Add app**.
 |---|---|
 | **Name** | The app's name, for example `LibreChat`. It is shown as the key on each request. |
 | **Client id** | The id your identity provider gave the application. |
-| **Workspace** | **A new one for this app** (the default), or **One that exists**. The workspace decides the models, the MCP servers and the limits. Several apps may share one. You cannot change it later. |
+| **Workspace** | Read [An app and the sandbox](#an-app-and-the-sandbox) first. **A new one for this app** (the default), or **One that exists**. The workspace decides the models, the MCP servers and the limits. Several apps may share one. You cannot change it later. |
 | **Requests are made by** | **Each person** (the default): each request is recorded under the person who signed in. **The app itself**: for an application that calls with its own token, with no person in it. Every request is recorded under one service account that you choose. It joins the workspace. |
 | **Add people on first use** | On (the default): a person your identity provider lets in joins the workspace with their first request. Off: only people who are already members can use the app. |
 | **Required role (optional)** | When set, only tokens with this role are accepted. AD FS sends it in the `role` claim. In Keycloak it is a realm role. |
@@ -2640,6 +2834,18 @@ Open **Auth → Apps** and click **+ Add app**.
 Click **Add**. The gateway reads the provider's signing keys. If it cannot, the app is not saved and the message
 says why. Then the page **Set up** opens, with the four steps below and every value ready to copy. You can open
 it again from the app's row.
+
+#### An app and the sandbox
+
+An app that sends each person's sign-in cannot run in a sandbox. A workspace that requires the sandbox takes no such app. In a new
+organization every workspace requires it, a new one too. So prepare a workspace first:
+
+1. Open **Governance → Portal & clients**, choose **New profile** and give it a name, for example `Apps`. In its tab **Sandbox**, turn
+   off **No personal API keys** and choose **Off**.
+2. Create a workspace, for example `LibreChat`. On its **Access** tab, choose the profile `Apps` under **Portal & clients**.
+3. Add the app with **One that exists**, and choose this workspace.
+
+An app that acts on its own account needs none of this.
 
 #### Step 1. Give the app its models and MCP servers
 
@@ -2808,7 +3014,7 @@ The gateway's servers never call the identity provider: they receive the keys wi
 
 **The idea.** A service account belongs to an application or job. It has no interactive sign-in and keeps working when a person leaves or you switch to single sign-on.
 
-**Example.** For a scheduled job, create the account in **Auth → Service Accounts** and issue its key in **Governance → Keys**.
+**Example.** For a scheduled job, create the account in **Auth → Service accounts** and issue its key in **Governance → Keys**.
 
 1. **Create a service account** — give it a name; an email identity is suggested
    automatically. No key is created yet.
@@ -2837,8 +3043,8 @@ old key will fail until you install the new one. Copy the replacement when it ap
 
 | Action | Effect |
 |---|---|
-| **Disable** on **Service Accounts** | Suspends the account. **Enable** restores access with its existing valid keys. |
-| **Revoke** on **Service Accounts** | Permanently revokes every key and disables the account. |
+| **Disable** on **Service accounts** | Suspends the account. **Enable** restores access with its existing valid keys. |
+| **Revoke** on **Service accounts** | Permanently revokes every key and disables the account. |
 | Revoke a key on **Keys** | Stops that individual key. |
 
 #### Keys of people who left
@@ -2863,7 +3069,7 @@ the job.
 |---|---|---|
 | An automation key (`ak-`), or a service account's gateway key | Its maker is no longer an administrator, or no longer a manager of the key's workspace | **Rotate** it and update the job, or **Revoke** it |
 | A gateway key made for another person | The same | **Revoke** it. The person makes a new one in the portal |
-| The key of the built-in Inline AI account | The administrator who last rotated it left | **Rotate inline-AI key** on **Auth → Service Accounts**, and give the new key to your network gateway |
+| The key of the built-in Inline AI account | The administrator who last rotated it left | **Rotate inline-AI key** on **Auth → Service accounts**, and give the new key to your network gateway |
 
 It does not matter how the person lost the role: you changed it, you disabled or deleted the account, or your
 identity provider's groups did at a sign-in. A person who is removed only at your identity provider never signs in again, so the
@@ -2876,7 +3082,7 @@ gateway cannot know: also disable or delete their account here.
   each of them once if people who left may know it. A
   gateway key that a manager made for a member is listed, also an older one, unless that manager's account was already
   deleted: it then shows **Made by a manager** without an address.
-- A gateway key of an automation account that never expires was made before that version with an `ak-` key. It
+- A gateway key of a manager's service account that never expires was made before that version with an `ak-` key. It
   shows **Made by its user**. Revoke it if you do not know who uses it.
 
 Every admin action taken with an `ak-…` key is recorded in the admin audit log
@@ -2890,17 +3096,17 @@ platform tenant runs no gateway workloads, so gateway keys and tenant-level
 scopes are refused there.
 
 **Workspace managers can self-serve automation keys.** On the portal's **Members & limits** page,
-under **Automation**, a manager creates an *automation account* and mints `ak-…` keys under it that
+under **Service accounts**, a manager creates a *service account* and mints `ak-…` keys under it that
 call the portal API for that one workspace only ([Portal Guide §
-11](PORTAL_GUIDE.md#automation-accounts)).
+11](PORTAL_GUIDE.md#service-accounts)).
 
 Only a person can make these keys: a key cannot make another one. The gateway keys it makes end within 24 hours.
 
 A manager sees and uses only the accounts that managers made for that workspace, never a service account you made.
 
-Each action is recorded in the portal audit log against the automation account and the specific key,
-and removing an automation account revokes its keys in that workspace. These accounts appear on the
-Service Accounts page like any other service account, and you can manage them there.
+Each action is recorded in the portal audit log against the service account and the specific key,
+and removing a service account revokes its keys in that workspace. These accounts appear on the
+Service accounts page like the ones you make, and you can manage them there.
 
 ### 4c. Automation recipes (`curl`)
 
@@ -2953,7 +3159,7 @@ empty directory outside your repository. The command lists the models the key ca
 and points each one at the gateway.
 
 ```sh
-GW=https://<your-gateway>      # the LLM gateway base URL (shown on the LLM Gateway page)
+GW=https://<your-gateway>      # the LLM gateway base URL (shown on the LLM gateway page)
 
 curl -s "$GW/v1/models" -H "Authorization: Bearer $KEY" \
 | jq --arg base "$GW/v1" --arg key "$KEY" '{
@@ -3199,7 +3405,7 @@ providers that support it), or enter the client ID and secret by hand; either wa
 **required when you also pick a workspace to grant** — adopt without selecting a workspace to stage
 the server and add the client later (you'll be taken straight to its OAuth form to finish).
 
-Use **New entry** to add your own server to the catalog — paste the server's `server.json` document
+Use **+ New entry** to add your own server to the catalog — paste the server's `server.json` document
 (many MCP servers publish one; the MCP Registry hosts thousands) or fill in the form — and **Edit**
 to change any entry.
 
@@ -3268,6 +3474,29 @@ What to know:
 | A server uses the old SSE transport | **Search and call** is refused for it. Use its Streamable HTTP address if it has one, or keep it on **All tools**. |
 | A server offers prompts or resources | They are not in the shared connection, which has tools only. Use the server's own address. |
 | A tool asks the user a question of its own during a call | The call ends with an error that says so. Use the server's own address for that tool. A question of a [tool rule](#ask-the-user-before-a-tool-runs) works. |
+
+### Give an MCP server to everyone
+
+**The idea.** A developer chooses the MCP servers of their tools when they run `ssai provision`. Some servers are for
+everyone, and a question about them helps nobody. Turn on **Installed for everyone**, and `ssai` sets the server up in each
+tool that can use one.
+
+**Example.** In a new organization, the server **web** is given to everyone in the Default workspace. Dana runs
+`ssai provision`, and Claude Code can read web pages. Nobody asked Dana about it.
+
+1. Open **Governance → Workspaces**, the workspace, then **Access**.
+2. Under **MCP servers**, turn on **Installed for everyone** beside the server.
+
+| When | What happens |
+|---|---|
+| A developer runs `ssai provision` | The server is written, and `ssai` names it. With `--mcp`, `--all-mcp` or `--no-mcp`, the developer's own choice is written instead |
+| A developer runs `ssai sync` | The server is added to each tool that can use MCP servers and does not have it |
+| You turn it off again | Tools that have the server keep it. New tools are asked about it |
+| You remove the server from the workspace | It stops working at once |
+
+A server that each person signs in to is written too. It works after they connect their account.
+
+For a server that runs on the developer's own computer, see [Skills and local servers you trust](#skills-and-local-servers-you-trust).
 
 ### Run code: one program for many tool calls
 
@@ -3382,7 +3611,7 @@ The same happens when you turn the switch off while people work: their agents co
 
 **The idea.** A **skill** is a folder of instructions, sometimes with scripts, that an AI tool loads by itself. A local MCP server is a program that the tool starts. Both can come from anywhere, and both act with the developer's rights. Here you decide which ones your developers' tools may run with. `ssai run` checks them each time it starts a tool, in every sandbox and without one.
 
-**Example.** Your developers use many skills from the internet. You approve the ten you read, you leave the mode on **Guided**, and `ssai` names every other skill to the developer who has it.
+**Example.** Your developers use many skills from the internet. You approve the ten you read, you choose the mode **Guided**, and `ssai` names every other skill to the developer who has it.
 
 Open **Governance → Skills & local MCP**. It has four tabs:
 
@@ -3402,14 +3631,15 @@ A profile has one mode for skills and one for local MCP servers.
 | Mode | What is not approved |
 |---|---|
 | **Open** | runs, and nothing is said |
-| **Guided** (at the start) | runs, and `ssai` names it until the developer trusts it or you approve it |
-| **Locked** | does not run: `ssai run` stops and says what to remove or to ask for |
+| **Guided** | runs, and `ssai` names it until the developer trusts it or you approve it |
+| **Locked** (in the Default profile of a new organization) | does not run: `ssai run` stops and says what to remove or to ask for |
 
 What you block never starts, in every mode, even when a developer trusts it.
 
 A change reaches a developer at their next `ssai run`: it asks the gateway at every start. `ssai sync`, `ssai skills` and `ssai mcp` ask too.
 
-In **Locked**, a skill is approved one version at a time. The skills in a project's own repository count too: approve them, or the project's tools do not start.
+In **Locked**, a skill is approved one version at a time. The skills in a project's own repository count too: approve them, or the project's tools do not start. If many of your
+projects hold skills and you cannot read them all now, start with **Guided**.
 
 #### Approve a skill
 
@@ -3436,7 +3666,7 @@ A profile holds one skill of each name. If you approve a developer's request for
 
 A server is approved in the same profile as the skills:
 
-1. Open **MCP library**. Find the server, or choose **Add server** and type its command ([Local MCP servers](#local-mcp-servers)).
+1. Open **MCP library**. Find the server, or choose **+ New server** and type its command ([Local MCP servers](#local-mcp-servers)).
 2. Open its card. You see the command it starts on the developer's computer, and the variables that each developer fills. To change the command first, choose **Change it first**.
 3. Choose the profile, then how its developers get it: **Available** means each developer selects it, and **Installed for everyone** means `ssai sync` writes it in every tool that can start one.
 4. Choose **Approve**. A proposed server then becomes one of yours.
@@ -3461,7 +3691,9 @@ On **Blocked**, choose **Block something**. Block a skill by its name, or one ve
 
 **The idea.** Some teams let developers choose their models, skills and servers. Other teams approve each one first. You decide this one setting at a time. Each setting is in one place only.
 
-**Example.** The team `payments` handles card data. You give it a **Skills & local MCP** profile with both modes on **Locked**, and a **Portal & clients** profile that does not let developers add network profiles. The team `research` stays on the two Default profiles.
+**Example.** The team `payments` handles card data. It stays on the two Default profiles, where developers ask for each thing. The team `research` tries many tools. You give it a **Skills & local MCP** profile with both modes on **Guided**, and a **Portal & clients** profile that lets developers add their own network profiles.
+
+**In a new organization, developers ask and you decide.** The Default profiles let them choose nothing alone except which of the offered clients and MCP servers they use. An organization that exists already keeps what it has.
 
 | What | Where you set it |
 |---|---|
@@ -3478,14 +3710,14 @@ Developers can [ask you](#access-requests) for what they do not have. They can n
 
 #### No personal API keys
 
-Turn on **No personal API keys** in the **Portal & clients** profile, tab **Sandbox**. Then a person makes no API key in the portal, and a manager makes none for a member. `ssai` still obtains the keys that the tools need: a developer has nothing to copy, and nothing to lose. This rule needs the sandbox at **Enforce** ([Ask for the sandbox](#ask-for-the-sandbox)): set that first.
+**No personal API keys** is on in a new organization. You find it in the **Portal & clients** profile, tab **Sandbox**. While it is on, a person makes no API key in the portal, and a manager makes none for a member. `ssai` still obtains the keys that the tools need: a developer has nothing to copy, and nothing to lose. This rule needs the sandbox at **Enforce** ([Ask for the sandbox](#ask-for-the-sandbox)): set that first.
 
 | What | Under this rule |
 |---|---|
 | Tools started with `ssai run` | work |
 | Tools started without it, and extensions of an editor | refused, because of Enforce |
 | A provider key of the developer's own, set up by `ssai` (`vk-`) | not made any more |
-| Service accounts and automation accounts | do not change |
+| Service accounts, yours and those of managers | do not change |
 | Keys that people made before | keep working, until you revoke them |
 
 The profile then says how many personal keys are left. **Review and revoke** lists them, with their owner and last use, and **Revoke these keys** ends all of them.
@@ -3493,7 +3725,7 @@ The profile then says how many personal keys are left. **Review and revoke** lis
 Two limits of this rule:
 
 - An MCP client that signs in to an MCP server by itself (OAuth) does not use an API key. It keeps working outside the sandbox.
-- You can still make a key for a person in **Governance → Keys**. The form warns you.
+- You can still make a key for a person in **Governance → Keys**. The form warns you. The key works only inside `ssai run`.
 
 #### See the network profiles that developers make
 
@@ -3562,7 +3794,7 @@ repository indexer, an in-house tool). You keep them beside the skills: describe
   with uv; nothing installs them for the developer. On Windows some clients cannot start `npx` or
   `uvx` directly and need the command wrapped (`cmd` with `/c npx …`): give Windows developers a
   server of their own with that command, or have them edit the written entry.
-- **Add one by hand** with **Add server** — type the command, its arguments and its variables
+- **Add one by hand** with **+ New server** — type the command, its arguments and its variables
   row by row, or paste a whole command line (`LOG_LEVEL=info npx -y some-server --port 8080`) into
   **Paste a command line** and let the form split it into those rows, which stay editable.
 
@@ -3638,8 +3870,8 @@ repository indexer, an in-house tool). You keep them beside the skills: describe
 
   Aider, Zed and the curl / SDK snippets take no MCP server; Open Code Review takes only the
   gateway's (it reads a local server's variables as one list, which a re-provision would rewrite
-  over your pasted values); Claude Code outside a project, and its MCP-only setups, register
-  servers with a command of their own rather than a file, and are not given local ones.
+  over your pasted values); Claude Code outside a project, and its MCP-only setups, have
+  no file for servers: `ssai run` gives them the gateway's, and no local one.
 
   For those the server is left out and the Quickstart and the CLI say so; nothing is dropped
   silently. A client template you edit yourself declares whether it writes local servers (**Local
@@ -3725,9 +3957,7 @@ test never sends a header to a host you did not configure.
 - **Workspace access** is granted per workspace on its **Access** tab (an **A2A agents**
   allowlist next to the provider and MCP lists) — no grant, no access, same as everywhere
   else.
-- **Everyone granted the same agent shares its tasks.** The agent sees one caller, the gateway. So any person with access
-  to the agent can list, read and cancel the tasks of the others, also from another workspace. If two teams must not see
-  each other's tasks, give them agents that keep their tasks apart.
+- **Each person reaches only their own tasks.** See [Who can reach a task](#who-can-reach-a-task) below.
 
 **How clients reach the agent.** Point the client at `https://<your-gateway>/a2a/<slug>`. It
 discovers the agent the normal way — the gateway publishes an agent card at that mount's well-known
@@ -3748,6 +3978,68 @@ task state, and the full request/response payloads. A2A calls interleave with LL
 in the combined audit view, and a client that sends the same session id on both surfaces gets
 one joined session.
 
+##### Who can reach a task
+
+**The idea.** A remote agent has one caller, the gateway. It cannot tell your users apart, so it would show any task to anyone. The
+gateway remembers who started each task and each conversation, and lets only that person use it.
+
+**Example.** Dana and Sam use the same review agent. Dana starts a task. Sam asks for the list of tasks: Dana's task is not in it. Sam
+sends the id of Dana's task: the answer is `task not found`.
+
+The owner is **one account in one workspace**:
+
+| Who asks | What they reach |
+|---|---|
+| The same person, with another key that they made themselves in the same workspace | The task |
+| The same person, with a key that an administrator or a manager made for them | Only the tasks started with that key: its maker saw it, so it does not count as the person's own |
+| The same person, with a key of another workspace | Nothing: `task not found` |
+| Another member, a manager included | Nothing: `task not found` |
+| A service account whose key was replaced | Its tasks, as before |
+
+What a client sees:
+
+| The client | The answer | What to do |
+|---|---|---|
+| names a task that is not its own, or that does not exist | `-32001`, `task not found` | Start a new task |
+| sends the `contextId` of another person's conversation, with this agent or another one of your organisation | `-32602` | Leave `contextId` out: a new conversation starts. A client that chooses its own ids should use UUIDs, not a word such as `default` |
+| lists the tasks | Only its own. `totalSize` counts the tasks of this answer, and a page can be empty with a token for the next one | Go on until there is no token |
+| asks the agent to call an address back, inside a message | `-32003` | Read the task, or subscribe to it |
+| puts an `id`, a `taskId` or a `contextId` beside the message, not in it | `-32602` | Put `taskId` and `contextId` in the message |
+| writes a field in another way than the protocol (`ID`, `taskid`) | `-32602`, or `-32600` for the fields around the parameters. Some agents would read it, so it cannot be ignored | Write `id`, `taskId`, `contextId` |
+| gets `-32603`, *could not check whose task this is* | The gateway could not reach the admin service, so it did not send the message to the agent | Try again in a moment |
+| gets `-32603`, *the agent did what was asked, but…* | The gateway lost the admin service while the agent worked, so it could not give the answer | Look at what the agent did before you send the message again |
+
+A task that nobody used for the retention period of your audit data (30 days at least) is forgotten: nobody can reach it through the
+gateway any more. A conversation stays its owner's as long as an agent is registered at that address. After that it is forgotten too, when nobody
+used it for the same period. **Wipe All Data** keeps these records too: without
+them, a task still held by the agent would belong to nobody.
+
+A task that was started before the gateway remembered owners, or directly on the agent, cannot be reached through the gateway. A
+conversation started so belongs to the first person who sends its `contextId`: the gateway cannot tell it from a new one, because a client
+may choose the id of a new conversation.
+
+The owner of a task belongs to the address of the agent (with the `tenant` of its card, if it has one). If you register the same agent
+twice, or delete it and register it again, its tasks and conversations keep their owners.
+
+**When an agent gets a new address** (you edit its card URL, or **Refresh card** finds one), its tasks stay behind: to everyone, a task
+of the old address is `task not found`. So let the important tasks end first. Conversations go on: their owner continues them with the same `contextId`, and
+nobody else can, as long as the gateway remembers the owner. It is the same for an agent that you register under two addresses.
+
+If you register a **different** agent at the address that another one had, it takes over the record of owners. This is safe when both make
+long random ids, as the protocol advises, and not when they count their tasks `1`, `2`, `3`.
+
+An agent should not take `ABC` and `abc` for the same id. To the gateway they are two ids, so another person could continue a conversation
+by writing its id in another way. UUIDs are safe in every form.
+
+Each organisation has its own record of owners. If two organisations register the same agent, a person of one who knows the `contextId` of a
+conversation of the other can continue it. Give each organisation an agent of its own.
+
+An agent must never use the id of a task or of a conversation twice, also after a restart. The protocol asks for unique ids. If an agent starts
+again at `1`, the gateway takes its new task for the old one, and withholds it from everyone but the first owner (`-32006`).
+
+If a call ends before its answer comes (a time limit, a lost connection), the agent can hold a task that the caller never heard of. The
+gateway never heard of it either, so nobody can reach it. For long work, a client should stream the answer: the first event names the task.
+
 **Agent calls are governed like everything else.** Tool policy has an **agent calls** scope
 ([section 7](#7-check-rules-before-enforcing-them)) that can refuse a call before it ever reaches
 the remote agent, or rewrite what is sent and what comes back.
@@ -3760,7 +4052,9 @@ it).
 
 The caller receives only what the gateway could read. A part of a reply that is not in the A2A protocol is left out, and
 a reply in a wrong shape is refused with the error `-32006` (*the agent's answer could not be read*). The audit trail keeps
-the whole reply, so you can see what the agent sent.
+the whole reply, so you can see what the agent sent. There is one exception, because the caller can read this record: what may be
+about the task of another person is not kept. This is an answer that does not say clearly which task it is about, and the details of an error
+that hold a message or a task. The record says that they were withheld, and keeps the code and the text of the error.
 
 A streamed reply is screened and flagged but not rewritten — those bytes have already reached the
 client by the time a verdict exists. Whatever is rewritten on the wire, the audit trail keeps the
@@ -3771,7 +4065,7 @@ which agents were called and how often, which operations, how their tasks ended,
 and how many calls policy refused or the guardrail flagged.
 
 Every row is a link into the matching audit view. Agent traffic also shows up on the **Overview**:
-the **Requests** chart draws A2A beside LLM, MCP and Web, and a **Top A2A Agents** list ranks the
+the **Requests** chart draws A2A beside LLM, MCP and Web, and a **Top A2A agents** list ranks the
 agents your users reached in the period.
 
 **The audit feed filters on what an agent call actually has.** Choose the **A2A** kind and you can
@@ -3821,7 +4115,7 @@ call and never follows a redirect.
 
 | Backend | Configuration and consequences |
 |---|---|
-| None | Removes search. Fetch stays available. |
+| None (at the start) | No search. Fetch stays available. |
 | SearXNG | Use the installed endpoint or enter a public HTTP or HTTPS address. Only the endpoint supplied during installation may be internal. |
 | Staan | Queries go to Staan's European service. Enter an API key. Each search returns up to ten results. |
 
@@ -3881,7 +4175,7 @@ Another service's page is read like any page, or refused for its error status. T
 try to get past such a service. A page whose content is built by JavaScript in the browser says so.
 
 A model can ask for at most `max_length` characters from `start_index` on, and a page cut short says
-so and where to resume. One fetch never hands the model more than **Fetch Max Content** characters
+so and where to resume. One fetch never hands the model more than **Fetch max content** characters
 (100,000 by default, about 25,000 tokens; at least 1,000), whatever it asks for, so a long page
 cannot fill the model's context and fail the turn; the cut says so, and a tool that can ask for a
 start position is told where the rest starts.
@@ -3909,12 +4203,12 @@ gateway ran; the gateway puts them back into the model's conversation as the sea
 result the model read.
 
 A fetch, a failed search, or a result the client changed is passed on as marked text instead (the
-**Web Replay Folded** badge). An OpenAI Responses client (Codex) sends back only the search call it
+**Web replay folded** badge). An OpenAI Responses client (Codex) sends back only the search call it
 was given, without its results: it is passed on as marked text naming the search.
 
 When the model calls a web tool the gateway runs in the same turn as a tool your user's client runs,
 the gateway does not run it: the call is held back, and the model asks again once it has the
-client's results (the **Substitution Withheld** badge).
+client's results (the **Substitution withheld** badge).
 
 Nothing is kept between requests for it.
 
@@ -3937,7 +4231,7 @@ the limits the client set on that tool, after this tab's settings:
 
   Each URL left out is on the web audit row with the client's list as the filter that refused it;
 - **`max_content_tokens`** (web fetch): a fetch hands the model at most about four characters per
-  token of it, when that is below **Fetch Max Content**, and says where it was cut.
+  token of it, when that is below **Fetch max content**, and says where it was cut.
 
 A tool definition naming both lists, an entry Anthropic refuses (a scheme, a wildcard in the
 domain), or a `max_uses` or `max_content_tokens` that is not a positive whole number, is refused
@@ -3948,7 +4242,7 @@ tab's settings are: a `user_location`, a code-execution caller (the default of A
 `_20260209` and later web tools), Anthropic's check that a fetched URL appeared earlier in the
 conversation (`url_sources`, on by default), every limit of an OpenAI or Gemini search tool.
 
-The request's **Server Tool Substituted** badge lists them by name only, never their values (a
+The request's **Server tool substituted** badge lists them by name only, never their values (a
 setting the gateway has no name for reads `other`), on a request in which the model searched or
 fetched.
 
@@ -3956,7 +4250,7 @@ A non-bypassable SSRF guard refuses private
 targets on fetch unless the platform's **Web fetch** egress list lists them, and the cloud metadata
 address always (the URL filter chain runs first, the security guard second). A search backend on a
 private address needs the **Extensions** egress list. Use the
-**Test Search** button to verify. The backend credential is stored encrypted at rest.
+**Test search** button to verify. The backend credential is stored encrypted at rest.
 
 ### Screen content
 
@@ -4005,8 +4299,8 @@ The page **Governance → Guardrail** has two tabs. **Definitions** is where you
 say what they read.
 
 1. **Make a detector.** Open the tab **Definitions** and press **+ New detector**. For prompt injection, choose the kind
-   **A classifier**, enter its address and save. Then press **Test** on its card. See [Detectors](#detectors). A new detector
-   reads nothing yet.
+   **A classifier**, enter its address and save. Then press **Test** on its card. See [Detectors](#detectors). The first
+   classifier of your organization reads three texts from now on: see the table below. Any other new detector reads nothing yet.
 2. **Add it to a text, in Observe.** Open the tab **Profiles**, then the profile that your workspace uses. Beside each text you
    see its detectors. Press **+ Add** beside a text and choose the detector. It starts in **Observe**. Press **Save**.
 3. **Read the findings.** Work as usual for some days. Then open **Dashboard → Guardrail**: it shows what each
@@ -4034,7 +4328,13 @@ To give a workspace another profile, open **Governance → Workspaces**, choose 
 | **Tool-call arguments** | What a model sends to an MCP server. See [Check what is sent to tools](#check-what-is-sent-to-tools) | Personal information | Refuses the call. Nothing is masked |
 | **Model responses** | What the model answers | Personal information | Masks each value. A streamed answer is only recorded |
 
-In a new organization, only one is on: **Personal information** observes **User messages**.
+In a new organization, these are on in the Default profile:
+
+| Detector | Text | Mode |
+|---|---|---|
+| **Personal information**: card numbers, IBANs, the French NIR and the Italian Codice Fiscale | **User messages** | **Observe** |
+| The question **Outside the request?** | **Tool calls** | **Observe**. It waits until you choose a decision model |
+| Your first classifier, when you add it | **Web pages**, **MCP results** and **Tool results from the client** | **Observe** |
 
 **What you choose for each detector on each text.** Click the detector in the profile:
 
@@ -4142,7 +4442,7 @@ profile, it adds `Hosted` to **Web pages**, and `Prompt injection` to the other 
 |---|---|
 | **Edit** | Changes it. Every profile that uses it continues with the new values. The kind cannot be changed: make another detector |
 | **Test** | Only for a classifier. See below |
-| **Delete** | Removes the detector, and the credential of a classifier. This is not possible while a profile uses it. The Audit Log keeps what it found |
+| **Delete** | Removes the detector, and the credential of a classifier. This is not possible while a profile uses it. The Audit log keeps what it found |
 
 The card says in which profiles and on which texts the detector is used. An organization can have 20 classifiers and
 20 questions.
@@ -4262,7 +4562,8 @@ From now on, a message that asks for legal advice gives its request and its sess
 was found** names the detector and has a link to the message.
 
 **One question is ready to use** in a new organization. **Outside the request?** is for **Tool calls**: it finds a call that goes
-beyond what the user asked for or allowed. No profile uses it until you add it. Its words were tested, and other words
+beyond what the user asked for or allowed. The Default profile of a new organization has it on **Tool calls**, in **Observe**. It asks nobody
+and records nothing until you choose a **Default decision model**. Its words were tested, and other words
 get other answers.
 
 **The possible answers** are of one of three kinds:
@@ -4481,7 +4782,7 @@ read in the lists of an MCP server.
 **A finding is counted once in each conversation.** The client sends the same descriptions with every request.
 The first request of a conversation with such a description has the badge **Major**, and its details name the
 tool. In **Block**, the description is withheld every time: the later requests of the conversation have the
-badge **Blocked** too, and their details say **Already Reported**. The lists of an MCP server belong to no conversation: there, each user has the finding
+badge **Blocked** too, and their details say **Already reported**. The lists of an MCP server belong to no conversation: there, each user has the finding
 once, on the MCP request that shows the list.
 
 **When the classifier does not answer** and the choice is **Stop it**, a model request is refused with
@@ -4491,11 +4792,17 @@ descriptions that were not read.
 #### Personal information
 
 **The idea.** The gateway looks for values such as card numbers and national identifiers, with a detector that
-is built in. Nothing is sent to another service. At the start it observes what users write. You add it to a text like any other
+is built in. Nothing is sent to another service. At the start it records four types of numbers in what users write. You add it to a text like any other
 detector. The types, the sensitivity and the text that replaces a value are the same for every text of a profile.
 
-**Example.** **Personal information** is on **Block** for **User messages**. A user pastes a US Social Security number. The
-model gets `[REDACTED:US_SSN]` in its place.
+**Example.** **Personal information** is on **Block** for **User messages**. A user pastes a card number. The
+model gets `[REDACTED:CREDIT_CARD]` in its place.
+
+**What a new organization looks for.** Only numbers that the gateway can tell from other numbers: **card numbers**, **IBANs**, the
+**French NIR** and the **Italian Codice Fiscale**. The other types are not looked for until you choose them. Many of them are
+normal in the work of a developer: an e-mail address in a commit, an IP address in a configuration, or nine digits that look
+like a US Social Security number. If you add such a type, stay in **Observe** first: **Block** would also mask the values that your
+developers need.
 
 What it can find:
 
@@ -4509,6 +4816,8 @@ What it can find:
 - **Numbers with a check digit** are verified: cards, IBANs, national identifiers, VAT codes. This avoids many
   mistakes. More general shapes, such as passports, postcodes and simple tax numbers, count only when a
   related word is near.
+- **A card number must also start like one**: with the first digits, and the length, that a card network uses. The coordinates of
+  a drawing or an identifier are left alone.
 - **A card number is found when its expiry date or security code follows it**, as in
   `4111 1111 1111 1111 12/27`. Only the card number is masked. The card must be written in one piece or in
   the usual groups, such as four times four digits. Four or more other digits just before the card number, as
@@ -4590,7 +4899,7 @@ console says "None of the chosen types is looked for here."
   says that the arguments of that call are not shown.
 - **A call that waits for an answer has two lines in the audit log**, for example when a person must approve it: one
   for the question, one for the call. On **Observe**, the first has the badge **Minor** and the second has
-  **Already Reported**: it is one finding, counted once.
+  **Already reported**: it is one finding, counted once.
 - **Tool rules are applied first.** If a rule blocks the call, only the rule is reported. If a rule removes the
   number, the call goes on.
 - **A finding in the arguments and a finding in the answer are two findings** on the same call.
@@ -4658,12 +4967,12 @@ requests.
 
 | Where | What it shows |
 |---|---|
-| The lists **Audit Log** and **Sessions** | One badge: **Major**, **Minor** or **Blocked**, and the filter **Found** |
+| The lists **Audit log** and **Sessions** | One badge: **Major**, **Minor** or **Blocked**, and the filter **Found** |
 | The page of a session, or the page of a request | **What was found**: a line for each finding, with a link to the exact place. There, a shield banner stands on the text |
 | **Dashboard → Guardrail** | In how many requests something was found, how many were blocked, and how many could not be checked: in all, and for each detector. **What was found** lists the latest, the most serious first. Every number opens its requests |
-| **Audit Log**, a request | **What was found**, and **Every detector’s result**, which also lists those that found nothing, with the score and its limit |
-| **Audit Log**, the kind **Decision** | Each call to a decision model, with the question and the text. It belongs to the Agent workspace |
-| **Audit Log**, the filter **Found by** | The requests in which a detector found something: **Any detector**, or the one you choose. For the requests that it stopped or could not check, click the number in **Dashboard → Guardrail** |
+| **Audit log**, a request | **What was found**, and **Every detector’s result**, which also lists those that found nothing, with the score and its limit |
+| **Audit log**, the kind **Decision** | Each call to a decision model, with the question and the text. It belongs to the Agent workspace |
+| **Audit log**, the filter **Found by** | The requests in which a detector found something: **Any detector**, or the one you choose. For the requests that it stopped or could not check, click the number in **Dashboard → Guardrail** |
 | The **Overview** | **Guardrail**: in how many requests something was found, and below it how many were blocked and how many could not be checked |
 | A notification | For a detector with **Notify** on: at most one a day for each detector. It says in how many requests it found something, and opens the latest one |
 
@@ -4745,8 +5054,8 @@ requests.
   model tool calls, MCP requests and agent calls alike.
 
   In **Block**, the same rules refuse, ask and rewrite. Classify rules and web substitution act the
-  same in both modes. **Every organization's tool policy observes until an administrator switches
-  it to Block** (an existing organization as much as a new one): let it run for a while, review
+  same in both modes. **The Default profile of a new organization is in Block.** An organization that
+  exists already keeps its mode. If yours is in **Observe**, let it run for a while, review
   what it caught (the banner on the profile links to the Requests list filtered to the entries
   recorded as not applied across the organization), adjust the rules, then switch the profile to
   **Block** — the console asks you to confirm, naming how many rules will start blocking,
@@ -4755,7 +5064,7 @@ requests.
   A Layered profile follows the Default's mode unless you set one on it; a new Standalone profile
   starts in Observe.
 - **Two ready-made profiles** — your organization has **No sandbox** and **In a sandbox**, beside the
-  Default. Nobody uses them until you assign one to a workspace. See
+  Default. In a new organization, the Default workspace uses **In a sandbox**. The others follow the Default. See
   [Two ready-made tool profiles](#two-ready-made-tool-profiles).
 - **Profiles** (the first tab) — a card list of tool-policy profiles. The **Default** profile is the
   shared base every other profile builds on; create a named profile to give a workspace different
@@ -4771,9 +5080,17 @@ requests.
   **Observe** when the profile observes (**Observe (Default)** when it follows an observing
   Default).
 
-  **Set as default** keeps the mode the Default ran in, so no workspace following it changes
-  behavior; the promoted profile's own workspaces move to that mode, and the console asks first
-  when that changes how they run. A [ready-made profile](#two-ready-made-tool-profiles) cannot be
+  **Set as default** makes every workspace with no profile of its own follow the profile you
+  choose. The console asks first and says what changes:
+
+  | You choose | What the workspaces that follow the Default run |
+  |---|---|
+  | A Layered profile | What they ran, and the changes of that profile |
+  | A Standalone profile | The rules of that profile alone. The rules of the previous Default no longer act there |
+
+  The mode of the Default (**Observe** or **Block**) does not change: the profile you choose moves to
+  it. The previous Default stays in the list and keeps its rules, so you can set it as the Default
+  again. A [ready-made profile](#two-ready-made-tool-profiles) cannot be
   the Default; a copy of it can.
 
   A workspace selects a profile in step 3.9 (unset = the Default); the picker marks an observing
@@ -4821,7 +5138,7 @@ requests.
   Use a higher index (`argv[1]`, `argv[2]`) for an argument position, or plain `argv` to match *any*
   word of the command. The match is exact on a whole word, so a family of commands (`mkfs`,
   `mkfs.ext4`, `mkfs.xfs`) needs a **glob** — `mkfs*` — rather than a list. This works on any tool
-  whose argument you have marked as a shell command in **Field Profiles**; a tool with no such
+  whose argument you have marked as a shell command in **Field profiles**; a tool with no such
   field never matches an `argv` rule. A command given as a list of words (`["rm", "-rf", "/"]`, as
   Codex's `shell` tool sends it) is matched as the command line it spells. Codex's current shell
   tools, `exec_command` and `shell_command`, which take the command as one string, and
@@ -4865,7 +5182,7 @@ requests.
   it too; no other kind of patch rule changes its outcome.
 
   A shell command that runs anything else beside the patch is read as a shell command only.
-- **Field Profiles tab** — for custom/undocumented tools, map wire argument names to
+- **Field profiles tab** — for custom/undocumented tools, map wire argument names to
   canonical fields so argument rules can match them. An argument holding a whole patch takes the
   **patch** normaliser, which reads the files it names as paths. A discovery panel surfaces
   `(tool_name, field)` pairs seen in recent traffic with one-click register.
@@ -4905,9 +5222,9 @@ Dana chooses **Allow once**, and the message is sent. The next message is a new 
 
 **To add one:**
 
-1. Open **Governance → Tool Policy**, then the profile that the workspace uses, then **Risk Rules**.
+1. Open **Governance → Tool policy**, then the profile that the workspace uses, then **Risk Rules**.
 2. Add a rule: phase **response**, scope **tool calls**, action **Ask**. As the condition, name the tool:
-   `tool_id` equals the name you gave it in **Field Profiles**.
+   `tool_id` equals the name you gave it in **Field profiles**.
 3. Check the profile's mode. In **Observe**, nobody is asked: the call runs and is recorded. In **Block**,
    the user is asked.
 4. Try the tool once with each AI client your team uses. Not every client can ask.
@@ -4987,7 +5304,8 @@ To find them all, choose **Ask rule** in the **Badges** filter.
 nothing and stops nothing: to check a text while a request passes, use the [guardrail](#screen-content). You choose the experts, their model and
 how often the analysis runs.
 
-**Example.** Enable the cost expert for a workspace and review its findings before making changes.
+**Example.** You choose an LLM for the experts of a new organization. The next day, **Dashboard → Experts** shows a session in
+which the security expert found a password in a file that the agent read.
 
 There are two kinds of expert:
 
@@ -5000,7 +5318,8 @@ There are two kinds of expert:
 The page **Governance → Experts** has three tabs. **Profiles** says which experts read the sessions of a workspace.
 **Definitions** lists every expert, and is where you make one. **Prompts** holds the texts that the first kind uses.
 
-The analysis of sessions starts disabled. Configure a model, then enable the agent under **Settings → Agent**, choose
+In a new organization the analysis is on, and waits for a model. Until you choose one, no expert reads a session and nothing is
+spent. In an organization that exists already, look under **Settings → Agent**: turn the analysis on there, choose
 how often it runs, and press **Save**. Track the results in **Dashboard → Experts**.
 
 #### Choose experts and a model
@@ -5008,18 +5327,21 @@ how often it runs, and press **Save**. Track the results in **Dashboard → Expe
 1. Grant the model's provider to the **Agent** workspace. You can select only text models this
    workspace can call. Each appears once under the name the agent uses.
 2. Open **Experts → Definitions**. In the card **Default models**, choose the **LLM**. Every expert that writes
-   findings uses it, unless you say otherwise. A default that experts in use depend on can be changed, not removed.
-3. Open **Experts → Profiles**. Choose which experts to run. Each card shows what the expert reads, what it looks for and
-   the model it uses. Select a card to add or remove that expert.
+   findings uses it, unless you say otherwise. A new organization has none, and its experts wait for it. Once chosen, it can be
+   changed, not removed. Sessions that finished while the experts waited are read too.
+3. Open **Experts → Profiles** and select a profile. Switch on the experts to run: each switch is saved at once. Each line
+   shows what the expert reads, what it reports and the model it uses.
 4. Assign the profile on the workspace's **Access** tab. To use another LLM for one team, copy the
    Default profile, choose the LLM in the copy and assign it to that team.
 
 | Profile | Effect |
 |---|---|
-| Default | Starts with security, tool policy, cost, compliance, quality, anomaly and session linkage. You can edit the list. **Reset to seed** restores all seven, and adds each expert of yours that reads finished conversations, is on and has a model. It uses the default LLM. |
-| Layered | Adds to Default. You cannot remove experts marked **From Default** here. |
-| Standalone | Uses its own list. As with Layered, **Organization default** uses the default LLM. |
-| Off | Stops conversation analysis for this workspace. To stop an expert everywhere, take it out of every profile that uses it. Then switch it off in **Definitions**. |
+| Default | In a new organization, starts with security, tool policy, cost, compliance, quality and session linkage. **Anomaly** is off, because it is the least sure of the seven: switch it on if you want it. You can change the switches. **Reset to seed** goes back to this start: anomaly is off again. It uses the default LLM. |
+| Layered | Follows the Default, expert by expert. You can switch one more on, or one off: see [Switches of a profile](#switches-of-a-profile). |
+| Standalone | Follows nothing: only the experts you switch on here run. As with Layered, **Organization default** uses the default LLM. |
+| Off | Stops conversation analysis for this workspace. |
+
+To stop an expert everywhere, switch it off in every profile that runs it. **Definitions** names them beside **Runs in**.
 
 **When a session is longer than the LLM can read**, the expert reads a selection. It starts with what
 tells most: the last answer, the user's requests, the tool calls a rule refused and the errors the client reported. The
@@ -5062,7 +5384,7 @@ progress first. To change only one workspace, give it a separate profile.
 | Earlier date | Analyze sessions active since that date again. This spends the Agent workspace's budget. |
 | Minute after a refused session | Skip the session identified in the notification and all earlier pending sessions. |
 
-Disabled experts keep their position. Repeating analysis never lowers the level of a session.
+An expert that you switch off keeps its position. Repeating analysis never lowers the level of a session.
 An identical note or issue appears once. Different wording can create another entry.
 
 #### Experts that give a score
@@ -5081,7 +5403,7 @@ the **score**. You choose which answers are a **problem**, and from which number
 3. **Make the expert.** They press **+ New expert**. The name is `Not finished?`, and it gives back **A score**.
    The question is "Is there something that the user asked for and the agent did not do?", and the possible answers
    stay **Yes / No**. **Yes** is a problem from 0.85, and the **Level** is **Minor**.
-4. **Choose it in a profile.** They open an [expert profile](#choose-experts-and-a-model), select the expert and save.
+4. **Switch it on in a profile.** A new expert runs nowhere. They open an [expert profile](#choose-experts-and-a-model) and switch it on.
 
 A session is read once it is finished: when it had no request for the **session cooldown**. An expert that no profile runs does
 nothing.
@@ -5096,7 +5418,7 @@ is the same as for the guardrail: see [Questions to a decision model](#questions
 | **Dashboard → Experts** | How many sessions have something major or minor. **Sessions with findings**: a line for each session, with a link. **Experts that give a score**: how many sessions each expert read, and in how many it found a problem |
 | **Sessions**, the list | The filter **Found by** lists the sessions in which an expert that gives a score found a problem: **Any expert**, or the one you choose. For the sessions that it could not check, click the number in **Dashboard → Experts** |
 | **Sessions**, a session | **What was found**, and **Every expert’s score for the whole session**, which also lists those that found nothing |
-| **Audit Log**, the kind **Decision** | Each call to the decision model, with the question and the text. It belongs to the Agent workspace |
+| **Audit log**, the kind **Decision** | Each call to the decision model, with the question and the text. It belongs to the Agent workspace |
 
 **The result about a session** is one of these:
 
@@ -5114,7 +5436,8 @@ is the same as for the guardrail: see [Questions to a decision model](#questions
 |---|---|---|
 | "It needs a model" on the card of an expert | It has no model of its own, and there is no default | Choose a **Decision model** in the card **Default models** |
 | A model is not in the list | The Agent workspace may not use it | Give its provider to the Agent workspace, on the workspace's **Access** tab |
-| An expert cannot be deleted or switched off | A profile uses it. The message names the profile | Take it out of the profile first |
+| An expert cannot be deleted | A profile runs it. The message names the profile | Switch it off in that profile first |
+| An expert cannot be switched on | It gives a score and has no model to ask | Choose a **Decision model** in the card **Default models** |
 | **Could not check**: "the budget of the Agent workspace is used up" | Experts stop at the budget | Raise the budget of the Agent workspace |
 | **Could not check**: "no answer came in time" | The model is too slow or too busy | Use a faster model |
 
@@ -5131,20 +5454,26 @@ is the same as for the guardrail: see [Questions to a decision model](#questions
 - **The analysis must be on**, as for every expert.
 - **The sessions go to the address of the decision model**, with your questions. For sessions that must stay inside, run the
   model on your own servers.
-- **The results are for administrators only.** A member does not see them. Where a profile shows expert alerts, a
-  member sees the level of their session, without the name of the expert.
+- **The results are for administrators only.** A member does not see the scores. Where a profile shows expert alerts, a
+  member sees the level, and for their own session the name of the expert.
 
 ### Transforms
 
 **The idea.** A transform is a short Python script that changes a request before the model sees it, or an
-answer before the user sees it. A profile controls which scripts run for a workspace.
+answer before the user sees it. You write a script once, in the catalog. It runs nowhere until you switch it on
+in a profile.
 
-**Example.** Remove personal information from requests before sending them to a model.
+**Example.** Remove email addresses from requests before they go to a model.
 
-1. Open **Governance → Transforms → Profiles** and select a card.
-2. Select a supplied program, or create one. [Write a script](#write-a-transform-script) explains how.
-3. Test it in the browser on a sample request. Nothing is sent to a model.
-4. Enable it. The audit entry of each request then shows what the script changed.
+1. Open **Governance → Transforms**. **Request** and **Response** list the programs: those supplied with the
+   product, and yours. Open `email_anonymizer_request`, or create one. [Write a script](#write-a-transform-script)
+   explains how.
+2. Test it on its page, on a sample request. Nothing is sent to a model.
+3. Open **Profiles** and select the profile of your workspaces, for example **Default**.
+4. Switch the program on. The switch is saved at once. The audit entry of each request then shows what the script changed.
+
+**Every supplied program is off at the start.** Switch on only what you need. Two of them work together:
+`email_anonymizer_request` and `email_anonymizer_response`.
 
 You can limit a program to some models or applications. Request scripts can remove personal information,
 add instructions, filter tools or shorten context. Response scripts can filter output and clean tool
@@ -5152,13 +5481,49 @@ arguments.
 
 | Workspace selection | Programs that run |
 |---|---|
-| Default or no selection | The shared programs |
-| Layered | The inherited programs, shown read-only, plus the profile's own programs |
-| Standalone | Only the profile's own programs |
+| Default or no selection | Those switched on in the Default profile |
+| Layered | Those of the Default, with the changes of this profile: see [Switches of a profile](#switches-of-a-profile) |
+| Standalone | Only those switched on in this profile |
 | Off | None |
 
-Assign the profile under **Workspaces → Access**. **Reset to seed** replaces programs in
-Default or Standalone with the supplied programs.
+Assign the profile under **Workspaces → Access**. The programs of a profile run by scope, then by **Priority**: the lowest
+number first.
+
+**When to use `server_tool_filter`.** It removes the tools that only Anthropic can run, such as its web search. Switch it on
+when Claude Code uses a server that speaks Anthropic Messages but is not Anthropic, and that server refuses these tools.
+
+#### Switches of a profile
+
+**The idea.** Transforms and experts work in the same way. The **catalog** holds the items. A **profile** says which of them run. One item
+can run in several profiles, and a change of the item is a change for all of them.
+
+**Example.** The Default runs the cost expert. The profile of the team `research` is Layered: it follows the Default, but leaves
+the cost expert out.
+
+A label beside each switch says where its state comes from:
+
+| Label | Meaning |
+|---|---|
+| **From the Default** | This profile follows the Default here. When the Default changes, so does this profile |
+| **Changed here** | This profile says the opposite of the Default |
+| **Set here** | This profile says the same as the Default today. It stays so when the Default changes |
+| No label | The profile is the Default, or Standalone: it follows nothing |
+
+To follow the Default again, open the **…** menu of the line and choose **Follow the Default again**.
+
+| You want to | What to do |
+|---|---|
+| Know where an item runs | Look at **Runs in** beside it, in the catalog |
+| Rename a transform supplied with the product | You cannot. Create a program with its code, under the name you want |
+| Delete an item | Switch it off first in each profile that runs it. The message names them |
+| Get back a supplied item that you changed or deleted | Press **Restore built-in** in the catalog. All supplied items go back to their first version. Your own items and the switches do not change |
+| Go back to the supplied switches of a profile | Press **Reset to seed** on the profile. No transform is on. The supplied experts are on, except anomaly |
+| Change a supplied item but keep the original | Choose **Duplicate** in its menu, then change the copy |
+
+An upgrade can bring a new supplied item. It is off in every profile, and marked **New** in the catalog.
+
+When you make another profile the Default, every profile that follows the Default follows the new one. The question before it says what
+starts and what stops.
 
 #### Write a transform script
 
@@ -5213,7 +5578,7 @@ a match as it is, or `{'drop': True}` to remove it.
 | Return value | Return the whole `ctx`. A script that returns nothing or the wrong type fails |
 
 **When a script fails**, the content goes on without its change. To refuse the content instead, open
-**Configuration → Settings** and choose **Closed** for **Script Fail Mode** on the **Scripts** tab, then **Save**. Choose it when a script
+**Configuration → Settings** and choose **Closed** for **Script fail mode** on the **Scripts** tab, then **Save**. Choose it when a script
 protects something, such as personal information. The content itself can make a script fail: a very
 long conversation, or text made to slow a script down, can use up its limits. With **Open**, the
 person who sent that content gets it through without the script.
@@ -5248,11 +5613,11 @@ Two protections can still change the result and cause the provider to refuse the
 If you open another tab or page before you save, the console asks if you want to discard your changes. If the console
 cannot read the stored settings, it shows no fields: press **Try again**. The tabs of a workspace save in the same way.
 
-- **Defaults** — Check **Proxy URL** for client setup and **Admin / Portal URL** for sign-in,
+- **Defaults** — Check **Proxy URL** for client setup and **Admin / portal URL** for sign-in,
   invitations and browser access. These addresses also matter for OIDC callbacks and MCP OAuth.
   The platform administrator sets **Admin-API URL** in SYSTEM for scripts and command-line tools.
 
-- **Audit Retention** — how long audit rows are kept before auto-purge. **Database Statistics**
+- **Audit retention** — how long audit rows are kept before auto-purge. **Database statistics**
   below it shows what deduplication saves your organization (each message, tool definition and file
   is stored once, however often it is used). The size of the whole database, which every
   organization shares, is shown only in the platform administrator's console (SYSTEM).
@@ -5301,11 +5666,11 @@ cannot read the stored settings, it shows no fields: press **Try again**. The ta
   The flag is visible on the request itself in Audit, without opening it, for exactly that reason:
   in a column of costs a floor of zero and a genuinely free request look the same. Add the missing
   rate and traffic from that point on is priced normally.
-- **Feature toggles** — JSON Healing, Message Compression, Debug Mode,
-  Audit Logging, Content Logging, and **Media Blob Storage** (retain media
-  binaries for review, with a max-size cap; off by default). Transform diffs
+- **Feature toggles** — JSON healing, Debug mode,
+  Audit logging, Content logging, and **Store media blobs** (keep the images, audio and
+  documents of the messages for review, up to 10 MB each; on by default). Transform diffs
   (before/after of each policy/transform step) are always captured whenever
-  Content Logging is on — there is no separate toggle.
+  Content logging is on — there is no separate toggle.
 - **Agent** — the expert loop's cadence (interval, session cooldown) and run window; the
   models are chosen under **Governance → Experts**.
 - **System** (super-admin) — the process-settings catalog with central edge overrides, and **Trusted
@@ -5315,9 +5680,11 @@ cannot read the stored settings, it shows no fields: press **Try again**. The ta
 
   It applies to adding/validating a server immediately; running gateways pick it up on their next
   restart.
+- **Notifications** — the chat channels and webhooks the notifications are sent to
+  ([how to add one](#send-notifications-to-slack-mattermost-or-a-webhook)).
 - **Egress** (super-admin) — the platform's internal-egress lists (section **A**, *Egress*).
 - **Database** (super-admin) — the size of the whole database and of its largest tables, every
-  organization together. An organization's own **Audit Retention** tab shows only what
+  organization together. An organization's own **Audit retention** tab shows only what
   deduplication saves it.
 
 ### Dashboard and usage
@@ -5387,7 +5754,7 @@ cannot read the stored settings, it shows no fields: press **Try again**. The ta
 - **Cached input has its own name.** On the LLM page, *uncached in* is the input the provider read
   in full, and *cache read* is the input it took from its cache at a lower price.
 
-**Idle keys.** The Users page lists **Dormant Keys**: keys more than 30 days old that made no
+**Idle keys.** The Users page lists **Dormant keys**: keys more than 30 days old that made no
 request in the period, with the date of their last one. *No recorded use* means that no request
 you still keep was made with the key. Choose a long period before you revoke a key.
 
@@ -5526,15 +5893,15 @@ column.
 
 ### Request and session history
 
-**The idea.** Use **Audit Log** for individual requests and **Sessions** for a sequence of turns. **Configuration → Audit** records administrative actions.
+**The idea.** Use **Audit log** for individual requests and **Sessions** for a sequence of turns. **Configuration → Audit** records administrative actions.
 
-**Example.** For a blocked tool, find the request, review the preceding turn and check the rule in **Tool Calls**.
+**Example.** For a blocked tool, find the request, review the preceding turn and check the rule in **Tool calls**.
 
-- **Audit Log** (`/audit`) — review requests, including authentication failures, rate-limit
+- **Audit log** (`/audit`) — review requests, including authentication failures, rate-limit
   rejections, and upstream errors. Filter by user, app/client, status, period, workspace
   and **kind** (LLM, Decision, MCP, A2A, Web); open a row for the full trace.
 
-  **App** (here, on **Sessions** and on **Tool Calls**) takes any piece of an app's name or id, in
+  **App** (here, on **Sessions** and on **Tool calls**) takes any piece of an app's name or id, in
   any case — `code rev` finds Open Code Review — and offers the known apps as you type. A
   dashboard figure opens exactly the requests it counts, over the period it counted them in (the
   list keeps that period even if you open the link later): the filters only a figure sets show
@@ -5556,6 +5923,11 @@ column.
   the sandbox. To see who does not, click **Sandbox** twice: the list shows the requests sent
   without one. To see what the cache did not answer, click **Cached** twice.
 
+  **End User** and **Client IP** find the requests of one person or of one machine behind an
+  [inline gateway](#3b-inline-ai--connect-an-inline-gateway), which sends both. **End User** takes any
+  piece of the name. **Client IP** takes one complete address, not a network. A request sent
+  directly to the gateway has neither.
+
   **Found** lists the requests where something was found, and **Found by** those where a detector
   found it: see [Major, Minor and Blocked](#major-minor-and-blocked).
 
@@ -5570,12 +5942,12 @@ column.
   the page** shows the request on its own page, whose address you can send to a colleague.
 
   With **All kinds**, a longer period, or while a search term is set, the list stays newest first.
-  Content (request/response bodies) appears only when **Content Logging** is enabled. A row badged
-  **Record Stripped** was too large for its gateway to deliver whole: who, when, status, tokens
+  Content (request/response bodies) appears only when **Content logging** is enabled. A row badged
+  **Record stripped** was too large for its gateway to deliver whole: who, when, status, tokens
   and cost are recorded; its structured payloads (parameters, results, diffs) are not, and long
   text may show only its size.
 
-  A row badged **Content Unavailable** names content — a conversation message, its tool definitions,
+  A row badged **Content unavailable** names content — a conversation message, its tool definitions,
   its system prompt or a media file — that never reached the console: its gateway could not
   deliver it, or the console could not store it.
 
@@ -5586,7 +5958,7 @@ column.
   **Blocked**), then the other attention badges its model turns carried (a tool loop, an answer cut short…), up to three
   and a count of the rest;
   click one to list the sessions carrying it, or choose badges in **Badges**, with or without, as in
-  **Audit Log** (each badge you chose shows on the rows that have it; a session shows the badges of the turns
+  **Audit log** (each badge you chose shows on the rows that have it; a session shows the badges of the turns
   recorded since the console keeps them, its older turns' not).
 
   **Found** and **Found by** filter by what was found, and by the expert that found it. **Sort** lists the newest, the
@@ -5598,9 +5970,23 @@ column.
   stated once when it lies within one — and how long they took; the exact instants show on hover.
 
   A turn that failed (the upstream refused it, its stream was cut or timed out, its client went
-  away) carries its error and status on the turn's line, the gateway's message below it. A request
-  refused before it reached a model (a budget, a rate limit, an upstream error, an unknown model)
-  is in **Audit**, not in a session.
+  away) carries its error and status on the turn's line, the gateway's message below it.
+
+  A request can also fail before any answer: a budget or a rate limit refuses it, no server has room
+  for it, the model does not exist, or no provider answers. The session shows it at the place where it
+  happened: the reason, the status, the message that the client received, and a link to the request.
+  When the same request is refused several times in a row, one line shows how many times.
+  **Example.** A developer says that the agent stopped. Open the session: after the last answer,
+  you read **Rate limit 429**, *3 requests without an answer* and the message *too many requests*.
+
+  | Not in the session | Where to find it |
+  |---|---|
+  | A request refused before the gateway could read it, for example because its key is wrong | **Audit Log** |
+  | A conversation in which no request got an answer | **Audit Log**: it is not a session yet |
+  | A request without an answer sent more than 7 days before the first turn or after the last one, or older than the 500 newest | **Requests**, at the top of the session, then choose a longer period |
+
+  **Requests**, at the top of a session, opens **Audit Log** with every request of that session: its
+  model calls, those without an answer, and the MCP, web, agent and media calls made during it.
 
   Each session shows messages, tool calls, thinking/reasoning blocks, and media, rendered the same
   way the gateway saw them. A message that cites sources (an Anthropic answer's web-search or
@@ -5620,7 +6006,7 @@ column.
   client, a rewritten or cut history — shows a marker with its message count, and the messages the
   session has not shown yet; its full request is in the turn's trace.
 
-  Each system prompt shows the first time it appears, and a turn's **Request Params** panel loads
+  Each system prompt shows the first time it appears, and a turn's **Request params** panel loads
   that turn's tools when you open it. Each conversation an agent runs is a session of its own,
   even when the client sends one session id for several.
 
@@ -5718,17 +6104,17 @@ column.
   A session whose file would exceed **16 MiB** at the level you chose, its linked sessions included,
   is refused rather than cut short — **Metadata**, which carries no content, may still fit.
 
-  A server builds a few exports at a time; past that, an export is refused until one finishes — try
-  again shortly. Every export is recorded in the **Admin Audit** with the level it ran at, a
+  An organization exports one session at a time on each server. A second export is refused until the first
+  one finishes: try again shortly. Every export is recorded in the **Admin Audit** with the level it ran at, a
   refused one included.
 
   Read-only accounts can export too: an export reads only what they can already read. Members export
   from the portal only when their profile allows it
   ([9c](#9c-portal--clients-and-destinations--governance--portal--clients--destinations), **Allow
   session export**).
-- **Tool Calls** (`/tool-calls`) — every tool invocation (LLM and MCP) with the policy rule that
+- **Tool calls** (`/tool-calls`) — every tool invocation (LLM and MCP) with the policy rule that
   classified, blocked, or rewrote it shown inline — the fastest way to audit what agents are doing.
-- **Searching** Audit, Sessions and Tool Calls (and the portal's Requests and Sessions) takes a
+- **Searching** Audit, Sessions and Tool calls (and the portal's Requests and Sessions) takes a
   term of at least **3 characters**: a shorter one would read every request in the period, so the
   search box says so instead of searching. A search always runs within the period selected.
 - **Admin Audit** (`/admin-audit`) — the record of configuration changes: who changed what, every
@@ -5763,10 +6149,10 @@ Click one to replay it.
 | A title without the tag | A conversation from outside a run | opens the conversation |
 
 - **To see every request of a run**, open its row, then click **View the run's requests**. For a run with
-  one conversation, click its tag **Sandboxed**. **Audit Log** opens with the requests of this run: models,
+  one conversation, click its tag **Sandboxed**. **Audit log** opens with the requests of this run: models,
   MCP, agents and web.
 - **A run that only connected is not in the list.** A client that starts, lists the tools of its MCP servers and
-  stops has done nothing to replay. Its requests are in **Audit Log**.
+  stops has done nothing to replay. Its requests are in **Audit log**.
 - You can also start from a request: open it and click its **Run** line. It opens the requests of the same run.
 - **The row counts what your filters keep.** With an **App** filter, for example, the run shows only the
   conversations of this app, and their cost.
@@ -5778,7 +6164,7 @@ Click one to replay it.
   sandbox: **Observe** or **Enforce** in [Ask for the sandbox](#ask-for-the-sandbox). With **Off**,
   requests do not say which run they come from.
 - **Requests from outside the sandbox belong to no run.** To list them, open **Badges** in
-  **Audit Log** and click **Sandbox** twice: the list shows the requests without it.
+  **Audit log** and click **Sandbox** twice: the list shows the requests without it.
 - Conversations from before version 2026.12.63 show without the tag until their next turn.
 
 ### Explore activity
@@ -5788,16 +6174,16 @@ else a user did around a failure, which clients call a server, what an agent tou
 activity** takes one starting point and shows, for one period, everything connected to it: users,
 keys, clients, sessions, models, servers and tools, with a timeline.
 
-**Example.** A tool call of Dana's failed at 14:32. Find the request in the **Audit Log** and click
-the compass at the end of its row (**Explore activity**). The page shows what Dana did around 14:32: the session that asked for the
-tool, the calls before it, and the other calls that failed.
+**Example.** A tool call of Dana's failed at 14:32. Find the request in the **Audit log** and click
+the compass at the end of its row (**Explore activity**). The page shows the session that asked for the
+tool and the calls before it. Click **Wider** to see what else Dana did around 14:32.
 
 You always start from something, so the page has no menu entry. Open it from:
 
 | From | It starts at |
 |---|---|
-| A request in the **Audit Log** | The user of that request, around its time |
-| A session in **Sessions**, with the compass at the end of its row | The user of that session, around its time |
+| A request in the **Audit log** | The session of that request, around its time |
+| A session in **Sessions**, with the compass at the end of its row | That session and its sub-agents |
 
 On the page:
 
@@ -5820,12 +6206,23 @@ On the page:
    sent before it is folded in one line; click the line to read it. **Conversation** shows the whole session
    instead, at the turn of that request. Click another row or bar and the conversation moves to it.
 5. **Explore from here** makes a selected item the new starting point.
+6. **Wider and Narrower**, at the top right, choose how much you see. The page opens on one session and its
+   sub-agents, and nothing else.
+
+   | Click | What you see |
+   |---|---|
+   | **Wider** | What else ran around the session, from 15 minutes before to 15 minutes after. Click again to double the period |
+   | **Narrower** | Only the session and its sub-agents again. To see another session alone, select it in the graph first |
+   | **Earlier**, **Later** | The period before or after. They work once you clicked **Wider** |
+
+   Opened from a request, the page shows what its session did in the 15 minutes before and after it. A request that belongs to no
+   session opens with everything around it, and **Narrower** then halves the period.
 
 Good to know:
 
 - **One page reads 2,000 requests at most**, over 31 days at most. When there were more, the page
   says so and shows the ones nearest the moment you came from, or the newest. Its numbers then count
-  only those requests. Choose a shorter period to see all of them.
+  only those requests. Click **Halve the period** in that message until it goes away, and you see all of them.
 - **An MCP call is placed in the conversation that asked for it.** Some clients, such as Claude Code
   and Codex, send the id that the model gave the call, and the page finds the answer with that id. For
   the other clients, it finds the answer that asked for the same tool with the same arguments. When
@@ -5857,7 +6254,7 @@ Three words to know:
 
 #### Set it up
 
-1. Open **Governance → Session export → Products** and click **Add product**.
+1. Open **Governance → Session export → Products** and click **+ New product**.
 2. Enter a name and the address, without `/v1/traces`. If the product needs a key, add it as a header,
    for example `Authorization: Bearer …`. The value is stored encrypted and never shown again.
 3. If the product is an OpenTelemetry Collector, turn on **Takes security events**. Phoenix does not
@@ -5909,14 +6306,14 @@ A session never takes another workspace's content with it. A sub-agent that ran 
 sent only if that workspace also has a rule for the same product. If a session used keys of two
 workspaces, it belongs to the first one, and the requests sent with the other workspace's key are not sent. A finding on such
 a request sends its security event, where a rule of its own workspace asks for one, and not the session. You can
-still send one of them by hand from **Audit Log**, when its own workspace has the rule.
+still send one of them by hand from **Audit log**, when its own workspace has the rule.
 
 #### Send one by hand
 
 Add a rule **An administrator sends it by hand** for the product. Then:
 
 - On a session's page, click **Export**. Under **Send to a product**, click **Send**.
-- In **Audit Log**, open a request and click **Send…** to send only that request.
+- In **Audit log**, open a request and click **Send…** to send only that request.
 
 The line of the product then tells you what happened:
 
@@ -6022,11 +6419,11 @@ console more than one hour late, and the sessions of the **Agent** workspace, wh
 
 **The idea.** Open **Configuration → Clients** to identify applications, prepare setup instructions and review CLI sign-ins.
 
-**Example.** If a developer replaces a laptop, find the old machine under **CLI Sessions** and revoke its session.
+**Example.** If a developer replaces a laptop, find the old machine under **CLI sessions** and revoke its session.
 
 - **Detection** — which client applications have been seen in traffic (Claude Code, Cursor,
-  opencode, …), so you can recognize who's connecting and how much each app drives. The **App
-  Registry** here decides how a request is recognized, in this order: an `X-App-Id` header the
+  opencode, …), so you can recognize who's connecting and how much each app drives. The list of
+  apps here decides how a request is recognized, in this order: an `X-App-Id` header the
   client sends names the app outright; otherwise its Referer, then its User-Agent, is matched
   against each app's patterns; and only when none of those matched is the opening of the request's
   system prompt matched against the app's **system prompt patterns** (on the OpenAI Responses API,
@@ -6042,9 +6439,13 @@ console more than one hour late, and the sessions of the **Agent** workspace, wh
   per line, at least 12 characters (a shorter one would claim other clients' traffic), and should
   be a phrase only that client's prompt opens with — its name, typically.
 
-  Add or edit an app with **+ Add App** / **Edit**; the new patterns name traffic from then on — an
-  audit row keeps the app it was recorded with. A web search or fetch the gateway ran for a
-  request follows that request's app.
+  **+ New app** adds one. A click on a name changes it. A pattern belongs to one app: the console refuses
+  one that another app has, and names that app. The new patterns name traffic from then on. An
+  audit row keeps the app it was recorded with. A web search or fetch the gateway ran for a request
+  follows that request's app.
+
+  **Delete** stops naming an app. **Reset built-ins** brings back the shipped apps as they were: a deleted
+  one returns, and your changes to a shipped one are lost. The apps you added stay.
 - **Profiles** — the per-application quickstart configuration itself: the copy-paste setup the
   portal's Quickstart wizard renders for each client, editable here. Every profile ships built-in
   and is updated for you when you upgrade; edit one and it becomes **customised**, and from then
@@ -6061,9 +6462,14 @@ console more than one hour late, and the sessions of the **Agent** workspace, wh
   A profile holds one or more **templates** — the file a client reads, with placeholders for the
   gateway URL, the model, and the key. Some tools take their credential from a second file of
   their own instead (a secrets file, or an environment file the tool loads on start), and a tool
-  may need a step the user runs because no file can carry it (Claude Code's MCP servers are added
-  with its own `claude mcp add-json` command, since it keeps them in a file holding its own
-  state); that file or step is part of the profile too, so a client you add or copy carries it.
+  may need a step the user runs because no file can carry it (the `claude mcp add-json` commands,
+  for a user who starts Claude Code without `ssai run`); that file or step is part of the profile
+  too, so a client you add or copy carries it.
+
+  **MCP servers given by ssai run** is for a tool with no file of its own for MCP servers. Claude Code is
+  one: outside a project it keeps them in a file that also holds its own state. `ssai run` gives the tool
+  these servers at each start, so the user has no command to run. Only servers at the gateway can be
+  given, and never a key.
 
   A second file can name where it goes in a project, or exist only in a project (Claude Code's
   `.mcp.json`), and a file or step with nothing to say for a render (no MCP server selected) is
@@ -6094,7 +6500,7 @@ console more than one hour late, and the sessions of the **Agent** workspace, wh
   That exposes this client's **gateway key** to the agent of the other client: it can read it and
   use it, within the same workspace, user and limits. Turn it off for a client you do not want
   reachable that way; the change reaches a developer's machine with their next `ssai sync`.
-- **CLI Sessions** — every machine a member has signed in on with `ssai login`, with the device name
+- **CLI sessions** — every machine a member has signed in on with `ssai login`, with the device name
   it reported, who it belongs to, when it was **last active**, and how long it has left.
 
   Last-active is recorded about once a minute rather than on every request, so it answers which
@@ -6169,7 +6575,8 @@ profiles you create for a team. Each line says which workspaces the profile is *
 many clients it offers.
 
 - **New profile** makes an independent copy — of the Default unless you pick another profile, or a
-  fresh one that offers every client, with the sandbox allowing the **Internet** list. A profile
+  fresh one with the settings a new organization starts with: every client that `ssai run` can start, the sandbox required, no personal keys, the
+  **Internet** list allowed and the internal networks blocked. A profile
   owns its whole content: a later change to the Default does not reach it, and a change to it does
   not reach the Default.
 
@@ -6200,7 +6607,7 @@ workspace grants — its providers and its MCP servers, not those of the member'
 Choosing the Default in a workspace's **Portal & clients** selector is the same as leaving it on the
 Default: the workspace follows whichever profile is the Default later.
 
-For example: the Default offers every client with the sandbox optional. You create **Finance** (a
+For example: in your Default the sandbox is optional, and it offers every client. You create **Finance** (a
 copy of the Default), keep only Claude Code, turn on **Refuse `ssai run --sandbox off`**, and pick
 **Finance** on the Finance workspace.
 
@@ -6231,11 +6638,13 @@ Open a profile to edit it:
   nothing reaches the gateway only.
   - **Workspace network profile** — the lists attached here: what every run uses unless it picks
     another profile. A new organization's Default, a profile created fresh and a profile reset
-    to the seed allow **Internet**: every public address, nothing private.
+    to the seed allow **Internet**: every public address, nothing private. They block **Internal networks** and **Paste and
+    file-sharing sites**.
 
     To let the sandbox reach an internal service, attach a list naming its host beside it — the
     name's private address is then reached — unless a blocked list (**Internal networks**) names
-    that range: a block always wins.
+    that range: a block always wins. So in a new organization, first remove **Internal networks** from the blocked lists. Without it,
+    the sandbox still reaches no private address that you did not name.
   - **Network presets** — named profiles a developer picks for a run (`ssai run --network corp-dev`,
     or as their own default, or a project's `sandbox.json` once the developer approved it), each
     written as a small JSON document: the lists it allows and blocks by handle (`allow_lists`,
@@ -6245,7 +6654,7 @@ Open a profile to edit it:
     blocks plus its own, a block always winning; without it, it is **standalone**: only what it
     says.
 
-    **Save presets** checks every name, list, base and entry, and refuses the set naming what is
+    **Save** checks every name, list, base and entry, and refuses the set naming what is
     wrong. Deleting a list removes it from every preset.
 
     **Example — a preset reaching two internal servers and nothing else.** On **Destinations**,
@@ -6274,7 +6683,7 @@ Open a profile to edit it:
     on their next run, `ssai sync` or `ssai network` command:
     `ssai network show corp-internal` prints what it allows, and their own profiles can build on
     it ([Portal Guide § Network profiles in depth](PORTAL_GUIDE.md#network-profiles-in-depth)).
-  - **Let developers add their own network profiles** (on by default) — a developer may keep
+  - **Let developers add their own network profiles** (off in a new organization, and in a profile created fresh or reset) — a developer may keep
     profiles of their own on their machine, in the same JSON form, each inheriting the
     workspace's or a preset, or standalone; they choose one per run or as their default.
 
@@ -6363,7 +6772,8 @@ Open a profile to edit it:
   **Show expert alerts** (on by default) decides whether members see the experts' alerts on the
   sessions of the workspaces on this profile: the level of a session (**Major** or **Minor**), the level of a
   sub-agent on its parent, and the filters and the order by level. A flag of an administrator is shown in the same way,
-  without their name and their note. A member never sees which expert found something, nor what it wrote. What the
+  without their name and their note. In **What was found**, a member reads which expert found something and what it wrote, for their own sessions
+  only: for a teammate's session, in a workspace that shares activity, they see the level. A score is never shown. What the
   guardrail and the tool rules found is always shown: it is about the member's own requests. Only a [question](#questions-to-a-decision-model)
   in **Observe** is shown like an expert's alert. The name of a detector is never shown: for
   a message that was blocked, the member sees **Blocked** and a sentence that says what to do.
@@ -6425,16 +6835,16 @@ Set it in the profile's **Sandbox** tab:
 
 | Mode | A request from a sandboxed run | A person's request from outside |
 |---|---|---|
-| **Off** (the default) | accepted | accepted |
-| **Observe** | accepted | accepted, and listed in **Audit Log** without the badge **Sandbox** |
-| **Enforce** | accepted | refused (403) with a message that names `ssai run` |
+| **Off** | accepted | accepted |
+| **Observe** | accepted | accepted, and listed in **Audit log** without the badge **Sandbox** |
+| **Enforce** (in a new organization) | accepted | refused (403) with a message that names `ssai run` |
 
-**Example.** You want the Finance team to use its tools only in the sandbox.
+**Example.** Your organization existed before, and the sandbox is optional. You want the Finance team to use its tools only in the sandbox.
 
 1. Open the **Finance** profile, then **Sandbox**, and choose **Observe**.
 2. Ask each developer to run `ssai update`, then `ssai sync`, once. Their tools' files then take the
    key of each run. They start their tools with `ssai run`, as before.
-3. In **Audit Log**, choose the workspace, open **Badges** and click **Sandbox** twice, for the requests **without** it.
+3. In **Audit log**, choose the workspace, open **Badges** and click **Sandbox** twice, for the requests **without** it.
    Each request names the person and the tool. A request from a sandbox has the badge **Sandbox**, and its **Run** line
    names the sandbox. Requests of service accounts are listed too: they are never asked, and never refused.
 4. When no request of a person is in the list any more, choose **Enforce**.
@@ -6452,7 +6862,7 @@ To see each run on one row, open **Sessions**
 | a service account's key, or an app that acts on its own account | not asked | not asked |
 | an app where a person signs in to your MCP servers | not asked | not asked |
 
-A CI job has no sandbox: give it a service account. The automation accounts that managers make in the portal are not asked
+A CI job has no sandbox: give it a service account. The service accounts that managers make in the portal are not asked
 either. The gateway keys they make end within 24 hours, and their requests are recorded under the account.
 
 #### Two ready-made tool profiles
@@ -6479,10 +6889,14 @@ run a command, the call is removed from the answer, and the person sees which ru
 | Delete data with SQL (`DROP TABLE`, `DELETE FROM`) | Blocked | Blocked |
 | Send an e-mail or a message, drive a browser, write to a database | Blocked | Blocked |
 
-**To use one:**
+**The Default workspace of a new organization uses In a sandbox.** Its people start their tools with `ssai run`. A service account
+of that workspace meets the same rules: it is not asked for a sandbox, so its commands run where the program runs. For a
+program that must run no command, make a workspace of its own and choose **No sandbox**.
+
+**To use one in another workspace:**
 
 1. Open **Governance → Workspaces**, then the workspace, then **Access**.
-2. Under **Tool Policy**, select **No sandbox** or **In a sandbox**.
+2. Under **Tool policy**, select **No sandbox** or **In a sandbox**.
 3. Save. The profile blocks at once: both start in **Block**. To look first, open the profile and
    switch it to **Observe**.
 
@@ -6504,7 +6918,7 @@ profile its own rules back. A profile you delete does not come back.
 - **A command that names a file under `/root/` is blocked**, because the keys of the administrator are there. If your
   sandbox runs as `root` with the project in `/root`, move the project, or edit the rule **Credential access via shell**.
 - **A tool the gateway does not recognize is allowed.** This is common for the tools of MCP servers, whose
-  names are free. Look at **Tool Calls** for tools without a rule, and limit MCP servers in **Access**.
+  names are free. Look at **Tool calls** for tools without a rule, and limit MCP servers in **Access**.
 - **A command is recognized by its text.** The rules stop ordinary mistakes. They are not a wall against
   someone who hides a command on purpose: that is what the sandbox is for.
 
@@ -6516,7 +6930,7 @@ between the two: a person can work outside the sandbox, but without the tools yo
 **Example.** The Finance team may ask questions from any tool. It may run commands only in the sandbox.
 
 1. In the **Finance** client profile, set **Sandbox** to **Observe**.
-2. Open **Governance → Tool Policy**, then the tool profile that the Finance workspace uses.
+2. Open **Governance → Tool policy**, then the tool profile that the Finance workspace uses.
 3. Add a rule: phase **request**, scope **tool definitions**, action **block**, and the condition
    `tool_id` equals `shell_exec`.
 4. Select **Only outside the sandbox**. In **Title** and in **Description**, write what the developer must do:
@@ -6542,7 +6956,7 @@ these too:
 | an MCP server that takes the developer's own `Authorization` header, from a tool other than Claude Code | give the server a credential of its own |
 | a run that could not get its key when it started, because the gateway's admin service did not answer | start the tool again |
 
-Before you enforce the rule, open **Badges** in **Audit Log** and click **Sandbox** twice, to list the
+Before you enforce the rule, open **Badges** in **Audit log** and click **Sandbox** twice, to list the
 requests without it. The rule acts on the requests of this list, except those of the last two lines of the first table.
 
 **Two times you can set**, once the mode is not Off:
@@ -6579,11 +6993,11 @@ barrier against the owner of the computer.
 - A client profile you changed yourself on the **Clients** page keeps its own template, which writes
   the normal key. Under Enforce its tool is refused. Reset the profile, or add `run_keys` to it as the
   shipped template does; the editor lists `run_keys` with the other placeholders.
-- A refused model or MCP request is listed in **Audit Log** with the person and the status 403. Still, find out who is affected with Observe, before you choose Enforce.
+- A refused model or MCP request is listed in **Audit log** with the person and the status 403. Still, find out who is affected with Observe, before you choose Enforce.
 
 ### What a client sees when a request is refused
 
-**The idea.** The gateway returns errors in the format the client expects. Look up the same request in **Audit Log** to investigate.
+**The idea.** The gateway returns errors in the format the client expects. Look up the same request in **Audit log** to investigate.
 
 **Example.** An Anthropic client receives an Anthropic error even when the upstream model uses another protocol.
 
@@ -6663,6 +7077,85 @@ A server that announces a change completely without warning — with no request 
 servers announce changes around activity, so this is rarely visible; if you depend on out-of-band
 announcements, re-listing after a call is the reliable check.
 
+### Send notifications to Slack, Mattermost or a webhook
+
+**The idea.** The gateway notices things that need a person: a budget that is almost used, a provider that does not answer,
+a session with a major alert. The Dashboard lists them, but somebody must look at it. A **channel** brings them to where
+your team already is: a Slack or a Mattermost channel, or a service of your own (a **webhook**).
+
+**Example.** The platform team wants to know at once when something is critical, and the team of the `acme` workspace wants
+only what concerns it. Add two channels: `On-call`, with **Critical only**, and `Acme team`, with the one workspace.
+
+#### Add a channel
+
+1. In Slack or in Mattermost, create an **incoming webhook** for the channel, and copy its URL.
+2. Open **Settings → Notifications** and select **+ Add channel**.
+3. Give it a name, choose its type, and paste the URL.
+4. Choose what it is sent (see below), and save.
+5. In the menu of its row, choose **Send a test message**. Look for the message in the channel.
+
+The URL is a secret: who has it can write in your channel. The gateway stores it encrypted and never shows it again. To change it,
+edit the channel and enter the new one.
+
+| Choice | What it does |
+|---|---|
+| **Severity** | Everything, warnings and critical ones, or critical ones only. |
+| **Every kind of notification** | Clear it to choose the kinds, for example *Budget reached*. |
+| **All workspaces** | Clear it to choose the workspaces. |
+| **Also send what concerns the whole organisation** | With chosen workspaces: also send what belongs to no workspace, such as the organization's budget. |
+
+#### What is sent, and when
+
+- A message has the title of the notification, a short text and a link to the page where you act on it. For a session, it has
+  the title and the link only: what was said in the session stays in the gateway.
+- A notification is sent at once. What waits for a channel, for example after a failure, is sent as one message.
+- Some notifications grow during the day ("3 members passed 80%", then 9). The channel is told again at most every 4 hours.
+- A channel is sent what happens after you add it, never what is older.
+
+#### When a channel fails
+
+The row shows the last error. The gateway tries again by itself, less and less often, for 24 hours. After that, the notification is
+only on the Dashboard.
+
+| Error | What to do |
+|---|---|
+| *HTTP 403* or *404* | The webhook was removed in Slack or in Mattermost. Create a new one and enter its URL. |
+| *refused by the gateway's outbound rules* | The address is private. Ask the platform administrator to add it under **Settings → Egress → Notification channels** ([private destinations](#allow-private-destinations)). |
+| *did not answer in time* or *the connection failed* | Check the address, the network and the certificate. |
+
+#### Receive them in your own service
+
+Choose the type **Webhook**. The gateway sends a `POST` with a JSON body for each message:
+
+```json
+{
+  "type": "notifications",
+  "timestamp": "2026-12-29T23:26:56Z",
+  "data": {
+    "notifications": [
+      {
+        "id": "7c981f9c-b774-4624-8883-c8ae5f9a2998",
+        "kind": "budget_approaching",
+        "severity": "warning",
+        "title": "Budget approaching: daily budget of the workspace platform-team",
+        "summary": "82% of the daily budget is spent (8.20 of 10.00 USD).",
+        "workspace_id": "fb48b2e0-8c17-4081-bacf-e3a16ae9be7d",
+        "url": "https://ai.example.com/t/acme/workspaces/fb48b2e0-8c17-4081-bacf-e3a16ae9be7d",
+        "created_at": "2026-12-29T23:26:55Z"
+      }
+    ]
+  }
+}
+```
+
+`workspace_id` is `null` for what concerns the whole organization. `severity` is `info`, `warning` or `critical`.
+
+When you save, the console shows a **signing secret** once. Each message is signed with it, as the
+[Standard Webhooks](https://www.standardwebhooks.com/) specification says, so you can use one of its libraries to check the headers
+`webhook-id`, `webhook-timestamp` and `webhook-signature`. Answer with a 2xx status. If you do not, the message is sent again with
+the same `webhook-id`: use it to ignore a message you already have. **New signing secret** in the menu of the row replaces the
+secret at once. A new address on another host gets a new secret too.
+
 ## Appendix — UI pages & routes
 
 For the organization `acme`, add the console path below to `/t/acme`. For example, the audit
@@ -6673,17 +7166,17 @@ Portal pages use `/portal/t/acme/`.
 |---|---|---|---|
 | Platform | Overview | `/admin/overview` | Edge throughput, gateway latency overhead, resource pressure (super-admin) |
 | Platform | Tenants | `/admin/tenants` | Create/manage tenants, invites (super-admin) |
-| Platform | Edge Nodes | `/admin/edge` | Proxy nodes and their syncing replicas, config convergence, proxy log level (super-admin) |
+| Platform | Edge nodes | `/admin/edge` | Proxy nodes and their syncing replicas, config convergence, proxy log level (super-admin) |
 | Platform | Appliance | `/admin/appliance` | VM-appliance lifecycle (restart/shutdown/upgrade/rollback), updates, network settings, and backup config (super-admin; appliance only) |
 | Observability | Dashboard | `/dashboard` | Volume/tokens/cost + per-surface sub-views (LLM, Servers, Media, MCP, Web, A2A, Users, Tools, Guardrail, Transforms, Experts, Proxy) |
 | Observability | Sessions | `/sessions` | Conversation timelines replayed turn-by-turn, one badge for what was found, sub-agent linkage; a run of `ssai run` with several conversations is one row |
-| Observability | Tool Calls | `/tool-calls` | Tool invocations (LLM + MCP) with the policy rule that handled each |
-| Observability | Audit Log | `/audit` | Request logs (LLM/MCP/web/A2A), full traces, error/app/status filters |
+| Observability | Tool calls | `/tool-calls` | Tool invocations (LLM + MCP) with the policy rule that handled each |
+| Observability | Audit log | `/audit` | Request logs (LLM/MCP/web/A2A), full traces, error/app/status filters |
 | — | Explore activity | `/activity` | Everything connected to one user, client, key, model, server or tool in one period; opened from a request or a session |
 | Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, limits/budgets, OIDC, tool profile |
 | Governance | Keys | `/users` | Unified key inventory — user gateway keys + service-account automation keys, filterable by status/type/owner/workspace |
 | Governance | Guardrail | `/guardrail` | Detectors that read texts as they pass, and the profiles that use them |
-| Governance | Tool Policy | `/policy` | Tool risk rules, profiles, field profiles |
+| Governance | Tool policy | `/policy` | Tool risk rules, profiles, field profiles |
 | Governance | Transforms | `/transforms` | Python request and response scripts |
 | Governance | Experts | `/experts` | Expert definitions, prompts, agent control |
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
@@ -6704,7 +7197,9 @@ Portal pages use `/portal/t/acme/`.
 | Symptom | Likely cause | What to check |
 |---|---|---|
 | The console is "not available from your network address", or the admin API answers `admin_address_refused` | The operator accepts administration only from listed addresses | Connect from an allowed network, or ask the operator to add your address. This applies to automation keys too. |
-| A user cannot create a key | No workspace membership | Add the user or check the claim at their next sign-in. **Default** needs membership too. |
+| A user cannot create a key | **No personal API keys** is on, as in every new organization. Or the user is in no workspace | The user needs no key: `ssai login`, then `ssai provision`. For a program, create a service account. Else add the user to a workspace: **Default** needs membership too. |
+| A tool is refused with "this workspace only accepts requests from a sandboxed run" | The tool was not started with `ssai run`, or cannot be (Cursor, Zed, an extension of an editor) | Start it with `ssai run`. For a team that needs such a tool, use a profile with another choice under [Ask for the sandbox](#ask-for-the-sandbox). |
+| An agent cannot push, publish or deploy | The tool profile **In a sandbox** | See [Two ready-made tool profiles](#two-ready-made-tool-profiles). |
 | A key cannot reach a model or tool | Missing grant | Check the key's workspace. Grant the LLM provider, MCP endpoint and A2A agent separately. |
 | A rule has no effect | Different profile or mode | Check the workspace profile, shared built-in rules and **Observe** mode. |
 | The client reports `InvalidKey` | Wrong key or address | Use `sk-` on `/v1/*`, `/mcp/<slug>` or `/fwd/{key}/mcp/<slug>`. Use `vk-` only on `/fwd/{key}/...`. |

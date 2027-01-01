@@ -18,6 +18,22 @@ exclude = ["crates/streamscope-sandbox/guest", "crates/streamscope-sandbox/build
 # member opts in with `[lints] workspace = true`, which reaches its test targets.
 [workspace.lints.clippy]
 significant_drop_in_scrutinee = "warn"
+# A `_` arm that stands for one case hides the next one added: name the case.
+match_wildcard_for_single_variants = "warn"
+# More than three flags in a row cannot be read at the call: name them in a struct.
+fn_params_excessive_bools = "warn"
+# Left from a trial, or never meant to ship.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+unnecessary_safety_doc = "warn"
+
+[workspace.lints.rust]
+unused_lifetimes = "warn"
+redundant_lifetimes = "warn"
+ambiguous_negative_literals = "warn"
 
 [workspace.package]
 edition = "2024"
@@ -134,6 +150,7 @@ regex = "1"
 
 # OpenAPI documentation
 utoipa = { version = "6", features = ["chrono", "uuid"] }
+utoipa-axum = "0.3"
 utoipa-scalar = { version = "0.4", features = ["axum"] }
 
 # Utilities

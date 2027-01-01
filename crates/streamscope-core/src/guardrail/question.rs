@@ -29,7 +29,9 @@ use uuid::Uuid;
 use super::checks::{Check, CheckKind, Checkpoint};
 use super::classifier::{GuardrailCategory, GuardrailError};
 use crate::audit::FindingLevel;
+use crate::config::TenantId;
 use crate::decision::{Answers, Decisive, NoReading, Wording};
+use crate::ids::UserId;
 use crate::proxy::decide::{Decided, Undecided};
 
 /// Most questions of one call: each one more makes the answer slower. The
@@ -556,8 +558,8 @@ pub trait Judge: Send + Sync {
 /// where what they say goes.
 #[derive(Clone)]
 pub struct Reader {
-    pub tenant: Uuid,
-    pub user: Uuid,
+    pub tenant: TenantId,
+    pub user: UserId,
     /// `None`: no decision model can be asked, and a question reads nothing.
     judge: Option<Arc<dyn Judge>>,
     results: DetectorResults,
@@ -565,7 +567,7 @@ pub struct Reader {
 
 impl Reader {
     /// One with no decision model to ask.
-    pub fn new(tenant: Uuid, user: Uuid) -> Self {
+    pub fn new(tenant: TenantId, user: UserId) -> Self {
         Self { tenant, user, judge: None, results: DetectorResults::default() }
     }
 
@@ -581,6 +583,11 @@ impl Reader {
         Self { results: DetectorResults::default(), ..self.clone() }
     }
 
+    /// Whose request it is, as a key of what is held for them.
+    pub(super) fn person(&self) -> (TenantId, UserId) {
+        (self.tenant, self.user)
+    }
+
     pub fn judge(&self) -> Option<&Arc<dyn Judge>> {
         self.judge.as_ref()
     }
@@ -592,7 +599,7 @@ impl Reader {
 
 impl std::fmt::Debug for Reader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Reader").field("tenant", &self.tenant).field("user", &self.user).finish_non_exhaustive()
+        f.debug_struct("Reader").field("tenant", &self.tenant.uuid()).field("user", &self.user).finish_non_exhaustive()
     }
 }
 
@@ -653,7 +660,7 @@ pub mod testing {
             self.asked.lock().unwrap().clone()
         }
 
-        pub fn reader(self: &Arc<Self>, tenant: Uuid, user: Uuid) -> Reader {
+        pub fn reader(self: &Arc<Self>, tenant: TenantId, user: UserId) -> Reader {
             Reader::new(tenant, user).asking(self.clone(), DetectorResults::default())
         }
     }

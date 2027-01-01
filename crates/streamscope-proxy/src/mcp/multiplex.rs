@@ -24,7 +24,8 @@
 
 use streamscope_core::api::sse::SseEvent;
 use streamscope_core::mcp::tokens::encode_request_id;
-use uuid::Uuid;
+use streamscope_core::config::TenantId;
+use streamscope_core::ids::{McpAccount, UpstreamId};
 
 use super::jsonrpc::{ServerInitiated, classify_server_initiated};
 
@@ -171,7 +172,7 @@ pub struct VirtualizedEvent {
 
 /// If `data` is a JSON-RPC `sampling/createMessage` or `elicitation/create`
 /// request with an `id`, replace the `id` with a virtualized `ssrid.…` token
-/// bound to `(upstream_id, upstream_session_id, tenant_id, user_id)` and
+/// bound to `(upstream_id, upstream_session_id, tenant_id, account)` and
 /// return the rewritten payload plus the original id. Returns `None` for
 /// non-JSON, notifications, non-server-initiated methods, or events without
 /// an `id`.
@@ -179,17 +180,17 @@ pub struct VirtualizedEvent {
 /// Closes the cross-instance reverse-path bug: the agent's POST response
 /// quotes the virtualized id verbatim, so any proxy replica decodes it and
 /// reaches the originating upstream without consulting `McpSessionMap`.
-/// `tenant_id` / `user_id` are folded into the signed payload so the
-/// reverse-path handler can refuse a token replayed by a sibling user.
+/// `tenant_id` / `account` are folded into the signed payload so the
+/// reverse-path handler can refuse a token replayed by another account.
 ///
 /// Wire-bytes wrapper around [`virtualize_server_initiated_id_value`] for
 /// the Streamable-HTTP SSE pump (which has bytes, not a parsed Value).
 pub fn virtualize_server_initiated_id(
     data: &str,
-    upstream_id: Uuid,
+    upstream_id: UpstreamId,
     upstream_session_id: &str,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
 ) -> Option<VirtualizedEvent> {
     let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
     let original_id = virtualize_server_initiated_id_value(
@@ -197,7 +198,7 @@ pub fn virtualize_server_initiated_id(
         upstream_id,
         upstream_session_id,
         tenant_id,
-        user_id,
+        account,
     )?;
     let rewritten = serde_json::to_string(&value).ok()?;
     Some(VirtualizedEvent {
@@ -209,7 +210,7 @@ pub fn virtualize_server_initiated_id(
 /// Value-level helper. If `value` is a JSON-RPC `sampling/createMessage` or
 /// `elicitation/create` request with an `id`, replace the `id` with a
 /// virtualized `ssrid.…` token bound to the four-tuple
-/// `(upstream_id, upstream_session_id, tenant_id, user_id)` and return the
+/// `(upstream_id, upstream_session_id, tenant_id, account)` and return the
 /// original id. Returns `None` for notifications, non-server-initiated
 /// methods, events without an `id`, or non-object values.
 ///
@@ -217,10 +218,10 @@ pub fn virtualize_server_initiated_id(
 /// path (which already has a parsed `serde_json::Value`).
 pub fn virtualize_server_initiated_id_value(
     value: &mut serde_json::Value,
-    upstream_id: Uuid,
+    upstream_id: UpstreamId,
     upstream_session_id: &str,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
 ) -> Option<serde_json::Value> {
     let method = value.get("method").and_then(|m| m.as_str())?;
     match classify_server_initiated(method) {
@@ -233,7 +234,7 @@ pub fn virtualize_server_initiated_id_value(
         upstream_session_id,
         &original_id,
         tenant_id,
-        user_id,
+        account,
     ) {
         Ok(t) => t,
         Err(err) => {
@@ -505,7 +506,12 @@ pub fn decode_all(buf: &[u8]) -> Vec<SseEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
     use std::assert_matches;
+
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
 
     #[test]
     fn classify_sampling_request() {
@@ -861,10 +867,10 @@ mod tests {
     #[test]
     fn virtualize_sampling_request_swaps_id() {
         ensure_token_secret();
-        let up_id = Uuid::new_v4();
+        let up_id = UpstreamId::new(Uuid::new_v4());
         let body = r#"{"jsonrpc":"2.0","id":42,"method":"sampling/createMessage","params":{"messages":[]}}"#;
         let out =
-            virtualize_server_initiated_id(body, up_id, "upstream-sid", Uuid::new_v4(), Uuid::new_v4())
+            virtualize_server_initiated_id(body, up_id, "upstream-sid", a_tenant(), McpAccount::new(Uuid::new_v4()))
                 .unwrap();
         assert_eq!(out.original_id, serde_json::json!(42));
         let parsed: serde_json::Value = serde_json::from_str(&out.data).unwrap();
@@ -887,10 +893,10 @@ mod tests {
         let body = r#"{"jsonrpc":"2.0","id":"abc","method":"elicitation/create","params":{}}"#;
         let out = virtualize_server_initiated_id(
             body,
-            Uuid::new_v4(),
+            UpstreamId::new(Uuid::new_v4()),
             "u",
-            Uuid::new_v4(),
-            Uuid::new_v4(),
+            a_tenant(),
+            McpAccount::new(Uuid::new_v4()),
         )
         .unwrap();
         assert_eq!(out.original_id, serde_json::json!("abc"));
@@ -904,10 +910,10 @@ mod tests {
         assert!(
             virtualize_server_initiated_id(
                 body,
-                Uuid::new_v4(),
+                UpstreamId::new(Uuid::new_v4()),
                 "u",
-                Uuid::new_v4(),
-                Uuid::new_v4()
+                a_tenant(),
+                McpAccount::new(Uuid::new_v4())
             )
             .is_none()
         );
@@ -920,10 +926,10 @@ mod tests {
         assert!(
             virtualize_server_initiated_id(
                 body,
-                Uuid::new_v4(),
+                UpstreamId::new(Uuid::new_v4()),
                 "u",
-                Uuid::new_v4(),
-                Uuid::new_v4()
+                a_tenant(),
+                McpAccount::new(Uuid::new_v4())
             )
             .is_none()
         );
@@ -935,10 +941,10 @@ mod tests {
         assert!(
             virtualize_server_initiated_id(
                 "not json",
-                Uuid::new_v4(),
+                UpstreamId::new(Uuid::new_v4()),
                 "u",
-                Uuid::new_v4(),
-                Uuid::new_v4()
+                a_tenant(),
+                McpAccount::new(Uuid::new_v4())
             )
             .is_none()
         );
@@ -947,12 +953,12 @@ mod tests {
     #[test]
     fn virtualize_round_trip_recovers_original_id() {
         ensure_token_secret();
-        let up_id = Uuid::new_v4();
-        let tenant_id = Uuid::new_v4();
-        let user_id = Uuid::new_v4();
+        let up_id = UpstreamId::new(Uuid::new_v4());
+        let tenant_id = a_tenant();
+        let account = McpAccount::new(Uuid::new_v4());
         let body = r#"{"jsonrpc":"2.0","id":99,"method":"sampling/createMessage","params":{}}"#;
         let out =
-            virtualize_server_initiated_id(body, up_id, "upstream-sid", tenant_id, user_id)
+            virtualize_server_initiated_id(body, up_id, "upstream-sid", tenant_id, account)
                 .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out.data).unwrap();
         let token = parsed["id"].as_str().unwrap();
@@ -961,6 +967,6 @@ mod tests {
         assert_eq!(decoded.upstream_session_id, "upstream-sid");
         assert_eq!(decoded.original_id, serde_json::json!(99));
         assert_eq!(decoded.tenant_id, tenant_id);
-        assert_eq!(decoded.user_id, user_id);
+        assert_eq!(decoded.user_id, account);
     }
 }

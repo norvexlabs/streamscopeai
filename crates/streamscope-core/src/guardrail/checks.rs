@@ -245,7 +245,13 @@ pub fn is_check(kind: CheckKind, at: Checkpoint) -> bool {
 /// Whether an unread text needs an answer from the profile there. The search for
 /// personal information cannot fail, and a tool call goes on whatever is said of it.
 pub fn can_fail(kind: CheckKind, at: Checkpoint) -> bool {
-    kind != CheckKind::Pii && at != Checkpoint::ToolCalls
+    kind != CheckKind::Pii && can_stop(at)
+}
+
+/// Whether a check there can stop the text. What is said of a tool call is only
+/// recorded.
+pub fn can_stop(at: Checkpoint) -> bool {
+    at != Checkpoint::ToolCalls
 }
 
 /// Whether the text there is one that can be marked as a page for the model.

@@ -27,8 +27,27 @@ const row = (check: CheckView['check'], kind: string, over: Partial<CheckView> =
 /** A line the profile runs in Observe. */
 const on = (check: CheckView['check'], kind: string, over: Partial<CheckView> = {}) => row(check, kind, { mode: 'observe', effective: OBSERVE, ...over });
 
+type Text = Policy['texts'][number];
+const reader = (kind: Text['readers'][number]['kind'], over: Partial<Text['readers'][number]> = {}): Text['readers'][number] => ({
+	kind, built_in: { ...OFF, level: kind === 'classifier' ? 'major' : 'minor' }, can_stop: true, can_fail: kind !== 'pii', takes_spotlight: false, ...over,
+});
+const BOTH = [reader('classifier'), reader('question')];
+/** What the server says of each text. */
+const TEXT_READERS: Text[] = [
+	{ check: 'user_messages', readers: [...BOTH, reader('pii')] },
+	{ check: 'client_tool_results', readers: BOTH },
+	{ check: 'mcp_results', readers: BOTH },
+	{ check: 'web_pages', readers: [reader('classifier', { takes_spotlight: true }), reader('question')] },
+	{ check: 'agent_content', readers: [...BOTH, reader('pii')] },
+	{ check: 'tool_descriptions', readers: [reader('classifier')] },
+	{ check: 'tool_calls', readers: [reader('question', { can_stop: false, can_fail: false })] },
+	{ check: 'tool_arguments', readers: [reader('pii')] },
+	{ check: 'model_responses', readers: [reader('pii')] },
+];
+
 const policy = (checks: CheckView[], over: Partial<Policy> = {}): Policy => ({
 	checks,
+	texts: TEXT_READERS,
 	pii: {
 		entities: null, threshold: null, redaction_placeholder: null,
 		inherited: { entities: ['EMAIL_ADDRESS', 'CREDIT_CARD'], threshold: 0.5, redaction_placeholder: '[REDACTED:{entity}]' },

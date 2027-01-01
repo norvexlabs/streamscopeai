@@ -75,7 +75,7 @@ Your tool sends its requests to the gateway instead of directly to the provider.
 
 Three things help you use it:
 
-1. **The portal** — a web site. You sign in, make keys, connect accounts, and see your activity.
+1. **The portal** — a web site. You sign in, connect accounts, ask for access, and see your activity.
 2. **The `ssai` command-line tool** — it writes the gateway settings into each AI tool on your
    computer, so you do not copy settings by hand.
 3. **The sandbox** — `ssai run` starts an AI tool in a closed space. In the sandbox the agent can
@@ -88,14 +88,14 @@ Three things help you use it:
 |---|---|
 | **Organization** | Your company or group on the gateway. Its name is in the portal address (`…/portal/t/acme`). |
 | **Workspace** | Your team inside the organization. It decides which models and MCP servers you can use, your limits, and what the sandbox may reach. You can belong to several. |
-| **Key** | A secret your AI tool sends instead of a provider's key. An `sk-` key uses the provider accounts of the gateway. A `vk-` key (BYOK, "bring your own key") sends your own provider key through the gateway. The gateway keeps only a hash of a key, so it shows a key only once. |
+| **Key** | A secret your AI tool sends instead of a provider's key. An `sk-` key uses the provider accounts of the gateway. A `vk-` key (BYOK, "bring your own key") sends your own provider key through the gateway. The gateway keeps only a hash of a key, so it shows a key only once. In many organizations you make no key: `ssai` gets one for you. |
 | **Provision** | To write the gateway settings and a key into an AI tool's configuration file. `ssai provision` does this. |
 | **Agent** | An AI tool that acts by itself: it reads files, runs commands and changes code (Claude Code, OpenCode, Codex, …). |
 | **Sandbox** | A closed space for an agent: it can change only the project and reach only allowed destinations. |
 | **Network profile** | The list of destinations a sandboxed agent may reach, besides the gateway. |
 | **MCP server** | A service that gives an agent extra tools (for example, a GitHub or a web-search tool). The gateway can offer MCP servers to your workspace. |
 | **Session** | One conversation of an AI tool, with all its requests. |
-| **Manager** | A workspace member who can also make keys for teammates and set their limits. |
+| **Manager** | A workspace member who can also set the limits of teammates, and make keys for them where the workspace has personal keys. |
 
 ## Quick start: your first session
 
@@ -106,7 +106,9 @@ It uses Linux or macOS. Windows uses the same commands, with the differences nam
 
 - the **portal address** (for example `https://ai.example.com`);
 - an **account**: a password, or your company's single sign-on (SSO);
-- a **workspace**: an administrator must add you to one. Without a workspace you cannot make a key.
+- a **workspace**: an administrator must add you to one. Without a workspace your tools cannot use the gateway.
+
+You need no key. `ssai` gets the keys that your tools need.
 
 **Step 1 — Sign in to the portal.** Open the portal address in your browser and sign in. You see
 **Home**. Open **Set up → Quickstart**: it shows the next commands, already filled in for your
@@ -138,31 +140,40 @@ and enter the code:    LCHK-VZRX
 Next: ssai provision
 ```
 
+On Windows and FreeBSD, prepare the sandbox once, as an administrator of the computer: `ssai sandbox setup`
+([section 5](#5-run-an-agent-in-the-sandbox)).
+
 **Step 4 — Set up your tools.** `ssai provision` finds the AI tools installed on your computer and
 writes the gateway settings into each one. Here it sets up Claude Code and OpenCode:
 
 ```console
 $ ssai provision --client claude-code --client opencode
+Your workspace gives these MCP servers to everyone: web
   opencode: OpenCode (OpenAI-compatible) variant, the protocol of team-model — for another protocol, provision again with --template opencode=anthropic
 
 ✓ Claude Code provisioned → ~/.claude/settings.json
-  Run:       claude
-  Sandboxed: ssai run claude-code
+  Run: ssai run claude-code
+  MCP servers: web (given at each `ssai run claude-code`)
   default model: team-model
 
 ✓ OpenCode provisioned → ~/.config/opencode/opencode.json
-  Run:       opencode
-  Sandboxed: ssai run opencode
+  Run: ssai run opencode
   default model: team-model
 
 ✓ Done. Your tools now talk to the gateway — try one, then check usage in the portal.
 ```
 
+If your workspace does not require the sandbox, each tool has two lines: **Run** (the tool alone) and **Sandboxed**.
+
 Without `--client`, `provision` asks which tools to set up, and which workspace to use when you have
 several. Your own settings in those files are kept.
 
+Your workspace can give an MCP server to everyone, for example **web**, which reads web pages. `provision` then
+sets it up in your tools without a question, and names it.
+
 **Step 5 — Run the agent in the sandbox.** Go to your project folder and start the tool with
-`ssai run`. The first line says what the sandbox allows:
+`ssai run`. In many organizations this is the only way: a tool that you start directly is refused. The first line says
+what the sandbox allows:
 
 ```console
 $ cd ~/projects/my-app
@@ -174,6 +185,21 @@ Work with the agent as usual. When you close it, the sandbox closes too.
 
 **Step 6 — See your work in the portal.** Open **Activity → Sessions**. Your session is there, with
 each request, its model, its tokens and its cost. Click it to read the conversation.
+
+**Step 7 — When something is refused, ask for it.** Your organization decides what an agent may do. The message
+of a refusal often ends with the command to type.
+
+| What you see | Why | What to do |
+|---|---|---|
+| *this workspace only accepts requests from a sandboxed run* | You started the tool directly | Start it with `ssai run` |
+| The agent cannot reach an address | The sandbox does not allow it, for example a server of your company | `ssai request network <host>` |
+| `model not found: …` | Your workspace does not have this model | `ssai request model <name>` |
+| The agent cannot run `git push`, publish or deploy | A rule stops what leaves the sandbox | Look at the change, then push from your own terminal. If the agent must do it, talk to your administrator |
+| The tool does not start and names a skill | Nobody approved the skill | `ssai request skill <name>` |
+| You need a key for a pipeline | People have no keys of their own | `ssai request key <program>` |
+
+Your administrator sees the request and answers. `ssai access` shows what you have and what you can ask for
+([What you have, and what you ask for](#what-you-have-and-what-you-ask-for)).
 
 **Check your setup** at any time with `ssai status`:
 
@@ -200,8 +226,8 @@ email and password, or with **Sign in with SSO**. You arrive on **Home**
 ([section 7](#7-home--your-dashboard)).
 
 - A new account joins no workspace by itself. Until an administrator adds you to a workspace (or
-  your SSO groups do), the portal says that you are not a member of any workspace yet, and you
-  cannot make a key.
+  your SSO groups do), the portal says that you are not a member of any workspace yet, and your
+  tools cannot use the gateway.
 - Portal pages are under `…/portal/t/<organization>/…`. You can bookmark any page.
 - Each organization has its own session. You can be signed in to several organizations in the same
   browser, one per window. **Sign out** ends only the organization you sign out of.
@@ -326,11 +352,9 @@ default) or for one project only (**project**, with `--local` or `--dir <path>`)
 | Your key and git | if your home folder is a git repository, the files are added to its `.git/info/exclude` | the files are added to the project's `.gitignore` |
 | `sync`, `status`, `forget`, `restore` | work on these tools from any folder | work on these tools when you are inside the project |
 | `ssai run` | keeps the tool in the folder you start it in. Your home folder is refused | keeps the tool in the project, from any folder in it |
-| Claude Code's MCP servers | printed as `claude mcp add-json` commands to run once; no local MCP server | written into `./.mcp.json`, local MCP servers included |
+| Claude Code's MCP servers | given by `ssai run claude-code` at each start ([Claude Code's MCP servers](#claude-codes-mcp-servers)); no local MCP server | written into `./.mcp.json`, local MCP servers included |
 
-- Choose a project provisioning for a project with its own setup. On Windows, also choose it for
-  Claude Code: the sandbox account does not see Claude Code's global MCP servers
-  ([The Windows sandbox](#the-windows-sandbox)).
+- Choose a project provisioning for a project with its own setup.
 - `ssai run` looks for the tool in the project's provisioning first, then in the global one. So a
   tool provisioned globally runs from any folder.
 - Inside a project that has a `./.streamscopeai/` folder, `provision` uses the project by itself.
@@ -377,7 +401,10 @@ workspace. When a tool can use MCP (all tools except Aider, Zed and the curl/SDK
 `provision` offers the servers your workspace can use. The Quickstart page offers the same choice.
 
 - **Choose** in the list, or with `--mcp <slug>` (you can repeat it), `--all-mcp` or `--no-mcp`.
-  With `--yes` (or in CI) and none of these options, no MCP server is written.
+  With `--yes` (or in CI) and none of these options, only the servers given to everyone are written.
+- **A server given to everyone.** Your administrator can give a server to the whole workspace. `provision` writes it
+  into each tool that can use MCP servers, asks nothing, and prints its name. To leave it out, choose your servers with one of the
+  options above. The next `ssai sync` adds it again: to stop using it, turn it off in the tool.
 - **On or off.** A server can be written *off*: the tool lists it, and you turn it on in the tool
   when you need it. After the list, `provision` asks which servers to write off. On the command line,
   `--mcp-disabled <slug>` selects a server and writes it off. If you later turn a server on or off
@@ -960,7 +987,7 @@ home folder. More:
 **A lost device.** Two things on that computer still work: the CLI's session, which can make keys in
 your workspaces, and the keys in its tools. End both, in this order:
 
-1. **Ask an administrator to revoke the device** under **Clients → CLI Sessions**. This ends the
+1. **Ask an administrator to revoke the device** under **Clients → CLI sessions**. This ends the
    session and, unless they choose otherwise, the keys that the device made. Your other computers stay
    signed in.
 2. **Revoke any other key that was on it.** On the **API keys** page, look for keys you copied there
@@ -1024,7 +1051,7 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
     **My access** ([Ask your administrator for access](#ask-your-administrator-for-access)).
 - **My limits** — every limit that applies to you in the workspace chosen in the header: the
   organization, the workspace pool, your member limit and your keys' budgets. Each meter changes to
-  the warning colour at 80 % of its limit. The pool's use (everyone's spend) shows only when the
+  the warning colour near its limit: at 80 %, or for a budget at the level your administrator chose. The pool's use (everyone's spend) shows only when the
   workspace shares usage or you manage it. The organization's use is never shown. With no limit set,
   there is no panel. What the limits are: [section 11](#your-workspace-and-its-limits).
 - **Your team** — when you manage the header's workspace: its members, and its spend today and in
@@ -1039,15 +1066,14 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
 | Set up | **My access** | [What you have, and what you ask for](#what-you-have-and-what-you-ask-for), and [your requests](#ask-your-administrator-for-access) |
 | Set up | **Quickstart** | [2](#2-install-the-ssai-cli) to [4](#4-provision-your-tools) (CLI), [9](#the-web-wizard) (Web wizard) |
 | Set up | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
-| Set up | **API Keys** | [9](#api-keys) |
+| Set up | **API keys** | [9](#api-keys) |
 | Team | **Members & limits** | [11](#11-run-your-team-workspace-managers) |
 
 - The menu shows only what applies to you. **Members & limits** is shown only to a workspace's
   managers. **Sessions** or **Requests** is not shown when your administrator hides that page for
-  your team. **API Keys** is not shown when your workspaces have no personal keys and you hold none.
+  your team. **API keys** is not shown when your workspaces have no personal keys and you hold none.
 - Every page has its own address, so you can bookmark any of them.
 - The button with the product's logo at the top of the menu makes the menu smaller (icons only).
-  **Go to…** (Ctrl K, or ⌘ K on a Mac) opens a page by its name.
   At the bottom of the full menu are the portal's version, a link to its **source code** and its
   licence (**AGPL-3.0**).
 - The small moon, sun or screen icon at the bottom of the menu changes the **theme**: dark, light, or
@@ -1072,7 +1098,8 @@ Before an agent can use such a server, you connect your account once. **Sign-ins
 
 - **Each server shows its state** — *Connected*, *Needs your values*, *Needs sign-in* or *Sign-in
   expired* — and one button for the next step (**Enter values**, **Sign in** or **Reconnect**). A
-  server that needs both lists the two steps in order.
+  server that needs both lists the two steps in order. **Edit settings** and **Disconnect** are in the
+  menu of the server.
 - **An OAuth server** (for example GitHub) sends you to the provider to approve. The gateway then
   keeps and renews a token that is yours alone, so your agent acts as you on that service.
 - **A server that asks for your values** (a personal access token, for example) opens a form with
@@ -1116,7 +1143,7 @@ it shows its status — **Active**, the days left when it expires within 7 days,
 **Revoked** — and, for each key in use, its requests, tokens, spend and last use: today, over the
 last 7 days or over the last 30 (UTC days, today included).
 
-**+ Create Key** asks for:
+**+ New key** asks for:
 
 - a **name** (required) and the **workspace**. The key belongs to that workspace and reaches every
   provider and MCP server it allows;
@@ -1126,19 +1153,19 @@ last 7 days or over the last 30 (UTC days, today included).
   for a key used only with MCP servers;
 - an **expiry** — never, 30 days, 90 days, a year, or a date you choose.
 
-**A workspace can have no personal keys.** You then make none: `ssai` obtains the keys that your tools
+**A workspace can have no personal keys.** In a new organization this is the normal case. You then make none: `ssai` obtains the keys that your tools
 need, and the page says so. The keys you made before stay in the list until they are revoked. For a
 pipeline or another program, [ask for a key](#ask-your-administrator-for-access).
 
-The key is then shown once, with an example of how to use it. **Revoke** ends a key, and you cannot
-undo it. Only a manager or an administrator can set a budget on a key, never on a key you make
+The key is then shown once, with an example of how to use it. **Revoke**, in the menu of the key, ends
+it, and you cannot undo it. Only a manager or an administrator can set a budget on a key, never on a key you make
 yourself.
 
 ### The Web wizard
 
 **Quickstart** opens on **Set up via CLI** (sections 2 to 4; under its run step, **How the sandbox
 works — modes and options** opens a short reference). The **Web wizard** tab is the copy-and-paste
-alternative:
+alternative. It makes a key, so it is not offered in a workspace with no personal keys:
 
 1. Choose your tool: Claude Code, opencode, Cursor, Cline, Claude Desktop, Continue, Aider, Gemini
    CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, Pi, or generic
@@ -1154,14 +1181,16 @@ Good to know:
   choose, for example **Native Anthropic** for Claude models ([Picking a variant](#picking-a-variant)).
 - A tool that reads its key from a second file (a secrets file, an environment file) gets that file
   too, with the key filled in.
-- Claude Code's MCP servers come as commands to run once (`claude mcp add-json --scope user …`, in a
-  POSIX shell; on Windows, Git Bash). With a gateway key they contain no key: each server reads it
+- Claude Code's MCP servers come as commands (`claude mcp add-json --scope user …`, in a
+  POSIX shell; on Windows, Git Bash). Run them once if you start `claude` yourself: with
+  `ssai run claude-code` you do not need them ([Claude Code's MCP servers](#claude-codes-mcp-servers)).
+  With a gateway key they contain no key: each server reads it
   from `STREAMSCOPE_MCP_KEY`, which the settings file sets. A BYOK server's address contains its key.
 - When a tool reads its key only from a shell variable, the wizard shows the key itself.
 - Each MCP server you select can be set **On** or **Off**. An Off server is written so that the tool
   lists it, and you turn it on in the tool ([MCP servers in depth](#mcp-servers-in-depth) says where
   each tool keeps this). A tool with no such setting gets it On, and the wizard says so. Claude Code
-  keeps a server off only in a project's settings, so its configuration here writes it On.
+  has no such setting outside a project: an Off server is left out of its configuration.
 
 **This page is the only time you can read the key**: the gateway keeps only a hash of it.
 
@@ -1267,17 +1296,23 @@ tokens, cost and status, and you cannot open a request.
   filter **Found** lists them. **Not blocked** there means: found, but let through.
 - **Sessions** also shows each session's other badges (click one to filter by it). It filters and
   sorts as the console does: with or without a badge, and by the most turns, cost or tokens.
+- **A request without an answer is in the session too.** When a budget or a limit refuses your request, or
+  no provider answers, the session shows it at the place where it happened, with the reason and the
+  message. The same refusal several times in a row is one line with a count. **Requests**, at the top of the
+  session, lists every request of that session (this link is not there when your administrator hides
+  the Requests page).
 - **A run of `ssai run` with several conversations is one row** of Sessions, for example
   `Claude Code run · 3 conversations`, with their total cost. Click it to see them, then **View the
   run's requests** to see everything the run sent (this link is not there when your administrator hides
   the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
   only when your workspace asks for the sandbox. To list what you sent without one, open
   **Requests**, then **Badges**, and click **Sandbox** twice: the list shows the requests without it.
-- **Explore activity**, from the compass at the end of the row of a session or a request, shows what you did around it: the tools,
-  sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
-  failed request to see what came just before. Click an item to select it, drag on the timeline to
+- **Explore activity**, from the compass at the end of the row of a session or a request, shows that session and its sub-agents: the tools,
+  models and servers, joined in a graph, with a timeline. Click **Wider** to see what else you did around it, and **Narrower** to
+  come back. For example, open it from a failed request to see what came just before. Click an item to select it, drag on the timeline to
   pick a time range, and read the selected requests below. Red is a request that failed for good, not
-  one that was served on a retry. One page shows 24 hours and 500 requests
+  one that was served on a retry. The period at the top is the time that the page has read. Opened from a request, it is the 15 minutes before and after it.
+  A session can go on outside this period. One page shows 24 hours and 500 requests
   at most, and says when there were more. In a workspace that shares activity, it also opens from a
   teammate's session or request. The button is not there when your administrator hides this page,
   conversations or the Requests page.
@@ -1286,7 +1321,8 @@ tokens, cost and status, and you cannot open a request.
 - Every field the console shows is shown, including the provider server and address that answered a
   model call.
 - **What experts and administrators found** also raises the level of a session, where its workspace's profile shows it
-  (**Show expert alerts**, on by default). You see the level, not who raised it. In other workspaces, you do not see
+  (**Show expert alerts**, on by default). Open the session: **What was found** says which
+  expert found something and what it wrote. For a session of a teammate, you see only the level. You do not see the name or the note of an administrator. In other workspaces, you do not see
   this level, and the filters do not use it. What the guardrail and the tool rules found, and what was blocked, is always shown. A question that your organization asks about
   your texts, and that only records, follows the same choice as the experts. The issues across sessions that an
   expert finds are shown only in the console, because they name other people's sessions.
@@ -1399,7 +1435,7 @@ portal sign-in. Managers cannot make themselves or others managers.
 - **Answer the limits that members ask for** — on **Members & limits**, under **Limits asked for**, with
   what the member has now. You cannot give more than the workspace pool: decline, or let your
   administrator answer. You cannot answer your own request, or another manager's.
-- **Run automation accounts** for the workspace (below).
+- **Run service accounts** for the workspace (below).
 
 **What a manager cannot do:**
 
@@ -1418,12 +1454,12 @@ Sign-ins**.
 > Limits always win. Every key a manager makes spends against the same workspace and member limits
 > the administrator set. More keys never raise a limit.
 
-### Automation accounts
+### Service accounts
 
-**What it is.** A program (a CI job, a script) cannot sign in with a browser. An *automation
+**What it is.** A program (a CI job, a script) cannot sign in with a browser. A *service
 account* gives it a key of its own, so you do not use your personal sign-in.
 
-On **Members & limits**, under **Automation**, a manager creates an automation account and makes
+On **Members & limits**, under **Service accounts**, a manager creates a service account and makes
 `ak-…` keys for it.
 
 - Such a key calls the **portal API for that one workspace only**, with the manager's rights there
@@ -1432,13 +1468,13 @@ On **Members & limits**, under **Automation**, a manager creates an automation a
   is refused.
 - A gateway key (`sk-…`) made with an `ak-…` key must end within **24 hours**. The account has the same
   limit as each member of the workspace.
-- The key is shown once. Keys can have an expiry and can be revoked. Removing an automation account
+- The key is shown once. Keys can have an expiry and can be revoked. Removing a service account
   revokes its keys in that workspace.
 - The keys keep working when the manager who made them leaves. The list then says so: make a new key, give it to the
   job, and revoke the old one.
 - The gateway chooses the account's address. You choose its name.
-- Each action is recorded in the portal audit log, with the automation account and the key.
-  Administrators can manage these accounts too, on the Service Accounts page.
+- Each action is recorded in the portal audit log, with the service account and the key.
+  Administrators can manage these accounts too, on the Service accounts page.
 
 ## 12. CI and pipelines
 
@@ -1735,12 +1771,12 @@ In a jail or a container, the server may listen on `127.0.0.1`, on `::1` (a serv
 
 ### A key for each run
 
-**The idea.** Your administrator can ask that tools run only in the sandbox. The gateway must then
+**The idea.** Your administrator can ask that tools run only in the sandbox. In a new organization this is so from the start. The gateway must then
 know where a request comes from. So `ssai run` asks the gateway for a key that belongs to this run
 only. The key says that it is you, and which sandbox the tool runs in. It ends by itself after a few
 hours. Your normal key stays in place, and your sign-in never enters the sandbox.
 
-**Example.** Your administrator just turned this on:
+**Example.** Your tools worked before, and your administrator just turned this on:
 
 ```sh
 ssai update
@@ -1778,7 +1814,7 @@ Some tools' files hold no key: they ask `ssai` for it. After `ssai forget`, such
 until you put a key in its file. `ssai forget` tells you when this is the case. Such a tool finds `ssai`
 through your `PATH`: if the folder of `ssai` is not there, `ssai sync` warns you and names the folder.
 
-On Windows, Claude Code's MCP servers use the run's key only in a folder you trust. Claude Code asks
+On Windows, the MCP servers of a project's `.mcp.json` use the run's key in Claude Code only in a folder you trust. Claude Code asks
 this the first time you start it in the folder.
 
 A tool's file can name the command `ssai run-key`. That is how the tool asks for its key. You never
@@ -2385,10 +2421,10 @@ On the first run in a project the account is granted:
 the agent. Installed for all users (under `C:\Program Files`, for example), every account can read
 and run them.
 
-**Claude Code** keeps its user-scope settings in its configuration folder, so an MCP server added with
-`claude mcp add --scope user` outside the sandbox — the gateway's own included — is not seen inside
-it: provision Claude Code for the project, which writes the gateway's servers there. It starts past
-its first-run screen.
+**Claude Code** gets the gateway's MCP servers at each `ssai run`, as with the other sandboxes. It keeps
+its user-scope settings in its configuration folder, so an MCP server of your own that you added with
+`claude mcp add --scope user` outside the sandbox is not seen inside it: put it in the project's
+`.mcp.json`. Claude Code starts past its first-run screen.
 
 **Skills.** Your shared skills folder `%USERPROFILE%\.agents\skills` is readable when it leads to a
 folder in your profile or in a folder made private to you: an agent whose own skills folder links
@@ -2879,10 +2915,8 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
   except where said below: the gateway's part of its provisioned configuration (its address, key,
   model and the MCP servers that file holds — nothing else of it; Continue's and Open Code Review's
   whole file, below). FreeHand and Pi instead get their whole files as copies they can change for
-  the run, which end with it (below). The key is never written into the volume. Claude Code keeps
-  your MCP servers in its own state, so the `claude mcp add-json` commands the provisioning gives you
-  are run once in a shell inside the sandbox, for each project — or provision Claude Code for
-  the project, whose `.mcp.json` it reads there. So:
+  the run, which end with it (below). The key is never written into the volume. Claude Code gets
+  the gateway's MCP servers at each start, as outside the container. So:
   - Claude Code, Codex and OpenCode: the gateway's model is back on every run — `/model` lasts for the
     session, as on your machine, where the provisioned file sets it too.
   - Gemini CLI and Qwen Code: a model you pick with `/model` is kept.
@@ -3452,12 +3486,39 @@ folder, and reused in every project you provision on this machine while it stays
 - **Zed** — reads the key from a `STREAMSCOPE_API_KEY` environment variable (or the Agent Panel)
   rather than its `settings.json`: export the minted key in your shell.
 
-**Claude Code's MCP servers, globally.** Claude Code keeps its own state in the one file it reads
-home-directory MCP servers from, so a global provisioning prints a `claude mcp add-json` command per
-server instead of writing them: run them once, and again when your servers change. `forget` and
-`restore` leave a server you added this way; `claude mcp remove --scope user <name>` removes it. In a
-project, `./.mcp.json` enables them by name, so Claude Code loads them without asking once you trust
-the folder.
+#### Claude Code's MCP servers
+
+**The idea.** Claude Code reads the MCP servers of your home folder from a file where it also keeps its
+own state. `ssai` does not write in that file. Instead, `ssai run claude-code` gives Claude Code the
+gateway's servers each time it starts it. You have no command to run.
+
+**Example.** After `ssai provision`, the line of Claude Code names the servers:
+
+```text
+  MCP servers: web (given at each `ssai run claude-code`)
+```
+
+- **They follow your administrator.** A server that is no longer offered to your workspace is gone at the
+  first run after `ssai sync`. A server that you set off with `--mcp-disabled` is not given.
+- **Your own servers stay.** Claude Code also loads the servers that you added yourself and those of your
+  own `--mcp-config`. If you have a server with the same name as one of the gateway's, yours is used, and
+  `ssai run` says so. With `--strict-mcp-config`, Claude Code gets only the servers of your own
+  `--mcp-config`.
+- **No key is shown.** The servers read the key from a variable, or ask `ssai` for the key of the run.
+
+Two cases still need a command. `provision` prints it, as `claude mcp add-json --scope user …`:
+
+| When | What to do |
+|---|---|
+| You start `claude` yourself, without `ssai run` | Run the commands once, and again when your servers change. They are not printed when your workspace requires the sandbox, because such a start is refused |
+| A server needs a value of yours, such as a token (`<paste-your-…-here>`) | Put the value in the command, then run it. In the docker sandbox, run it in a shell inside the sandbox, once for each project |
+
+`forget` and `restore` leave a server that you added with a command; `claude mcp remove --scope user
+<name>` removes it. If your computer has a list of MCP servers that its administrator manages
+(`managed-mcp.json`), Claude Code accepts no other server: `ssai run` then gives none, and says so.
+
+In a project provisioning, the servers are in `./.mcp.json`. The project's settings enable them by name,
+so Claude Code loads them without asking once you trust the folder.
 
 **Global-only tools in a project.** A project provisioning writes **only** project files. A tool with
 only a global configuration (Continue's editor extension and CLI, for one, both read a single file in
@@ -3506,7 +3567,7 @@ ssai provision --client opencode --mcp github --mcp-disabled web-search
 
 | Tool | A server written off | Where |
 |---|---|---|
-| Claude Code | listed in `disabledMcpjsonServers` in `.claude/settings.json` (still defined in the project's `.mcp.json`): off in every session, `claude -p` and Agent SDK runs included; take it out of the list to turn it on — Claude Code then asks you to approve it | in a project only; outside one the server is written on, with a warning |
+| Claude Code | listed in `disabledMcpjsonServers` in `.claude/settings.json` (still defined in the project's `.mcp.json`): off in every session, `claude -p` and Agent SDK runs included; take it out of the list to turn it on — Claude Code then asks you to approve it | in a project. Outside one, the server is not given to Claude Code: to turn it on, provision it again with `--mcp <slug>` |
 | Gemini CLI | listed in `mcp.excluded` | the settings file written (`.gemini/settings.json` in a project) |
 | Qwen Code | listed in `mcp.excluded` (added to a project's own list, never replaced by it) | `~/.qwen/settings.json`: every project |
 | OpenCode | `"disabled": true` on the server | the config written (`.opencode/opencode.json` in a project) |
@@ -3643,7 +3704,7 @@ ssai: claude can use what nobody in your organization has approved. Look at it f
 |---|---|
 | **Open** | runs, and nothing is said |
 | **Guided** | runs, and `ssai` names it until you trust it or it is approved |
-| **Locked** | the tool does not start, even when you trust it |
+| **Locked** (at the start in a new organization) | the tool does not start, even when you trust it |
 
 What your administrator blocked never starts, in every mode.
 
@@ -3815,8 +3876,11 @@ and local alike, each on or off as it was, unless you say otherwise:
 A flag that names a server again writes it on or off as the flag says, but a server you turned on or
 off in the tool itself stays as you left it.
 
+The servers your administrator gives to everyone are added to what a tool has. Gateway servers are left out when you choose with
+`--mcp`, `--all-mcp`, `--mcp-disabled` or `--no-mcp`. Local servers are added with every flag.
+
 A tool also stays on its variant unless `--template` names another. A tool provisioned for the first
-time with `--yes` and no MCP flag gets none.
+time with `--yes` and no MCP flag gets only the servers given to everyone.
 
 **What `provision` prints first.** Each selected server's whole command line (your administrator's
 environment values included), the environment variables you fill in yourself (the config holds a
@@ -3828,8 +3892,8 @@ that a client may need the runner wrapped (`cmd /c npx …`).
 
 - It prints a server's command line again when your administrator changed it — the command, an
   argument or an environment value.
-- It adds a server your administrator installs for everyone to each tool that can start one. The
-  options of `provision` do not leave it out; turn it off in the tool if you do not want it.
+- It adds a server your administrator installs for everyone, on the gateway or local, to each tool that can use it. The
+  options of `provision` do not leave it out here; turn it off in the tool if you do not want it.
 - It removes, saying so, a server the workspace is no longer offered (turned off, revoked or
   deleted). Nothing else in the file is touched, and the tool stays managed.
 - A tool set up for MCP servers only that is left with none is left alone: `provision` and `sync`
@@ -3849,7 +3913,7 @@ is special about each of the others.
 
 | Tool | Notes |
 |---|---|
-| Claude Code | Globally, its MCP servers are printed as `claude mcp add-json` commands to run once; in a project they go in `./.mcp.json`, local MCP servers included ([Global or project provisioning](#global-or-project-provisioning)). Under the Windows sandbox, provision it for the project ([The Windows sandbox](#the-windows-sandbox)). |
+| Claude Code | Globally, `ssai run` gives it its MCP servers at each start; in a project they go in `./.mcp.json`, local MCP servers included ([Claude Code's MCP servers](#claude-codes-mcp-servers)). |
 | OpenCode | Version 2 or later. A provider rule or an agent pin in your home-directory config can take it off the gateway; `provision` and `status` name the file and the line ([OpenCode and your home-directory config](#opencode-and-your-home-directory-config)). In a script, close its input (`< /dev/null`); its terminal panes and its desktop app are not available in the sandbox; its web UI is, with `ssai run opencode --ui` ([OpenCode under `ssai run`](#opencode-under-ssai-run)). |
 | Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
 | Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
@@ -4038,4 +4102,4 @@ Or a specific one with:    ssai restore --run <timestamp>
   refuses one that something changed, that an older `ssai` made, or whose run stopped before its end. The
   message names the folder: look at the files there, and copy back by hand what you want.
 - Disabling a user's account cuts every device they signed in on at once; revoking one device in
-  **Clients → CLI Sessions** cuts that one only. Either takes effect on the device's next request.
+  **Clients → CLI sessions** cuts that one only. Either takes effect on the device's next request.

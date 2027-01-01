@@ -9,6 +9,7 @@
 
 use streamscope_edge_api::sync::{Event, EventId};
 
+use crate::db::tenant::TenantId;
 use crate::db::{Db, Global};
 
 /// The `LISTEN`/`NOTIFY` channel an appended event is announced on.
@@ -20,7 +21,7 @@ const EVENTS_PER_POLL: i64 = streamscope_edge_api::sync::EVENTS_PER_POLL as i64;
 /// instance id) is never sent the event back.
 pub async fn append(
     db: &Db,
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     source_instance: Option<uuid::Uuid>,
     body: &serde_json::Value,
 ) -> Result<EventId, sqlx::Error> {
@@ -32,7 +33,7 @@ pub async fn append(
     let id: EventId = sqlx::query_scalar(
         "INSERT INTO edge_events (tenant_id, source_instance, body) VALUES ($1, $2, $3) RETURNING id",
     )
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(source_instance)
     .bind(body)
     .fetch_one(&mut *tx)

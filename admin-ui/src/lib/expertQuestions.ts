@@ -114,10 +114,6 @@ export function expertProblem(form: ExpertForm): string | null {
 // ── Showing ──────────────────────────────────────────────────────────────
 
 /** The page of an expert profile, where an expert can be taken out. */
-export function profileHref(id: string): string {
-	return `/experts/profiles/${id}`;
-}
-
 /** The name to show for an expert: the one it was given, or the title of its identifier. */
 export function expertName(expert: Pick<AgentExpert, 'axis' | 'question'>): string {
 	return expert.question ? expert.axis : expertTitle(expert.axis);

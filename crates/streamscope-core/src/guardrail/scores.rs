@@ -41,12 +41,13 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use super::checks::CheckKind;
 use super::classifier::{ByModel, ClassifierConfig, GuardrailCategory, GuardrailError, Round, ScanResult, Verdict, Who};
 use super::question::{Decision, Item, Reader};
 use super::scan::GuardrailSurface;
+use crate::config::TenantId;
+use crate::ids::UserId;
 
 /// How many readings are kept, a few hundred bytes each.
 const MOST_READINGS: u64 = 50_000;
@@ -123,7 +124,7 @@ impl ToolText {
 
 type ToolTexts = Arc<Mutex<VecDeque<Arc<ToolText>>>>;
 
-static TOOL_TEXTS: LazyLock<moka::sync::Cache<(Uuid, Uuid), ToolTexts>> = LazyLock::new(|| kept(MOST_USERS));
+static TOOL_TEXTS: LazyLock<moka::sync::Cache<(TenantId, UserId), ToolTexts>> = LazyLock::new(|| kept(MOST_USERS));
 
 fn lock(texts: &ToolTexts) -> std::sync::MutexGuard<'_, VecDeque<Arc<ToolText>>> {
     texts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -147,7 +148,7 @@ impl ToolReading {
             quoted_bytes: serde_json::to_string(text).map_or(text.len(), |quoted| quoted.len() - 2),
             flagged: watch::Sender::new(kinds.into_iter().map(|kind| (kind, None)).collect()),
         });
-        let of_user = TOOL_TEXTS.get_with((reader.tenant, reader.user), ToolTexts::default);
+        let of_user = TOOL_TEXTS.get_with(reader.person(), ToolTexts::default);
         {
             let mut texts = lock(&of_user);
             if texts.len() == MOST_RESULTS_OF_A_USER {
@@ -202,7 +203,7 @@ where
 /// that decides the verdict of who reads. For a decision model that is the alias
 /// and what serves it now; the question and its limit are each text's
 /// ([`key`]).
-fn reads(tenant: Uuid, who: &Who) -> Sha256 {
+fn reads(tenant: TenantId, who: &Who) -> Sha256 {
     match who {
         Who::Classifier(cfg) => detector(tenant, cfg),
         Who::Model(ByModel { alias, judge, .. }) => {
@@ -221,13 +222,13 @@ fn reads(tenant: Uuid, who: &Who) -> Sha256 {
 /// revision, its protocol, address, threshold and credential (a hosted
 /// detector's policy may hang on it), the model asked for, and the one its
 /// address last answered with.
-fn detector(tenant: Uuid, cfg: &ClassifierConfig) -> Sha256 {
+fn detector(tenant: TenantId, cfg: &ClassifierConfig) -> Sha256 {
     let mut h = Sha256::new();
     let mut part = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
-    part(tenant.as_bytes());
+    part(tenant.uuid().as_bytes());
     part(cfg.detector.as_bytes());
     part(&cfg.revision.to_le_bytes());
     part(format!("{:?}", cfg.protocol).as_bytes());
@@ -255,7 +256,7 @@ fn key(reads: &Sha256, item: &Item<'_>) -> Key {
 /// Whether `text` is a tool's result this user's call was flagged for by the
 /// same `kind` of check, sent back. One still being read is waited for until `deadline`.
 async fn is_reported(reader: &Reader, text: &str, kind: CheckKind, deadline: tokio::time::Instant) -> bool {
-    let Some(of_user) = TOOL_TEXTS.get(&(reader.tenant, reader.user)) else { return false };
+    let Some(of_user) = TOOL_TEXTS.get(&reader.person()) else { return false };
     let held: Vec<Arc<ToolText>> = lock(&of_user).iter().filter(|t| t.is_in(text)).cloned().collect();
     if held.iter().any(|t| is_flagged(&t.flagged.borrow(), kind)) {
         return true;
@@ -433,12 +434,12 @@ pub(crate) struct HeldReading(Slot, GuardrailCategory);
 
 #[cfg(test)]
 impl HeldReading {
-    pub(crate) fn of(tenant: Uuid, settings: &super::settings::GuardrailSettings, text: &str) -> Self {
+    pub(crate) fn of(tenant: TenantId, settings: &super::settings::GuardrailSettings, text: &str) -> Self {
         Self::with(tenant, &settings.a_detector().expect("a detector"), text)
     }
 
     /// A text that one detector of several reads.
-    pub(crate) fn with(tenant: Uuid, cfg: &ClassifierConfig, text: &str) -> Self {
+    pub(crate) fn with(tenant: TenantId, cfg: &ClassifierConfig, text: &str) -> Self {
         let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
         READINGS.insert(key(&detector(tenant, cfg), &Item { text, kind: CheckKind::Classifier(cfg.detector), question: None }), slot.clone());
         Self(slot, GuardrailCategory::PromptInjection)
@@ -472,6 +473,8 @@ impl HeldReading {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use uuid::Uuid;
+
     use super::*;
     use crate::guardrail::question::{testing::Scripted, Question, StoredQuestion};
     use crate::guardrail::settings::fixture;
@@ -481,7 +484,7 @@ mod tests {
     }
 
     fn someone() -> Reader {
-        Reader::new(Uuid::new_v4(), Uuid::new_v4())
+        Reader::new(TenantId::from_credential(Uuid::new_v4()), UserId::new(Uuid::new_v4()))
     }
 
     /// A detector that flags a text holding `attack`, reads nothing of one
@@ -615,7 +618,7 @@ mod tests {
         d.scan_items(&who, &about(text, &[&tone]), McpResult, me).await;
         let sent = d.scan_items(&who, &about(text, &[&billing, &tone]), Inbound, me).await;
         assert!(sent.results.iter().all(|r| r.repeat));
-        let held = lock(&TOOL_TEXTS.get(&(me.tenant, me.user)).unwrap()).len();
+        let held = lock(&TOOL_TEXTS.get(&me.person()).unwrap()).len();
         assert_eq!(held, 1);
     }
 
@@ -655,7 +658,7 @@ mod tests {
         assert_eq!(d.seen(), 1 + sent.len(), "what a client changed is read");
         // Another attack, or another user's, is a finding.
         assert!(!d.scan(&cfg, &["another attack, of some length"], Inbound, me).await.results[0].repeat);
-        let colleague = &Reader::new(me.tenant, Uuid::new_v4());
+        let colleague = &Reader::new(me.tenant, UserId::new(Uuid::new_v4()));
         assert!(!d.scan(&cfg, &[&sent[0]], Inbound, colleague).await.results[0].repeat);
     }
 
@@ -708,7 +711,7 @@ mod tests {
     async fn a_finding_is_the_users_and_a_reading_the_tenants() {
         let (cfg, me, d) = (cfg("whose"), &someone(), Classifier::default());
         d.scan(&cfg, &["an attack"], McpResult, me).await;
-        let colleague = &Reader::new(me.tenant, Uuid::new_v4());
+        let colleague = &Reader::new(me.tenant, UserId::new(Uuid::new_v4()));
         let theirs = d.scan(&cfg, &["an attack"], Inbound, colleague).await;
         assert_eq!(d.seen(), 1, "the tenant's reading is shared");
         assert!(!theirs.results[0].repeat, "their own request reports it");

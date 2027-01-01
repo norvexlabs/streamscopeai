@@ -1,16 +1,19 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { extractError } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import { auditHref } from '#lib/deeplinks.js';
+  import { ask } from '#lib/ask.svelte.js';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
   import { profileLists } from '#lib/scope.svelte.js';
-  import { observedRuleCounts, type ObservedRuleCounts, type ToolEnforcementChoice } from '#lib/toolEnforcement.js';
+  import type { ToolEnforcementChoice } from '#lib/toolEnforcement.js';
   import type { components } from '#lib/generated/api-types.js';
 
   type Profile = components['schemas']['Profile'];
@@ -26,97 +29,62 @@
   let { profileId, observing = $bindable(false) }: Props = $props();
 
   const slug = $derived(page.params.slug ?? '');
-  // The profile and its effective rule counts, as one visit of its id: an
-  // answer for a profile the page has since left is dropped.
-  // `counts` is null when the rules could not be read: never taken for zero.
-  type Shown = {
-    profile: Profile;
-    counts: ObservedRuleCounts | null;
-    /** null when the Default could not be read: never assumed. */
-    defaultMode: 'enforce' | 'observe' | null;
-  };
-  const shown = new KeyedContent<Shown>();
-  const profile = $derived(shown.value?.profile ?? null);
-  const counts = $derived(shown.value?.counts ?? null);
-  let saving = $state(false);
-  let confirmEnforce = $state<ToolEnforcementChoice | null>(null);
+  // One visit of a profile's id: an answer for a profile the page has since left is dropped.
+  const shown = new KeyedContent<Profile>();
+  const profile = $derived(shown.value ?? null);
+  const counts = $derived(profile?.acting_rules ?? { block: 0, ask: 0, rewrite: 0 });
+  let failure = $state('');
 
   // A Layered profile may follow the Default; the Default and a Standalone
   // profile always run in their own mode.
-  const canFollow = $derived(!!profile && !profile.is_default && !profile.standalone);
+  const canFollow = $derived(!!profile?.inherits_from);
+  const defaultMode = $derived(profile?.default_tool_enforcement ?? 'observe');
   const effective = $derived(profile?.effective_tool_enforcement ?? 'observe');
   // No value of its own: a Layered profile follows the Default; the Default or
   // a Standalone runs in the mode that reads as (Observe).
   const choice = $derived<ToolEnforcementChoice>(profile?.tool_enforcement ?? (canFollow ? 'follow' : effective));
-
-  // The select's value: the saved choice, put back when a confirmation is
-  // declined.
-  let selected = $state<ToolEnforcementChoice>('follow');
-  $effect(() => {
-    selected = choice;
-  });
 
   $effect(() => {
     observing = effective === 'observe';
   });
 
   async function load() {
-    const asked = profileId;
-    const visit = shown.show(asked);
-    const [{ data, error }, rules, list] = await Promise.all([
-      adminApi.GET('/api/v1/admin/profiles/{id}', { params: { path: { id: asked } } }),
-      fetchAllPages((offset, limit) =>
-        adminApi.GET('/api/v1/admin/tool-rules', { params: { query: { offset, limit, profile_id: asked } } }),
-      ).catch(() => null),
-      adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind: 'tools', offset: 0, limit: 200 } } }),
-    ]);
-    if (error || !data) {
-      shown.land(visit, null);
-      return;
-    }
-    const defaultMode = list.error ? null : (list.data?.items.find((p) => p.is_default)?.effective_tool_enforcement ?? null);
-    shown.land(visit, { profile: data, counts: rules ? observedRuleCounts(rules) : null, defaultMode });
+    const visit = shown.show(profileId);
+    const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}', { params: { path: { id: profileId } } });
+    if (!shown.isCurrent(visit)) return;
+    failure = error ? extractError(error) : '';
+    shown.land(visit, data ?? null);
   }
 
   $effect(() => {
     if (profileId) void load();
   });
 
-  function pick(next: ToolEnforcementChoice) {
-    if (next === choice) return;
+  /** Stores the mode; answers whether it was stored. */
+  async function pick(next: ToolEnforcementChoice): Promise<boolean> {
+    if (next === choice) return true;
     // Starting to block is the direction that can break a workflow: confirm
-    // every way into it — following an enforcing Default included — unless
-    // the rules were counted and none would act.
-    // Following a Default whose mode could not be read may start enforcing.
-    const resulting = next === 'follow' ? (shown.value?.defaultMode ?? 'enforce') : next;
-    const noneWouldAct = counts !== null && counts.block === 0 && counts.ask === 0 && counts.rewrite === 0;
-    if (effective === 'observe' && resulting === 'enforce' && !noneWouldAct) {
-      confirmEnforce = next;
-      return;
+    // every way into it, following an enforcing Default included, unless no
+    // rule would act.
+    const resulting = next === 'follow' ? defaultMode : next;
+    const acts = counts.block + counts.ask + counts.rewrite > 0;
+    if (effective === 'observe' && resulting === 'enforce' && acts) {
+      if (!(await ask({ title: m.guardrail_confirm_title(), message: confirmMessage, confirmLabel: m.tool_policy_start_blocking(), destructive: true }))) return false;
     }
-    void save(next);
-  }
-
-  async function save(next: ToolEnforcementChoice) {
-    confirmEnforce = null;
     const visit = shown.visit;
-    saving = true;
     const { error } = await adminApi.PATCH('/api/v1/admin/profiles/{id}', {
       params: { path: { id: profileId } },
       body: { tool_enforcement: next === 'follow' ? null : next },
     });
-    saving = false;
-    if (!shown.isCurrent(visit)) return;
     if (error) {
       toast.error(m.tool_policy_mode_failed(), { body: extractError(error) });
-      // The select shows the saved mode, not the one that was refused.
-      selected = choice;
-      return;
+      return false;
     }
     toast.success(next === 'observe' ? m.tool_policy_mode_observing() : m.tool_policy_mode_saved());
     // The workspace pickers mark an observing profile.
     void profileLists.load('tools');
-    await load();
+    if (shown.isCurrent(visit)) await load();
+    return true;
   }
 
   const caughtHref = $derived(
@@ -126,62 +94,38 @@
     profile?.is_default ? m.tool_policy_reach_layered() : m.guardrail_reach_profile(),
   );
   const confirmMessage = $derived.by(() => {
-    if (!counts) return m.tool_policy_confirm_unknown({ where });
     const { block, ask, rewrite } = counts;
     return block === 1 ? m.tool_policy_confirm_one({ ask, rewrite, where }) : m.tool_policy_confirm_other({ block, ask, rewrite, where });
   });
   const observingText = $derived.by(() => {
-    if (!counts) return m.tool_policy_observing();
     const { block, ask, rewrite } = counts;
     return block === 1 ? m.tool_policy_observing_one({ ask, rewrite }) : m.tool_policy_observing_other({ block, ask, rewrite });
   });
   // What following the Default means now.
   const followLabel = $derived(
-    shown.value?.defaultMode
-      ? m.tool_policy_default_mode({ mode: shown.value.defaultMode === 'enforce' ? m.guardrail_mode_block() : m.common_observe() })
-      : m.tool_policy_follow_default(),
+    m.tool_policy_default_mode({ mode: defaultMode === 'enforce' ? m.guardrail_mode_block() : m.common_observe() }),
   );
 </script>
 
-{#if profile}
-  <div class="card p-4 mb-4">
-    <label class="block max-w-md">
-      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.common_mode()}</span>
-      <span class="block text-xs text-(--text-secondary) mt-0.5">
-        {m.tool_policy_mode_help()}
-      </span>
-      <SelectInput
-        bind:value={selected}
-        disabled={saving}
-        class="mt-1.5"
-        onchange={() => pick(selected)}
-      >
+{#if failure}
+  <div class="mb-4"><ReadFailure title={m.tool_policy_mode_unread()} error={failure} onretry={() => void load()} /></div>
+{:else if profile}
+  <div class="card p-4 mb-4 space-y-3">
+    <FormField label={m.common_mode()} help={m.tool_policy_mode_help()} for="tool-mode" class="max-w-md">
+      <SelectInput id="tool-mode" value={choice} save={pick}>
         {#if canFollow}
           <option value="follow">{followLabel}</option>
         {/if}
         <option value="enforce">{m.tool_policy_option_block()}</option>
         <option value="observe">{m.tool_policy_option_observe()}</option>
       </SelectInput>
-    </label>
+    </FormField>
     {#if effective === 'observe'}
-      <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
+      <FormError severity="warning">
         {observingText}
         {m.tool_policy_observing_note()}
         <a href={caughtHref} class="underline ml-1">{m.tool_policy_observing_link()}</a>
-      </p>
+      </FormError>
     {/if}
   </div>
 {/if}
-
-<ConfirmDialog
-  open={confirmEnforce !== null}
-  title={m.guardrail_confirm_title()}
-  message={confirmMessage}
-  confirmLabel={m.tool_policy_start_blocking()}
-  destructive
-  onconfirm={() => confirmEnforce && void save(confirmEnforce)}
-  oncancel={() => {
-    confirmEnforce = null;
-    selected = choice;
-  }}
-/>

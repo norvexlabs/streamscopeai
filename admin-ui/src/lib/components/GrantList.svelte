@@ -5,7 +5,8 @@
   candidate (never what is already granted, never what cannot be granted) and
   says in `unavailableNote` what it left out and why. `confirmRemove` returns
   the question to ask before a removal, or null to remove at once. With
-  `choices`, each granted entry has a select over them.
+  `choices`, each granted entry has a select over them; with `oneveryone`, a switch
+  that sets it up for everyone.
 -->
 <script lang="ts" module>
   export interface GrantEntry {
@@ -20,14 +21,19 @@
     warning?: string;
     /** The selected one of the list's `choices`. */
     choice?: string;
+    /** With `oneveryone`: set up in everyone's tools, unasked. */
+    everyone?: boolean;
   }
 </script>
 
 <script lang="ts">
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import Switch from '#lib/components/forms/Switch.svelte';
   import EntityPicker, { type PickerItem } from '#lib/components/EntityPicker.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import { ask } from '#lib/ask.svelte.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import ByokBadge from '#lib/components/ByokBadge.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -47,6 +53,7 @@
     choicesLabel = '',
     choicesHelp = '',
     onchoose,
+    oneveryone,
   }: {
     title: string;
     granted: GrantEntry[];
@@ -66,6 +73,7 @@
     /** What the choices mean, shown over the list. */
     choicesHelp?: string;
     onchoose?: (id: string, choice: string) => Promise<boolean>;
+    oneveryone?: (id: string, next: boolean) => Promise<boolean>;
   } = $props();
 
   let picked = $state<PickerItem | null>(null);
@@ -73,7 +81,6 @@
   // so it never offers what was just granted, and offers what was just removed.
   let pickerGen = $state(0);
   let busy = $state(false);
-  let pendingRemove = $state<{ entry: GrantEntry; message: string } | null>(null);
 
   function search(query: string): Promise<PickerItem[]> {
     const q = query.trim().toLowerCase();
@@ -97,24 +104,9 @@
     }
   }
 
-  // Bumped after a refused choice: the selects remount on what is still true.
-  let choiceGen = $state(0);
-
-  async function choose(entry: GrantEntry, choice: string) {
-    busy = true;
-    try {
-      if (!(await onchoose?.(entry.id, choice))) choiceGen += 1;
-    } finally {
-      busy = false;
-    }
-  }
-
   async function remove(entry: GrantEntry) {
     const message = confirmRemove?.(entry) ?? null;
-    if (message) {
-      pendingRemove = { entry, message };
-      return;
-    }
+    if (message && !(await ask({ title: m.grant_remove_title(), message, confirmLabel: m.common_remove(), destructive: true }))) return;
     await runRemove(entry.id);
   }
 
@@ -133,51 +125,44 @@
     {title}
     <span class="ml-1 text-xs font-normal text-(--text-secondary)">{granted.length}</span>
   </h3>
-  {#if granted.length === 0}
-    <EmptyState compact title={emptyTitle} body={emptyText} />
-  {:else}
-    {#if choicesHelp}<p class="text-xs text-(--text-secondary) max-w-2xl">{choicesHelp}</p>{/if}
-    <ul class="card divide-y divide-(--border)">
-      {#each granted as entry (entry.id)}
-        <li class="flex items-center justify-between gap-3 px-4 py-2.5" data-testid="grant-row">
-          <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <span class="text-sm text-(--text-primary) truncate">{entry.label}</span>
-            {#if entry.sublabel}<span class="text-xs text-(--text-secondary) truncate">{entry.sublabel}</span>{/if}
-            {#if entry.byok}<ByokBadge title={m.grant_byok_hint()} />{/if}
-            {#if entry.off}
-              <span
-                class="px-1.5 py-0.5 rounded-sm text-xs font-medium bg-(--text-secondary)/15 text-(--text-secondary)"
-                title={m.grant_server_off_hint()}
-              >{m.common_off()}</span>
-            {/if}
-          </div>
-          {#if entry.warning}<p class="mt-0.5 text-xs text-(--warning)">{entry.warning}</p>{/if}
-          </div>
-          <div class="flex items-center gap-3 shrink-0">
-            {#if choices.length > 0}
-              {#key choiceGen}
-                <SelectInput
-                  aria-label={m.text_with_names({ text: choicesLabel, names: entry.label })}
-                  value={entry.choice}
-                  disabled={busy}
-                  fluid={false}
-                  onchange={(e) => choose(entry, e.currentTarget.value)}
-                >
-                  {#each choices as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
-                </SelectInput>
-              {/key}
-            {/if}
-            <button
-              onclick={() => remove(entry)}
+  {#if choicesHelp && granted.length > 0}<p class="text-xs text-(--text-secondary) max-w-2xl">{choicesHelp}</p>{/if}
+  <ListCard label={title} empty={granted.length === 0} {emptyTitle} emptyBody={emptyText}>
+    {#each granted as entry (entry.id)}
+      <ListRow testid="grant-row" name={entry.label} code={entry.sublabel}>
+        {#snippet badges()}
+          {#if entry.byok}<ByokBadge title={m.grant_byok_hint()} />{/if}
+          {#if entry.off}<TagBadge title={m.grant_server_off_hint()}>{m.common_off()}</TagBadge>{/if}
+        {/snippet}
+        {#snippet about()}{#if entry.warning}<p class="mt-0.5 text-xs text-(--warning-text)">{entry.warning}</p>{/if}{/snippet}
+        {#snippet actions()}
+          {#if oneveryone}
+            <span class="flex items-center gap-2 text-xs text-(--text-secondary)" title={m.ws_mcp_everyone_help()}>
+              {m.skills_installed()}
+              <Switch
+                label={m.text_with_names({ text: m.skills_installed(), names: entry.label })}
+                size="sm"
+                checked={entry.everyone ?? false}
+                disabled={busy}
+                save={(next) => oneveryone(entry.id, next)}
+              />
+            </span>
+          {/if}
+          {#if choices.length > 0}
+            <SelectInput
+              aria-label={m.text_with_names({ text: choicesLabel, names: entry.label })}
+              value={entry.choice}
               disabled={busy}
-              class="text-xs text-(--error) hover:underline font-medium disabled:opacity-50"
-            >{m.common_remove()}</button>
-          </div>
-        </li>
-      {/each}
-    </ul>
-  {/if}
+              fluid={false}
+              save={(choice) => onchoose?.(entry.id, choice) ?? Promise.resolve(false)}
+            >
+              {#each choices as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
+            </SelectInput>
+          {/if}
+          <button type="button" onclick={() => remove(entry)} disabled={busy} class="text-xs text-(--error-text) hover:underline disabled:opacity-50">{m.common_remove()}</button>
+        {/snippet}
+      </ListRow>
+    {/each}
+  </ListCard>
   <div class="flex flex-col sm:flex-row gap-2 sm:items-start max-w-2xl">
     <div class="flex-1">
       {#key pickerGen}
@@ -187,24 +172,10 @@
     <button
       onclick={add}
       disabled={!picked || busy}
-      class="px-4 py-2 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+      class="btn-primary"
     >+ {m.common_add()}</button>
   </div>
   {#if unavailableNote}
     <p class="text-xs text-(--text-secondary)">{unavailableNote}</p>
   {/if}
 </section>
-
-<ConfirmDialog
-  open={pendingRemove !== null}
-  title={m.grant_remove_title()}
-  message={pendingRemove?.message ?? ''}
-  confirmLabel={m.common_remove()}
-  destructive
-  onconfirm={() => {
-    const id = pendingRemove?.entry.id;
-    pendingRemove = null;
-    if (id) void runRemove(id);
-  }}
-  oncancel={() => (pendingRemove = null)}
-/>

@@ -23,10 +23,12 @@
   import { appName, formatDateTime, formatNumber, formatTimeSpan } from '#lib/formatters.js';
   import { COLUMN_IDS, COLUMNS, columnOfStart, openingColumns, openingLimits, type ColumnId } from '#lib/activity/columns.js';
   import { KIND_ORDER, KINDS } from '#lib/activity/kinds.js';
-  import { buildGraph, matcher, sessionNode, toActivity, toLanes, type Ev, type NodeInfo, hasSignal, signalCounts } from '#lib/activity/model.js';
+  import { buildGraph, familyOf, matcher, sessionNode, toActivity, toLanes, type Ev, type NodeInfo, hasSignal, signalCounts } from '#lib/activity/model.js';
   import { SIGNAL_IDS, SIGNALS, type Signal } from '#lib/activity/signals.js';
-  import { moveSpan, parseSpan, type WindowMove } from '#lib/activity/window.js';
+  import { moveSpan, nearestEnd, parseSpan, spanOf, type WindowMove } from '#lib/activity/window.js';
   import Page from '#lib/components/page/Page.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -81,7 +83,8 @@
 
   let picked = $state.raw<ReadonlySet<string>>(new Set());
   let range = $state.raw<[number, number] | null>(null);
-  let currentId = $state<string | null>(null);
+  /** The open request: the address says which, on Back too. Set at once by what opens one, before the address follows. */
+  let currentId = $derived(param('request'));
   /** The request the page was opened from. */
   let origin = $state<string | null>(null);
   let view = $state<'cards' | 'flow'>('cards');
@@ -102,7 +105,7 @@
       loading = true;
       picked = new Set();
       range = null;
-      currentId = origin = param('request');
+      origin = param('request');
       limits = openingLimits();
       shown = openingColumns(by);
     }
@@ -143,19 +146,40 @@
   });
   $effect(() => {
     // Without the registry a client shows its id.
-    void p.apps().then((a) => (apps = a)).catch(() => {});
+    void p.options().then(({ data }) => { if (data) apps = data.apps; });
   });
 
-  const all = $derived(toActivity(answer ?? { events: [], sessions: [] }, { appLabel: (a) => appName(apps, a) }));
-  const current = $derived(all.events.find((e) => e.id === currentId) ?? null);
+  const read = $derived(toActivity(answer ?? { events: [], sessions: [] }, { appLabel: (a) => appName(apps, a) }));
+  /** The node of the session the page is about. */
   const focus = $derived.by(() => {
     const own = session ? sessionNode(session) : null;
-    if (own && all.nodes.has(own)) return own;
+    if (own && read.nodes.has(own)) return own;
     // A gateway call names its client's session; the answer says which
     // conversation that is.
-    const from = all.events.find((e) => e.id === origin)?.at.session;
+    const from = read.events.find((e) => e.id === origin)?.at.session;
     return from && from !== sessionNode(null) ? from : null;
   });
+  const focused = $derived(read.nodes.get(focus ?? '')?.value ?? null);
+  const only = $derived(param('only') !== null);
+  /** That session and its sub-agents are shown alone, without what ran around them. */
+  const isolated = $derived(only && focused !== null);
+  const all = $derived.by(() => {
+    if (!isolated || !focused) return read;
+    const family = familyOf(focused, answer?.sessions ?? []);
+    const events = read.events.filter((e) => family.has(e.at.session ?? ''));
+    const through = new Set(events.flatMap((e) => Object.values(e.at)));
+    return { events, nodes: new Map([...read.nodes].filter(([n]) => through.has(n))) };
+  });
+  /** The period of the timeline: that of the requests shown alone, else the one read.
+   *  The page names the one read: a session can go on outside it. */
+  const drawn = $derived((isolated && spanOf(all.events, p.activity.maxWindow)) || span);
+  // A selection made on one of the two views means nothing on the other.
+  $effect(() => {
+    void [isolated, focused];
+    picked = new Set();
+    range = null;
+  });
+  const current = $derived(all.events.find((e) => e.id === currentId) ?? null);
   const counts = $derived(signalCounts(all.events));
   const signalled = $derived(hasSignal(wanted));
   // The graph is redrawn from the wanted requests; the timeline keeps the others
@@ -172,10 +196,10 @@
   /** The start by name, once an event has said it. */
   const startName = $derived(by ? (all.nodes.get(all.events[0]?.at[columnOfStart(by)] ?? '')?.label ?? id) : id);
   const cut = $derived.by(() => {
-    if (!answer || all.events.length === 0) return null;
+    if (!answer || read.events.length === 0) return null;
     const time = (t: number) => formatDateTime(new Date(t).toISOString());
     // The rows kept are the nearest by when they ended.
-    const ends = all.events.map((e) => e.end);
+    const ends = read.events.map((e) => e.end);
     const [from, to] = [time(Math.min(...ends)), time(Math.max(...ends))];
     if (answer.more_before && answer.more_after) return m.activity_cut_both({ from, to });
     if (answer.more_before) return m.activity_cut_before({ time: from });
@@ -188,6 +212,10 @@
     const url = new URL(page.url.href);
     if (e) url.searchParams.set('request' satisfies ActivityKey, e.id);
     else url.searchParams.delete('request' satisfies ActivityKey);
+    // The session the page is about can be known by its request alone.
+    if (focused) url.searchParams.set('session' satisfies ActivityKey, focused);
+    // With none, the request opened now must not become the one shown alone.
+    else url.searchParams.delete('only' satisfies ActivityKey);
     void goto(url, { replace: true, reset: false });
   }
 
@@ -222,12 +250,41 @@
     { move: 'wider', label: m.activity_wider },
     { move: 'later', label: m.activity_later },
   ];
+  /** The session that Narrower goes down to: the one picked on the graph, else the one the page is about. */
+  const chosen = $derived.by(() => {
+    const sessions = pickedNodes.filter((n) => n.column === 'session' && n.value !== null);
+    return sessions.length === 1 ? sessions[0].value : focused;
+  });
+  /** This view with one session and its sub-agents alone, or (`null`) with what ran
+   *  around it too. The read is the same one, so nothing is read again. */
+  function alone(session: string | null): string {
+    const url = new URL(page.url.href);
+    const about = session ?? focused;
+    if (about) url.searchParams.set('session' satisfies ActivityKey, about);
+    if (session) url.searchParams.set('only' satisfies ActivityKey, '1');
+    else url.searchParams.delete('only' satisfies ActivityKey);
+    return url.pathname + url.search;
+  }
   function moved(move: WindowMove): string | null {
-    const next = span && moveSpan(span, move, p.activity.maxWindow);
+    // What is around the session is known once the answer is there.
+    if (only && !answer && !error) return null;
+    if (isolated) {
+      if (move === 'wider') return alone(null);
+      return move === 'narrower' && chosen !== focused ? alone(chosen) : null;
+    }
+    if (move === 'narrower' && chosen) return alone(chosen);
+    return around(move);
+  }
+  /** The read of the period one step away. */
+  function around(move: WindowMove): string | null {
+    const from = Number.isFinite(at) ? at : null;
+    // A session shown alone can be another than the one the page was opened from.
+    const about = isolated ? nearestEnd(all.events, from) : from;
+    const next = span && moveSpan(span, move, p.activity.maxWindow, about);
     if (!by || !next) return null;
     // The moment the read is centred on, while the window holds it.
-    const centre = at >= next.start && at < next.end ? at : null;
-    return scoped(activityHref({ by, id, span: next, at: centre, session, request: centre ? currentId : null, workspaceId }));
+    const centre = about !== null && about >= next.start && about < next.end ? about : null;
+    return scoped(activityHref({ by, id, span: next, at: centre, session: focused ?? session, only: answer ? isolated : only, request: centre ? currentId : null, workspaceId }));
   }
 
   /** The link that reads from a node; `null` where no read can, or where it is
@@ -239,11 +296,11 @@
       const user = all.nodes.get(own[0]?.at.user ?? '')?.value;
       if (!user || !p.activity.starts.includes('user')) return null;
       const around = { start: own[0].t, end: Math.max(...own.map((e) => e.end)) };
-      return scoped(activityAroundHref({ by: 'user', id: user, span: around, at: around.end, session: n.value, workspaceId }, p.activity));
+      return scoped(activityAroundHref({ by: 'user', id: user, span: around, at: around.end, session: n.value, only: true, workspaceId }, p.activity));
     }
     const start = COLUMNS[n.column].start(n.kind);
     if (!start || !p.activity.starts.includes(start) || (start === by && n.value === id)) return null;
-    return scoped(activityHref({ by: start, id: n.value, span, session, workspaceId }));
+    return scoped(activityHref({ by: start, id: n.value, span, session: focused ?? session, workspaceId }));
   }
 
   // A request opened from the timeline brings the data under it into view.
@@ -253,7 +310,7 @@
     requestAnimationFrame(() => panel?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
   }
 
-  const btn = 'inline-flex items-center gap-1 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors';
+  const btn = 'btn-secondary inline-flex items-center gap-1.5';
 </script>
 
 {#snippet swatch(color: string, label: string)}
@@ -266,14 +323,14 @@
     <a class={btn} href={scoped(auditHref({ workspace_id: workspaceId }))}>{m.activity_to_requests()}</a>
   {/snippet}
 
-  {#if by && span}
+  {#if by && span && drawn}
     <div class="space-y-3">
       <div class="card flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2" data-testid="activity-start">
         <div class="min-w-0 text-sm">
           <span class="text-(--text-secondary)">{START_NAME[by]()}</span> <strong class="break-all">{startName}</strong>
           {#if focus}
             {const f = $derived(all.nodes.get(focus))}
-            <span class="text-(--text-secondary)">{m.activity_around_session()}</span>
+            <span class="text-(--text-secondary)">{isolated ? m.activity_only_session() : m.activity_around_session()}</span>
             <span class="inline-block max-w-md truncate align-bottom" title={f?.hint}>★ {f?.label}</span>
           {/if}
         </div>
@@ -282,7 +339,7 @@
           {#each MOVES as { move, label } (move)}
             {const href = $derived(moved(move))}
             {#if href}
-              <a class={btn} {href} data-testid="activity-{move}">
+              <a class={btn} {href} title={move === 'narrower' && chosen ? m.activity_narrower_session() : undefined} data-testid="activity-{move}">
                 {#if move === 'earlier'}<Icon name="chevronLeft" size="xs" tone="neutral" />{/if}{label()}{#if move === 'later'}<Icon name="chevronRight" size="xs" tone="neutral" />{/if}
               </a>
             {:else}
@@ -295,16 +352,18 @@
       {#if loading}
         <div class="card p-4"><Skeleton variant="chart" /></div>
       {:else if error}
-        <div class="card"><EmptyState title={m.activity_err_load()} body={error} /></div>
+        <ReadFailure title={m.activity_err_load()} {error} onretry={() => void load()} />
       {:else if all.events.length === 0}
         <div class="card"><EmptyState title={m.activity_empty_title()} body={m.activity_empty_body()} /></div>
       {:else}
         {#if cut}
-          <p class="rounded-lg border border-(--warning-border) bg-(--warning-bg) px-3 py-2 text-xs text-(--warning-text)" data-testid="activity-cut">
+          {const shorter = $derived(around('narrower'))}
+          <FormError severity="warning" data-testid="activity-cut">
             {cut} {m.activity_cut_counts({ count: formatNumber(all.events.length) })}
-          </p>
+            {#if shorter}<a class="underline" href={shorter} data-testid="activity-shorter">{m.activity_shorter()}</a>{/if}
+          </FormError>
         {/if}
-        {#if origin && !all.events.some((e) => e.id === origin)}
+        {#if origin && !read.events.some((e) => e.id === origin)}
           <p class="text-xs text-(--text-secondary)" data-testid="activity-missing">{m.activity_request_missing()}</p>
         {/if}
         <div class="card px-4 py-3">
@@ -339,7 +398,7 @@
             {#if counts.minor}<span><i class="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style:background={SIGNALS.minor.color}></i>{SIGNALS.minor.label()}</span>{/if}
             <span class="ml-auto">{m.activity_timeline_hint()}</span>
           </div>
-          <ActivityTimeline {lanes} {span} {focus} keeps={lit} {range} current={currentId} onrange={(r) => (range = r)} onevent={openFromTimeline} onlane={(l) => pick(l, false)} />
+          <ActivityTimeline {lanes} span={drawn} {focus} keeps={lit} {range} current={currentId} onrange={(r) => (range = r)} onevent={openFromTimeline} onlane={(l) => pick(l, false)} />
         </div>
         <div bind:this={panel} class="card overflow-hidden">
           <ActivityPanel

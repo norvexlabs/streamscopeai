@@ -46,6 +46,15 @@ export function signalClasses(s: Signal): string {
   return s.blocked ? 'bg-(--warning) text-(--warning-fg)' : 'bg-(--warning-bg) text-(--warning-text)';
 }
 
+/** The badge of what the guardrail found on one text: the most serious of its
+ *  steps, which a stop beside the same level is. A step that could not read the
+ *  text is no finding, unless the text was withheld for it. */
+export function signalOfSteps(steps: readonly Pick<Schemas['GuardrailStepDiff'], 'level' | 'outcome'>[]): Signal | null {
+  const found = steps.filter((s) => s.outcome !== 'error').map((s): Signal => ({ level: s.level ?? 'minor', blocked: s.outcome === 'blocked' }));
+  const rank = (s: Signal) => (s.level === 'major' ? 2 : 0) + (s.blocked ? 1 : 0);
+  return found.reduce<Signal | null>((worst, s) => (worst && rank(worst) >= rank(s) ? worst : s), null);
+}
+
 const CATEGORY: Record<Schemas['GuardrailCategory'], () => string> = {
   prompt_injection: m.finding_prompt_injection,
   jailbreak: m.finding_jailbreak,
@@ -63,7 +72,8 @@ export function whatText(f: Finding): string {
       // One that could not read the text found nothing in it.
       if (f.reason !== null) return f.name ? m.finding_unread_by({ name: f.name }) : m.finding_unread();
       // One that writes what it found is known by its identifier: shown as Definitions does (`expertName`).
-      if (f.name && f.score === null) return expertTitle(f.name);
+      // One that gives a score writes nothing, and a member is not told the score: the note says which it is.
+      if (f.name && f.note !== null) return expertTitle(f.name);
       return f.name ?? m.finding_by_an_expert();
     case 'admin':
       return f.name ? m.finding_flagged_by({ name: f.name }) : m.finding_flagged();

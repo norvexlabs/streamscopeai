@@ -4,6 +4,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { formatBytes, formatCount } from '#lib/formatters.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import DataTable from '#lib/components/dashboard/DataTable.svelte';
   import type { DbStatsResponse } from '#lib/api-types.js';
   import { onMount } from 'svelte';
@@ -35,13 +36,10 @@
 
   async function load() {
     loading = true;
-    loadError = '';
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/db-stats');
-    if (err) {
-      loadError = extractError(err, m.settings_storage_failed());
-    } else {
-      platform = data?.platform ?? null;
-    }
+    // An answer without the platform's part is not read either.
+    loadError = err ? extractError(err) : data?.platform ? '' : m.settings_stats_failed();
+    if (data?.platform) platform = data.platform;
     loading = false;
   }
 
@@ -57,11 +55,14 @@
     <button
       onclick={load}
       disabled={loading}
-      class="px-3 py-1.5 border border-(--border) rounded-lg text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
+      class="btn-secondary shrink-0"
     >{loading ? m.common_loading() : m.settings_refresh()}</button>
   </div>
+  {#if loadError}
+    <div class="mb-3"><ReadFailure title={m.settings_storage_failed()} error={loadError} onretry={() => void load()} /></div>
+  {/if}
   {#if platform}
-    <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mb-1">
+    <h4 class="mb-1 text-sm font-medium text-(--text-primary)">
       {m.settings_storage_total({ size: formatBytes(platform.total_db_size_bytes) })}
     </h4>
     <p class="text-xs text-(--text-secondary) mb-2">{m.settings_storage_order()}</p>
@@ -84,7 +85,5 @@
     </div>
   {:else if loading}
     <Skeleton />
-  {:else}
-    <p class="text-sm text-(--text-secondary)">{loadError || m.settings_stats_failed()}</p>
   {/if}
 </div>

@@ -52,7 +52,7 @@
           onclick={() => { rows.splice(at, 1); onchange(); }}
           disabled={rows.length <= LIMITS[kind].least}
           aria-label={m.answer_n_remove({ n: at + 1 })}
-          class="mt-2 text-xs text-(--error) hover:underline disabled:opacity-50 disabled:no-underline"
+          class="mt-2 text-xs text-(--error-text) hover:underline disabled:opacity-50 disabled:no-underline"
         >{m.common_remove()}</button>
       </td>
     </tr>

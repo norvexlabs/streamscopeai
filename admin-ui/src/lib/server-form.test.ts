@@ -5,9 +5,9 @@ import {
   canAskForModels,
   canModelSync,
   isEmptyPatch,
-  patchNeedsProbe,
   providerPublishesModelList,
   seedFor,
+  serverForm,
   serverPatch,
   transportOwnsUrl,
   transportPassThroughOnly,
@@ -30,6 +30,7 @@ function form(over: Partial<ServerForm> = {}): ServerForm {
     name: 'srv',
     provider: 'openai',
     api_key: '',
+    expires_on: '',
     upstream_url: 'https://api.openai.com',
     upstream_api_format: 'chat_completions',
     chat_endpoint_path: '',
@@ -203,22 +204,6 @@ describe('canModelSync', () => {
   });
 });
 
-describe('patchNeedsProbe', () => {
-  it('is false for a patch the probe could not validate', () => {
-    expect(patchNeedsProbe(serverPatch(form(), form({ name: 'renamed' })))).toBe(false);
-    expect(patchNeedsProbe({})).toBe(false);
-  });
-
-  it('is true for every field the probe actually reads', () => {
-    expect(patchNeedsProbe({ upstream_url: 'http://x' })).toBe(true);
-    expect(patchNeedsProbe({ api_key: 'k' })).toBe(true);
-    expect(patchNeedsProbe({ provider: 'anthropic' })).toBe(true);
-    expect(patchNeedsProbe({ transport: 'aws_bedrock' })).toBe(true);
-    expect(patchNeedsProbe({ upstream_api_format: 'responses' })).toBe(true);
-    expect(patchNeedsProbe({ chat_endpoint_path: null })).toBe(true);
-  });
-});
-
 describe('serverPatch', () => {
   it('sends nothing when nothing changed', () => {
     expect(isEmptyPatch(serverPatch(form(), form()))).toBe(true);
@@ -260,6 +245,21 @@ describe('serverPatch', () => {
     expect(serverPatch(form(), form({ name: 'prod ' })).name).toBe('prod');
     expect(isEmptyPatch(serverPatch(form({ name: 'srv ' }), form({ name: 'srv' })))).toBe(true);
     expect(isEmptyPatch(serverPatch(form({ name: 'srv ' }), form({ name: 'srv ' })))).toBe(true);
+  });
+
+  it('sends the end of a credential only when it is edited: a new key alone lets the old date go', () => {
+    const dated = form({ expires_on: '2027-03-01' });
+    expect('credential_expires_at' in serverPatch(dated, { ...dated, api_key: 'new' })).toBe(false);
+    expect(serverPatch(dated, { ...dated, api_key: 'new', expires_on: '2027-09-01' }).credential_expires_at).toBe('2027-09-01T00:00:00Z');
+    expect(serverPatch(dated, { ...dated, expires_on: '' }).credential_expires_at).toBeNull();
+    expect(isEmptyPatch(serverPatch(dated, dated))).toBe(true);
+  });
+
+  it('shows the stored end of a credential as its day, and sends nothing until it is edited', () => {
+    const stored = { ...form(), credential_expires_at: '2027-03-01T00:00:00Z' };
+    expect(serverForm(stored).expires_on).toBe('2027-03-01');
+    expect(isEmptyPatch(serverPatch(serverForm(stored), serverForm(stored)))).toBe(true);
+    expect(serverForm({ ...stored, credential_expires_at: null }).expires_on).toBe('');
   });
 
   it('carries a provider, protocol and transport change', () => {

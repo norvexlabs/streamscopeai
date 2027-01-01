@@ -3,11 +3,15 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import Callout from '#lib/components/Callout.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
+  import TextArea from '#lib/components/forms/TextArea.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
   import { useDraft } from '#lib/draft.svelte.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import type { components } from '#lib/generated/api-types.js';
@@ -97,7 +101,7 @@
     cfg ? byCategory(cfg.catalog.filter((s) => s.group === 'secret')) : [],
   );
 
-  // Representative edge for the m.settings_rt_effective() column — first edge that has
+  // Representative edge for the "Effective" column — first edge that has
   // reported a runtime block. The per-edge strip below shows all of them.
   let repEdge = $derived(
     cfg?.edges.find((e) => Object.keys(e.effective).length > 0) ?? cfg?.edges[0] ?? null,
@@ -110,14 +114,9 @@
 </script>
 
 <div class="space-y-8">
-  <div
-    class="p-4 rounded-lg bg-(--info-bg) border border-(--info-border) text-(--info-text) text-sm"
-  >
-    <p class="font-semibold mb-1">{m.settings_rt_deploy()}</p>
-    <p>
-      <RichText text={m.settings_rt_deploy_help()} />
-    </p>
-  </div>
+  <Callout severity="info" title={m.settings_rt_deploy()}>
+    <RichText text={m.settings_rt_deploy_help()} />
+  </Callout>
 
   <StoredForm {loading} error={loadError} onretry={load}>
   {#if cfg}
@@ -129,13 +128,13 @@
       {:else}
         <div class="flex flex-wrap gap-3">
           {#each cfg.edges as edge (edge.node_id)}
-            <div
-              class="bg-(--bg-card) rounded-lg border border-(--border) px-4 py-3 flex items-center gap-3"
-            >
+            <div class="card px-4 py-3 flex items-center gap-3">
               <span class="font-medium text-(--text-primary) text-sm">{edge.node_name}</span>
-              <TagBadge color={edge.connected ? 'teal' : 'neutral'}>
-                {edge.connected ? m.settings_rt_connected() : m.settings_rt_offline()}
-              </TagBadge>
+              {#if edge.connected}
+                <StatusChip label={m.edge_online()} icon="checkCircle" tone="success" status="online" />
+              {:else}
+                <StatusChip label={m.edge_offline()} icon="errorCircle" tone="error" status="offline" />
+              {/if}
               {#if edge.restart_pending.length > 0}
                 <TagBadge color="amber">
                   {m.settings_rt_pending_count({ count: edge.restart_pending.length })}
@@ -170,20 +169,21 @@
           <p class="text-xs text-(--text-secondary) mb-3">
             <RichText text={m.settings_rt_cas_help()} />
           </p>
-          <textarea
+          <TextArea
             bind:value={draft.value[CA_TOKEN]}
-            rows="8"
+            mono
+            rows={8}
             spellcheck="false"
+            aria-label={m.settings_rt_cas()}
             placeholder={'-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----'}
-            class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors resize-y"
-          ></textarea>
+          />
         </div>
       {/if}
 
       <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
-            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
+            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs">
               <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
               <th class="text-left font-medium px-4 py-2.5 w-40">
                 {repEdge ? m.settings_rt_effective_on({ node: repEdge.node_name }) : m.settings_rt_effective()}
@@ -195,7 +195,7 @@
           <tbody>
             {#each edgeGroups as group (group.category)}
               <tr class="bg-(--bg-secondary)">
-                <td colspan="4" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">
+                <td colspan="4" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary)">
                   {group.category}
                 </td>
               </tr>
@@ -216,12 +216,12 @@
                   </td>
                   <td class="px-4 py-2.5 align-top">
                     {#if s.overridable}
-                    <input
-                      type="text"
+                    <TextInput
+                      mono
+                      aria-label={s.token}
                       inputmode={s.kind === 'integer' ? 'numeric' : 'text'}
                       bind:value={draft.value[s.token]}
                       placeholder={s.default || m.common_default_suffix()}
-                      class="w-full px-2 py-1 bg-(--bg-primary) border border-(--border) rounded-sm text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors"
                     />
                     {:else}
                     <span class="text-xs text-(--text-tertiary)">{m.settings_rt_env_only()}</span>
@@ -248,7 +248,7 @@
       <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
-            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
+            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs">
               <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
               <th class="text-left font-medium px-4 py-2.5 w-44">{m.settings_rt_value()}</th>
               <th class="text-left font-medium px-4 py-2.5">{m.common_description()}</th>
@@ -257,7 +257,7 @@
           <tbody>
             {#each adminGroups as group (group.category)}
               <tr class="bg-(--bg-secondary)">
-                <td colspan="3" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">
+                <td colspan="3" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary)">
                   {group.category}
                 </td>
               </tr>
@@ -285,7 +285,7 @@
       <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
-            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
+            <tr class="border-b border-(--border) text-(--text-tertiary) text-xs">
               <th class="text-left font-medium px-4 py-2.5">{m.settings_rt_variable()}</th>
               <th class="text-left font-medium px-4 py-2.5 w-44">{m.common_status()}</th>
               <th class="text-left font-medium px-4 py-2.5">{m.common_description()}</th>
@@ -294,7 +294,7 @@
           <tbody>
             {#each secretGroups as group (group.category)}
               <tr class="bg-(--bg-secondary)">
-                <td colspan="3" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">
+                <td colspan="3" class="px-4 py-1.5 text-xs font-semibold text-(--text-secondary)">
                   {group.category}
                 </td>
               </tr>
@@ -302,9 +302,11 @@
                 <tr class="border-t border-(--border)">
                   <td class="px-4 py-2.5 align-top"><Copyable value={s.token} /></td>
                   <td class="px-4 py-2.5 align-top">
-                    <TagBadge color={cfg.secrets_present[s.token] ? 'teal' : 'rose'}>
-                      {cfg.secrets_present[s.token] ? m.settings_rt_set() : m.settings_rt_not_set()}
-                    </TagBadge>
+                    {#if cfg.secrets_present[s.token]}
+                      <StatusChip label={m.settings_rt_set()} icon="checkCircle" tone="success" status="set" />
+                    {:else}
+                      <StatusChip label={m.settings_rt_not_set()} icon="triangleAlert" tone="warning" status="not_set" />
+                    {/if}
                   </td>
                   <td class="px-4 py-2.5 align-top text-xs text-(--text-secondary)">{s.description}</td>
                 </tr>

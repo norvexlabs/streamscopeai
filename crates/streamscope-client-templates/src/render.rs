@@ -39,6 +39,10 @@ use crate::types::TemplateFormat;
 /// mode-aware branch.
 pub const API_KEY_PLACEHOLDER: &str = "<paste-your-api-key-here>";
 
+/// How every sentinel of this module starts: text that holds it still waits
+/// for a value, the gateway key or one of the user's own.
+pub const PLACEHOLDER_START: &str = "<paste-your-";
+
 /// Sentinel for the user's own upstream LLM API key (the actual Anthropic /
 /// OpenAI / etc. key). Only used by BYOK templates — left UNSUBSTITUTED in the
 /// final payload so the user fills it in themselves. The gateway never sees

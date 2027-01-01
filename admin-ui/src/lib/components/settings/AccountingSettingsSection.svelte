@@ -167,10 +167,7 @@
         >
           <CurrencyInput id="accounting-currency" bind:value={draft.value.currency} />
         </FormField>
-        <div class="sm:col-span-2">
-          <span class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">
-            {m.settings_acc_in_use()}
-          </span>
+        <FormField label={m.settings_acc_in_use()} class="sm:col-span-2">
           {#if currenciesInUse.length === 0}
             <p class="text-xs text-(--text-secondary)">
               {m.settings_acc_none_priced()}
@@ -192,11 +189,11 @@
                 >{code}</TagBadge>
               {/each}
             </div>
-            <p class="text-[10px] text-(--text-secondary) mt-1.5">
+            <p class="text-xs text-(--text-secondary) mt-1.5">
               {m.settings_acc_in_use_help()}
             </p>
           {/if}
-        </div>
+        </FormField>
       </div>
 
       {#if currencyChanged}
@@ -219,7 +216,7 @@
         <button
           type="button"
           onclick={addRow}
-          class="shrink-0 px-3 py-1.5 rounded-lg border border-(--border) text-xs font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+          class="btn-secondary shrink-0"
         >{m.settings_acc_add()}</button>
       </div>
 
@@ -239,7 +236,7 @@
                 <NumberInput bind:value={row.rate} step="any" min="0" placeholder={m.settings_acc_rate()} mono />
               </div>
               {#if dupe}
-                <span class="text-[10px] text-(--error-text)">{m.settings_acc_dupe()}</span>
+                <span class="text-xs text-(--error-text)">{m.settings_acc_dupe()}</span>
               {/if}
               <button
                 type="button"

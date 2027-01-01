@@ -15,9 +15,9 @@ use axum::extract::{MatchedPath, OriginalUri, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
+use streamscope_core::ids::{UserId, WorkspaceId};
 use uuid::Uuid;
 
-use crate::db::tenant::TenantId;
 use crate::middleware::audit_common::{
     CONSOLE_BODY_LIMIT, build_generic_diff, capped_change_diff, buffer_request_body, capture_created_id, capture_error_body, derive_action,
     first_string_field, recorded_action, audited_path, is_audited, AuditedQuery, needs_before_snapshot, resolve_diff_target,
@@ -86,7 +86,7 @@ pub async fn portal_audit_mw(
                 (Some(user), Some(r)) if needs_before_snapshot(r) => {
                     snapshot_row(
                         &state.db,
-                        TenantId::from_credential(user.tenant_id),
+                        user.tenant_id,
                         r.table,
                         r.id_col,
                         r.resource_id.as_deref().unwrap_or_default(),
@@ -105,7 +105,7 @@ pub async fn portal_audit_mw(
     let status = resp.status().as_u16();
     let stated = resp.extensions().get::<AuditedQuery>().cloned();
     let handler_diff = sink.take();
-    let target_user_id = target.take();
+    let target_user_id = target.take().map(UserId::new);
 
     let need_created_id = handler_diff.is_none()
         && status < 300
@@ -128,7 +128,7 @@ pub async fn portal_audit_mw(
                 Some(r) => {
                     build_generic_diff(
                         &state.db,
-                        TenantId::from_credential(user.tenant_id),
+                        user.tenant_id,
                         r,
                         before_snapshot,
                         created_id.as_deref(),
@@ -146,7 +146,8 @@ pub async fn portal_audit_mw(
         // when neither applies.
         let workspace_id = first_string_field(body_json.as_ref(), &["workspace_id"])
             .and_then(|s| Uuid::parse_str(s).ok())
-            .or_else(|| workspace_id_from_path(route_template.as_deref(), &path));
+            .or_else(|| workspace_id_from_path(route_template.as_deref(), &path))
+            .map(WorkspaceId::new);
         let (action, resource_kind, resource_id) = derive_action(
             &method, route_template.as_deref(), &path, PORTAL_PREFIXES,
             CONTROL_PLANE_ACTION_OVERRIDES,
@@ -192,8 +193,8 @@ async fn write_portal_audit(
     pool: &crate::db::Db,
     stamp: RowStamp,
     user: &PortalUser,
-    workspace_id: Option<Uuid>,
-    target_user_id: Option<Uuid>,
+    workspace_id: Option<WorkspaceId>,
+    target_user_id: Option<UserId>,
     actor_ip: Option<&str>,
     method: &str,
     path: &str,
@@ -217,7 +218,7 @@ async fn write_portal_audit(
     let change_diff = change_diff.as_deref().map(storable_json);
     let response_error = response_error.map(storable_json);
     // Tenant-scoped connection so the `portal_audit` RLS WITH CHECK passes.
-    let mut db = pool.begin_tenant(TenantId::from_credential(user.tenant_id)).await?;
+    let mut db = pool.begin_tenant(user.tenant_id).await?;
     sqlx::query(STATEMENT_LIMIT).execute(db.conn()).await?;
     // An `ak-` portal key actor → 'portal_key' + the key id; actor_id/email are
     // already the owning service account. A human session → 'human', NULL key.
@@ -236,14 +237,14 @@ async fn write_portal_audit(
         ON CONFLICT DO NOTHING
         "#,
     )
-    .bind(user.tenant_id)
+    .bind(user.tenant_id.as_uuid())
     .bind(user.user_id)
     .bind(&user.email)
     .bind(actor_ip)
     .bind(actor_kind)
     .bind(actor_key_id)
-    .bind(workspace_id)
-    .bind(target_user_id)
+    .bind(workspace_id.map(WorkspaceId::uuid))
+    .bind(target_user_id.map(UserId::uuid))
     .bind(method)
     .bind(&*path)
     .bind(route_template)

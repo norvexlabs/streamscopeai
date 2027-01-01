@@ -24,7 +24,10 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use streamscope_core::auth::apps::{self as core_apps, AppMode, ProviderKind, audience_prefix};
 use streamscope_core::auth::provenance::SandboxRequirement;
+use streamscope_core::ids::{UserId, WorkspaceId};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
@@ -250,13 +253,13 @@ fn check_sign_in(sign_in: &SignIn, mode: AppMode) -> Result<(), ApiError> {
 
 /// Make the service account a member of the app's workspace: its requests get that
 /// workspace's grants.
-async fn join_account(conn: &mut Scoped, tenant_id: Uuid, workspace_id: Uuid, account: Uuid) -> Result<(), ApiError> {
+async fn join_account(conn: &mut Scoped, tenant_id: TenantId, workspace_id: WorkspaceId, account: UserId) -> Result<(), ApiError> {
     let usable: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2 AND is_active AND auth_source = $3 \
                           AND NOT (email = ANY($4)))",
     )
-    .bind(tenant_id)
-    .bind(account)
+    .bind(tenant_id.as_uuid())
+    .bind(account.uuid())
     .bind(crate::service_account::SERVICE_AUTH_SOURCE)
     // The gateway's own: their traffic is read as its own work.
     .bind([crate::agent::AGENT_EMAIL, crate::service_account::INLINE_AI_EMAIL])
@@ -329,7 +332,7 @@ impl Organisation {
         let sign_in = SignIn::load(db.conn()).await.map_err(failed(what))?;
         let stored = StoredIssuer::load(db.conn()).await.map_err(failed(what))?;
         Ok(Self {
-            prefix: proxy_url.as_deref().map(|url| audience_prefix(url, tenant_id)),
+            prefix: proxy_url.as_deref().map(|url| audience_prefix(url, streamscope_core::config::TenantId::from_config(tenant_id))),
             issuer: issuer_spec(&sign_in, stored.as_ref()).map(|i| i.provider_kind),
             sandboxed: super::client_access_profiles::load_sandbox_requirements(db.conn()).await.map_err(failed(what))?,
             proxy_url,
@@ -403,7 +406,7 @@ impl Organisation {
 async fn proxy_url_then_conn(state: &AdminState, db: TenantConn) -> Result<(Option<String>, TenantConn), ApiError> {
     let tenant = db.tenant_id();
     drop(db);
-    let url = try_resolve_public_url(&state.db, tenant.as_uuid(), PublicUrlKey::Proxy).await?;
+    let url = try_resolve_public_url(&state.db, tenant, PublicUrlKey::Proxy).await?;
     Ok((url, state.db.tenant(tenant).await.map_err(failed("failed to load the apps"))?))
 }
 
@@ -453,7 +456,7 @@ pub(crate) fn refresh_in_background(state: &Arc<AdminState>, tenant: TenantId) {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/oidc-apps",
+    path = "/",
     tag = "Apps",
     params(PageQuery, OidcAppListQuery),
     responses(
@@ -490,7 +493,7 @@ pub async fn list_oidc_apps(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/oidc-apps/readiness",
+    path = "/readiness",
     tag = "Apps",
     responses(
         (status = 200, description = "What the organisation still needs before an app can serve", body = OidcAppsReadiness),
@@ -540,7 +543,7 @@ pub async fn oidc_apps_readiness(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/oidc-apps/{id}",
+    path = "/{id}",
     tag = "Apps",
     params(("id" = Uuid, Path, description = "App ID")),
     responses(
@@ -560,7 +563,7 @@ pub async fn get_oidc_app(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/oidc-apps",
+    path = "/",
     tag = "Apps",
     request_body = CreateOidcAppRequest,
     responses(
@@ -588,8 +591,7 @@ pub async fn create_oidc_app(
     };
 
     let (proxy_url, mut db) = proxy_url_then_conn(&state, db).await?;
-    let tenant = db.tenant_id();
-    let tenant_id = tenant.as_uuid();
+    let tenant_id = db.tenant_id();
     if proxy_url.is_none() {
         return Err(PublicUrlKey::Proxy.unset_error());
     }
@@ -598,7 +600,7 @@ pub async fn create_oidc_app(
     if let Some(workspace_id) = body.workspace_id {
         let workspace_role: Option<String> =
             sqlx::query_scalar("SELECT role FROM workspaces WHERE tenant_id = $1 AND id = $2")
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(workspace_id)
                 .fetch_optional(db.conn())
                 .await
@@ -613,9 +615,9 @@ pub async fn create_oidc_app(
     drop(db);
     // Read now, so an app is never saved against a provider the gateway cannot
     // reach.
-    issuer_keys::refresh_tenant(&state.db, tenant).await.map_err(refresh_error)?;
+    issuer_keys::refresh_tenant(&state.db, tenant_id).await.map_err(refresh_error)?;
 
-    let mut db = state.db.tenant(tenant).await.map_err(failed(what))?;
+    let mut db = state.db.tenant(tenant_id).await.map_err(failed(what))?;
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let workspace_id = match (body.workspace_id, new_workspace) {
         (Some(id), _) => id,
@@ -630,12 +632,12 @@ pub async fn create_oidc_app(
     // A new workspace too: it follows the organisation's default profile.
     check_sandbox(&mut tx, mode, workspace_id).await?;
     if let Some(account) = body.service_account_user_id {
-        join_account(&mut tx, tenant_id, workspace_id, account).await?;
+        join_account(&mut tx, tenant_id, WorkspaceId::new(workspace_id), UserId::new(account)).await?;
     }
     // The name's own audience, or the first free number after it. Two saves of one
     // name at once would pick the same: they take turns.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('oidc_apps:' || $1::text, 0))")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *tx)
         .await
         .map_err(failed(what))?;
@@ -649,7 +651,7 @@ pub async fn create_oidc_app(
          ORDER BY c.n LIMIT 1 \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(workspace_id)
     .bind(&name)
     .bind(&client_id)
@@ -668,7 +670,7 @@ pub async fn create_oidc_app(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/oidc-apps/{id}",
+    path = "/{id}",
     tag = "Apps",
     params(("id" = Uuid, Path, description = "App ID")),
     request_body = UpdateOidcAppRequest,
@@ -733,7 +735,7 @@ pub async fn update_oidc_app(
         check_sign_in(&SignIn::load(&mut tx).await.map_err(failed(what))?, mode)?;
         check_sandbox(&mut tx, mode, current.workspace_id).await?;
         if let Some(account) = account {
-            join_account(&mut tx, tenant_id, current.workspace_id, account).await?;
+            join_account(&mut tx, tenant, WorkspaceId::new(current.workspace_id), UserId::new(account)).await?;
         }
     }
     sqlx::query(
@@ -759,7 +761,7 @@ pub async fn update_oidc_app(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/oidc-apps/{id}",
+    path = "/{id}",
     tag = "Apps",
     params(("id" = Uuid, Path, description = "App ID")),
     responses(
@@ -785,7 +787,7 @@ pub async fn delete_oidc_app(mut db: TenantConn, Path(id): Path<Uuid>) -> Result
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/oidc-apps/actions/refresh-keys",
+    path = "/actions/refresh-keys",
     tag = "Apps",
     responses(
         (status = 200, description = "The identity provider's keys read again", body = ActionResponse),
@@ -810,7 +812,7 @@ pub async fn refresh_oidc_app_keys(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/oidc-apps/{id}/actions/check-token",
+    path = "/{id}/actions/check-token",
     tag = "Apps",
     params(("id" = Uuid, Path, description = "App ID")),
     request_body = CheckAppTokenRequest,
@@ -842,15 +844,13 @@ pub async fn check_oidc_app_token(
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn oidc_apps_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, post};
-
-    axum::Router::new()
-        .route("/", get(list_oidc_apps).post(create_oidc_app))
-        .route("/readiness", get(oidc_apps_readiness))
-        .route("/actions/refresh-keys", post(refresh_oidc_app_keys))
-        .route("/{id}", get(get_oidc_app).patch(update_oidc_app).delete(delete_oidc_app))
-        .route("/{id}/actions/check-token", post(check_oidc_app_token))
+pub fn oidc_apps_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_oidc_apps, create_oidc_app))
+        .routes(routes!(oidc_apps_readiness))
+        .routes(routes!(refresh_oidc_app_keys))
+        .routes(routes!(get_oidc_app, update_oidc_app, delete_oidc_app))
+        .routes(routes!(check_oidc_app_token))
 }
 
 #[cfg(test)]

@@ -37,59 +37,56 @@ export interface RateUnitGroup {
   units: RateUnit[];
 }
 
-/**
- * Every unit the gateway prices, grouped by the scale its rate is quoted at.
- * Keep in step with the pricing unit vocabulary: a unit missing here is
- * invisible in the editor, and a rate map that carries it would still bill.
- */
-export const RATE_UNIT_GROUPS: RateUnitGroup[] = [
-  {
-    get label() { return m.llm_rate_per_1m_tokens(); },
-    scale: 'per_million',
-    units: [
-      { key: 'input_token', get label() { return m.llm_rate_input(); } },
-      { key: 'output_token', get label() { return m.llm_rate_output(); } },
-      { key: 'cache_write_token', get label() { return m.llm_rate_cache_write(); } },
-      { key: 'cache_write_1h_token', get label() { return m.llm_rate_cache_write_1h(); } },
-      { key: 'cache_read_token', get label() { return m.llm_rate_cache_read(); } },
-      { key: 'audio_input_token', get label() { return m.llm_rate_audio_input(); } },
-      { key: 'audio_output_token', get label() { return m.llm_rate_audio_output(); } },
-    ],
-  },
-  {
-    // Its own group rather than another row above: the rate is quoted per
-    // million like a token rate, but what is counted is not a token, and a
-    // character price sitting under a "tokens" heading reads as a typo.
-    get label() { return m.llm_rate_per_1m_characters(); },
-    scale: 'per_million',
-    // "Input characters", not "Input text": this label also names the line in an
-    // audit row's per-unit breakdown, beside "Input" and "Output" tokens, where
-    // anything less explicit reads as a second name for the token count.
-    units: [{ key: 'input_character', get label() { return m.llm_rate_input_characters(); } }],
-  },
-  {
-    get label() { return m.llm_rate_per_unit(); },
-    scale: 'per_unit',
-    units: [
-      { key: 'image_output', get label() { return m.llm_rate_per_image(); } },
-      { key: 'audio_second', get label() { return m.llm_rate_per_audio_second(); } },
-      { key: 'video_second', get label() { return m.llm_rate_per_video_second(); } },
-      { key: 'web_search_request', get label() { return m.llm_rate_per_web_search(); } },
-    ],
-  },
-];
+type PriceUnit = components['schemas']['PriceUnit'];
+type PriceModifier = components['schemas']['PriceModifier'];
+type UnitGroup = 'tokens' | 'characters' | 'pieces';
 
 /**
- * The conditions a provider reports serving a request under that multiply its
- * token prices (input, output, cache writes and reads) — the keys inside
- * `Rates.modifiers`. Keep in step with the pricing modifier vocabulary. A
- * request served under a condition its price list has no multiplier for is
- * billed at the standard price, as a floor, and flagged unpriced.
+ * Every unit the gateway prices, in the order the editor shows them. The key is
+ * the API's own list: a unit the API gains does not compile until it has its
+ * line here, since one missing would be invisible and still billed.
  */
-export const RATE_MODIFIERS: RateUnit[] = [
-  { key: 'speed_fast', get label() { return m.llm_rate_fast_mode(); } },
-  { key: 'inference_geo_us', get label() { return m.llm_rate_us_only(); } },
+const UNITS: Record<PriceUnit, { group: UnitGroup; label: () => string }> = {
+  input_token: { group: 'tokens', label: m.llm_rate_input },
+  output_token: { group: 'tokens', label: m.llm_rate_output },
+  cache_write_token: { group: 'tokens', label: m.llm_rate_cache_write },
+  cache_write_1h_token: { group: 'tokens', label: m.llm_rate_cache_write_1h },
+  cache_read_token: { group: 'tokens', label: m.llm_rate_cache_read },
+  audio_input_token: { group: 'tokens', label: m.llm_rate_audio_input },
+  audio_output_token: { group: 'tokens', label: m.llm_rate_audio_output },
+  // "Input characters", not "Input text": this label also names the line in an
+  // audit row's per-unit breakdown, beside "Input" and "Output" tokens, where
+  // anything less explicit reads as a second name for the token count.
+  input_character: { group: 'characters', label: m.llm_rate_input_characters },
+  image_output: { group: 'pieces', label: m.llm_rate_per_image },
+  audio_second: { group: 'pieces', label: m.llm_rate_per_audio_second },
+  video_second: { group: 'pieces', label: m.llm_rate_per_video_second },
+  web_search_request: { group: 'pieces', label: m.llm_rate_per_web_search },
+};
+
+/** The conditions a provider reports serving a request under that multiply its
+ *  token prices: the keys inside `Rates.modifiers`. A request served under a
+ *  condition its price list has no multiplier for is billed at the standard
+ *  price, as a floor, and flagged unpriced. */
+const MODIFIERS: Record<PriceModifier, () => string> = {
+  speed_fast: m.llm_rate_fast_mode,
+  inference_geo_us: m.llm_rate_us_only,
+};
+
+const unitsOf = (group: UnitGroup): RateUnit[] =>
+  Object.entries(UNITS)
+    .filter(([, unit]) => unit.group === group)
+    .map(([key, unit]) => ({ key, get label() { return unit.label(); } }));
+
+/** The units by the scale their rate is quoted at. Characters have a group of
+ *  their own: they are quoted per million as tokens are, and are not tokens. */
+export const RATE_UNIT_GROUPS: RateUnitGroup[] = [
+  { get label() { return m.llm_rate_per_1m_tokens(); }, scale: 'per_million', units: unitsOf('tokens') },
+  { get label() { return m.llm_rate_per_1m_characters(); }, scale: 'per_million', units: unitsOf('characters') },
+  { get label() { return m.llm_rate_per_unit(); }, scale: 'per_unit', units: unitsOf('pieces') },
 ];
+
+export const RATE_MODIFIERS: RateUnit[] = Object.entries(MODIFIERS).map(([key, label]) => ({ key, get label() { return label(); } }));
 
 /** Flat list of every known unit, in group order. */
 const RATE_UNITS: RateUnit[] = RATE_UNIT_GROUPS.flatMap((g) => g.units);

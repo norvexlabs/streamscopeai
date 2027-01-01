@@ -52,7 +52,7 @@
 <div class="border border-(--border) rounded-lg p-3 space-y-3 bg-(--bg-primary)/30">
   <div class="grid grid-cols-2 gap-3">
     <div>
-      <label for="ik-type" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.tool_intercept_handler()}</label>
+      <label for="ik-type" class="block text-xs text-(--text-secondary) mb-1">{m.tool_intercept_handler()}</label>
       <SelectInput
         id="ik-type"
         bind:value={handlerType}
@@ -61,10 +61,10 @@
       >
         <option value="web_executor">web_executor</option>
       </SelectInput>
-      <p class="text-[10px] text-(--text-secondary) mt-1">{m.tool_intercept_handler_help()}</p>
+      <p class="text-xs text-(--text-secondary) mt-1">{m.tool_intercept_handler_help()}</p>
     </div>
     <div>
-      <label for="ik-mode" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.common_mode()}</label>
+      <label for="ik-mode" class="block text-xs text-(--text-secondary) mb-1">{m.common_mode()}</label>
       <SelectInput
         id="ik-mode"
         bind:value={mode}
@@ -74,7 +74,7 @@
         <option value="search">search</option>
         <option value="fetch">fetch</option>
       </SelectInput>
-      <p class="text-[10px] text-(--text-secondary) mt-1">{modeHelp}</p>
+      <p class="text-xs text-(--text-secondary) mt-1">{modeHelp}</p>
     </div>
   </div>
 </div>

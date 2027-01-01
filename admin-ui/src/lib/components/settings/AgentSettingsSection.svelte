@@ -17,20 +17,17 @@
 
   const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
-  const INTERVAL_SECS = { min: 60 };
-  const COOLDOWN_MINS = { min: 0 };
+  const form = useSettingsForm(m.settings_agent_name(), [
+    'agent_enabled',
+    'agent_interval_secs',
+    'agent_session_cooldown_mins',
+    'agent_run_window_enabled',
+    'agent_run_window_start_hour_utc',
+    'agent_run_window_end_hour_utc',
+  ]);
 
-  const form = useSettingsForm(m.settings_agent_name(), {
-    agent_enabled: false,
-    agent_interval_secs: 3600,
-    agent_session_cooldown_mins: 30,
-    agent_run_window_enabled: false,
-    agent_run_window_start_hour_utc: 22,
-    agent_run_window_end_hour_utc: 6,
-  });
-
-  const intervalError = $derived(form.range('agent_interval_secs', INTERVAL_SECS));
-  const cooldownError = $derived(form.range('agent_session_cooldown_mins', COOLDOWN_MINS));
+  const intervalError = $derived(form.range('agent_interval_secs'));
+  const cooldownError = $derived(form.range('agent_session_cooldown_mins'));
   const runWindow = $derived(windowText(form.value.agent_run_window_start_hour_utc, form.value.agent_run_window_end_hour_utc));
 
   /** An hour of UTC on this computer's clock. */
@@ -63,10 +60,10 @@
 
       <div class="card p-5 grid gap-5 md:grid-cols-2">
         <FormField label={m.settings_agent_interval()} for="agent-interval" help={m.settings_agent_interval_help()} error={intervalError}>
-          <NumberInput id="agent-interval" bind:value={form.value.agent_interval_secs} min={INTERVAL_SECS.min} step={1} />
+          <NumberInput id="agent-interval" bind:value={form.value.agent_interval_secs} {...form.ranges?.agent_interval_secs} step={1} />
         </FormField>
         <FormField label={m.settings_agent_cooldown()} for="agent-cooldown" help={m.settings_agent_cooldown_help()} error={cooldownError}>
-          <NumberInput id="agent-cooldown" bind:value={form.value.agent_session_cooldown_mins} min={COOLDOWN_MINS.min} step={1} />
+          <NumberInput id="agent-cooldown" bind:value={form.value.agent_session_cooldown_mins} {...form.ranges?.agent_session_cooldown_mins} step={1} />
         </FormField>
       </div>
 

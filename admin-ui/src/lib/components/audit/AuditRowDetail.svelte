@@ -9,8 +9,10 @@
   import { page } from '$app/state';
   import { consolePlane, portalPlane } from '#lib/browse/planes.js';
   import DetectorScores from '#lib/components/guardrail/DetectorScores.svelte';
+  import { extractError } from '#lib/api-helpers.js';
   import FindingsList from '#lib/components/findings/FindingsList.svelte';
   import type { Finding } from '#lib/findings.js';
+  import { m } from '#lib/paraglide/messages.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import { pointAt, SPOTS, spotOf } from '#lib/pointAt.js';
   import { isSelfScoped, portalWorkspace } from '#lib/selfScoped.js';
@@ -40,15 +42,16 @@
 
   let findings = $state<Finding[]>([]);
   let more = $state(false);
-  let failed = $state(false);
+  /** Why they could not be read. */
+  let failed = $state('');
 
   async function load(request: string) {
-    const read = await plane.findings({ request }, viewedWorkspace()).catch(() => null);
+    const read = await plane.findings({ request }, viewedWorkspace()).catch((error: unknown) => ({ data: undefined, error }));
     if (request !== row.request_id) return;
-    failed = !read?.data;
+    failed = read.data ? '' : extractError(read.error, m.common_load_failed());
     // The row says when.
-    findings = (read?.data?.items ?? []).map((f) => ({ ...f, at: null }));
-    more = read?.data?.has_more ?? false;
+    findings = (read.data?.items ?? []).map((f) => ({ ...f, at: null }));
+    more = read.data?.has_more ?? false;
   }
   $effect(() => {
     if (listed) void load(row.request_id);
@@ -69,7 +72,7 @@
 {#snippet found()}
   <div class="mb-3 empty:hidden" bind:this={box}>
     {#if listed && (failed || findings.length > 0)}
-      <FindingsList {findings} {failed} {more} ongo={row.kind === 'llm' ? goTo : undefined} footer={selfScoped ? undefined : scores} />
+      <FindingsList {findings} {failed} onretry={() => void load(row.request_id)} {more} ongo={row.kind === 'llm' ? goTo : undefined} footer={selfScoped ? undefined : scores} />
     {:else if !selfScoped}
       <DetectorScores {row} />
     {/if}

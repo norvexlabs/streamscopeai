@@ -40,7 +40,7 @@ use serde_json::Value;
 
 use super::email_assurance::{EmailAssurance, domain_allowed, normalize_email, oidc_email_assurance};
 use super::{RateLimitConfig, TenantRequestCtx, UserContext, credential_prefix};
-use crate::config::{Registry, TenantConfig};
+use crate::config::{Registry, TenantConfig, TenantId};
 use crate::error::{AppError, AuthError};
 
 /// Clock skew allowed on `exp`, `nbf` and `iat`, in seconds.
@@ -476,7 +476,7 @@ fn algorithm_name(alg: Algorithm) -> &'static str {
 /// keeps one organisation from claiming another's `(issuer, audience)` pair;
 /// the id (never the slug, which can be renamed and then reused by another
 /// organisation) keeps that true for the tenant's whole life.
-pub fn audience_prefix(proxy_public_url: &str, tenant_id: uuid::Uuid) -> String {
+pub fn audience_prefix(proxy_public_url: &str, tenant_id: TenantId) -> String {
     format!("{}/t/{tenant_id}/", proxy_public_url.trim_end_matches('/'))
 }
 

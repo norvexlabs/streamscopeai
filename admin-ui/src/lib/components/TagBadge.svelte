@@ -48,7 +48,7 @@
 </script>
 
 <span
-  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded-sm {tagClasses(color)} {extra}"
+  class="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded-sm {tagClasses(color)} {extra}"
   {title}
 >
   {@render children?.()}

@@ -50,5 +50,5 @@
     <option value="true">{m.common_on()}</option>
     <option value="false">{m.common_off()}</option>
   </SelectInput>
-  {#if hint}<span class="mt-1 block text-[11px] text-(--text-tertiary)">{hint}</span>{/if}
+  {#if hint}<span class="mt-1 block text-xs text-(--text-tertiary)">{hint}</span>{/if}
 </label>

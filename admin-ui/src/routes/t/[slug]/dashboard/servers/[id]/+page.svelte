@@ -1142,7 +1142,7 @@
         <div class="overflow-x-auto">
           <table class="w-full text-sm" data-server-endpoints>
             <thead>
-              <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
+              <tr class="border-b border-(--border) text-xs text-(--text-secondary)">
                 <th class="px-5 py-2.5 text-left font-medium">{m.dash_server_endpoint()}</th>
                 <th class="px-3 py-2.5 text-left font-medium">{m.common_status()}</th>
                 <th class="px-3 py-2.5 text-right font-medium">{m.dash_server_share()}</th>
@@ -1173,7 +1173,7 @@
                       <LimitMeter label={m.dash_in_flight()} used={now.in_flight} cap={now.capacity} fmt={formatCount} />
                       {#if !now.adaptive && limit}
                         <!-- Whose limit this is: the endpoint's own wins over the server's. -->
-                        <span class="block text-[10px] text-(--text-tertiary) mt-0.5" data-limit-source={limit.source}>
+                        <span class="block text-xs text-(--text-tertiary) mt-0.5" data-limit-source={limit.source}>
                           {(limit.source === 'endpoint' ? m.dash_server_limit_own : m.dash_server_limit_default)({ count: formatCount(limit.perReplica) })}
                         </span>
                       {/if}
@@ -1181,7 +1181,7 @@
                         {const learned = $derived(ADAPTIVE_STATE[now.adaptive.state])}
                         <div class="mt-1.5" data-adaptive-state={now.adaptive.state}>
                           <StatusChip {...learned} title={learned.detail} status={now.adaptive.state} />
-                          <span class="block text-[10px] text-(--text-tertiary) mt-0.5">{m.dash_server_learned_limit()}</span>
+                          <span class="block text-xs text-(--text-tertiary) mt-0.5">{m.dash_server_learned_limit()}</span>
                         </div>
                       {/if}
                     {:else}

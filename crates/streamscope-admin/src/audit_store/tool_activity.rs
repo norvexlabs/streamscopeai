@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use super::filters::AnalyticsFilterBuilder;
 
 /// A turn whose response carried at least one tool call.
@@ -31,7 +31,7 @@ pub(crate) struct ToolCallTurnRow {
 /// window; the window is read once. Nothing else may run on the connection
 /// while the stream is open.
 pub(crate) struct ToolCallScan {
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     filters: AnalyticsFilterBuilder,
     sql: String,
 }
@@ -39,7 +39,7 @@ pub(crate) struct ToolCallScan {
 impl ToolCallScan {
     /// `filters` carries the window and the scope over `conversation_turns ct`
     /// joined to `sessions s`, its binds from `$2` (`$1` is the tenant).
-    pub(crate) fn new(tenant_id: Uuid, filters: AnalyticsFilterBuilder) -> Self {
+    pub(crate) fn new(tenant_id: TenantId, filters: AnalyticsFilterBuilder) -> Self {
         let where_extra = filters.where_sql();
         let sql = format!(
             r#"SELECT
@@ -68,7 +68,7 @@ impl ToolCallScan {
         conn: &'a mut Scoped,
     ) -> futures::stream::BoxStream<'a, sqlx::Result<ToolCallTurnRow>> {
         self.filters
-            .apply_query_as(sqlx::query_as::<_, ToolCallTurnRow>(sqlx::AssertSqlSafe(&*self.sql)).bind(self.tenant_id))
+            .apply_query_as(sqlx::query_as::<_, ToolCallTurnRow>(sqlx::AssertSqlSafe(&*self.sql)).bind(self.tenant_id.as_uuid()))
             .fetch(conn)
     }
 }
@@ -100,7 +100,7 @@ pub(crate) struct RuleActivityRows {
 /// failed best-effort read would abort it.
 pub(crate) async fn rule_activity_rows(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     time: (DateTime<Utc>, DateTime<Utc>),
     app_id: Option<&str>,
     workspace_ids: Option<&[Uuid]>,
@@ -146,7 +146,7 @@ pub(crate) async fn rule_activity_rows(
               {where_extra}"#
     );
     let blocked = filters
-        .apply_query_as(sqlx::query_as::<_, RuleActionRow>(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as::<_, RuleActionRow>(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id.as_uuid()))
         .fetch_all(&mut *conn)
         .await
         .unwrap_or_else(|e| {
@@ -168,7 +168,7 @@ pub(crate) async fn rule_activity_rows(
               {where_extra}"#
     );
     let redacted = filters
-        .apply_query_as(sqlx::query_as::<_, RuleActionRow>(sqlx::AssertSqlSafe(&*redacted_sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as::<_, RuleActionRow>(sqlx::AssertSqlSafe(&*redacted_sql)).bind(tenant_id.as_uuid()))
         .fetch_all(&mut *conn)
         .await
         .unwrap_or_else(|e| {
@@ -186,7 +186,7 @@ pub(crate) async fn rule_activity_rows(
 /// stored counts for nothing in the coverage built from them.
 pub(crate) async fn recent_tool_set_hashes(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     lookback: i64,
 ) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
@@ -196,7 +196,7 @@ pub(crate) async fn recent_tool_set_hashes(
          ORDER BY ct.timestamp DESC \
          LIMIT $2",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(lookback)
     .fetch_all(&mut *conn)
     .await
@@ -212,7 +212,7 @@ mod tests {
         let mut filters = AnalyticsFilterBuilder::new(2);
         filters.push_time_window(&["ct.timestamp"], (now - chrono::Duration::days(30), now));
         filters.push_eq_str("s.app_id", "app");
-        let sql = ToolCallScan::new(Uuid::nil(), filters).sql;
+        let sql = ToolCallScan::new(TenantId::from_row(Uuid::nil()), filters).sql;
         // The filters bind $2..$4 and nothing else is bound: no cursor, no
         // page — a re-read per page would re-scan the window.
         assert!(sql.contains("$4") && !sql.contains("$5"), "{sql}");

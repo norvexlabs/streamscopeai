@@ -16,12 +16,12 @@
   const TONE = { ok: 'var(--success)', warning: 'var(--warning)', error: 'var(--error)' } as const;
   // `rate`: an LLM rate, which spare capacity may pass; budgets, MCP and A2A refuse.
   const ROWS = [
-    { label: m.limits_daily_short, key: 'daily_budget', fmt: money, rate: false },
-    { label: m.limits_monthly_short, key: 'monthly_budget', fmt: money, rate: false },
-    { label: m.limits_rpm_short, key: 'requests_per_minute', fmt: formatNumber, rate: true },
-    { label: m.limits_rpm_mcp_short, key: 'requests_per_minute_mcp', fmt: formatNumber, rate: false },
-    { label: m.limits_rpm_a2a_short, key: 'requests_per_minute_a2a', fmt: formatNumber, rate: false },
-    { label: m.limits_tpm_short, key: 'tokens_per_minute', fmt: formatTokens, rate: true },
+    { label: m.limits_daily_short, key: 'daily_budget', fmt: money, rate: false, budget: true },
+    { label: m.limits_monthly_short, key: 'monthly_budget', fmt: money, rate: false, budget: true },
+    { label: m.limits_rpm_short, key: 'requests_per_minute', fmt: formatNumber, rate: true, budget: false },
+    { label: m.limits_rpm_mcp_short, key: 'requests_per_minute_mcp', fmt: formatNumber, rate: false, budget: false },
+    { label: m.limits_rpm_a2a_short, key: 'requests_per_minute_a2a', fmt: formatNumber, rate: false, budget: false },
+    { label: m.limits_tpm_short, key: 'tokens_per_minute', fmt: formatTokens, rate: true, budget: false },
   ] as const;
   const rows = $derived(ROWS.filter((r) => stack.layers.some((l) => l[r.key].cap != null)));
 </script>
@@ -60,16 +60,16 @@
                   <p class="text-(--text-primary)">{r.fmt(meter.used)}<span class="text-(--text-tertiary)"> / {r.fmt(meter.cap)}</span></p>
                   {#if ratio != null}
                     <div class="mt-0.5 flex items-center gap-2">
-                      <div class="flex-1"><Meter percent={ratio * 100} color={TONE[meterTone(ratio)]} /></div>
+                      <div class="flex-1"><Meter percent={ratio * 100} color={TONE[meterTone(ratio, r.budget ? stack.budget_alert_percent : undefined)]} /></div>
                       <span class="w-8 shrink-0 text-right text-[11px] text-(--text-secondary)">{formatPercent(Math.round(ratio * 100), 0)}</span>
                     </div>
                     {#if ratio >= 1}
                       {const spare = $derived(r.rate && stack.uses_spare_capacity)}
-                      <p class="mt-0.5 text-[10px] font-medium {spare ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{spare ? m.limits_reached_spare() : m.limits_reached()}</p>
+                      <p class="mt-0.5 text-xs font-medium {spare ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{spare ? m.limits_reached_spare() : m.limits_reached()}</p>
                     {/if}
                   {/if}
                 {/if}
-                {#if meter.cap != null && inheritedNote(l, meter)}<p class="mt-0.5 text-[10px] text-(--text-tertiary)">{inheritedNote(l, meter)}</p>{/if}
+                {#if meter.cap != null && inheritedNote(l, meter)}<p class="mt-0.5 text-xs text-(--text-tertiary)">{inheritedNote(l, meter)}</p>{/if}
               </td>
             {/each}
           </tr>

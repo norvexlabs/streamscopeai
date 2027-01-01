@@ -8,6 +8,7 @@ import { m } from '#lib/paraglide/messages.js';
 export function useOneRequest(plane: BrowsePlane) {
 	let row = $state.raw<AuditLogRow | null>(null);
 	let problem = $state('');
+	let gone = $state(false);
 	let gen = 0;
 	return {
 		get row() {
@@ -16,21 +17,28 @@ export function useOneRequest(plane: BrowsePlane) {
 		get problem() {
 			return problem;
 		},
+		/** It was read, and there is none: purged, or another's. */
+		get gone() {
+			return gone;
+		},
 		/** Shows why it is not read. */
 		refuse(why: string) {
 			gen++;
 			row = null;
+			gone = false;
 			problem = why;
 		},
 		async read(id: string, kind: AuditKind, workspaceId: string | undefined) {
 			const mine = ++gen;
 			row = null;
+			gone = false;
 			problem = '';
 			try {
 				const { data, error } = await plane.listAudit({ kind, request_id: id, limit: 1 }, workspaceId ? { workspace_id: workspaceId } : {});
 				if (mine !== gen) return;
 				row = data?.items[0] ?? null;
-				if (!row) problem = error ? extractError(error, m.activity_detail_err()) : m.activity_detail_gone();
+				gone = !!data && !row;
+				if (!data) problem = extractError(error, m.activity_detail_err());
 			} catch (e: unknown) {
 				if (mine === gen) problem = extractError(e, m.activity_detail_err());
 			}

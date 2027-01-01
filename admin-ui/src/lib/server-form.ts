@@ -8,10 +8,34 @@ export interface ServerForm {
   name: string;
   provider: string;
   api_key: string;
+  /** The day the credential stops working, `YYYY-MM-DD`, or empty. */
+  expires_on: string;
   upstream_url: string;
   upstream_api_format: string;
   chat_endpoint_path: string;
   transport: string;
+}
+
+/** A stored server as its form shows it. The credential is write-only: its box is empty. */
+export function serverForm(stored: {
+  name: string;
+  provider: string;
+  upstream_url?: string | null;
+  upstream_api_format: string;
+  credential_expires_at?: string | null;
+  chat_endpoint_path?: string | null;
+  transport: string;
+}): ServerForm {
+  return {
+    name: stored.name,
+    provider: stored.provider,
+    api_key: '',
+    expires_on: stored.credential_expires_at?.slice(0, 10) ?? '',
+    upstream_url: stored.upstream_url ?? '',
+    upstream_api_format: stored.upstream_api_format,
+    chat_endpoint_path: stored.chat_endpoint_path ?? '',
+    transport: stored.transport,
+  };
 }
 
 /** What a provider's seed says a new server for it looks like. */
@@ -196,11 +220,16 @@ export interface ServerPatch {
   name?: string;
   provider?: string;
   api_key?: string;
+  credential_expires_at?: string | null;
   upstream_url?: string | null;
   upstream_api_format?: string;
   chat_endpoint_path?: string | null;
   transport?: string;
 }
+
+/** The stored end of a credential valid until `day`: that day's first instant in
+ *  UTC, so the notice never comes late. */
+const expiryOf = (day: string): string | null => (day ? `${day}T00:00:00Z` : null);
 
 export function serverPatch(initial: ServerForm, next: ServerForm): ServerPatch {
   const patch: ServerPatch = {};
@@ -214,6 +243,8 @@ export function serverPatch(initial: ServerForm, next: ServerForm): ServerPatch 
   // A credential is write-only — an empty box keeps the stored one, so only a
   // typed value is a rotation.
   if (next.api_key) patch.api_key = next.api_key;
+  // Not sent with a new credential unless edited: the server then drops the old one's date.
+  if (next.expires_on !== initial.expires_on) patch.credential_expires_at = expiryOf(next.expires_on);
   // Sending an UNCHANGED URL is not free: the API reads it as the primary
   // endpoint's URL, and writing a different one there resets that replica to
   // never-answered. Omitting it while it is untouched is what keeps a server's
@@ -232,14 +263,4 @@ export function serverPatch(initial: ServerForm, next: ServerForm): ServerPatch 
 
 export function isEmptyPatch(patch: ServerPatch): boolean {
   return Object.keys(patch).length === 0;
-}
-
-/** Whether this patch changes anything the backend's reachability probe is
- *  about. It probes on every write unless told not to, so a rename would
- *  otherwise be refused while the upstream happens to be down — for an edit
- *  that touches nothing the probe could validate. */
-const PROBED_FIELDS = ['provider', 'api_key', 'upstream_url', 'upstream_api_format', 'chat_endpoint_path', 'transport'] as const;
-
-export function patchNeedsProbe(patch: ServerPatch): boolean {
-  return PROBED_FIELDS.some((f) => f in patch);
 }

@@ -34,24 +34,24 @@
   <div class="flex justify-end"><CopyTextButton value={keyValue} label={m.key_reveal_copy()} size="lg" /></div>
   {#if byokUrl}
     <div class="bg-(--bg-primary) rounded-lg px-3 py-2">
-      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider block mb-1">{m.key_reveal_base_url()}</span>
+      <span class="text-xs text-(--text-secondary) block mb-1">{m.key_reveal_base_url()}</span>
       <div class="flex items-center gap-2">
         <code class="flex-1 text-xs font-mono text-(--accent) break-all">{byokUrl}</code>
         <CopyTextButton value={byokUrl} size="sm" />
       </div>
       {#if byokHint}
-        <p class="text-[10px] text-(--text-secondary) mt-1">{byokHint}</p>
+        <p class="text-xs text-(--text-secondary) mt-1">{byokHint}</p>
       {/if}
     </div>
   {/if}
   {#if snippet}
     <div class="bg-(--bg-primary) rounded-lg px-3 py-2">
-      <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider block mb-1">{m.key_reveal_example()}</span>
+      <span class="text-xs text-(--text-secondary) block mb-1">{m.key_reveal_example()}</span>
       <pre class="text-xs font-mono text-(--accent) whitespace-pre-wrap break-all">{snippet}</pre>
       <div class="flex justify-end mt-1"><CopyTextButton value={snippet} size="sm" /></div>
     </div>
   {/if}
   <div class="flex justify-end">
-    <button onclick={onDone} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity">{m.key_reveal_done()}</button>
+    <button onclick={onDone} class="btn-primary">{m.key_reveal_done()}</button>
   </div>
 </div>

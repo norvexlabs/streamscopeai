@@ -9,12 +9,23 @@
    * surfaces "needs_connection", one waiting for a header only the client
    * sends "needs_client_header", and a redirect is reported, never followed.
    */
-  import Skeleton from '#lib/components/Skeleton.svelte';
+  import { onMount } from 'svelte';
   import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import { portalScope } from '#lib/scope.svelte.js';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import { page } from '$app/state';
+  import { pthref } from '#lib/tenant.js';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import type { IconName, Tone } from '#lib/icons.js';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -27,173 +38,170 @@
   let loading = $state(true);
   let running = $state(false);
   let result = $state<TestResponse | null>(null);
-  let pageError = $state('');
+  let loadError = $state('');
+  let testError = $state('');
 
   async function loadVs() {
     loading = true;
+    loadError = '';
     try {
       virtualServers = await fetchAllPages<VirtualServer>((offset, limit) =>
         portalApi.GET('/api/v1/portal/mcp/virtual-servers', { params: { query: { offset, limit } } }));
       if (virtualServers.length > 0 && !selectedVsId) {
         selectedVsId = virtualServers[0].id;
       }
-    } catch {
-      pageError = m.portal_comp_failed_load_vs();
+    } catch (e: unknown) {
+      loadError = extractError(e);
     }
     loading = false;
   }
 
-  $effect(() => {
-    void loadVs();
-  });
+  onMount(() => void loadVs());
+
+  // One test owns the page: the answer for a server no longer chosen is dropped.
+  let tests = 0;
+
+  function forgetResult() {
+    tests++;
+    running = false;
+    result = null;
+    testError = '';
+  }
 
   async function runTest() {
     if (!selectedVsId) return;
+    forgetResult();
+    const test = tests;
     running = true;
-    pageError = '';
-    result = null;
     const { data, error } = await portalApi.POST(
       '/api/v1/portal/mcp/virtual-servers/{virtual_server_id}/actions/test',
       {
         params: { path: { virtual_server_id: selectedVsId } },
       },
     );
-    if (error) {
-      pageError = extractError(error, m.portal_comp_failed_run_test());
-    } else if (data) {
-      result = data;
-    }
+    if (test !== tests) return;
     running = false;
+    if (error) testError = extractError(error, m.portal_comp_failed_run_test());
+    else result = data;
   }
 
-  function statusBadge(s: string): { label: string; color: string } {
-    switch (s) {
+  function look(status: components['schemas']['McpTestState']): { label: string; icon: IconName; tone: Tone } {
+    switch (status) {
       case 'ok':
-        return { label: m.portal_comp_status_ok(), color: 'text-(--success) bg-(--success-bg)' };
+        return { label: m.portal_comp_status_ok(), icon: 'checkCircle', tone: 'success' };
       case 'needs_connection':
-        return { label: m.portal_comp_needs_connection(), color: 'text-(--warning) bg-(--warning-bg)' };
+        return { label: m.portal_comp_needs_connection(), icon: 'lock', tone: 'warning' };
+      case 'token_expired':
+        return { label: m.portal_mcp_state_expired(), icon: 'clock', tone: 'warning' };
       case 'needs_client_header':
-        return { label: m.portal_comp_status_needs_client_header(), color: 'text-(--text-secondary) bg-(--bg-primary)' };
+        return { label: m.portal_comp_status_needs_client_header(), icon: 'info', tone: 'neutral' };
       case 'unavailable':
-        return { label: m.portal_comp_status_unavailable(), color: 'text-(--error) bg-(--error)/10' };
+        return { label: m.portal_comp_status_unavailable(), icon: 'blocked', tone: 'error' };
       case 'redirected':
-        return { label: m.portal_comp_status_redirected(), color: 'text-(--warning) bg-(--warning-bg)' };
+        return { label: m.portal_comp_status_redirected(), icon: 'errorCircle', tone: 'warning' };
       case 'http_error':
-        return { label: m.portal_comp_http_error(), color: 'text-(--error) bg-(--error)/10' };
+        return { label: m.portal_comp_http_error(), icon: 'blocked', tone: 'error' };
       case 'jsonrpc_error':
-        return { label: m.portal_comp_jsonrpc_error(), color: 'text-(--error) bg-(--error)/10' };
+        return { label: m.portal_comp_jsonrpc_error(), icon: 'blocked', tone: 'error' };
       case 'disabled':
-        return { label: m.portal_comp_disabled(), color: 'text-(--text-secondary) bg-(--bg-primary)' };
-      default:
-        return { label: s, color: 'text-(--text-secondary) bg-(--bg-primary)' };
+        return { label: m.portal_comp_disabled(), icon: 'close', tone: 'neutral' };
     }
   }
+
+  const totals = $derived(
+    result
+      ? [
+          { id: 'tools', label: m.portal_comp_tools(), count: result.total_tools },
+          { id: 'prompts', label: m.portal_comp_prompts(), count: result.total_prompts },
+          { id: 'resources', label: m.portal_comp_resources(), count: result.total_resources },
+        ]
+      : [],
+  );
 </script>
 
-<div>
-  <FormError message={pageError} class="mb-3" />
+{#snippet askForServer()}
+  <AccessNote text={m.portal_note_servers()} kind="mcp_server" workspaceId={portalScope.activeWorkspace} />
+{/snippet}
 
-  {#if loading}
-    <Skeleton />
-  {:else if virtualServers.length === 0}
-    <div class="text-sm text-(--text-secondary) py-12 text-center">
-      <p class="mb-2">{m.portal_comp_no_vs_access()}</p>
-      <AccessNote text={m.portal_note_servers()} kind="mcp_server" workspaceId={portalScope.activeWorkspace} />
+{#snippet names(title: string, entries: ReadonlyArray<{ name: string; description?: string | null }>)}
+  {#if entries.length > 0}
+    <div class="mt-2">
+      <p class="mb-1 text-xs text-(--text-secondary)">{title}</p>
+      <div class="flex flex-wrap gap-1">
+        {#each entries as entry, i (i)}
+          <TagBadge class="font-mono" title={entry.description ?? ''}>{entry.name}</TagBadge>
+        {/each}
+      </div>
     </div>
+  {/if}
+{/snippet}
+
+<div class="space-y-4">
+  {#if loadError}
+    <ReadFailure title={m.portal_comp_failed_load_vs()} error={loadError} onretry={() => void loadVs()} />
+  {:else if loading}
+    <Skeleton variant="row" count={2} />
+  {:else if virtualServers.length === 0}
+    <div class="card"><EmptyState title={m.portal_comp_no_vs_access()} action={askForServer} /></div>
   {:else}
-    <div class="bg-(--bg-card) border border-(--border) rounded-lg p-4 mb-4 flex items-end gap-3">
-      <label class="flex-1">
-        <span class="text-xs font-medium text-(--text-secondary) uppercase tracking-wider">{m.portal_comp_virtual_server()}</span>
-        <SelectInput
-          data-testid="vs-select"
-          class="mt-1"
-          bind:value={selectedVsId}
-        >
+    <div class="card flex items-end gap-3 p-4">
+      <FormField label={m.portal_comp_virtual_server()} for="mcp-test-server" class="min-w-0 flex-1">
+        <SelectInput id="mcp-test-server" data-testid="vs-select" bind:value={selectedVsId} onchange={forgetResult}>
           {#each virtualServers as vs (vs.id)}
             <option value={vs.id}>/mcp/{vs.slug} — {vs.name}</option>
           {/each}
         </SelectInput>
-      </label>
-      <button
-        data-testid="run-test"
-        onclick={runTest}
-        disabled={running || !selectedVsId}
-        class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) disabled:opacity-50 hover:bg-(--accent-hover)"
-      >
+      </FormField>
+      <button type="button" data-testid="run-test" onclick={() => void runTest()} disabled={running || !selectedVsId} class="btn-primary">
         {running ? m.portal_comp_running() : m.portal_comp_run_test()}
       </button>
     </div>
   {/if}
 
+  <FormError message={testError} />
+
   {#if result}
     <div data-testid="test-result" class="space-y-4">
-      <div class="bg-(--bg-card) border border-(--border) rounded-lg p-4 grid grid-cols-3 gap-3">
-        <div>
-          <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.portal_comp_tools()}</div>
-          <div data-testid="total-tools" class="text-2xl font-bold text-(--text-primary)">{result.total_tools}</div>
-        </div>
-        <div>
-          <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.portal_comp_prompts()}</div>
-          <div class="text-2xl font-bold text-(--text-primary)">{result.total_prompts}</div>
-        </div>
-        <div>
-          <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">{m.portal_comp_resources()}</div>
-          <div class="text-2xl font-bold text-(--text-primary)">{result.total_resources}</div>
-        </div>
-      </div>
-
-      {#each result.routes as r (r.upstream_id)}
-        {const badge = $derived(statusBadge(r.status))}
-        <div class="bg-(--bg-card) border border-(--border) rounded-lg p-4">
-          <div class="flex items-center justify-between mb-2 gap-2 flex-wrap">
-            <div class="flex items-center gap-2">
-              <span class="text-sm font-semibold text-(--text-primary)">{r.upstream_name}</span>
-              <span class="text-[10px] font-medium px-1.5 py-0.5 rounded-sm {badge.color}" data-testid="route-status" data-status={r.status}>{badge.label}</span>
-              <code class="text-[10px] text-(--text-secondary) font-mono bg-(--bg-primary) px-1.5 py-0.5 rounded-sm">{r.auth_mode}</code>
-              {#if r.prefix}
-                <code class="text-[10px] text-(--accent) font-mono bg-(--accent)/10 px-1.5 py-0.5 rounded-sm">{r.prefix}__</code>
-              {/if}
-            </div>
-            <code class="text-[10px] text-(--text-secondary) font-mono truncate">{r.upstream_url}</code>
+      <dl class="card grid grid-cols-3 gap-3 p-4">
+        {#each totals as total (total.id)}
+          <div>
+            <dt class="text-xs text-(--text-secondary)">{total.label}</dt>
+            <dd class="text-lg font-semibold tabular-nums text-(--text-primary)" data-testid="total-{total.id}">{total.count}</dd>
           </div>
-          {#if r.error}
-            <div class="text-xs text-(--error) mb-2">{r.error}</div>
-          {/if}
-          {#if r.tools.length > 0}
-            <div class="mt-2">
-              <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.portal_comp_tools_count({ count: r.tools.length })}</div>
-              <div class="flex flex-wrap gap-1">
-                {#each r.tools as t, i (i)}
-                  <code title={t.description ?? ''} class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-primary) text-(--text-primary) border border-(--border)">{t.name}</code>
-                {/each}
-              </div>
-            </div>
-          {/if}
-          {#if r.prompts.length > 0}
-            <div class="mt-2">
-              <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.portal_comp_prompts_count({ count: r.prompts.length })}</div>
-              <div class="flex flex-wrap gap-1">
-                {#each r.prompts as p, i (i)}
-                  <code title={p.description ?? ''} class="text-xs font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-primary) text-(--text-primary) border border-(--border)">{p.name}</code>
-                {/each}
-              </div>
-            </div>
-          {/if}
-          {#if r.resources.length > 0}
-            <div class="mt-2">
-              <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1">{m.portal_comp_resources_count({ count: r.resources.length })}</div>
-              <ul class="text-xs space-y-0.5">
-                {#each r.resources as res, i (i)}
-                  <li class="text-(--text-secondary)">
-                    <code class="font-mono text-(--text-primary)">{res.uri}</code>
-                    {#if res.name}— {res.name}{/if}
-                  </li>
-                {/each}
-              </ul>
-            </div>
-          {/if}
-        </div>
-      {/each}
+        {/each}
+      </dl>
+
+      <ListCard empty={result.routes.length === 0} emptyTitle={m.portal_mcp_test_no_routes()}>
+        {#each result.routes as r (r.upstream_id)}
+          {const chip = $derived(look(r.status))}
+          <ListRow testid="test-route" name={r.upstream_name} code={r.prefix ? `${r.prefix}__` : undefined} description={r.upstream_url}>
+            {#snippet badges()}
+              <StatusChip label={chip.label} icon={chip.icon} tone={chip.tone} status={r.status} />
+              <TagBadge>{r.auth_mode}</TagBadge>
+            {/snippet}
+            {#snippet about()}
+              <FormError message={r.error} class="mt-2" />
+              {@render names(m.portal_comp_tools_count({ count: r.tools.length }), r.tools)}
+              {@render names(m.portal_comp_prompts_count({ count: r.prompts.length }), r.prompts)}
+              {#if r.resources.length > 0}
+                <div class="mt-2">
+                  <p class="mb-1 text-xs text-(--text-secondary)">{m.portal_comp_resources_count({ count: r.resources.length })}</p>
+                  <ul class="space-y-0.5 text-xs text-(--text-secondary)">
+                    {#each r.resources as res, i (i)}
+                      <li class="break-all"><code class="font-mono text-(--text-primary)">{res.uri}</code>{#if res.name}{' '}— {res.name}{/if}</li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+            {/snippet}
+            {#snippet actions()}
+              {#if r.status === 'needs_connection' || r.status === 'token_expired'}
+                <a href={pthref(page.params.slug ?? '', '/portal/mcp/connections')} class="text-xs text-(--accent) hover:underline">{m.portal_mcp_banner_action()}</a>
+              {/if}
+            {/snippet}
+          </ListRow>
+        {/each}
+      </ListCard>
     </div>
   {/if}
 </div>

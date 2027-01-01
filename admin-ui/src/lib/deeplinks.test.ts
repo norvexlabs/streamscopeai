@@ -69,10 +69,17 @@ describe('activityOfRow', () => {
     ({ kind: 'llm', request_id: 'r1', timestamp: '2026-12-01T10:00:00Z', latency_total_ms: 60_000, ...over }) as unknown as AuditLogRow;
 
   it('centres on the end of the request, 15 minutes before its start to 15 minutes after its end', () => {
-    expect(query(activityOfRow(row({ user_id: 'u1', session_id: 's1' }), PORTAL, 'w1') ?? '')).toEqual({
-      by: 'user', id: 'u1', session: 's1', request: 'r1', workspace_id: 'w1',
+    expect(query(activityOfRow(row({ user_id: 'u1', conversation_session_id: 's1' }), PORTAL, 'w1') ?? '')).toEqual({
+      by: 'user', id: 'u1', session: 's1', only: '1', request: 'r1', workspace_id: 'w1',
       start: '2026-12-01T09:44:00.000Z', end: '2026-12-01T10:15:00.000Z', at: '2026-12-01T10:00:00.000Z',
     });
+  });
+
+  it('names the conversation of a model request, and never the client\'s session in its place', () => {
+    const session = (over: Record<string, unknown>) => query(activityOfRow(row({ user_id: 'u1', session_id: 'client', ...over }), CONSOLE) ?? '').session;
+    expect(session({ conversation_session_id: 'conversation' })).toBe('conversation');
+    expect(session({})).toBeUndefined();
+    expect(session({ kind: 'mcp' })).toBeUndefined();
   });
 
   it('starts from the closest thing the row names, where the plane can', () => {
@@ -97,7 +104,7 @@ describe('activityOfSummary', () => {
 
   it('covers the whole session centred on its end, and that end where it is longer than the plane answers', () => {
     expect(query(activityOfSummary(session(), PORTAL, 'w1') ?? '')).toEqual({
-      by: 'user', id: 'u1', session: 's1', start: '2026-12-01T09:45:00.000Z', end: '2026-12-01T11:15:00.000Z', at: '2026-12-01T11:00:00.000Z', workspace_id: 'w1',
+      by: 'user', id: 'u1', session: 's1', only: '1', start: '2026-12-01T09:45:00.000Z', end: '2026-12-01T11:15:00.000Z', at: '2026-12-01T11:00:00.000Z', workspace_id: 'w1',
     });
     const long = session({ first_timestamp: '2026-11-20T10:00:00Z' });
     expect(query(activityOfSummary(long, PORTAL) ?? '')).toMatchObject({ start: '2026-11-30T11:15:00.000Z', end: '2026-12-01T11:15:00.000Z' });

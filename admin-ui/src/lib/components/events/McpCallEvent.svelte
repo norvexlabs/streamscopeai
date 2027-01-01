@@ -1,18 +1,15 @@
 <script lang="ts">
   import type { components } from '#lib/generated/api-types.js';
   import { formatArgValue, parseJsonObj } from './tool-helpers';
-  import { page } from '$app/state';
   import type { GuardrailInfo } from '#lib/badges.js';
   import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
-  import { scopeHref } from '#lib/tenant.js';
-  import { isSelfScoped } from '#lib/selfScoped.js';
   import { m as msg } from '#lib/paraglide/messages.js';
-  import { callFailed, programSource, type ProgramCall } from '#lib/programCalls.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import RuleLink from '#lib/components/events/RuleLink.svelte';
+  import { callFailed, programSource, resultParts, type ProgramCall } from '#lib/programCalls.js';
   import Self from './McpCallEvent.svelte';
-
-  let slug = $derived(page.params.slug ?? '');
-  // Portal member plane has no tool-policy page — suppress the deep-link there.
-  const selfScoped = isSelfScoped();
 
   type McpTransformDiff = components['schemas']['McpTransformDiff'];
 
@@ -91,39 +88,8 @@
     return params;
   });
 
-  // Concatenate text content from the response.
-  let resultText = $derived.by((): string | null => {
-    const r = event.result;
-    if (!r || typeof r !== 'object') return null;
-    const result = r as Record<string, unknown>;
-    if (Array.isArray(result.content)) {
-      const parts = (result.content as unknown[])
-        .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
-        .map((c) => (typeof c.text === 'string' ? c.text : null))
-        .filter((t): t is string => !!t);
-      if (parts.length > 0) return parts.join('\n');
-    }
-    if (Array.isArray(result.contents)) {
-      const parts = (result.contents as unknown[])
-        .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
-        .map((c) => (typeof c.text === 'string' ? c.text : null))
-        .filter((t): t is string => !!t);
-      if (parts.length > 0) return parts.join('\n');
-    }
-    if (Array.isArray(result.messages)) {
-      const parts: string[] = [];
-      for (const m of result.messages as unknown[]) {
-        if (typeof m === 'object' && m !== null) {
-          const c = (m as Record<string, unknown>).content;
-          if (typeof c === 'object' && c !== null && typeof (c as Record<string, unknown>).text === 'string') {
-            parts.push((c as { text: string }).text);
-          }
-        }
-      }
-      if (parts.length > 0) return parts.join('\n');
-    }
-    return null;
-  });
+  const answer = $derived(resultParts(event.result));
+  const resultText = $derived(answer.text || null);
   let resultObj = $derived(resultText ? parseJsonObj(resultText) : null);
 
   // Hide expansion for list-style methods (`initialize`, `tools/list`, …)
@@ -160,60 +126,41 @@
     >
       {#if canExpand}
         <span
-          class="inline-block text-[10px] transition-transform {expanded ? 'rotate-90' : ''}"
+          class="inline-block text-xs transition-transform {expanded ? 'rotate-90' : ''}"
           style="color: {headerColor}"
         >&#9654;</span>
       {:else}
         <span class="text-(--text-secondary) text-xs">·</span>
       {/if}
       <span style="color: {headerColor}">&#9874;</span>
-      <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {headerColor}">MCP</span>
-      <span class="font-mono text-xs px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary)">
-        {event.method}
-      </span>
+      <span class="text-xs font-semibold" style="color: {headerColor}">MCP</span>
+      <TagBadge class="font-mono">{event.method}</TagBadge>
       {#if target}
         <span class="font-mono text-xs text-(--text-primary) truncate" title={target}>{target}</span>
       {/if}
       {#if calls.length > 0}
-        <span class="text-[10px] text-(--text-secondary) whitespace-nowrap" data-testid="program-call-count">
+        <span class="text-xs text-(--text-secondary) whitespace-nowrap" data-testid="program-call-count">
           {calls.length === 1 ? msg.event_program_calls_one() : msg.event_program_calls({ count: calls.length })}
         </span>
         {#if failedCalls > 0}
-          <span class="text-[10px] font-semibold text-(--error) whitespace-nowrap">{msg.event_program_failed({ count: failedCalls })}</span>
+          <span class="text-xs font-semibold text-(--error) whitespace-nowrap">{msg.event_program_failed({ count: failedCalls })}</span>
         {/if}
         {#if flaggedCalls > 0}
-          <span class="text-[10px] font-semibold text-(--warning) whitespace-nowrap" title={msg.event_program_flagged_title()}>{msg.event_program_flagged({ count: flaggedCalls })}</span>
+          <span class="text-xs font-semibold text-(--warning) whitespace-nowrap" title={msg.event_program_flagged_title()}>{msg.event_program_flagged({ count: flaggedCalls })}</span>
         {/if}
       {/if}
       {#if ruleId}
-        <a
-          href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, `/policy?rule_id=${encodeURIComponent(ruleId)}`)}
-          onclick={(e) => e.stopPropagation()}
-          title={msg.event_view_rule({ id: ruleId })}
-          class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--warning) bg-(--warning-bg) border border-(--warning-border) hover:bg-(--warning-bg) transition-colors"
-        >{ruleId}</a>
+        <RuleLink id={ruleId} />
       {/if}
       {#if samplingIntercept?.kind === 'served'}
-        <span
-          class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold bg-(--accent)/15 text-(--accent) border border-(--accent)"
-          title={msg.event_sampling_served_tooltip({ model: samplingIntercept.model ?? msg.event_no_model(), latency: samplingIntercept.latency_ms })}
-        >{msg.event_intercepted()}</span>
+        <StatusChip tone="info" icon="arrowsLR" label={msg.event_intercepted()} title={msg.event_sampling_served_tooltip({ model: samplingIntercept.model ?? msg.event_no_model(), latency: samplingIntercept.latency_ms })} />
       {:else if samplingIntercept?.kind === 'failed'}
-        <span
-          class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-semibold bg-(--error-bg) text-(--error) border border-(--error)/30"
-          title={msg.event_sampling_failed_tooltip({ reason: samplingIntercept.reason })}
-        >{msg.event_intercept_failed()}</span>
+        <StatusChip tone="error" icon="errorCircle" label={msg.event_intercept_failed()} title={msg.event_sampling_failed_tooltip({ reason: samplingIntercept.reason })} />
       {/if}
       {#if isError}
-        <span
-          class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase"
-          style="color: var(--error); background: var(--error-bg)"
-          title={event.error_message || ''}
-        >
-          {#if event.error_code}rpc {event.error_code}{:else}HTTP {event.status_code}{/if}
-        </span>
+        <StatusChip tone="error" icon="errorCircle" label={event.error_code ? /* i18n-ok: the protocol */ `rpc ${event.error_code}` : `HTTP ${event.status_code}`} title={event.error_message || undefined} />
       {/if}
-      <span class="ml-auto flex items-center gap-2 text-[10px] text-(--text-secondary)">
+      <span class="ml-auto flex items-center gap-2 text-xs text-(--text-secondary)">
         {#if event.virtual_server_slug}
           <span class="font-mono">{event.virtual_server_slug}</span>
         {/if}
@@ -226,24 +173,19 @@
       </span>
     </button>
 
-    <!-- Inline error message banner — same red bar pattern as ToolCallEvent's blocked banner. -->
-    {#if event.error_message && !expanded}
-      <div class="px-4 py-2 text-xs text-(--error) font-mono border-t border-(--error)/30 bg-(--error-bg)">
-        {event.error_message}
-      </div>
-    {/if}
+    {#if !expanded}<FormError message={event.error_message} class="mx-4 my-2" />{/if}
 
     <!-- Expanded detail panel — request args (table) + response (text/JSON). -->
     {#if expanded}
       <div class="border-t border-(--border) divide-y divide-(--border)">
         {#if source != null}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{msg.event_program()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">{msg.event_program()}</p>
             <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap max-h-96 overflow-y-auto" data-testid="program-source">{source}</pre>
           </div>
         {:else if hasArgs && argsObj}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{msg.event_request()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">{msg.event_request()}</p>
             <table class="w-full">
               <tbody>
                 {#each Object.entries(argsObj) as [key, val]}
@@ -258,7 +200,7 @@
         {/if}
         {#if hasResult}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{msg.event_response()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">{msg.event_response()}</p>
             {#if resultObj}
               <table class="w-full">
                 <tbody>
@@ -272,19 +214,23 @@
               </table>
             {:else if resultText}
               <pre class="text-xs font-mono text-(--text-secondary) whitespace-pre-wrap max-h-64 overflow-y-auto">{resultText}</pre>
-            {:else if event.result}
+            {:else if answer.images.length === 0 && answer.others.length === 0 && event.result}
               <pre class="text-xs font-mono text-(--text-secondary) whitespace-pre-wrap max-h-64 overflow-y-auto">{JSON.stringify(event.result, null, 2)}</pre>
             {/if}
+            {#each answer.images as src, i (i)}
+              <img {src} alt={msg.event_result_image()} class="mt-2 max-h-64 max-w-full rounded-lg border border-(--border)" />
+            {/each}
+            {#each answer.others as part, i (i)}
+              <pre class="mt-2 text-xs font-mono text-(--text-secondary) whitespace-pre-wrap max-h-64 overflow-y-auto">{JSON.stringify(part, null, 2)}</pre>
+            {/each}
           </div>
         {/if}
         {#if event.error_message}
-          <div class="px-4 py-2 text-xs text-(--error) font-mono bg-(--error-bg)">
-            {event.error_message}
-          </div>
+          <div class="px-4 py-2"><FormError message={event.error_message} /></div>
         {/if}
         {#if calls.length > 0}
           <div class="px-4 py-2.5" data-testid="program-calls">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1.5">{msg.event_program_made()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1.5">{msg.event_program_made()}</p>
             <div class="space-y-1.5">
               {#each calls as call (call.request_id)}
                 <Self event={call} nested />

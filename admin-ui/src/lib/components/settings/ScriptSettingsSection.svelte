@@ -6,7 +6,7 @@
   import { useSettingsForm } from '#lib/settingsForm.svelte.js';
   import { onMount } from 'svelte';
 
-  const form = useSettingsForm(m.settings_script_name(), { script_fail_mode: 'open' });
+  const form = useSettingsForm(m.settings_script_name(), ['script_fail_mode']);
 
   onMount(form.load);
 </script>

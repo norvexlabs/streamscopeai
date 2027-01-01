@@ -37,7 +37,7 @@ fn registry(requirement: SandboxRequirement, keys: &[(&str, UserContext)]) -> Re
         ..Default::default()
     };
     config.mcp.jwks = Keyring::new(SECRET, None).expect("ring").public_jwks(&TENANT.to_string());
-    Registry::new(HashMap::from([(TenantId(TENANT), Arc::new(config))]))
+    Registry::new(HashMap::from([(TenantId::from_config(TENANT), Arc::new(config))]))
 }
 
 fn now() -> i64 {
@@ -93,7 +93,7 @@ fn a_refusal_names_its_caller_in_the_record_and_not_to_the_client() {
     let registry = registry(SandboxRequirement::Enforce, &[(PARENT, parent)]);
     let Err(error) = authenticate_proxy(PARENT, &registry) else { panic!("accepted") };
     let nil = uuid::Uuid::nil();
-    let row = crate::audit::AuditRecord::error_record(nil, nil, nil, nil, None, crate::pricing::Currency::USD, &error);
+    let row = crate::audit::AuditRecord::error_record(nil, crate::ids::UserId::new(nil), crate::config::TenantId::from_credential(nil), crate::ids::WorkspaceId::new(nil), None, crate::pricing::Currency::USD, &error);
     assert_eq!((row.tenant_id, row.workspace_id, row.user_id), (TENANT, WS, DANA));
     assert_eq!((row.key_id, row.status_code), (Some(uuid::Uuid::from_u128(0xD)), Some(403)));
     assert_eq!(row.provenance, Provenance::Unattested.record());

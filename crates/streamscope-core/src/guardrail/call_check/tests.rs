@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use uuid::Uuid;
+
 use super::*;
 use crate::decision::NoReading;
 use crate::guardrail::question::{testing::Scripted, StoredQuestion};
@@ -28,7 +30,7 @@ fn calls(n: usize) -> Vec<ProposedCall> {
 }
 
 fn reader(judge: &Arc<Scripted>) -> Reader {
-    judge.reader(Uuid::new_v4(), Uuid::new_v4())
+    judge.reader(crate::config::TenantId::from_credential(Uuid::new_v4()), crate::ids::UserId::new(Uuid::new_v4()))
 }
 
 const WORDS: Option<&str> = Some("Fix the date bug.");
@@ -83,7 +85,7 @@ async fn what_is_not_read_says_why_and_is_never_clean() {
     let check = asks(&[question(1, Some("decider"), 0.5)]);
     let up = Scripted::new(|_, _, _| Ok(0.1));
     let broken = vec![ProposedCall { incomplete: true, ..calls(1).remove(0) }];
-    let nobody = Reader::new(Uuid::nil(), Uuid::nil());
+    let nobody = Reader::new(crate::config::TenantId::from_credential(Uuid::nil()), crate::ids::UserId::new(Uuid::nil()));
     let refuses = |why: Undecided| reader(&Scripted::new(move |_, _, _| Err(why.clone())));
     let cases = [
         (reader(&up), None, calls(1), Unchecked::NoRequest),

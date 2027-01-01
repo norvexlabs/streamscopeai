@@ -19,7 +19,7 @@
   } from '#lib/guardrailPolicy.js';
   import type { Detector } from '#lib/guardrailDetectors.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
@@ -58,21 +58,36 @@
     return data;
   }
 
+  async function profileOf(id: string) {
+    const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}', { params: { path: { id } } });
+    if (error || !data) throw new Error(extractError(error, m.guardrail_profile_unreadable()));
+    return data;
+  }
+
+  /** Without this list the profile still shows; what is missing is what to add, and
+   *  which detector does not read. */
+  function detectorsNow(): Promise<Pick<Content, 'detectors' | 'detectorsError'>> {
+    return fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/detectors', { params: { query: { offset, limit } } })).then(
+      (detectors) => ({ detectors, detectorsError: '' }),
+      (e: unknown) => ({ detectors: [], detectorsError: extractError(e) }),
+    );
+  }
+
+  async function retryDetectors() {
+    const visit = shown.visit;
+    const listed = await detectorsNow();
+    // The profile may have been saved meanwhile: only the detectors are new.
+    if (shown.isCurrent(visit) && content) shown.land(visit, { ...content, ...listed });
+  }
+
   async function read(id: string): Promise<Content> {
-    const [policy, profiles, listed] = await Promise.all([
+    const [policy, me, listed] = await Promise.all([
       policyOf(id),
-      fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind: 'guardrail', offset, limit } } })),
-      // Without this list the profile still shows; what is missing is what to add, and which detector does not read.
-      fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/detectors', { params: { query: { offset, limit } } })).then(
-        (detectors) => ({ detectors, detectorsError: '' }),
-        (e: unknown) => ({ detectors: [], detectorsError: e instanceof Error ? e.message : String(e) }),
-      ),
+      profileOf(id),
+      detectorsNow(),
     ]);
-    const me = profiles.find((p) => p.id === id);
-    if (!me) throw new Error(m.guardrail_profile_gone());
     const place: Place = me.is_default ? 'default' : me.standalone ? 'standalone' : 'layered';
-    const defaultId = profiles.find((p) => p.is_default)?.id ?? null;
-    return { saved: { policy, place }, defaultId, ...listed };
+    return { saved: { policy, place }, defaultId: policy.default_profile_id ?? null, ...listed };
   }
 
   async function load(id: string) {
@@ -132,7 +147,7 @@
       const saved: Saved = { policy: data, place: before.saved.place };
       if (!shown.isCurrent(visit)) return;
       draft = draftOf(saved.policy);
-      shown.land(visit, { ...before, saved });
+      shown.land(visit, { ...content, saved });
     } catch (e: unknown) {
       // What the server now holds is not known: no form over it.
       if (!shown.isCurrent(visit)) return;
@@ -146,24 +161,22 @@
 </script>
 
 {#if loadError}
-  <EmptyState title={m.guardrail_profile_not_loaded()} body={m.guardrail_profile_not_loaded_body()}>
-    {#snippet action()}<p class="text-xs text-(--text-secondary)">{loadError}</p>{/snippet}
-  </EmptyState>
+  <ReadFailure title={m.guardrail_profile_not_loaded()} error={loadError} onretry={() => void load(profileId)} />
 {:else if !content || !draft}
   <Skeleton variant="row" />
 {:else}
   {const saved = $derived(content.saved)}
   {const edited = $derived(draft)}
   {#if readOnly}
-    <p class="text-sm text-(--text-secondary) mb-4" data-testid="guardrail-read-only">{m.guardrail_read_only()}</p>
+    <FormError severity="info" class="mb-4" message={m.guardrail_read_only()} data-testid="guardrail-read-only" />
   {/if}
   {#if content.detectorsError}
-    <FormError class="mb-4" message={m.guardrail_detectors_unreadable({ error: content.detectorsError })} />
+    <div class="mb-4"><ReadFailure title={m.detector_load_failed()} error={content.detectorsError} onretry={() => void retryDetectors()} /></div>
   {/if}
   <p class="text-sm text-(--text-secondary) mb-3">{readOnly ? m.guardrail_intro_read_only() : m.guardrail_intro()}</p>
   <div class="card divide-y divide-(--border)" data-testid="guardrail-texts">
     {#each TEXTS as text (text)}
-      <TextRow {text} {saved} draft={edited} detectors={content.detectors} {readOnly} {saving} onopen={(view) => (opened = view)} onadd={() => (addingTo = text)} />
+      <TextRow {text} {saved} draft={edited} detectors={content.detectors} canAdd={!readOnly && !content.detectorsError} {saving} onopen={(view) => (opened = view)} onadd={() => (addingTo = text)} />
     {/each}
   </div>
 

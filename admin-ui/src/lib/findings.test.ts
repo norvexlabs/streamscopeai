@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findingsOfCall, scoreText, signalClasses, signalTitle, signalWord, whatText, whereText, type Finding, type Signal } from './findings.js';
+import { findingsOfCall, scoreText, signalClasses, signalOfSteps, signalTitle, signalWord, whatText, whereText, type Finding, type Signal } from './findings.js';
 
 const finding = (f: Partial<Finding> = {}): Finding => ({
 	level: 'major', blocked: false, by: 'expert', name: 'Outside the request?', category: null, tools: [], request_id: 'r1',
@@ -9,6 +9,21 @@ const ALL: Signal[] = [
 	{ level: 'major', blocked: true }, { level: 'major', blocked: false },
 	{ level: 'minor', blocked: true }, { level: 'minor', blocked: false },
 ];
+
+describe('the badge of what the guardrail found on one text', () => {
+	const step = (outcome: 'flagged' | 'blocked' | 'error', level?: 'major' | 'minor') => ({ outcome, level });
+	it('is the most serious of its steps: the level first, then whether it was stopped', () => {
+		expect(signalOfSteps([step('blocked', 'minor'), step('flagged', 'major')])).toEqual({ level: 'major', blocked: false });
+		expect(signalOfSteps([step('flagged', 'major'), step('blocked', 'major')])).toEqual({ level: 'major', blocked: true });
+		expect(signalOfSteps([step('blocked', 'minor'), step('flagged', 'minor')])).toEqual({ level: 'minor', blocked: true });
+	});
+	it('is none for a text that was not read, unless it was withheld for it', () => {
+		expect(signalOfSteps([step('error')])).toBeNull();
+		expect(signalOfSteps([])).toBeNull();
+		expect(signalOfSteps([step('blocked')])).toEqual({ level: 'minor', blocked: true });
+		expect(signalOfSteps([step('error'), step('flagged', 'minor')])).toEqual({ level: 'minor', blocked: false });
+	});
+});
 
 describe('the badge', () => {
 	it('is one word: what was stopped, else how serious it is', () => {
@@ -26,7 +41,9 @@ describe('a finding in words', () => {
 		expect(whatText(finding())).toBe('Outside the request?');
 		expect(whatText(finding({ name: null }))).not.toBe('');
 		// As the page of the definitions names it: an identifier as words, a given name as it is.
-		expect(whatText(finding({ name: 'cost_efficiency' }))).toBe('Cost efficiency');
+		expect(whatText(finding({ name: 'cost_efficiency', note: 'Asked twice.' }))).toBe('Cost efficiency');
+		// A member is not told the score of one that gives a score: its name is the console's all the same.
+		expect(whatText(finding({ name: 'off-topic_v2', score: null }))).toBe('off-topic_v2');
 		expect(whatText(finding({ name: 'legal_advice', score: 0.9 }))).toBe('legal_advice');
 		expect(whatText(finding({ by: 'admin', name: 'dana@example.com' }))).toContain('dana@example.com');
 		expect(whatText(finding({ by: 'admin', name: null }))).not.toContain('null');

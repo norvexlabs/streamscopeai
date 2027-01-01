@@ -67,34 +67,23 @@ pub struct NamespacedTools {
     shortened: HashMap<String, String>,
 }
 
-/// How much of a joined name [`NamespacedTools::fit_names`] keeps before `_`
-/// and eight characters of the whole name's hash: 64 in all, the most a Chat
-/// Completions function name may be.
-const KEPT_OF_A_LONG_NAME: usize = 55;
-
 impl NamespacedTools {
     /// Give each member whose joined name no upstream takes — too long, or with
     /// a character a tool name may not have — a name one takes, and know the
     /// member by it from here on: a model answers with the name it was sent.
     /// The name is the start of the joined one and a hash of all of it, so two
     /// members never share one and a member has the same one on every turn.
-    /// Returns what was renamed, as `(joined, sent)`.
-    pub(crate) fn fit_names(&mut self) -> Vec<(String, String)> {
-        use sha2::{Digest, Sha256};
-        let mut long: Vec<String> =
-            self.members.keys().filter(|name| crate::pipeline::sanitize::sanitize_name(name).1).cloned().collect();
-        long.sort();
-        for joined in &long {
-            let (clean, _) = crate::pipeline::sanitize::sanitize_name(joined);
-            let hash = hex::encode(&Sha256::digest(joined.as_bytes())[..4]);
-            // A sanitized name is ASCII: any cut is at a character.
-            let sent = format!("{}_{hash}", &clean[..clean.len().min(KEPT_OF_A_LONG_NAME)]);
-            if let Some(member) = self.members.remove(joined) {
+    /// Only those `may_change` answers for: the others stay as declared.
+    pub(crate) fn fit_names(&mut self, may_change: impl Fn(&str) -> bool) {
+        let refused = |name: &String| crate::pipeline::sanitize::sanitize_name(name).1 && may_change(name);
+        let changed: Vec<String> = self.members.keys().filter(|name| refused(name)).cloned().collect();
+        for joined in changed {
+            let sent = crate::pipeline::sanitize::fit_name(&joined);
+            if let Some(member) = self.members.remove(&joined) {
                 self.members.insert(sent.clone(), member);
             }
-            self.shortened.insert(joined.clone(), sent);
+            self.shortened.insert(joined, sent);
         }
-        long.into_iter().filter_map(|joined| self.shortened.get(&joined).cloned().map(|sent| (joined, sent))).collect()
     }
 
     /// The name a member's joined name was sent as, where that is another one:
@@ -132,10 +121,13 @@ impl NamespacedTools {
     /// it is.
     pub fn split_item(&self, item: &mut Value) {
         let Some(obj) = item.as_object_mut() else { return };
-        if !obj.get("type").and_then(Value::as_str).is_some_and(is_named_call) || obj.contains_key("namespace") {
+        // An upstream that writes the members it has no value for states none.
+        let of_a_group = obj.get("namespace").and_then(Value::as_str).is_some_and(|ns| !ns.is_empty());
+        if !obj.get("type").and_then(Value::as_str).is_some_and(is_named_call) || of_a_group {
             return;
         }
-        let Some((ns, member)) = obj.get("name").and_then(Value::as_str).and_then(|n| self.members.get(n)) else {
+        let known = |name: &str| self.members.get(self.sent_as(name).unwrap_or(name));
+        let Some((ns, member)) = obj.get("name").and_then(Value::as_str).and_then(known) else {
             return;
         };
         let (ns, member) = (ns.clone(), member.clone());
@@ -206,8 +198,17 @@ pub fn flatten(req: &mut ResponsesRequest) -> Result<(), FlattenError> {
         *tools = flat_tools;
     }
     if let ResponseInput::Raw(items) = &mut req.input {
+        // A client may since declare the member as a tool of its own, under the
+        // flat name: a call to it is that tool's.
+        let own_tools: std::collections::HashSet<&str> = req
+            .tools
+            .iter()
+            .flatten()
+            .filter_map(|t| t.function_name())
+            .filter(|name| !map.members.contains_key(*name))
+            .collect();
         for item in items.iter_mut() {
-            fold_call_namespace(item, &mut map);
+            fold_call_namespace(item, &mut map, &own_tools);
         }
     }
     // A choice naming a member by its own name — forced, or an entry of an
@@ -232,8 +233,9 @@ pub fn flatten(req: &mut ResponsesRequest) -> Result<(), FlattenError> {
 }
 
 /// Fold a history call item's `namespace` into its name, recording the member
-/// (a namespace loaded by tool search is not in `tools`).
-fn fold_call_namespace(item: &mut Value, map: &mut NamespacedTools) {
+/// (a namespace loaded by tool search is not in `tools`) unless its flat name is
+/// one of `own_tools`, the client's outside any namespace.
+fn fold_call_namespace(item: &mut Value, map: &mut NamespacedTools, own_tools: &std::collections::HashSet<&str>) {
     let Some(obj) = item.as_object_mut() else { return };
     if !obj.get("type").and_then(Value::as_str).is_some_and(is_named_call) {
         return;
@@ -243,7 +245,10 @@ fn fold_call_namespace(item: &mut Value, map: &mut NamespacedTools) {
         _ => return,
     };
     let Some(name) = obj.get("name").and_then(Value::as_str).map(str::to_string) else { return };
-    let flat = map.record(&ns, &name);
+    let flat = flat_name(&ns, &name);
+    if !own_tools.contains(flat.as_str()) {
+        map.record(&ns, &name);
+    }
     obj.insert("name".into(), Value::String(flat));
     obj.remove("namespace");
 }
@@ -347,6 +352,26 @@ pub fn split_calls_in_response(body: &mut Value, map: &NamespacedTools) {
         for item in items.iter_mut() {
             map.split_item(item);
         }
+    }
+}
+
+/// [`split_calls_in_response`] on a frame of a Responses stream: the item it
+/// opens or closes, and the whole answer the last one carries.
+pub fn split_calls_in_frame(event: &mut crate::api::sse::SseEvent, map: &NamespacedTools) {
+    let called = |name: &String| event.data.contains(name.as_str());
+    if map.is_empty() || !event.data.contains("\"name\"") || !map.members.keys().chain(map.shortened.keys()).any(called) {
+        return;
+    }
+    let Ok(mut frame) = serde_json::from_str::<Value>(&event.data) else { return };
+    let before = frame.clone();
+    if let Some(item) = frame.get_mut("item") {
+        map.split_item(item);
+    }
+    if let Some(answer) = frame.get_mut("response") {
+        split_calls_in_response(answer, map);
+    }
+    if frame != before {
+        event.data = frame.to_string();
     }
 }
 
@@ -632,7 +657,9 @@ mod answer {
         );
         let crate::api::ApiRequest::Responses(req) = &mut request else { unreachable!() };
         flatten(req).unwrap();
-        crate::pipeline::sanitize::sanitize_tool_names(&mut request);
+        let sanitized = crate::pipeline::sanitize::sanitize_request(&mut request, crate::pipeline::sanitize::FitNames::All, |_| false, false);
+        assert_eq!(sanitized.renamed_count, 2, "positive control");
+        assert!(sanitized.sent_names.is_empty(), "given back as a member, by the name sent: {:?}", sanitized.sent_names);
         let crate::api::ApiRequest::Responses(req) = &request else { unreachable!() };
         let sent: Vec<&str> = req.tools.iter().flatten().filter_map(|t| t.function_name()).collect();
         assert_eq!(sent.iter().collect::<std::collections::HashSet<_>>().len(), 2, "two tools, two names: {sent:?}");
@@ -648,10 +675,100 @@ mod answer {
                 arguments_delta: String::new(),
                 form: CallArguments::Json,
             }];
-            let renames = crate::pipeline::sanitize::sanitize_domain_events(&mut events, &req.namespaced);
+            let renames = crate::pipeline::sanitize::sanitize_domain_events(&mut events, &req.namespaced, &Default::default());
             assert!(renames.is_empty(), "the client is told of no rename: {renames:?}");
             assert!(matches!(&events[0], DomainEvent::ToolCallDelta { function_name: Some(n), .. } if n == name), "{events:?}");
         }
+    }
+
+    /// A call of the history to a member the client now declares as a tool of its
+    /// own is that tool's: a new call to it is not put back in the old namespace.
+    #[test]
+    fn a_member_of_the_history_now_a_tool_of_its_own_stays_one() {
+        let past = json!({"type": "function_call", "call_id": "c", "namespace": "mcp__crm", "name": "find", "arguments": "{}"});
+        let parsed = |tool: &str| {
+            let body = json!({"model": "m", "tools": [{"type": "function", "name": tool}], "input": [past],
+                "tool_choice": {"type": "function", "name": tool}});
+            let raw = bytes::Bytes::from(body.to_string());
+            match crate::api::ApiRequest::parse(crate::api::sse::ApiVersion::Responses, &raw).unwrap() {
+                crate::api::ApiRequest::Responses(req) => req,
+                _ => unreachable!("a Responses request"),
+            }
+        };
+        let called = json!({"type": "function_call", "name": "mcp__crm__find", "arguments": "{}"});
+        let own = parsed("mcp__crm__find");
+        let mut answer = json!({"output": [called]});
+        split_calls_in_response(&mut answer, &own.namespaced);
+        assert_eq!(answer["output"][0], called);
+        let sent: Value = serde_json::from_slice(&crate::api::ApiRequest::Responses(own).serialize().unwrap()).unwrap();
+        assert_eq!((&sent["tools"][0]["name"], &sent["tool_choice"]["name"]), (&json!("mcp__crm__find"), &json!("mcp__crm__find")));
+        assert_eq!(sent["input"][0], json!({"type": "function_call", "call_id": "c", "name": "mcp__crm__find", "arguments": "{}"}));
+
+        // Positive control: a member only the history names comes back as one.
+        split_calls_in_response(&mut answer, &parsed("other").namespaced);
+        assert_eq!(answer["output"][0]["namespace"], "mcp__crm");
+    }
+
+    /// A pass-through client is given each frame of the stream with the member
+    /// named of its namespace, whatever name the model called it by.
+    #[test]
+    fn a_frame_names_the_member_a_joined_name_stands_for() {
+        let long = "list_every_open_opportunity_of_an_account_in_one_region";
+        let body = json!({"model": "m", "input": "x", "tools": [
+            {"type": "namespace", "name": "mcp__crm", "description": "d",
+                "tools": [{"type": "function", "name": "find"}, {"type": "function", "name": long}]},
+            {"type": "function", "name": "find"}]});
+        let raw = bytes::Bytes::from(body.to_string());
+        let mut request = crate::api::ApiRequest::parse(crate::api::sse::ApiVersion::Responses, &raw).unwrap();
+        crate::pipeline::sanitize::sanitize_request(&mut request, crate::pipeline::sanitize::FitNames::All, |_| false, false);
+        let crate::api::ApiRequest::Responses(req) = request else { panic!("a Responses request") };
+        let split = |frame: Value| -> Value {
+            let mut event = crate::api::sse::SseEvent { event_type: None, data: frame.to_string(), id: None };
+            split_calls_in_frame(&mut event, &req.namespaced);
+            serde_json::from_str(&event.data).unwrap()
+        };
+        let call = |name: &str| json!({"type": "function_call", "name": name, "arguments": "{\"name\":\"mcp__crm__find\"}"});
+        let member = |name: &str| json!({"type": "function_call", "namespace": "mcp__crm", "name": name,
+            "arguments": "{\"name\":\"mcp__crm__find\"}"});
+        let joined = format!("mcp__crm__{long}");
+        for (called, expected) in [("mcp__crm__find", member("find")), (joined.as_str(), member(long)), ("find", call("find"))] {
+            for kind in ["response.output_item.added", "response.output_item.done"] {
+                assert_eq!(split(json!({"type": kind, "item": call(called)})), json!({"type": kind, "item": expected}), "{called}");
+            }
+            assert_eq!(
+                split(json!({"type": "response.completed", "response": {"output": [call(called)]}})),
+                json!({"type": "response.completed", "response": {"output": [expected]}}),
+                "{called}"
+            );
+        }
+        // The group an upstream has no value for, written all the same; and one it
+        // states, which stands.
+        let of = |group: Value| {
+            let mut item = call("mcp__crm__find");
+            item["namespace"] = group;
+            split(json!({"type": "response.output_item.done", "item": item}))["item"].take()
+        };
+        for none in [Value::Null, json!("")] {
+            assert_eq!(of(none.clone()), member("find"), "{none}");
+        }
+        assert_eq!((of(json!("other"))["name"].take(), of(json!("other"))["namespace"].take()), (json!("mcp__crm__find"), json!("other")));
+    }
+
+    /// Where the client's names stay as sent, so does a group: its members are
+    /// put back in it, whatever the length of their joined names.
+    #[test]
+    fn a_group_with_a_long_joined_name_is_put_back_where_no_name_changes() {
+        use crate::pipeline::sanitize::{FitNames, sanitize_request};
+        let body = json!({"model": "m",
+            "tools": [{"type": "namespace", "name": "mcp__customer_relationship_management", "description": "d",
+                "tools": [{"type": "function", "name": "list_every_open_opportunity_of_an_account"}]}],
+            "input": [{"type": "function_call", "call_id": "c", "namespace": "mcp__customer_relationship_management",
+                "name": "list_every_open_opportunity_of_an_account", "arguments": "{}"}]});
+        let raw = bytes::Bytes::from(body.to_string());
+        let mut request = crate::api::ApiRequest::parse(crate::api::sse::ApiVersion::Responses, &raw).unwrap();
+        assert_eq!(sanitize_request(&mut request, FitNames::Introduced, |_| false, false).renamed_count, 0);
+        let sent: Value = serde_json::from_slice(&request.serialize().unwrap()).unwrap();
+        assert_eq!((&sent["tools"], &sent["input"]), (&body["tools"], &body["input"]));
     }
 
     #[test]

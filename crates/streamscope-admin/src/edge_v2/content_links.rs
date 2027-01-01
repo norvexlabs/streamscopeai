@@ -35,8 +35,8 @@ use chrono::{DateTime, Utc};
 use streamscope_core::proxy::fingerprint::{ANSWER_MAX, TurnFingerprints};
 use uuid::Uuid;
 
-use crate::db::tenant::IngestConn;
-use crate::link_ring::closes_a_ring;
+use crate::db::tenant::{IngestConn, TenantId};
+use crate::link_ring::{closes_a_ring, Link};
 
 /// How far back an answer is quoted, in hours — and how long the fingerprints
 /// are kept.
@@ -56,7 +56,7 @@ const QUOTE_MIN: i64 = 3;
 
 /// A turn the ingest just inserted, and what it can quote or be quoted by.
 pub(crate) struct LandedTurn<'r> {
-    pub tenant: Uuid,
+    pub tenant: TenantId,
     pub user: Uuid,
     pub request: Uuid,
     pub session: Uuid,
@@ -201,7 +201,7 @@ async fn store(conn: &mut IngestConn, turns: &[LandedTurn<'_>]) -> Result<(), sq
     let mut push = |turn: &LandedTurn<'_>, kind: &'static str, tool_call_id: &str, part: i16, segments: &[i64], at: DateTime<Utc>| {
         let part_size = i16::try_from(segments.len()).unwrap_or(i16::MAX);
         for fp in segments {
-            rows.tenant.push(turn.tenant);
+            rows.tenant.push(turn.tenant.as_uuid());
             rows.user.push(turn.user);
             rows.kind.push(kind);
             rows.fp.push(*fp);
@@ -254,7 +254,7 @@ async fn store(conn: &mut IngestConn, turns: &[LandedTurn<'_>]) -> Result<(), sq
 struct Opening {
     session: Uuid,
     request: Uuid,
-    tenant: Uuid,
+    tenant: TenantId,
 }
 
 /// Every opening `turns` touch, in session order: each one's own, and each
@@ -277,7 +277,7 @@ async fn openings_touched(conn: &mut IngestConn, turns: &[LandedTurn<'_>]) -> Re
               WHERE tenant_id = $1 AND user_id = $2 AND kind = 'opening' AND fp = ANY($3) AND session_id <> $4 \
                 AND timestamp > $5 - make_interval(secs => $6) AND timestamp <= $5 + make_interval(hours => $7)",
         )
-        .bind(turn.tenant)
+        .bind(turn.tenant.as_uuid())
         .bind(turn.user)
         .bind(&quotable)
         .bind(turn.session)
@@ -303,7 +303,7 @@ async fn decide(conn: &mut IngestConn, opening: &Opening) -> Result<(), sqlx::Er
         "SELECT EXISTS (SELECT 1 FROM cross_session_relation_members \
                          WHERE tenant_id = $1 AND session_id = $2 AND role IN ('child', 'successor'))",
     )
-    .bind(opening.tenant)
+    .bind(opening.tenant.as_uuid())
     .bind(opening.session)
     .fetch_one(&mut *conn)
     .await?;
@@ -326,7 +326,7 @@ async fn decide(conn: &mut IngestConn, opening: &Opening) -> Result<(), sqlx::Er
                               AND s.session_id = o.session_id AND s.created_at < o.timestamp) \
           GROUP BY t.kind, t.session_id, t.request_id, t.turn_number, t.tool_call_id, t.part, t.part_size, t.timestamp",
     )
-    .bind(opening.tenant)
+    .bind(opening.tenant.as_uuid())
     .bind(opening.request)
     .bind(f64::from(CLOCK_MARGIN_SECS))
     .bind(ARGUMENT_WINDOW_MINUTES)
@@ -358,12 +358,12 @@ async fn decide(conn: &mut IngestConn, opening: &Opening) -> Result<(), sqlx::Er
 /// other. A link another transaction has not committed yet is therefore not
 /// seen, and two writers at the same moment, this one and an expert's or
 /// another ingest's, can still close a ring between them.
-async fn write_link(conn: &mut IngestConn, tenant: Uuid, quoting: Uuid, quoted: &Quoted) -> Result<(), sqlx::Error> {
+async fn write_link(conn: &mut IngestConn, tenant: TenantId, quoting: Uuid, quoted: &Quoted) -> Result<(), sqlx::Error> {
     let (kind, role, other_role) = match quoted.kind {
         Kind::Argument => ("linkage", "child", "parent"),
         Kind::Answer => ("continuation", "successor", "predecessor"),
     };
-    if closes_a_ring(tenant, quoting, quoted.session).fetch_one(&mut *conn).await? {
+    if closes_a_ring(tenant, Link { linked: quoting, to: quoted.session }).fetch_one(&mut *conn).await? {
         return Ok(());
     }
     let anchor = quoted.kind == Kind::Argument;
@@ -372,7 +372,7 @@ async fn write_link(conn: &mut IngestConn, tenant: Uuid, quoting: Uuid, quoted: 
         "INSERT INTO cross_session_relations (tenant_id, kind, confidence, spawn_turn, spawn_tool_call_id, origin) \
          VALUES ($1, $2, 'content', $3, $4, 'content') RETURNING id",
     )
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(kind)
     .bind(quoted.turn_number.filter(|_| anchor))
     .bind(anchor.then_some(quoted.tool_call_id.as_str()))
@@ -383,7 +383,7 @@ async fn write_link(conn: &mut IngestConn, tenant: Uuid, quoting: Uuid, quoted: 
          VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING RETURNING relation_id",
     )
     .bind(relation)
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(quoting)
     .bind(role)
     .fetch_optional(sp.conn())
@@ -397,7 +397,7 @@ async fn write_link(conn: &mut IngestConn, tenant: Uuid, quoting: Uuid, quoted: 
          VALUES ($1, $2, $3, $4, 0)",
     )
     .bind(relation)
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(quoted.session)
     .bind(other_role)
     .execute(sp.conn())

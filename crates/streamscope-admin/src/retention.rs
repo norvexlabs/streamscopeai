@@ -401,6 +401,18 @@ pub async fn run_purge_tenant_with_override(
         .execute(&mut *conn)
         .await?;
 
+    // Whose the A2A tasks are. Forgotten, a task is no one's, so a purge asked for with a
+    // short window never takes one of the last month.
+    let task_cutoff = cutoff.min(chrono::Utc::now() - chrono::Duration::days(A2A_TASK_MIN_DAYS));
+    let settings = crate::settings::admin_settings();
+    crate::edge_v2::a2a_owner::purge(
+        &mut *conn,
+        task_cutoff,
+        settings.retention_batch_size,
+        std::time::Duration::from_millis(settings.retention_batch_sleep_ms),
+    )
+    .await?;
+
     // Note: security_audit is global (non-RLS) and purged once on the raw pool
     // in run_purge_with_override — not here, where the connection is
     // tenant-scoped.
@@ -554,6 +566,9 @@ pub async fn drop_old_sse_event_partitions(
     }
     failed.map_or(Ok(dropped), Err)
 }
+
+/// How long an A2A task is remembered at least after its last use.
+const A2A_TASK_MIN_DAYS: i64 = 30;
 
 /// The longest a partition drop waits for its locks before giving way.
 ///

@@ -12,7 +12,6 @@ import { blankQuestion, isLimit, limitRule, MAX_NAME, questionBody, questionForm
 type Schemas = components['schemas'];
 export type Detector = Schemas['DetectorResponse'];
 type Classifier = Schemas['ClassifierSettings'];
-type Body = Schemas['CreateDetectorRequest'];
 
 export type ClassifierForm = {
 	/** Empty until one is chosen: a stored one that this version does not know. */
@@ -127,12 +126,24 @@ function classifierBody(form: ClassifierForm, saved: Classifier | null): Schemas
 	};
 }
 
-/** The body of a create or an update; `null` while no type is chosen. */
-export function detectorBody(form: DetectorForm, saved: Detector | null): Body | null {
+/** The body of a create; `null` while no type is chosen. */
+export function createBody(form: DetectorForm): Schemas['CreateDetectorRequest'] | null {
 	const name = form.name.trim();
 	if (form.kind === 'question') return { name, question: questionBody(form.question) };
-	const classifier = classifierBody(form.classifier, saved?.classifier ?? null);
+	const classifier = classifierBody(form.classifier, null);
 	return classifier && { name, classifier };
+}
+
+/** The body of an update: of a classifier, only what the form changed; `null`
+ *  while no type is chosen. */
+export function updateBody(form: DetectorForm, saved: Detector): Schemas['UpdateDetectorRequest'] | null {
+	const name = form.name.trim();
+	if (form.kind === 'question') return { name, question: questionBody(form.question) };
+	const now = classifierBody(form.classifier, saved.classifier);
+	if (!now) return null;
+	const before: Partial<typeof now> = classifierBody(classifierFormOf(saved.classifier), saved.classifier) ?? {};
+	const changed = Object.entries(now).filter(([field, value]) => field === 'credential' ? value !== undefined : value !== before[field as keyof typeof now]);
+	return { name, classifier: Object.fromEntries(changed) };
 }
 
 function classifierProblem(form: ClassifierForm, saved: Classifier | null): string | null {

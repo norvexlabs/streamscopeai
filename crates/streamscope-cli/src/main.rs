@@ -107,14 +107,26 @@ enum OnRefusal {
     Update,
 }
 
-/// The one decision behind [`update_when_refused`]: nothing unless `ssai
-/// update` can install from the refusing gateway (`possible`), that gateway
-/// is one this CLI already works with (`known`) and it serves a build newer
-/// than this one (`newer` — what ends the loop: a re-run the gateway still
-/// refuses is that build, and nothing newer is served); then unasked where
-/// the gateway's profile said so (`auto`), asked where someone is at the
-/// terminal (`attended`).
-fn on_refusal(possible: bool, known: bool, newer: bool, auto: bool, attended: bool) -> OnRefusal {
+/// What [`on_refusal`] decides from.
+#[derive(Clone, Copy)]
+struct Refused {
+    /// `ssai update` can install from the refusing gateway.
+    possible: bool,
+    /// That gateway is one this CLI already works with.
+    known: bool,
+    /// It serves a build newer than this one. This is what ends the loop: a re-run
+    /// the gateway still refuses is that build, and nothing newer is served.
+    newer: bool,
+    /// The gateway's profile said the CLI updates itself.
+    auto: bool,
+    /// Someone is at the terminal.
+    attended: bool,
+}
+
+/// The one decision behind [`update_when_refused`]: nothing unless the update is
+/// `possible`, from a `known` gateway, to a `newer` build; then unasked where the
+/// profile said so, asked where someone is there to answer.
+fn on_refusal(Refused { possible, known, newer, auto, attended }: Refused) -> OnRefusal {
     if !possible || !known || !newer {
         OnRefusal::Exit
     } else if auto {
@@ -505,7 +517,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
     // is run as it is; otherwise asked only of a gateway the update could come from.
     let installed = update::installed_newer();
     let newer = possible && known && (installed || update::serves_newer(&origin, &portal).await);
-    match on_refusal(possible, known, newer, update::auto_update_remembered(&origin), attended) {
+    match on_refusal(Refused { possible, known, newer, auto: update::auto_update_remembered(&origin), attended }) {
         // A build this process installed needs no update, only a new start.
         OnRefusal::Exit if installed => {
             return Err(e.context(UpdateTried(format!(
@@ -701,19 +713,19 @@ fn finish(result: anyhow::Result<()>) -> ! {
 
 #[cfg(test)]
 mod refusal_decision_tests {
-    use super::{on_refusal, OnRefusal};
+    use super::{on_refusal, OnRefusal, Refused};
 
     #[test]
     fn a_refusal_updates_only_from_a_known_gateway_serving_a_newer_build_it_can_install_from() {
-        // possible, known, newer, auto, attended
-        assert_eq!(on_refusal(true, true, true, true, false), OnRefusal::Update);
-        assert_eq!(on_refusal(true, true, true, true, true), OnRefusal::Update);
-        assert_eq!(on_refusal(true, true, true, false, true), OnRefusal::Ask);
-        assert_eq!(on_refusal(true, true, true, false, false), OnRefusal::Exit);
+        let all = Refused { possible: true, known: true, newer: true, auto: true, attended: true };
+        assert_eq!(on_refusal(all), OnRefusal::Update);
+        assert_eq!(on_refusal(Refused { attended: false, ..all }), OnRefusal::Update);
+        assert_eq!(on_refusal(Refused { auto: false, ..all }), OnRefusal::Ask);
+        assert_eq!(on_refusal(Refused { auto: false, attended: false, ..all }), OnRefusal::Exit);
         // Each guard alone stops it, switch on and someone at the terminal.
-        assert_eq!(on_refusal(false, true, true, true, true), OnRefusal::Exit);
-        assert_eq!(on_refusal(true, false, true, true, true), OnRefusal::Exit);
-        assert_eq!(on_refusal(true, true, false, true, true), OnRefusal::Exit);
+        assert_eq!(on_refusal(Refused { possible: false, ..all }), OnRefusal::Exit);
+        assert_eq!(on_refusal(Refused { known: false, ..all }), OnRefusal::Exit);
+        assert_eq!(on_refusal(Refused { newer: false, ..all }), OnRefusal::Exit);
     }
 }
 

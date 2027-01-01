@@ -10,12 +10,13 @@ use uuid::Uuid;
 
 use super::filters::chat_media_of;
 use super::filters::{
-    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, DECISION_CALL_SQL, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
+    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, DECISION_CALL_SQL, MCP_AUDIT_WINDOW, MEDIA_CALL_SQL, WEB_AUDIT_WINDOW, since_sql, until_sql, window_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
 };
 use super::detector_results::{self, DetectorResultIs, REMEMBERED_WITHIN};
 use super::scope::AuditScope;
 use crate::audit_store::failures::{bound_category, class_column, push_failure_filter};
 use super::search::{SearchRows, SearchWalk};
+use super::timeline::{SessionReach, session_reach, under_way};
 use crate::sql_pattern::{contains_pattern, search_pattern};
 use crate::db::tenant::Scoped;
 use crate::routes::audit::{
@@ -470,9 +471,11 @@ struct LlmFilters {
 
 /// The filters every arm applies the same way, appended after its own and
 /// bound by [`bind_shared_filters`] in the same order: the badges (on the arm's
-/// `badges` column, and the sandbox on the request), the API key, the run, and what
-/// a detector said.
-fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static str, bind_idx: &mut u32) {
+/// `badges` column, and the sandbox on the request), the API key, the run, the
+/// session, who the request was forwarded for and from which address, and what a
+/// detector said.
+fn push_shared_filters(sql: &mut String, query: &AuditQuery, arm: Arm, bind_idx: &mut u32) {
+    let badges = arm.badges();
     // A bound `jsonb[]` of `[{"code": …}]` probes: containment matches the code
     // whatever the badge's other fields. Not an index condition under FORCE RLS
     // (`@>` is not leakproof): a filter on the window's rows.
@@ -487,6 +490,23 @@ fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static st
     }
     if query.run_id.is_some() {
         sql.push_str(&format!(" AND g.run_id = ${}", *bind_idx));
+        *bind_idx += 1;
+    }
+    if query.session_id.is_some() {
+        sql.push_str(&format!(" AND {}", arm.of_session_sql(*bind_idx)));
+        *bind_idx += SESSION_BINDS;
+    }
+    if query.client_ip.is_some() {
+        // Stored as the inline gateway sent it: the same address in another
+        // spelling matches, and a text that is no address matches none.
+        sql.push_str(&format!(
+            " AND (CASE WHEN pg_input_is_valid(g.client_ip, 'inet') THEN g.client_ip::inet = ${}::text::inet ELSE false END)",
+            *bind_idx
+        ));
+        *bind_idx += 1;
+    }
+    if query.end_user.is_some() {
+        sql.push_str(&format!(" AND g.end_user ILIKE ${}", *bind_idx));
         *bind_idx += 1;
     }
     push_detector_filter(sql, query, bind_idx);
@@ -533,6 +553,21 @@ fn bind_shared_filters<'q, T>(
     }
     if let Some(run_id) = query.run_id {
         q = q.bind(run_id);
+    }
+    if let Some(session_id) = query.session_id {
+        // `list_audit_rows` reads the reach of the session it filters on. Without
+        // it the calls under the session's own id are the list, never every row.
+        let reach = query.session_reach.clone().unwrap_or_else(|| {
+            let (since, until) = under_way(None);
+            SessionReach { correlation: Vec::new(), since, until }
+        });
+        q = q.bind(session_id).bind(reach.correlation).bind(reach.since).bind(reach.until);
+    }
+    if let Some(ip) = &query.client_ip {
+        q = q.bind(ip.to_string());
+    }
+    if let Some(end_user) = &query.end_user {
+        q = q.bind(contains_pattern(end_user));
     }
     if query.detector_id.is_none() && query.detector_result.is_none() {
         return q;
@@ -692,7 +727,7 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
     }
-    push_shared_filters(&mut sql, query, "a.badges", &mut bind_idx);
+    push_shared_filters(&mut sql, query, Arm::Llm, &mut bind_idx);
     let post_filtered = sql.len() > selective_end;
     LlmFilters { sql, turn_window, next_idx: bind_idx, post_filtered }
 }
@@ -901,7 +936,7 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     // left it off would list non-error rows beside the filtered ones. The MCP
     // filter toolbar hides it from the operator.
     push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
-    push_shared_filters(&mut sql, query, "m.badges", &mut bind_idx);
+    push_shared_filters(&mut sql, query, Arm::Mcp, &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
         " ORDER BY {figure}timestamp DESC, request_id DESC LIMIT ${bind_idx} OFFSET ${}",
@@ -1145,7 +1180,7 @@ fn web_list_sql(
     if let Some(found) = request_finding_sql(scope, query.level, query.blocked) {
         sql.push_str(&format!(" AND {found}"));
     }
-    push_shared_filters(&mut sql, query, "w.badges", &mut bind_idx);
+    push_shared_filters(&mut sql, query, Arm::Web, &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
         " ORDER BY {figure}timestamp DESC, request_id DESC LIMIT ${bind_idx} OFFSET ${}",
@@ -1363,7 +1398,7 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
     // Gateway-level error filter — keeps the Dashboard "Errors" click-through
     // (`?error_category=_any&kind=all`) consistent across every arm.
     push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
-    push_shared_filters(&mut sql, query, "a2.badges", &mut bind_idx);
+    push_shared_filters(&mut sql, query, Arm::A2a, &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
         " ORDER BY {figure}timestamp DESC, request_id DESC LIMIT ${bind_idx} OFFSET ${}",
@@ -1447,7 +1482,7 @@ pub(crate) async fn read_a2a<T: ArmRow>(
 /// walks a search lookup, so only they can report `scan_cut`.
 pub(crate) async fn list_audit_rows(
     conn: &mut Scoped,
-    query: &AuditQuery,
+    mut query: AuditQuery,
     scope: &AuditScope,
     limit: i64,
     offset: i64,
@@ -1459,7 +1494,10 @@ pub(crate) async fn list_audit_rows(
         ApiError::internal("database query failed")
     };
     let mut tx = super::begin_without_jit(conn).await.map_err(failed)?;
-    let mut page = rows_of_kind(&mut tx, query, scope, limit, offset).await?;
+    if let Some(session_id) = query.session_id {
+        query.session_reach = Some(session_reach(&mut tx, session_id).await.map_err(failed)?);
+    }
+    let mut page = rows_of_kind(&mut tx, &query, scope, limit, offset).await?;
     let is_call = |row: &&AuditLogRow| matches!(row, AuditLogRow::Decision { .. });
     let calls: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = page.items.iter().filter(is_call).map(AuditLogRow::key).collect();
     let mut askers = detector_results::askers(&mut tx, &calls).await.map_err(failed)?;
@@ -1497,13 +1535,54 @@ async fn rows_of_kind(
     })
 }
 
-/// The arms of the `kind=all` merge.
+/// The arms of the list: one for each fact beside `gateway_audit`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arm {
     Llm,
     Mcp,
     Web,
     A2a,
+}
+
+/// How many binds [`Arm::of_session_sql`] reads: the session, the client session
+/// ids its turns came under, and since and until when their calls are its own.
+const SESSION_BINDS: u32 = 4;
+
+impl Arm {
+    const fn badges(self) -> &'static str {
+        match self {
+            Self::Llm => "a.badges",
+            Self::Mcp => "m.badges",
+            Self::Web => "w.badges",
+            Self::A2a => "a2.badges",
+        }
+    }
+
+    /// Whether a row is of the session bound at `$first`: a turn, a model request
+    /// that got no answer and names the session, a web call made for a turn, and,
+    /// while the session was under way, a media, MCP, web or agent call under one
+    /// of its client session ids. Every arm reads all [`SESSION_BINDS`].
+    ///
+    /// Not an index condition: it reads the list's own window, and the session's
+    /// turns by their index.
+    fn of_session_sql(self, first: u32) -> String {
+        let (correlation, since, until) = (first + 1, first + 2, first + 3);
+        let called = format!(
+            "((g.session_id = ${first} OR g.session_id = ANY(${correlation})){})",
+            window_sql(&["g.timestamp"], since, until)
+        );
+        let turns = format!(
+            "(SELECT st.request_id FROM conversation_turns st WHERE st.session_id = ${first}{})",
+            window_sql(&["st.timestamp"], since, until)
+        );
+        match self {
+            Self::Llm => {
+                format!("(g.request_id IN {turns} OR a.conversation_id = ${first} OR ({MEDIA_CALL_SQL} AND {called}))")
+            }
+            Self::Web => format!("({called} OR w.parent_request_id IN {turns})"),
+            Self::Mcp | Self::A2a => called,
+        }
+    }
 }
 
 /// `kind=all` merge — the LLM, MCP, web, and A2A lists interleaved by
@@ -1839,6 +1918,50 @@ mod tests {
             assert!(!sql.contains("g.attestation->>"), "{arm}: {sql}");
             assert!(!sql.contains("latency_total_ms DESC"), "{arm}: {sql}");
         }
+    }
+
+    /// A row is of a session by what its arm records of it, and every arm reads the
+    /// same binds: they line up whichever arm runs.
+    #[test]
+    fn every_arm_applies_the_session_the_address_and_the_end_user() {
+        let mut query = AuditQuery::default();
+        query.run_id = Some(Uuid::nil());
+        query.session_id = Some(Uuid::nil());
+        query.client_ip = Some("2001:db8::1".parse().expect("an address"));
+        query.end_user = Some("dana".into());
+        query.detector_id = Some(Uuid::nil());
+        let called = "((g.session_id = $2 OR g.session_id = ANY($3)) AND g.timestamp >= $4 AND g.timestamp < $5)";
+        let turns = "(SELECT st.request_id FROM conversation_turns st WHERE st.session_id = $2 AND st.timestamp >= $4 AND st.timestamp < $5)";
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
+            let session = match arm {
+                "llm" => format!(" AND (g.request_id IN {turns} OR a.conversation_id = $2 OR ({MEDIA_CALL_SQL} AND {called}))"),
+                "web" => format!(" AND ({called} OR w.parent_request_id IN {turns})"),
+                _ => format!(" AND {called}"),
+            };
+            assert!(sql.contains(&session), "{arm}: {sql}");
+            assert!(sql.contains("g.client_ip::inet = $6::text::inet"), "{arm}: {sql}");
+            assert!(sql.contains(" AND g.end_user ILIKE $7"), "{arm}: {sql}");
+            assert!(sql.contains(" AND expert_id = $8"), "{arm}: {sql}");
+            let named = placeholders(&sql);
+            assert_eq!(named, (1..=named.len() as u32).collect::<Vec<_>>(), "{arm}: {sql}");
+        }
+        // Positive control: without them, no arm names any.
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &AuditQuery::default()) {
+            for column in ["g.session_id =", "conversation_id", "g.client_ip", "g.end_user"] {
+                assert!(!sql.contains(column), "{arm}: {sql}");
+            }
+        }
+    }
+
+    /// A search returns keys the lookup matched: a session narrows them after.
+    #[test]
+    fn a_session_filter_narrows_a_search_after_the_lookup() {
+        let scope = AuditScope::tenant(None, None);
+        let mut query = AuditQuery::default();
+        query.kind = Some(AuditKind::All);
+        assert!(!llm_filters(&query, &scope, 1).post_filtered);
+        query.session_id = Some(Uuid::nil());
+        assert!(llm_filters(&query, &scope, 1).post_filtered);
     }
 
     /// The calls of one program are MCP rows: the MCP arm alone reads the filter.

@@ -39,8 +39,8 @@ fn refusal_reason(e: SsrfError) -> &'static str {
         SsrfError::BadScheme => "must use the http or https scheme",
         SsrfError::MissingHost => "must include a host",
         SsrfError::InternalAddress => {
-            "is an internal address the platform's extensions egress list does not list (the \
-             cloud metadata endpoint is never reachable)"
+            "is a private address, and the platform does not allow it yet. A platform administrator can add it \
+             under Settings → Egress → Extensions (the cloud metadata address is never allowed)"
         }
         SsrfError::DnsLookup(_) | SsrfError::NoAddresses => "could not be resolved",
         SsrfError::PlainHttp => "must use https",
@@ -297,6 +297,18 @@ pub fn export_clients() -> Result<Arc<ExtensionClients>, String> {
     static HELD: HeldClients = RwLock::new(None);
     held_for(&HELD, crate::tls::trusted_ca, |roots| {
         ExtensionClients::build_for(Surface::Export, "export", move || {
+            crate::tls::add_custom_roots(reqwest::Client::builder(), roots.as_deref())
+        })
+    })
+}
+
+/// Process-wide client for the channels notifications are sent to, guarded by
+/// the `notifications` egress allowlist and trusting the process's CA bundle
+/// like [`classifier_clients`].
+pub fn notification_clients() -> Result<Arc<ExtensionClients>, String> {
+    static HELD: HeldClients = RwLock::new(None);
+    held_for(&HELD, crate::tls::trusted_ca, |roots| {
+        ExtensionClients::build_for(Surface::Notifications, "notifications", move || {
             crate::tls::add_custom_roots(reqwest::Client::builder(), roots.as_deref())
         })
     })

@@ -402,7 +402,7 @@ mod tests {
         let mut t = Vec::new();
         // No detector ⇒ no injection check; the PII one, on by
         // default, scans the request but finds nothing in this prose.
-        let out = screen_request(&settings, &Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil()), &mut s, &mut t, "agent-x").await;
+        let out = screen_request(&settings, &Reader::new(streamscope_core::config::TenantId::from_credential(uuid::Uuid::nil()), streamscope_core::ids::UserId::new(uuid::Uuid::nil())), &mut s, &mut t, "agent-x").await;
         assert!(out.badges.is_empty());
         assert!(out.steps.is_empty());
         assert!(!out.modified);
@@ -426,7 +426,7 @@ mod tests {
             };
             GuardrailSettings::resolve(&settle(Some(&own), None, Place::Standalone), &Default::default())
         };
-        let reader = Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil());
+        let reader = Reader::new(streamscope_core::config::TenantId::from_credential(uuid::Uuid::nil()), streamscope_core::ids::UserId::new(uuid::Uuid::nil()));
         for (at, enforce_allowed, found, masked) in [
             (Checkpoint::AgentContent, true, true, true),
             (Checkpoint::AgentContent, false, true, false),

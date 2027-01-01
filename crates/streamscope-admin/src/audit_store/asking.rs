@@ -463,13 +463,35 @@ pub(crate) async fn calls_of_programs(
         c.tool_id.as_deref() == Some(PROGRAM_CALL) && c.tool_use_id.is_none() && c.program_request_id.is_none()
     };
     let programs: Vec<Uuid> = calls.filter(is_program).map(|c| c.request_id).collect();
+    made_by(conn, Some(user), &programs, span).await
+}
+
+/// The calls the program of request `call` made, oldest first: none when it ran no
+/// program. A row is stamped near the start or the end of its call, by whichever
+/// gateway served it, so the program's length counts on both sides.
+pub(crate) async fn calls_of_program(
+    conn: &mut Scoped,
+    call: &McpCallRowForSession,
+    (user, workspaces): (Option<Uuid>, Option<Vec<Uuid>>),
+) -> sqlx::Result<Vec<McpCallRowForSession>> {
+    if call.tool_id.as_deref() != Some(PROGRAM_CALL) || call.program_request_id.is_some() {
+        return Ok(Vec::new());
+    }
+    let around = chrono::Duration::milliseconds(call.latency_total_ms.unwrap_or(0).max(0)) + chrono::Duration::minutes(1);
+    let span = CallScope { since: call.timestamp - around, until: call.timestamp + around, user, workspaces };
+    made_by(conn, None, &[call.request_id], &span).await
+}
+
+/// The calls made by `programs` within `span`, oldest first; `user`, whose
+/// programs they are, where it is known.
+async fn made_by(conn: &mut Scoped, user: Option<Uuid>, programs: &[Uuid], span: &CallScope) -> sqlx::Result<Vec<McpCallRowForSession>> {
     if programs.is_empty() {
         return Ok(Vec::new());
     }
     sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT {columns} \
          FROM {MCP_AUDIT_JOIN} {MCP_CALL_JOINS} \
-         WHERE g.user_id = $1 AND g.kind = 'mcp' AND m.program_request_id = ANY($2) {window} {view} \
+         WHERE ($1::uuid IS NULL OR g.user_id = $1) AND g.kind = 'mcp' AND m.program_request_id = ANY($2) {window} {view} \
          ORDER BY timestamp, request_id",
         columns = *MCP_CALL_COLUMNS,
         window = window_sql(MCP_AUDIT_WINDOW, 3, 4),

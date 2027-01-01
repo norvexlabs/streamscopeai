@@ -338,7 +338,7 @@ fn apply_landlock(policy: &SandboxPolicy) -> Result<()> {
 }
 
 /// The TCP rule both Landlock rulesets share: connect only to the policy's
-/// ports (the guard, plus an engine-backed client's engine) — the interposer
+/// ports (the guard, a gateway on this computer, an engine-backed client's engine) — the interposer
 /// pins those to loopback. Listening is not restricted: a dev server or an
 /// OAuth callback the agent starts in normal work keeps its port.
 fn add_net_rules(
@@ -802,7 +802,7 @@ mod learn_tests {
         let spec = LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -861,7 +861,7 @@ mod learn_tests {
                 let spec = LaunchSpec {
                     run_keys: None,
                     opencode_servers: None,
-                    claude_settings: None,
+                    claude: Default::default(),
                     forward: Vec::new(),
                     command: command.to_string(),
                     args: vec![],
@@ -949,7 +949,7 @@ mod learn_tests {
         let spec = LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -1000,7 +1000,7 @@ mod learn_tests {
         let spec = LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "claude".into(),
             args: vec![],
@@ -1081,7 +1081,7 @@ mod learn_tests {
         let spec = |tool_clients| LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -1141,7 +1141,7 @@ mod learn_tests {
             let spec = LaunchSpec {
                 run_keys: None,
                 opencode_servers: None,
-                claude_settings: None,
+                claude: Default::default(),
                 forward: Vec::new(),
                 command: command.into(),
                 args: vec![],
@@ -1205,7 +1205,7 @@ mod learn_tests {
         let spec = |home: &Path| LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "codex".into(),
             args: vec![],
@@ -1267,7 +1267,7 @@ mod learn_tests {
         let spec = LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],

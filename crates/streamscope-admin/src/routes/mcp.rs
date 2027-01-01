@@ -16,11 +16,14 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::mcp::is_valid_route_prefix;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use streamscope_core::config::mcp::McpAuthMode;
+use streamscope_core::ids::{UpstreamId, VirtualServerId};
 use streamscope_core::mcp::header_inputs::{self as hi, Filler, Remote};
 
 use super::mcp_inputs;
@@ -156,8 +159,63 @@ pub struct McpUpstreamServerRow {
     /// configure them through the matching settings tab, not the upstream
     /// CRUD form.
     pub built_in: bool,
+    /// What the shared OAuth client still lacks (`oauth_client_id`,
+    /// `oauth_client_secret`, `oauth_authorization_url`, `oauth_token_url`):
+    /// nobody can connect, and no endpoint on it can be granted, until this is
+    /// empty. Always empty for a `headers` upstream.
+    pub oauth_missing_fields: Vec<String>,
+    /// The required inputs the administrator fills that have neither a value
+    /// nor a default: the upstream cannot be called until this is empty.
+    pub missing_admin_input_ids: Vec<String>,
+    /// The virtual servers that route to this upstream, by slug.
+    pub used_by: Vec<McpUpstreamUser>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A virtual server that routes to an upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct McpUpstreamUser {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+}
+
+/// Upstream rows as the API shows them, each with the virtual servers on it.
+async fn upstream_rows(
+    conn: &mut crate::db::tenant::Scoped,
+    rows: Vec<UpstreamDbRow>,
+) -> Result<Vec<McpUpstreamServerRow>, ApiError> {
+    let mut rows: Vec<McpUpstreamServerRow> = rows.into_iter().map(McpUpstreamServerRow::from).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let users: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT r.upstream_server_id, v.id, v.slug, v.name FROM mcp_virtual_routes r \
+           JOIN mcp_virtual_servers v ON v.tenant_id = r.tenant_id AND v.id = r.virtual_server_id \
+          WHERE r.upstream_server_id = ANY($1) AND v.workspace_id IS NULL ORDER BY v.slug, v.id",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load upstreams' virtual servers");
+        ApiError::internal("failed to load mcp upstream servers")
+    })?;
+    for row in &mut rows {
+        row.used_by = users
+            .iter()
+            .filter(|(upstream, ..)| *upstream == row.id)
+            .map(|(_, id, slug, name)| McpUpstreamUser { id: *id, slug: slug.clone(), name: name.clone() })
+            .collect();
+    }
+    Ok(rows)
+}
+
+/// [`upstream_rows`] for one row.
+async fn upstream_row(
+    conn: &mut crate::db::tenant::Scoped,
+    row: UpstreamDbRow,
+) -> Result<McpUpstreamServerRow, ApiError> {
+    upstream_rows(conn, vec![row]).await?.pop().ok_or_else(|| ApiError::internal("failed to load mcp upstream servers"))
 }
 
 impl From<UpstreamDbRow> for McpUpstreamServerRow {
@@ -167,6 +225,23 @@ impl From<UpstreamDbRow> for McpUpstreamServerRow {
         let (inputs, secret_input_ids) =
             mcp_inputs::admin_values_view(&remote, specs.as_deref(), &r.encrypted_admin_inputs.0);
         let client_headers = specs.as_deref().map(mcp_inputs::client_headers).unwrap_or_default();
+        let missing_admin_input_ids = specs
+            .as_deref()
+            .map(|specs| mcp_inputs::unfilled(specs, Filler::Admin, &r.encrypted_admin_inputs.0))
+            .unwrap_or_default();
+        let oauth_missing_fields = if mcp_inputs::is_oauth(&r.auth_mode) {
+            oauth_client_missing_fields(
+                r.oauth_client_id.as_deref(),
+                r.has_oauth_client_secret,
+                r.oauth_authorization_url.as_deref(),
+                r.oauth_token_url.as_deref(),
+            )
+            .into_iter()
+            .map(String::from)
+            .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             id: r.id,
             name: r.name,
@@ -193,6 +268,9 @@ impl From<UpstreamDbRow> for McpUpstreamServerRow {
             has_oauth_client_secret: r.has_oauth_client_secret,
             oauth_default_scopes: r.oauth_default_scopes,
             built_in: r.built_in,
+            oauth_missing_fields,
+            missing_admin_input_ids,
+            used_by: Vec::new(),
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -347,10 +425,10 @@ pub(crate) fn validate_outbound_urls(
             return Err(match (e, egress) {
                 (streamscope_mcp_auth::SsrfError::InternalAddress, Egress::Surface(surface)) => {
                     ApiError::bad_request(format!(
-                        "{label}: this address is private and is not on the platform's {} egress \
-                         list. A platform administrator can add it under Settings → Egress \
-                         (SYSTEM). The cloud metadata address is never allowed.",
-                        surface.as_str()
+                        "{label}: this address is private, and the platform does not allow it yet. A platform \
+                         administrator can add it under Settings → Egress → {}. The cloud metadata address \
+                         is never allowed.",
+                        surface.list_name()
                     ))
                     .code(ApiErrorCode::EgressRefused)
                 }
@@ -365,6 +443,7 @@ pub(crate) fn validate_outbound_urls(
 /// platform's `mcp` egress list lists it, at write-time validation and OAuth
 /// discovery alike — a deployment-level decision, never a per-tenant one.
 pub(crate) const MCP_EGRESS: Egress = Egress::Surface(Surface::Mcp);
+
 
 /// The stored `auth_mode` a request names: `headers` or `per_user_oauth`.
 fn parse_auth_mode(mode: &str) -> Result<McpAuthMode, ApiError> {
@@ -473,15 +552,13 @@ fn validate_oauth_client_resulting_shape(
 
 /// The OAuth-client fields a `per_user_oauth` upstream must carry before its
 /// endpoint can be granted to a workspace or connected by a portal user. This
-/// is the single source of truth for "is the OAuth client complete?" — the
-/// grant gate, the adopt gate, and (in spirit) the portal connect path and the
-/// admin-UI completeness badge all use this exact set: client_id, client
-/// secret, authorization_url, token_url. (Issuer URL is informational and not
-/// required to start the auth-code flow.)
+/// is the single source of truth for "is the OAuth client complete?": the
+/// grant gate, the adopt gate and `McpUpstreamServerRow::oauth_missing_fields`
+/// use this exact set. (Issuer URL is informational and not required to start
+/// the auth-code flow.)
 ///
 /// Invariant: keep this in sync with the portal connect check
-/// (`portal_mcp_connections`) and the UI badge (`has_oauth_client_secret` +
-/// `oauth_client_id`/URLs on `McpUpstreamServerRow`).
+/// (`portal_mcp_connections`).
 pub(crate) fn oauth_client_missing_fields(
     client_id: Option<&str>,
     has_secret: bool,
@@ -539,6 +616,24 @@ pub(super) async fn grantable_endpoints(conn: &mut crate::db::tenant::Scoped) ->
         .collect();
     Ok(offered.into_iter().filter(|id| !incomplete.contains(id)).collect())
 }
+
+/// Whether the virtual server `$id` routes a server people sign in to one by one
+/// whose OAuth client is not complete: nobody can connect to it yet. The same rule
+/// as [`oauth_client_missing_fields`], which a grant is refused by.
+macro_rules! oauth_incomplete_sql {
+    ($id:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM mcp_virtual_routes r \
+              JOIN mcp_upstream_servers u ON u.id = r.upstream_server_id \
+              WHERE r.virtual_server_id = ", $id, " AND u.auth_mode = 'per_user_oauth' \
+                AND (u.oauth_client_id IS NULL OR u.oauth_client_id = '' \
+                     OR u.encrypted_oauth_client_secret IS NULL \
+                     OR u.oauth_authorization_url IS NULL OR u.oauth_authorization_url = '' \
+                     OR u.oauth_token_url IS NULL OR u.oauth_token_url = ''))"
+        )
+    };
+}
+pub(crate) use oauth_incomplete_sql;
 
 /// Ensure every `per_user_oauth` upstream routed by a virtual server carries a
 /// complete OAuth client before the endpoint is exposed to a workspace. The
@@ -603,7 +698,7 @@ pub(crate) fn encrypt_mcp_credential(credential: Option<&str>) -> Result<Option<
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/upstream-servers",
+    path = "/mcp/upstream-servers",
     tag = "MCP Servers",
     params(McpUpstreamServerListQuery),
     responses(
@@ -636,13 +731,13 @@ pub async fn list_mcp_upstream_servers(
         tracing::error!("list mcp_upstream_servers: {e}");
         ApiError::internal("failed to list mcp upstream servers")
     })?;
-    let rows = rows.into_iter().map(McpUpstreamServerRow::from).collect();
+    let rows = upstream_rows(db.conn(), rows).await?;
     Ok(Json(TotalPage::new(rows, limit, offset, total)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/upstream-servers/{id}",
+    path = "/mcp/upstream-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Upstream server ID")),
     responses(
@@ -666,12 +761,12 @@ pub async fn get_mcp_upstream_server(
         ApiError::internal("failed to fetch mcp upstream server")
     })?
     .ok_or_else(|| ApiError::not_found("mcp upstream server not found", ApiErrorCode::McpUpstreamServerNotFound))?;
-    Ok(Json(row.into()))
+    Ok(Json(upstream_row(db.conn(), row).await?))
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/upstream-servers",
+    path = "/mcp/upstream-servers",
     tag = "MCP Servers",
     request_body = CreateMcpUpstreamServer,
     responses(
@@ -685,9 +780,7 @@ pub async fn create_mcp_upstream_server(
     mut db: TenantConn,
     Json(body): Json<CreateMcpUpstreamServer>,
 ) -> Result<(StatusCode, Json<McpUpstreamServerRow>), ApiError> {
-    if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty"));
-    }
+    let name = super::given_name(&body.name)?;
     let auth_mode = match body.auth_mode.as_deref() {
         Some(m) => parse_auth_mode(m)?,
         None => McpAuthMode::Headers,
@@ -765,7 +858,7 @@ pub async fn create_mcp_upstream_server(
            RETURNING {UPSTREAM_COLS}"#
     )))
     .bind(db.tenant_uuid())
-    .bind(&body.name)
+    .bind(name)
     .bind(description)
     .bind(&upstream_url)
     .bind(body.remote.kind.transport_str())
@@ -795,12 +888,12 @@ pub async fn create_mcp_upstream_server(
         }
     })?;
 
-    Ok((StatusCode::CREATED, Json(row.into())))
+    Ok((StatusCode::CREATED, Json(upstream_row(db.conn(), row).await?)))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/upstream-servers/{id}",
+    path = "/mcp/upstream-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Upstream server ID")),
     request_body = UpdateMcpUpstreamServer,
@@ -820,6 +913,7 @@ pub async fn update_mcp_upstream_server(
     if let Some(a) = &body.auth_mode {
         parse_auth_mode(a)?;
     }
+    let name = body.name.as_deref().map(super::given_name).transpose()?;
     // Empty oauth_* strings/arrays are normalised to "absent" so a PATCH like
     // `{oauth_token_url: ""}` on a non-`per_user_oauth` row never lands `""` in
     // the column via `COALESCE($N, oauth_token_url)`. Mirrors `description_param`
@@ -995,21 +1089,32 @@ pub async fn update_mcp_upstream_server(
             .code(ApiErrorCode::McpUpstreamOauthClientIncomplete));
         }
 
-        validate_oauth_client_resulting_shape(
-            body.oauth_issuer_url
-                .as_deref()
-                .or(existing.oauth_issuer_url.as_deref()),
-            body.oauth_authorization_url
-                .as_deref()
-                .or(existing.oauth_authorization_url.as_deref()),
-            body.oauth_token_url
-                .as_deref()
-                .or(existing.oauth_token_url.as_deref()),
-            body.oauth_client_id
-                .as_deref()
-                .or(existing.oauth_client_id.as_deref()),
-            combined_secret_present,
-        )?;
+        // An upstream made without its client stays incomplete until someone
+        // completes it. What does not touch the client (a name, the switch) is
+        // free meanwhile; what does must leave it whole.
+        let changes = |new: Option<&str>, stored: Option<&str>| new.is_some_and(|new| new != stored.unwrap_or_default());
+        let client_touched = changes(body.oauth_issuer_url.as_deref(), existing.oauth_issuer_url.as_deref())
+            || changes(body.oauth_authorization_url.as_deref(), existing.oauth_authorization_url.as_deref())
+            || changes(body.oauth_token_url.as_deref(), existing.oauth_token_url.as_deref())
+            || changes(body.oauth_client_id.as_deref(), existing.oauth_client_id.as_deref())
+            || body.oauth_client_secret.as_deref().is_some_and(|secret| !secret.is_empty() || existing.has_oauth_client_secret);
+        if client_touched {
+            validate_oauth_client_resulting_shape(
+                body.oauth_issuer_url
+                    .as_deref()
+                    .or(existing.oauth_issuer_url.as_deref()),
+                body.oauth_authorization_url
+                    .as_deref()
+                    .or(existing.oauth_authorization_url.as_deref()),
+                body.oauth_token_url
+                    .as_deref()
+                    .or(existing.oauth_token_url.as_deref()),
+                body.oauth_client_id
+                    .as_deref()
+                    .or(existing.oauth_client_id.as_deref()),
+                combined_secret_present,
+            )?;
+        }
     } else {
         // Non-per_user_oauth modes: reject oauth_* fields entirely. Same rule
         // as create — surface the contradiction rather than silently dropping.
@@ -1100,7 +1205,7 @@ pub async fn update_mcp_upstream_server(
     // A change of the client-filled headers or of the transport re-runs the
     // binding rules on every virtual server this upstream is routed on.
     if mcp_inputs::client_headers(&specs) != mcp_inputs::client_headers(&stored_specs) || transport != existing.transport {
-        let name = body.name.as_deref().unwrap_or(&existing.name);
+        let name = name.unwrap_or(&existing.name);
         mcp_inputs::check_upstream_collisions(&mut tx, id, name, &specs, remote.kind, &locked_vs).await?;
     }
 
@@ -1226,7 +1331,7 @@ pub async fn update_mcp_upstream_server(
            RETURNING {UPSTREAM_COLS}"#
     )))
     .bind(id)
-    .bind(&body.name)
+    .bind(name)
     .bind(description_param.is_some())
     .bind(description_param.flatten())
     .bind(&upstream_url)
@@ -1253,7 +1358,7 @@ pub async fn update_mcp_upstream_server(
     .map_err(fail)?;
     tx.commit().await.map_err(fail)?;
 
-    Ok(Json(row.into()))
+    Ok(Json(upstream_row(db.conn(), row).await?))
 }
 
 /// What the console's Test button found on one upstream, probed with the
@@ -1388,7 +1493,7 @@ fn admin_test_auth(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/upstream-servers/{id}/actions/test",
+    path = "/mcp/upstream-servers/{id}/actions/test",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Upstream server ID")),
     responses(
@@ -1442,7 +1547,7 @@ pub async fn test_mcp_upstream_server(
     };
 
     if streamscope_core::web::is_internal_upstream_url(&row.upstream_url) {
-        let tenant_id = db.tenant_uuid();
+        let tenant_id = db.tenant_id();
         let preview =
             super::portal_mcp_test::preview_internal_upstream(db.conn(), tenant_id, &row.upstream_url, "").await?;
         result.tools = preview.tools;
@@ -1482,7 +1587,7 @@ pub async fn test_mcp_upstream_server(
     drop(db);
     let probe =
         super::portal_mcp_test::probe_upstream(&row.upstream_url, &auth, row.request_timeout_ms, "").await;
-    result.status = probe.status.into();
+    result.status = probe.status.as_str().into();
     result.error = probe.error;
     result.tools = probe.tools;
     result.prompts = probe.prompts;
@@ -1492,7 +1597,7 @@ pub async fn test_mcp_upstream_server(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/upstream-servers/{id}",
+    path = "/mcp/upstream-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Upstream server ID")),
     responses(
@@ -1596,7 +1701,7 @@ pub struct McpConnectionsListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/upstreams/{id}/connections",
+    path = "/mcp/upstream-servers/{id}/connections",
     tag = "MCP Servers",
     params(
         ("id" = Uuid, Path, description = "Upstream MCP server ID"),
@@ -1692,7 +1797,7 @@ pub async fn list_mcp_upstream_connections(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/upstreams/{id}/connections/{user_id}",
+    path = "/mcp/upstream-servers/{id}/connections/{user_id}",
     tag = "MCP Servers",
     params(
         ("id" = Uuid, Path, description = "Upstream MCP server ID"),
@@ -1800,6 +1905,9 @@ pub struct McpVirtualServerRow {
     /// clients reach it. Set on the workspace.
     #[sqlx(skip)]
     pub workspaces: Vec<McpVirtualServerWorkspace>,
+    /// Its routes, in order.
+    #[sqlx(skip)]
+    pub routes: Vec<McpVirtualRouteRow>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1812,8 +1920,8 @@ pub struct McpVirtualServerWorkspace {
     pub mode: super::mcp_merged::McpAccessMode,
 }
 
-/// Fill what is read beside each row: its client-header facts and the
-/// workspaces it is granted to.
+/// Fill what is read beside each row: its client-header facts, the
+/// workspaces it is granted to and its routes.
 async fn with_client_facts(
     conn: &mut crate::db::tenant::Scoped,
     rows: &mut [McpVirtualServerRow],
@@ -1832,7 +1940,24 @@ async fn with_client_facts(
         tracing::error!(error = %e, "load virtual servers' workspaces");
         ApiError::internal("failed to load mcp virtual servers")
     })?;
+    let routes: Vec<McpVirtualRouteRow> = sqlx::query_as(
+        r#"SELECT id, virtual_server_id, upstream_server_id, prefix,
+                  tools_filter, resources_filter, prompts_filter,
+                  enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name
+           FROM mcp_virtual_routes WHERE virtual_server_id = ANY($1)
+           ORDER BY virtual_server_id, position, prefix"#,
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load virtual servers' routes");
+        ApiError::internal("failed to load mcp virtual servers")
+    })?;
     for r in rows {
+        r.routes = routes.iter().filter(|route| route.virtual_server_id == r.id).cloned().collect();
         let f = facts.remove(&r.id).unwrap_or_default();
         r.client_headers = f.client_headers;
         r.fwd_mount = f.fwd_mount;
@@ -1940,7 +2065,7 @@ pub struct McpVirtualServerListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/virtual-servers",
+    path = "/mcp/virtual-servers",
     tag = "MCP Servers",
     params(McpVirtualServerListQuery),
     responses(
@@ -1962,26 +2087,17 @@ pub async fn list_mcp_virtual_servers(
             ApiError::internal("failed to list mcp virtual servers")
         })?;
     let rows = sqlx::query_as::<_, McpVirtualServerRow>(
-        r#"SELECT id, slug, name, description, display_title, website_url,
+        concat!(r#"SELECT id, slug, name, description, display_title, website_url,
                   enabled, oauth_enabled,
                   sampling_intercept_enabled,
                   (sampling_credential IS NOT NULL) AS sampling_credential_set,
                   sampling_model_alias,
-                  EXISTS (
-                    SELECT 1 FROM mcp_virtual_routes r
-                    JOIN mcp_upstream_servers u ON u.id = r.upstream_server_id
-                    WHERE r.virtual_server_id = vs.id
-                      AND u.auth_mode = 'per_user_oauth'
-                      AND (u.oauth_client_id IS NULL OR u.oauth_client_id = ''
-                           OR u.encrypted_oauth_client_secret IS NULL
-                           OR u.oauth_authorization_url IS NULL OR u.oauth_authorization_url = ''
-                           OR u.oauth_token_url IS NULL OR u.oauth_token_url = '')
-                  ) AS oauth_incomplete,
+                  "#, oauth_incomplete_sql!("vs.id"), r#" AS oauth_incomplete,
                   created_at, updated_at
            FROM mcp_virtual_servers vs
            WHERE vs.workspace_id IS NULL
            ORDER BY slug
-           LIMIT $1 OFFSET $2"#,
+           LIMIT $1 OFFSET $2"#),
     )
     .bind(limit)
     .bind(offset)
@@ -1998,7 +2114,7 @@ pub async fn list_mcp_virtual_servers(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/virtual-servers/{id}",
+    path = "/mcp/virtual-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Virtual server ID")),
     responses(
@@ -2012,23 +2128,14 @@ pub async fn get_mcp_virtual_server(
     Path(id): Path<Uuid>,
 ) -> Result<Json<McpVirtualServerRow>, ApiError> {
     let row = sqlx::query_as::<_, McpVirtualServerRow>(
-        r#"SELECT id, slug, name, description, display_title, website_url,
+        concat!(r#"SELECT id, slug, name, description, display_title, website_url,
                   enabled, oauth_enabled,
                   sampling_intercept_enabled,
                   (sampling_credential IS NOT NULL) AS sampling_credential_set,
                   sampling_model_alias,
-                  EXISTS (
-                    SELECT 1 FROM mcp_virtual_routes r
-                    JOIN mcp_upstream_servers u ON u.id = r.upstream_server_id
-                    WHERE r.virtual_server_id = vs.id
-                      AND u.auth_mode = 'per_user_oauth'
-                      AND (u.oauth_client_id IS NULL OR u.oauth_client_id = ''
-                           OR u.encrypted_oauth_client_secret IS NULL
-                           OR u.oauth_authorization_url IS NULL OR u.oauth_authorization_url = ''
-                           OR u.oauth_token_url IS NULL OR u.oauth_token_url = '')
-                  ) AS oauth_incomplete,
+                  "#, oauth_incomplete_sql!("vs.id"), r#" AS oauth_incomplete,
                   created_at, updated_at
-           FROM mcp_virtual_servers vs WHERE vs.id = $1 AND vs.workspace_id IS NULL"#,
+           FROM mcp_virtual_servers vs WHERE vs.id = $1 AND vs.workspace_id IS NULL"#),
     )
     .bind(id)
     .fetch_optional(db.conn())
@@ -2046,7 +2153,7 @@ pub async fn get_mcp_virtual_server(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/virtual-servers",
+    path = "/mcp/virtual-servers",
     tag = "MCP Servers",
     request_body = CreateMcpVirtualServer,
     responses(
@@ -2066,9 +2173,7 @@ pub async fn create_mcp_virtual_server(
         )
         .code(ApiErrorCode::McpVirtualServerSlugInvalid));
     }
-    if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty"));
-    }
+    let name = super::given_name(&body.name)?;
     let enabled = body.enabled.unwrap_or(true);
     let oauth_enabled = body.oauth_enabled.unwrap_or(false);
     let sampling_intercept_enabled = body.sampling_intercept_enabled.unwrap_or(false);
@@ -2120,7 +2225,7 @@ pub async fn create_mcp_virtual_server(
     )
     .bind(db.tenant_uuid())
     .bind(&body.slug)
-    .bind(&body.name)
+    .bind(name)
     .bind(&body.description)
     .bind(&display_title)
     .bind(&website_url)
@@ -2157,7 +2262,7 @@ pub async fn create_mcp_virtual_server(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/virtual-servers/{id}",
+    path = "/mcp/virtual-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Virtual server ID")),
     request_body = UpdateMcpVirtualServer,
@@ -2174,8 +2279,7 @@ pub async fn update_mcp_virtual_server(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateMcpVirtualServer>,
 ) -> Result<Json<McpVirtualServerRow>, ApiError> {
-    // Capture tenant uuid up front because the transaction below holds a
-    // mutable borrow on `db` for its full lifetime.
+    let name = body.name.as_deref().map(super::given_name).transpose()?;
     // Lock the row while we read-validate-update so two interleaved PATCHes
     // can't both pass the misconfig check against the same stale snapshot.
     // Concrete bad path without `FOR UPDATE`: row starts `enabled=false,
@@ -2258,7 +2362,7 @@ pub async fn update_mcp_virtual_server(
     }
 
     let row = sqlx::query_as::<_, McpVirtualServerRow>(
-        r#"UPDATE mcp_virtual_servers SET
+        concat!(r#"UPDATE mcp_virtual_servers SET
                name = COALESCE($2, name),
                description = CASE WHEN $3::text IS NULL THEN description ELSE NULLIF(TRIM($3), '') END,
                enabled = COALESCE($4, enabled),
@@ -2275,20 +2379,11 @@ pub async fn update_mcp_virtual_server(
                      sampling_intercept_enabled,
                      (sampling_credential IS NOT NULL) AS sampling_credential_set,
                      sampling_model_alias,
-                     EXISTS (
-                       SELECT 1 FROM mcp_virtual_routes r
-                       JOIN mcp_upstream_servers u ON u.id = r.upstream_server_id
-                       WHERE r.virtual_server_id = mcp_virtual_servers.id
-                         AND u.auth_mode = 'per_user_oauth'
-                         AND (u.oauth_client_id IS NULL OR u.oauth_client_id = ''
-                              OR u.encrypted_oauth_client_secret IS NULL
-                              OR u.oauth_authorization_url IS NULL OR u.oauth_authorization_url = ''
-                              OR u.oauth_token_url IS NULL OR u.oauth_token_url = '')
-                     ) AS oauth_incomplete,
-                     created_at, updated_at"#,
+                     "#, oauth_incomplete_sql!("mcp_virtual_servers.id"), r#" AS oauth_incomplete,
+                     created_at, updated_at"#),
     )
     .bind(id)
-    .bind(&body.name)
+    .bind(name)
     .bind(&body.description)
     .bind(body.enabled)
     .bind(body.oauth_enabled)
@@ -2345,7 +2440,7 @@ pub async fn update_mcp_virtual_server(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/virtual-servers/{id}",
+    path = "/mcp/virtual-servers/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Virtual server ID")),
     responses(
@@ -2397,11 +2492,13 @@ pub struct McpRouteFilterShape {
 /// shape so the wire shape stays `{ allow?, deny? }` (no envelope).
 type McpRouteFilter = sqlx::types::Json<McpRouteFilterShape>;
 
-#[derive(Serialize, sqlx::FromRow, ToSchema)]
+#[derive(Clone, Serialize, sqlx::FromRow, ToSchema)]
 pub struct McpVirtualRouteRow {
     pub id: Uuid,
     pub virtual_server_id: Uuid,
     pub upstream_server_id: Uuid,
+    /// The name of that upstream.
+    pub upstream_name: String,
     pub prefix: String,
     #[schema(value_type = Option<McpRouteFilterShape>)]
     pub tools_filter: Option<McpRouteFilter>,
@@ -2410,6 +2507,8 @@ pub struct McpVirtualRouteRow {
     #[schema(value_type = Option<McpRouteFilterShape>)]
     pub prompts_filter: Option<McpRouteFilter>,
     pub enabled: bool,
+    /// The place of the route on its virtual server, from 0. Changed only by
+    /// `actions/reorder-routes`.
     pub position: i32,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -2429,7 +2528,6 @@ pub struct CreateMcpVirtualRoute {
     #[schema(value_type = Option<McpRouteFilterShape>)]
     pub prompts_filter: Option<McpRouteFilter>,
     pub enabled: Option<bool>,
-    pub position: Option<i32>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -2448,7 +2546,6 @@ pub struct UpdateMcpVirtualRoute {
     #[schema(value_type = Option<McpRouteFilterShape>)]
     pub prompts_filter: Option<Option<McpRouteFilter>>,
     pub enabled: Option<bool>,
-    pub position: Option<i32>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -2461,7 +2558,7 @@ pub struct McpVirtualRouteListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/virtual-routes",
+    path = "/mcp/virtual-routes",
     tag = "MCP Servers",
     params(McpVirtualRouteListQuery),
     responses(
@@ -2489,7 +2586,9 @@ pub async fn list_mcp_virtual_routes(
         let rows = sqlx::query_as::<_, McpVirtualRouteRow>(
             r#"SELECT id, virtual_server_id, upstream_server_id, prefix,
                       tools_filter, resources_filter, prompts_filter,
-                      enabled, position, created_at, updated_at
+                      enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name
                FROM mcp_virtual_routes
                WHERE virtual_server_id = $1
                ORDER BY position, prefix
@@ -2516,9 +2615,11 @@ pub async fn list_mcp_virtual_routes(
         let rows = sqlx::query_as::<_, McpVirtualRouteRow>(
             r#"SELECT id, virtual_server_id, upstream_server_id, prefix,
                       tools_filter, resources_filter, prompts_filter,
-                      enabled, position, created_at, updated_at
+                      enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name
                FROM mcp_virtual_routes
-               ORDER BY virtual_server_id, position
+               ORDER BY virtual_server_id, position, prefix
                LIMIT $1 OFFSET $2"#,
         )
         .bind(limit)
@@ -2536,7 +2637,7 @@ pub async fn list_mcp_virtual_routes(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/virtual-routes",
+    path = "/mcp/virtual-routes",
     tag = "MCP Servers",
     request_body = CreateMcpVirtualRoute,
     responses(
@@ -2567,7 +2668,11 @@ pub async fn create_mcp_virtual_route(
 
     // The virtual server and upstream exist in this tenant, and the upstream
     // reads no client header another upstream on this server already reads.
-    match mcp_inputs::lock_and_check_route_binding(&mut tx, body.virtual_server_id, body.upstream_server_id)
+    match mcp_inputs::lock_and_check_route_binding(
+        &mut tx,
+        VirtualServerId::new(body.virtual_server_id),
+        UpstreamId::new(body.upstream_server_id),
+    )
         .await?
     {
         None => {
@@ -2599,16 +2704,19 @@ pub async fn create_mcp_virtual_route(
     }
 
     let enabled = body.enabled.unwrap_or(true);
-    let position = body.position.unwrap_or(0);
 
     let row = sqlx::query_as::<_, McpVirtualRouteRow>(
         r#"INSERT INTO mcp_virtual_routes
                (tenant_id, virtual_server_id, upstream_server_id, prefix,
                 tools_filter, resources_filter, prompts_filter, enabled, position)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                   (SELECT COALESCE(MAX(position) + 1, 0) FROM mcp_virtual_routes
+                     WHERE tenant_id = $1 AND virtual_server_id = $2))
            RETURNING id, virtual_server_id, upstream_server_id, prefix,
                      tools_filter, resources_filter, prompts_filter,
-                     enabled, position, created_at, updated_at"#,
+                     enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name"#,
     )
     .bind(tenant_id)
     .bind(body.virtual_server_id)
@@ -2618,7 +2726,6 @@ pub async fn create_mcp_virtual_route(
     .bind(&body.resources_filter)
     .bind(&body.prompts_filter)
     .bind(enabled)
-    .bind(position)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -2635,7 +2742,7 @@ pub async fn create_mcp_virtual_route(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/virtual-routes/{id}",
+    path = "/mcp/virtual-routes/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Route ID")),
     responses(
@@ -2651,7 +2758,9 @@ pub async fn get_mcp_virtual_route(
     let row = sqlx::query_as::<_, McpVirtualRouteRow>(
         r#"SELECT id, virtual_server_id, upstream_server_id, prefix,
                   tools_filter, resources_filter, prompts_filter,
-                  enabled, position, created_at, updated_at
+                  enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name
            FROM mcp_virtual_routes WHERE id = $1"#,
     )
     .bind(id)
@@ -2667,7 +2776,7 @@ pub async fn get_mcp_virtual_route(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/virtual-routes/{id}",
+    path = "/mcp/virtual-routes/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Route ID")),
     request_body = UpdateMcpVirtualRoute,
@@ -2697,16 +2806,17 @@ pub async fn update_mcp_virtual_route(
     let row = sqlx::query_as::<_, McpVirtualRouteRow>(
         r#"UPDATE mcp_virtual_routes SET
                prefix = COALESCE($2, prefix),
-               tools_filter = CASE WHEN $8 THEN $3::jsonb ELSE tools_filter END,
-               resources_filter = CASE WHEN $9 THEN $4::jsonb ELSE resources_filter END,
-               prompts_filter = CASE WHEN $10 THEN $5::jsonb ELSE prompts_filter END,
+               tools_filter = CASE WHEN $7 THEN $3::jsonb ELSE tools_filter END,
+               resources_filter = CASE WHEN $8 THEN $4::jsonb ELSE resources_filter END,
+               prompts_filter = CASE WHEN $9 THEN $5::jsonb ELSE prompts_filter END,
                enabled = COALESCE($6, enabled),
-               position = COALESCE($7, position),
                updated_at = NOW()
            WHERE id = $1
            RETURNING id, virtual_server_id, upstream_server_id, prefix,
                      tools_filter, resources_filter, prompts_filter,
-                     enabled, position, created_at, updated_at"#,
+                     enabled, position, created_at, updated_at,
+                  (SELECT u.name FROM mcp_upstream_servers u
+                      WHERE u.id = mcp_virtual_routes.upstream_server_id) AS upstream_name"#,
     )
     .bind(id)
     .bind(&body.prefix)
@@ -2714,10 +2824,9 @@ pub async fn update_mcp_virtual_route(
     .bind(body.resources_filter.as_ref().and_then(Option::as_ref))
     .bind(body.prompts_filter.as_ref().and_then(Option::as_ref))
     .bind(body.enabled)
-    .bind(body.position)
-    .bind(body.tools_filter.is_some()) // $8
-    .bind(body.resources_filter.is_some()) // $9
-    .bind(body.prompts_filter.is_some()) // $10
+    .bind(body.tools_filter.is_some()) // $7
+    .bind(body.resources_filter.is_some()) // $8
+    .bind(body.prompts_filter.is_some()) // $9
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -2734,7 +2843,7 @@ pub async fn update_mcp_virtual_route(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/virtual-routes/{id}",
+    path = "/mcp/virtual-routes/{id}",
     tag = "MCP Servers",
     params(("id" = Uuid, Path, description = "Route ID")),
     responses(
@@ -2759,6 +2868,92 @@ pub async fn delete_mcp_virtual_route(
         return Err(ApiError::not_found("mcp virtual route not found", ApiErrorCode::McpVirtualRouteNotFound));
     }
     Ok(Json(ActionResponse::ok()))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ReorderRoutesRequest {
+    /// Every route of the virtual server, in the new order.
+    pub route_ids: Vec<Uuid>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/mcp/virtual-servers/{id}/actions/reorder-routes",
+    tag = "MCP Servers",
+    params(("id" = Uuid, Path, description = "Virtual server ID")),
+    request_body = ReorderRoutesRequest,
+    responses(
+        (status = 200, description = "Routes reordered", body = ActionResponse),
+        (status = 400, description = "The list is not exactly the virtual server's routes", body = ApiErrorResponse),
+        (status = 404, description = "Virtual server not found", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn reorder_mcp_virtual_routes(
+    mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReorderRoutesRequest>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    let fail = |e: sqlx::Error| {
+        tracing::error!("reorder mcp_virtual_routes: {e}");
+        ApiError::internal("failed to reorder the routes")
+    };
+    let mut tx = db.conn().begin().await.map_err(fail)?;
+    // The lock a new route takes too: none is added while these are counted.
+    let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+    if found.is_none() {
+        return Err(ApiError::not_found("virtual server not found", ApiErrorCode::McpVirtualServerNotFound));
+    }
+    let before: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mcp_virtual_routes WHERE virtual_server_id = $1 ORDER BY position, prefix FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(fail)?;
+    let stored: BTreeSet<Uuid> = before.iter().copied().collect();
+    let asked: BTreeSet<Uuid> = req.route_ids.iter().copied().collect();
+    if asked.len() != req.route_ids.len() || asked != stored {
+        return Err(ApiError::bad_request("List every route of the virtual server exactly once")
+            .code(ApiErrorCode::ValidationFailed));
+    }
+    sqlx::query(
+        "UPDATE mcp_virtual_routes r SET position = o.place - 1, updated_at = NOW() \
+         FROM unnest($2::uuid[]) WITH ORDINALITY o(id, place) \
+         WHERE r.virtual_server_id = $1 AND r.id = o.id",
+    )
+    .bind(id)
+    .bind(&req.route_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(fail)?;
+    tx.commit().await.map_err(fail)?;
+    audit_sink.set(serde_json::json!({ "routes": before }), serde_json::json!({ "routes": req.route_ids }));
+    Ok(Json(ActionResponse::ok().with_message("Routes reordered")))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // MCP gateway — admin CRUD surface for upstream/virtual servers/routes.
+        .routes(routes!(list_mcp_upstream_servers, create_mcp_upstream_server))
+        .routes(routes!(get_mcp_upstream_server, update_mcp_upstream_server, delete_mcp_upstream_server))
+        // Probe an upstream with the administrator's own values (no user, no
+        // client): the catalog it lists, or why it cannot be reached.
+        .routes(routes!(test_mcp_upstream_server))
+        .routes(routes!(list_mcp_virtual_servers, create_mcp_virtual_server))
+        .routes(routes!(get_mcp_virtual_server, update_mcp_virtual_server, delete_mcp_virtual_server))
+        .routes(routes!(reorder_mcp_virtual_routes))
+        .routes(routes!(list_mcp_virtual_routes, create_mcp_virtual_route))
+        .routes(routes!(get_mcp_virtual_route, update_mcp_virtual_route, delete_mcp_virtual_route))
+        // MCP per-user-OAuth admin view (which users connected each upstream).
+        .routes(routes!(list_mcp_upstream_connections))
+        .routes(routes!(delete_mcp_upstream_connection))
 }
 
 #[cfg(test)]

@@ -13,6 +13,10 @@
   import { formatTaskState } from '#lib/formatters.js';
   import { guardrailsTone, type GuardrailInfo } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge, { tagClasses } from '#lib/components/TagBadge.svelte';
+  import RuleLink from '#lib/components/events/RuleLink.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
   import ContentBlocks from '#lib/components/events/ContentBlocks.svelte';
@@ -116,13 +120,13 @@
       <div class="flex items-center gap-2 w-full min-w-0">
         {#if canExpand}
           <span
-            class="inline-block text-[10px] transition-transform shrink-0 {expanded ? 'rotate-90' : ''}"
+            class="inline-block text-xs transition-transform shrink-0 {expanded ? 'rotate-90' : ''}"
             style="color: {headerColor}"
           >&#9654;</span>
         {:else}
           <span class="text-(--text-secondary) text-xs shrink-0">·</span>
         {/if}
-        <span class="text-[10px] font-semibold uppercase tracking-wider shrink-0" style="color: {headerColor}">A2A</span>
+        <span class="text-xs font-semibold shrink-0" style="color: {headerColor}">A2A</span>
         <!-- caller ──▶ agent -->
         <span class="flex items-center gap-1.5 min-w-0">
           <Icon name={callerIcon} size="sm" color="var(--text-secondary)" />
@@ -132,29 +136,16 @@
           <span class="font-mono text-xs font-semibold text-(--text-primary) truncate" title={event.agent_name ?? agentLabel}>{agentLabel}</span>
         </span>
         {#if event.task_state}
-          <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--bg-secondary) text-(--text-secondary) shrink-0">
-            {formatTaskState(event.task_state)}
-          </span>
+          <TagBadge class="shrink-0">{formatTaskState(event.task_state)}</TagBadge>
         {/if}
         {#if event.blocked?.rule_id}
-          <a
-            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, `/policy?rule_id=${encodeURIComponent(event.blocked.rule_id)}`)}
-            onclick={(e) => e.stopPropagation()}
-            title={m.event_view_rule({ id: event.blocked.rule_id })}
-            class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--warning) bg-(--warning-bg) border border-(--warning-border) shrink-0"
-          >{event.blocked.rule_id}</a>
+          <RuleLink id={event.blocked.rule_id} />
         {/if}
         {#if isError}
-          <span
-            class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase shrink-0"
-            style="color: var(--error); background: var(--error-bg)"
-            title={event.error_message || ''}
-          >
-            {#if event.error_code}rpc {event.error_code}{:else}HTTP {event.status_code}{/if}
-          </span>
+          <StatusChip tone="error" icon="errorCircle" label={event.error_code ? /* i18n-ok: the protocol */ `rpc ${event.error_code}` : `HTTP ${event.status_code}`} title={event.error_message || undefined} />
         {/if}
         {#if event.latency_ms != null}
-          <span class="ml-auto font-mono text-[10px] text-(--text-secondary) shrink-0">{event.latency_ms} ms</span>
+          <span class="ml-auto font-mono text-xs text-(--text-secondary) shrink-0">{event.latency_ms} ms</span>
         {/if}
       </div>
 
@@ -165,25 +156,33 @@
            the way an operator follows one remote task. A full load: from the
            audit page itself it is a fresh deep link (the page reads its URL once). Kept muted so it never
            competes with the caller → agent line. -->
-      <div class="flex items-center gap-1.5 flex-wrap pl-6 text-[10px] text-(--text-secondary)">
-        <span class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary)">{event.method}</span>
+      <div class="flex items-center gap-1.5 flex-wrap pl-6 text-xs text-(--text-secondary)">
+        <TagBadge class="font-mono">{event.method}</TagBadge>
         {#if event.task_id}
-          <a
-            data-sveltekit-reload
-            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.task_id }) /* drilldown-ok: the task's other calls, no figure */)}
-            onclick={(e) => e.stopPropagation()}
-            title={m.event_a2a_task({ id: event.task_id })}
-            class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) hover:text-(--accent)"
-          >T·{shortId(event.task_id)}</a>
+          {#if selfScoped}
+            <TagBadge class="font-mono" title={m.event_a2a_task({ id: event.task_id })}>T·{shortId(event.task_id)}</TagBadge>
+          {:else}
+            <a
+              data-sveltekit-reload
+              href={scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.task_id }) /* drilldown-ok: the task's other calls, no figure */)}
+              onclick={(e) => e.stopPropagation()}
+              title={m.event_a2a_task({ id: event.task_id })}
+              class="rounded-sm px-1.5 py-0.5 font-mono hover:underline {tagClasses('neutral')}"
+            >T·{shortId(event.task_id)}</a>
+          {/if}
         {/if}
         {#if event.context_id}
-          <a
-            data-sveltekit-reload
-            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.context_id }) /* drilldown-ok: the context's other calls, no figure */)}
-            onclick={(e) => e.stopPropagation()}
-            title={m.event_a2a_context({ id: event.context_id })}
-            class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) hover:text-(--accent)"
-          >C·{shortId(event.context_id)}</a>
+          {#if selfScoped}
+            <TagBadge class="font-mono" title={m.event_a2a_context({ id: event.context_id })}>C·{shortId(event.context_id)}</TagBadge>
+          {:else}
+            <a
+              data-sveltekit-reload
+              href={scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.context_id }) /* drilldown-ok: the context's other calls, no figure */)}
+              onclick={(e) => e.stopPropagation()}
+              title={m.event_a2a_context({ id: event.context_id })}
+              class="rounded-sm px-1.5 py-0.5 font-mono hover:underline {tagClasses('neutral')}"
+            >C·{shortId(event.context_id)}</a>
+          {/if}
         {/if}
       </div>
     </button>
@@ -191,10 +190,10 @@
     <!-- The call was refused — or, under an observing policy, would have been —
          with the rule that matched it. -->
     {#if event.blocked}
-      <div class="px-4 py-2 text-xs border-t border-(--warning-border) bg-(--warning-bg)">
-        <span class="font-semibold text-(--warning)">{event.blocked.not_applied ? m.event_a2a_would_block() : m.event_a2a_blocked()}</span>
-        <span class="text-(--text-secondary)">{event.blocked.rule_title ?? event.blocked.reason}</span>
-      </div>
+      <FormError severity={event.blocked.not_applied ? 'warning' : 'error'} class="mx-4 my-2">
+        <span class="font-semibold">{event.blocked.not_applied ? m.event_a2a_would_block() : m.event_a2a_blocked()}</span>
+        {event.blocked.rule_title ?? event.blocked.reason}
+      </FormError>
     {/if}
 
     {#each guardrails as g, i (i)}
@@ -203,29 +202,25 @@
       </div>
     {/each}
 
-    {#if event.error_message && !expanded}
-      <div class="px-4 py-2 text-xs text-(--error) font-mono border-t border-(--error)/30 bg-(--error-bg)">
-        {event.error_message}
-      </div>
-    {/if}
+    {#if !expanded}<FormError message={event.error_message} class="mx-4 my-2" />{/if}
 
     {#if expanded}
       <div class="border-t border-(--border) divide-y divide-(--border)">
         {#if requestBlocks.length > 0}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{m.event_a2a_message()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">{m.event_a2a_message()}</p>
             <ContentBlocks blocks={requestBlocks} />
           </div>
         {/if}
         {#if responseBlocks.length > 0}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{m.event_a2a_reply()}</p>
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">{m.event_a2a_reply()}</p>
             <ContentBlocks blocks={responseBlocks} />
           </div>
         {/if}
         {#each artifacts as artifact, i (i)}
           <div class="px-4 py-2.5">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">
+            <p class="text-xs font-semibold text-(--text-secondary) mb-1">
               {m.event_a2a_artifact()}
               <span class="font-mono normal-case text-(--text-primary)">{artifact.name ?? artifact.artifact_id}</span>
             </p>
@@ -236,9 +231,7 @@
           </div>
         {/each}
         {#if event.error_message}
-          <div class="px-4 py-2 text-xs text-(--error) font-mono bg-(--error-bg)">
-            {event.error_message}
-          </div>
+          <div class="px-4 py-2"><FormError message={event.error_message} /></div>
         {/if}
       </div>
     {/if}

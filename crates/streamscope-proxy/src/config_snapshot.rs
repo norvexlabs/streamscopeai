@@ -229,6 +229,7 @@ mod tests {
                 apps: None,
                 settings: std::collections::HashMap::new(),
                 transform_programs: vec![],
+                transform_profiles: vec![],
                 mcp_upstream_servers: vec![],
                 mcp_virtual_servers: vec![],
                 mcp_virtual_routes: vec![],

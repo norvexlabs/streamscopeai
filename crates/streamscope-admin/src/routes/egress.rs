@@ -46,6 +46,8 @@ pub struct EgressSettings {
     pub extensions: Vec<String>,
     /// The destinations a tenant exports its sessions to.
     pub export: Vec<String>,
+    /// The chat channels and webhooks a tenant has its notifications sent to.
+    pub notifications: Vec<String>,
 }
 
 /// `PATCH /api/v1/admin/global/egress` — absent leaves a list, `null` or `[]`
@@ -80,6 +82,9 @@ pub struct UpdateEgressSettings {
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<Vec<String>>)]
     pub export: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub notifications: Option<Option<Vec<String>>>,
 }
 
 impl UpdateEgressSettings {
@@ -95,6 +100,7 @@ impl UpdateEgressSettings {
             (Surface::UpstreamToken, self.upstream_token),
             (Surface::Extensions, self.extensions),
             (Surface::Export, self.export),
+            (Surface::Notifications, self.notifications),
         ]
         .into_iter()
         .filter_map(|(surface, change)| change.map(|list| (surface, list.unwrap_or_default())))
@@ -115,6 +121,7 @@ impl EgressSettings {
             upstream_token: take(Surface::UpstreamToken),
             extensions: take(Surface::Extensions),
             export: take(Surface::Export),
+            notifications: take(Surface::Notifications),
         }
     }
 }
@@ -146,7 +153,7 @@ async fn current(state: &AdminState) -> Result<EgressSettings, ApiError> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/egress",
+    path = "/egress",
     tag = "Settings",
     responses(
         (status = 200, description = "Every surface's internal-egress allowlist", body = EgressSettings),
@@ -162,7 +169,7 @@ pub async fn get_egress(State(state): State<Arc<AdminState>>) -> Result<Json<Egr
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/global/egress",
+    path = "/egress",
     tag = "Settings",
     request_body = UpdateEgressSettings,
     responses(

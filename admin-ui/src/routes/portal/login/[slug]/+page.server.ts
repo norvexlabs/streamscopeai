@@ -6,7 +6,7 @@ import { getTenantAuthInfo } from '#lib/server/tenant-auth.js';
 import { portalServer } from '#lib/portal-server-client.js';
 import { safeReturnTo } from '#lib/server/return-to.js';
 import { m } from '#lib/paraglide/messages.js';
-import { cookiesAreSecure } from '#lib/server/cookie-security.js';
+import { openSession } from '#lib/server/session-cookies.js';
 
 export const load: PageServerLoad = async ({ params, cookies, url }) => {
   if (cookies.get('portal_session')) {
@@ -47,24 +47,7 @@ export const actions: Actions = {
         });
       }
 
-      // Path-scoped to /portal/t/<slug> so multiple tenants' portal sessions
-      // coexist in one browser jar.
-      cookies.set('portal_session', data.token, {
-        path: `/portal/t/${params.slug}`,
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: cookiesAreSecure(),
-        maxAge: 60 * 60 * 8,
-      });
-
-      // Cross-path "last tenant" hint for the `/` landing.
-      cookies.set('portal_tenant', params.slug, {
-        path: '/',
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: cookiesAreSecure(),
-        maxAge: 60 * 60 * 24 * 90,
-      });
+      openSession(cookies, 'portal', params.slug, data);
     } catch (e) {
       if (e && typeof e === 'object' && 'status' in e) throw e;
       return fail(500, { error: m.portal_login_auth_service_failed(), email });

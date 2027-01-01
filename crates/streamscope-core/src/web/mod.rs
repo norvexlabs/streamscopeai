@@ -139,8 +139,8 @@ const BUILTIN_WEB_TOOLS: [BuiltinTool; 2] = [
 
 /// Compute the deterministic per-tenant `mcp_upstream_servers.id` for the
 /// built-in web-search row. Stable across instances and migrations.
-pub fn builtin_upstream_id(tenant_id: uuid::Uuid) -> uuid::Uuid {
-    uuid::Uuid::new_v5(&NAMESPACE_WEB, tenant_id.as_bytes())
+pub fn builtin_upstream_id(tenant_id: crate::config::TenantId) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&NAMESPACE_WEB, tenant_id.uuid().as_bytes())
 }
 
 /// Decrypt a base64-encoded AES-256-GCM ciphertext produced by
@@ -164,8 +164,8 @@ mod tests {
 
     #[test]
     fn builtin_upstream_id_is_stable_and_unique() {
-        let t1 = uuid::Uuid::from_u128(1);
-        let t2 = uuid::Uuid::from_u128(2);
+        let t1 = crate::config::TenantId::from_config(uuid::Uuid::from_u128(1));
+        let t2 = crate::config::TenantId::from_config(uuid::Uuid::from_u128(2));
         let a = builtin_upstream_id(t1);
         let b = builtin_upstream_id(t1);
         let c = builtin_upstream_id(t2);

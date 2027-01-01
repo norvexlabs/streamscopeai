@@ -14,14 +14,12 @@ export type ListUse = components['schemas']['DestinationListUse'];
 /**
  * One place a list is attached, as its chip reads: the Web tool, the sandbox
  * of a Portal & clients profile, or one of its network presets — named, so a
- * list several profiles attach shows which ones. A profile not in
- * `profileNames` (not read yet) is left unnamed rather than shown by its id.
+ * list several profiles attach shows which ones.
  */
-export function useLabel(use: ListUse, profileNames: ReadonlyMap<string, string>): string {
+export function useLabel(use: ListUse): string {
   const used = (what: string) => (use.mode === 'allow' ? m.destination_use_allow({ what }) : m.destination_use_block({ what }));
   if (use.consumer === 'web') return used(m.destination_use_web());
-  const profile = use.profile_id ? profileNames.get(use.profile_id) : undefined;
-  const where = [profile, use.consumer === 'preset' ? use.preset : undefined].filter(Boolean).join(' / ');
+  const where = [use.profile_name, use.consumer === 'preset' ? use.preset : undefined].filter(Boolean).join(' / ');
   const what = used(use.consumer === 'preset' ? m.destination_use_preset() : 'Sandbox');
   return where ? `${what} · ${where}` : what;
 }

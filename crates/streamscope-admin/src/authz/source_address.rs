@@ -25,7 +25,6 @@ use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap};
 use streamscope_core::middleware::ip_rate_limit::AttestedSource;
 use streamscope_mcp_auth::ip_prefix::IpPrefix;
-use uuid::Uuid;
 
 use crate::db::tenant::TenantId;
 use crate::routes::{ApiError, ApiErrorCode};
@@ -49,8 +48,8 @@ pub enum Administration {
 }
 
 impl Administration {
-    pub fn of_tenant(tenant_id: Uuid) -> Self {
-        if tenant_id == TenantId::SYSTEM.as_uuid() { Self::Platform } else { Self::Organisation }
+    pub fn of_tenant(tenant_id: TenantId) -> Self {
+        if tenant_id == TenantId::SYSTEM { Self::Platform } else { Self::Organisation }
     }
 
     /// For a sign-in, before the tenant is looked up. A slug that names no
@@ -108,12 +107,12 @@ impl Admitted {
 
     /// Whether the proof is for `tenant_id`'s list: a proof for one scope opens
     /// nothing in the other.
-    pub fn covers(self, tenant_id: Uuid) -> bool {
+    pub fn covers(self, tenant_id: TenantId) -> bool {
         self.0 == Administration::of_tenant(tenant_id)
     }
 
     #[cfg(test)]
-    pub fn for_test(tenant_id: Uuid) -> Self {
+    pub fn for_test(tenant_id: TenantId) -> Self {
         Self(Administration::of_tenant(tenant_id), AttestedSource::Inside)
     }
 }
@@ -313,9 +312,9 @@ mod tests {
 
     #[test]
     fn the_platform_is_the_system_tenant_by_id_and_by_slug() {
-        assert_eq!(Administration::of_tenant(TenantId::SYSTEM.as_uuid()), Administration::Platform);
+        assert_eq!(Administration::of_tenant(TenantId::SYSTEM), Administration::Platform);
         assert_eq!(Administration::of_slug("system"), Administration::Platform);
-        assert_eq!(Administration::of_tenant(Uuid::new_v4()), Administration::Organisation);
+        assert_eq!(Administration::of_tenant(TenantId::mint()), Administration::Organisation);
         for slug in ["acme", "", "System", "system ", "no-such-tenant"] {
             assert_eq!(Administration::of_slug(slug), Administration::Organisation, "{slug:?}");
         }
@@ -325,8 +324,7 @@ mod tests {
 
     #[test]
     fn a_proof_covers_its_own_scope_only() {
-        let organisation = Uuid::new_v4();
-        let system = TenantId::SYSTEM.as_uuid();
+        let (organisation, system) = (TenantId::mint(), TenantId::SYSTEM);
         assert!(Admitted::for_test(organisation).covers(organisation));
         assert!(Admitted::for_test(system).covers(system));
         assert!(!Admitted::for_test(organisation).covers(system));

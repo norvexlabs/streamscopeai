@@ -3,6 +3,7 @@
   /** The sensitivity of the search for personal information. The number behind a band is
    *  never shown, and stays as stored until another band is picked. */
   import { BAND_NAME, BANDS, bandOf, FOLLOW, followLabel, heldBand, thresholdOf, type Band, type Follow } from '#lib/guardrailPolicy.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
 
@@ -31,4 +32,4 @@
     {#each BANDS as band (band)}<option value={band}>{BAND_NAME[band]}</option>{/each}
   </SelectInput>
 </FormField>
-{#if held}<p class="text-xs text-(--warning) mt-1" data-testid="sensitivity-held">{m.guardrail_sensitivity_held({ band: BAND_NAME[held] })}</p>{/if}
+{#if held}<FormError severity="info" class="mt-2 max-w-sm" message={m.guardrail_sensitivity_held({ band: BAND_NAME[held] })} data-testid="sensitivity-held" />{/if}

@@ -11,6 +11,7 @@
   import { thref } from '#lib/tenant.js';
   import { page } from '$app/state';
   import { agentWorkspaceId } from '#lib/scope.svelte.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
 
   interface Props {
@@ -58,7 +59,7 @@
   const servingOffered = $derived(servingModel.filter((m) => m.granted_to_agent));
 </script>
 
-{#snippet give(text: string)}<a href={accessHref} class="text-(--accent) hover:underline">{text}</a>{/snippet}
+{#snippet give(text: string)}<a href={accessHref} class="underline">{text}</a>{/snippet}
 
 <SelectInput bind:value {disabled} {id} {onchange}>
   {#if emptyLabel !== undefined}
@@ -87,25 +88,17 @@
       {m.model_select_by_name({ aliases: servingOffered.map((o) => o.alias).join(', ') })}
     </p>
   {:else}
-    <p class="text-xs text-(--warning) mt-1.5">
-      {m.model_select_no_grant_name()} {@render give(m.model_select_give())}.
-    </p>
+    <FormError severity="warning" class="mt-1.5">{m.model_select_no_grant_name()} {@render give(m.model_select_give())}.</FormError>
   {/if}
 {:else if value && !byAlias}
-  <p class="text-xs text-(--warning) mt-1.5">
-    {m.model_select_no_route({ name: value })}
-  </p>
+  <FormError severity="warning" class="mt-1.5" message={m.model_select_no_route({ name: value })} />
 {:else if byAlias && !byAlias.granted_to_agent}
-  <p class="text-xs text-(--warning) mt-1.5">
-    {m.model_select_no_grant({ name: byAlias.alias })} {@render give(m.model_select_give())}.
-  </p>
+  <FormError severity="warning" class="mt-1.5">{m.model_select_no_grant({ name: byAlias.alias })} {@render give(m.model_select_give())}.</FormError>
 {:else if byAlias && grantedTargets(byAlias).length > 1}
   <p class="text-xs text-(--text-secondary) mt-1.5">
     {m.model_select_routes_to({ targets: grantedTargets(byAlias).map((t) => m.model_select_via({ model: t.upstream_model, server: t.server_name })).join(', ') })}
   </p>
 {/if}
 {#if loaded && offered.length === 0}
-  <p class="text-xs text-(--warning) mt-1.5">
-    {noun === 'LLM' ? m.model_select_no_llm() : m.model_select_no_decision()} {@render give(m.model_select_give_one())}.
-  </p>
+  <FormError severity="warning" class="mt-1.5">{noun === 'LLM' ? m.model_select_no_llm() : m.model_select_no_decision()} {@render give(m.model_select_give_one())}.</FormError>
 {/if}

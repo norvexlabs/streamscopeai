@@ -2,10 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   adminValuesPatch,
   bearerSharedRow,
-  clientHeaderNames,
   declaredInputs,
-  defaultFiller,
-  defaultFillers,
   inputHeaders,
   withHeaderFiller,
   emptyHeaderRow,
@@ -63,35 +60,6 @@ describe('declaredInputs', () => {
 
   it('counts a variable used twice once', () => {
     expect(templateVars('{a}-{a}-{b}', { a: {}, b: {} })).toEqual(['a', 'b']);
-  });
-});
-
-describe('defaultFiller', () => {
-  it('gives a URL-looking input to the administrator', () => {
-    expect(defaultFiller({ id: 'X-Jira-Url', input: {} })).toBe('admin');
-    expect(defaultFiller({ id: 'X-Instance', input: {} })).toBe('admin');
-    expect(defaultFiller({ id: 'X-Target', input: { description: 'Server hostname' } })).toBe('admin');
-    expect(defaultFiller({ id: 'X-Target', input: { placeholder: 'https://jira.example.com' } })).toBe('admin');
-    expect(defaultFiller({ id: 'X-Target', input: { default: 'http://localhost' } })).toBe('admin');
-  });
-
-  it('gives every other input to the user', () => {
-    expect(defaultFiller({ id: 'X-Jira-Token', input: { isSecret: true } })).toBe('user');
-    expect(defaultFiller({ id: 'Authorization/token', input: { description: 'API token' } })).toBe('user');
-  });
-});
-
-describe('defaultFillers', () => {
-  it('gives each header one filler, the administrator\'s when its variables disagree', () => {
-    const r: Remote = {
-      url: 'https://x',
-      headers: [
-        { name: 'X-Auth', value: '{who}@{key}', variables: { who: { description: 'Server hostname' }, key: { isSecret: true } } },
-        { name: 'X-Token', isSecret: true },
-      ],
-    };
-    expect(defaultFillers(declaredInputs(r))).toEqual({ 'X-Auth/who': 'admin', 'X-Auth/key': 'admin', 'X-Token': 'user' });
-    expect(defaultFiller({ id: 'X-Auth/key', input: { isSecret: true } })).toBe('user');
   });
 });
 
@@ -190,14 +158,6 @@ describe('rowWarnings', () => {
   it('is quiet for a sound template and a whole header', () => {
     expect(rowWarnings(bearerSharedRow())).toEqual([]);
     expect(rowWarnings(emptyHeaderRow())).toEqual([]);
-  });
-});
-
-describe('clientHeaderNames', () => {
-  it('lists the lowercase whole headers a client sends', () => {
-    const r: Remote = { ...jira, _meta: { 'ai.streamscope/inputs': { fillers: { 'X-Jira-Url': 'admin', 'X-Jira-Token': 'client', 'Authorization/token': 'admin' } } } };
-    expect(clientHeaderNames(r)).toEqual(['x-jira-token']);
-    expect(clientHeaderNames(jira)).toEqual([]);
   });
 });
 

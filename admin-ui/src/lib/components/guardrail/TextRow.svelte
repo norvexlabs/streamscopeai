@@ -7,18 +7,20 @@
     type Checkpoint, type CheckView, type Draft, type Saved,
   } from '#lib/guardrailPolicy.js';
   import Icon from '#lib/components/Icon.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
 
   interface Props {
     text: Checkpoint;
     saved: Saved;
     draft: Draft;
     detectors: Detector[];
-    readOnly: boolean;
+    /** Another detector can be put on it. */
+    canAdd: boolean;
     saving: boolean;
     onopen: (view: CheckView) => void;
     onadd: () => void;
   }
-  let { text, saved, draft, detectors, readOnly, saving, onopen, onadd }: Props = $props();
+  let { text, saved, draft, detectors, canAdd, saving, onopen, onadd }: Props = $props();
 
   const info = $derived(CHECK_INFO[text]);
   const lines = $derived(
@@ -33,12 +35,12 @@
       return { view, line, locked, on, followed: line.follow !== null && !owns(cell), problem };
     }),
   );
-  const TONE = { off: 'bg-(--bg-elevated) text-(--text-secondary)', observe: 'bg-(--accent)/15 text-(--accent)', enforce: 'bg-(--warning-bg) text-(--warning-text)' } as const;
+  const MODE_COLOR = { off: 'neutral', observe: 'blue', enforce: 'amber' } as const;
 </script>
 
 <div class="grid gap-2 md:grid-cols-[16rem_1fr] md:gap-5 px-5 py-4" data-testid={`text-${text}`}>
   <div class="min-w-0">
-    <h3 class="text-sm font-medium text-(--text-primary)">{info.label}</h3>
+    <h2 class="text-sm font-medium text-(--text-primary)">{info.label}</h2>
     <p class="text-xs text-(--text-secondary) mt-0.5">{info.help}</p>
   </div>
   <div class="min-w-0">
@@ -54,20 +56,20 @@
         >
           {#if locked}<span class="text-(--text-secondary)" title={m.guardrail_locked_by_default()}><Icon name="lock" size="xs" /><span class="sr-only">{m.guardrail_locked()}</span></span>{/if}
           <span class="wrap-anywhere">{detectorName(view)}</span>
-          <span class="px-1.5 py-0.5 rounded-sm text-[11px] font-medium {TONE[line.runs.mode]}">{MODE_NAME[line.runs.mode]}</span>
+          <TagBadge color={MODE_COLOR[line.runs.mode]}>{MODE_NAME[line.runs.mode]}</TagBadge>
           {#if on}<span class="text-xs text-(--text-secondary)">{line.runs.notify ? m.guardrail_level_notify({ level: LEVEL_NAME[line.runs.level] }) : LEVEL_NAME[line.runs.level]}</span>{/if}
           {#if followed}<span class="text-xs text-(--text-secondary)">{m.guardrail_from_default()}</span>{/if}
         </button>
       {:else}
         <span class="text-sm text-(--text-secondary)">{m.guardrail_not_checked()}</span>
       {/each}
-      {#if !readOnly}
+      {#if canAdd}
         <button
           type="button"
           onclick={onadd}
           disabled={saving}
           aria-label={m.guardrail_add_to({ text: info.label })}
-          class="px-2.5 py-1.5 rounded-lg border border-dashed border-(--border) text-sm text-(--accent) hover:border-(--accent) transition-colors"
+          class="px-1 py-1.5 text-xs text-(--accent) hover:underline disabled:opacity-50"
         >{m.guardrail_add()}</button>
       {/if}
     </div>

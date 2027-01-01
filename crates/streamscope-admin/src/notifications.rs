@@ -7,19 +7,19 @@
 //! leader-elected dispatcher ([`crate::alerts`]) delivers `pending` rows to the
 //! configured channels.
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// The kind of a notification. **Append-only** — never rename a variant (the
 /// string is persisted in `notifications.kind` and matched by dispatch /
 /// future UI), add a new one. Mirrors the `AuditBadge` / `ApiErrorCode` rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
     /// A workspace, per-user, or per-key scope reached or exceeded its budget cap.
     BudgetBreach,
-    /// A workspace, per-user, or per-key scope crossed ~80% of its budget cap.
+    /// A workspace, per-user, or per-key scope crossed the organisation's alert
+    /// level of its budget cap.
     BudgetApproaching,
     /// The agent flagged a session at the `major` alert level.
     SessionMajorAlert,
@@ -59,11 +59,31 @@ pub enum NotificationKind {
     /// page list them until each is rotated or revoked.
     KeyMakerLeft,
     /// Developers asked for access ([`crate::routes::access_requests`]). One a
-    /// day for the organisation, whose count grows.
+    /// day for each workspace, whose count grows.
     AccessRequested,
 }
 
 impl NotificationKind {
+    pub const ALL: [Self; 13] = [
+        Self::BudgetBreach,
+        Self::BudgetApproaching,
+        Self::SessionMajorAlert,
+        Self::CredentialExpiring,
+        Self::GuardrailDetection,
+        Self::UpstreamUnhealthy,
+        Self::UpstreamRecovered,
+        Self::ApplianceUpgradeAvailable,
+        Self::AgentAnalysisFailing,
+        Self::EdgeSyncRowsDropped,
+        Self::McpUpstreamUnusable,
+        Self::KeyMakerLeft,
+        Self::AccessRequested,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             NotificationKind::BudgetBreach => "budget_breach",
@@ -118,6 +138,14 @@ pub struct NewNotification {
 /// its periodic tick.
 pub const NOTIFY_PENDING_CHANNEL: &str = "notify_pending";
 
+/// Have the dispatcher look now for what is to be sent, on whichever replica
+/// leads. Propagated, never swallowed: on a caller's transaction a failed
+/// statement aborts it, and its COMMIT would then roll back in silence.
+pub async fn wake_dispatcher(conn: &mut Scoped) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, '')").bind(NOTIFY_PENDING_CHANNEL).execute(&mut *conn).await?;
+    Ok(())
+}
+
 /// Insert a notification, deduplicated on `(tenant_id, dedup_key)`.
 ///
 /// Returns `Ok(true)` when a new row was created (a genuinely new crossing) and
@@ -131,15 +159,17 @@ pub const NOTIFY_PENDING_CHANNEL: &str = "notify_pending";
 /// member-budget notification: "N members of <workspace> passed 80%"). The
 /// first crossing inserts and is delivered once. A later, LARGER count
 /// rewrites that row's title, summary and payload in place — the feed shows
-/// the current count — without delivering it again, which would bring back
-/// the flood the roll-up exists to prevent. A count no larger changes nothing.
+/// the current count — and the channels are told again hours later at the
+/// earliest ([`crate::notify::queue::grew`]): each crossing told at once would
+/// bring back the flood the roll-up exists to prevent. A count no larger
+/// changes nothing.
 /// Returns whether a row was created.
 pub async fn notify_rollup(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     n: NewNotification,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(bool,)> = sqlx::query_as(
+    let row: Option<(bool, Uuid)> = sqlx::query_as(
         "INSERT INTO notifications \
             (tenant_id, workspace_id, kind, severity, dedup_key, title, summary, \
              target_kind, target_id, payload) \
@@ -148,9 +178,9 @@ pub async fn notify_rollup(
             SET title = EXCLUDED.title, summary = EXCLUDED.summary, payload = EXCLUDED.payload \
           WHERE COALESCE((notifications.payload->>'count')::bigint, 0) \
               < COALESCE((EXCLUDED.payload->>'count')::bigint, 0) \
-         RETURNING (xmax = 0)",
+         RETURNING (xmax = 0), id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(n.workspace_id)
     .bind(n.kind.as_str())
     .bind(n.kind.severity())
@@ -165,20 +195,18 @@ pub async fn notify_rollup(
     // `xmax = 0` only on the row this statement inserted; an updated row
     // keeps its delivery state and is not dispatched again.
     let created = row.is_some_and(|r| r.0);
+    if let Some((false, id)) = row {
+        crate::notify::queue::grew(conn, tenant_id, id).await?;
+    }
     if created {
-        // Propagated, never swallowed: on a caller's transaction a failed
-        // statement aborts it, and its COMMIT would then roll back in silence.
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(NOTIFY_PENDING_CHANNEL)
-            .execute(&mut *conn)
-            .await?;
+        wake_dispatcher(conn).await?;
     }
     Ok(created)
 }
 
 pub async fn notify(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     n: NewNotification,
 ) -> Result<bool, sqlx::Error> {
     let created: Option<(Uuid,)> = sqlx::query_as(
@@ -189,7 +217,7 @@ pub async fn notify(
          ON CONFLICT (tenant_id, dedup_key) DO NOTHING \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(n.workspace_id)
     .bind(n.kind.as_str())
     .bind(n.kind.severity())
@@ -203,14 +231,23 @@ pub async fn notify(
     .await?;
 
     if created.is_some() {
-        // Wake the dispatcher immediately (cross-instance via PG NOTIFY).
-        // Propagated, never swallowed: on a caller's transaction a failed
-        // statement aborts it, and its COMMIT would then roll back in silence.
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(NOTIFY_PENDING_CHANNEL)
-            .execute(&mut *conn)
-            .await?;
+        wake_dispatcher(conn).await?;
     }
 
     Ok(created.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stored name, the wire name and the parser are one vocabulary.
+    #[test]
+    fn a_kind_has_one_name() {
+        for kind in NotificationKind::ALL {
+            assert_eq!(serde_json::to_value(kind).expect("a name"), kind.as_str());
+            assert_eq!(NotificationKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(NotificationKind::parse("unknown"), None);
+    }
 }

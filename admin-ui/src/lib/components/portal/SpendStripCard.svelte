@@ -92,7 +92,7 @@
     </ChartCore>
     <div class="absolute inset-0 flex">
       {#each bars as b, i (b.day)}
-        <div class={['flex-1 rounded-sm', { 'bg-(--text-primary)/8': i === picked }]} data-day={b.day}><span class="absolute top-full mt-0.5 text-[10px] leading-3 text-(--text-tertiary)" style="left: {((i + 0.4) / (bars.length - 0.2)) * 100}%; transform: translateX(-50%)" aria-hidden="true">{formatUtcWeekday(b.day)}</span></div>
+        <div class={['flex-1 rounded-sm', { 'bg-(--text-primary)/8': i === picked }]} data-day={b.day}><span class="absolute top-full mt-0.5 text-xs leading-3 text-(--text-tertiary)" style="left: {((i + 0.4) / (bars.length - 0.2)) * 100}%; transform: translateX(-50%)" aria-hidden="true">{formatUtcWeekday(b.day)}</span></div>
       {/each}
     </div>
   </div>

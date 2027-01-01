@@ -21,6 +21,9 @@
 //! No public surface beyond what's pulled into the routes that mount the OAuth
 //! endpoints (admin API) and the routes that validate JWT bearers (proxy).
 
+// A test sets process variables, which is `unsafe`; the product needs none.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod egress;
 pub mod ip_prefix;
 pub mod jwt;

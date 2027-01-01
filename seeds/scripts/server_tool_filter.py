@@ -3,7 +3,6 @@
 # phase = "request"
 # scope = "tools"
 # priority = 50
-# enabled = true
 # app_filter = "claude-code"
 
 import json

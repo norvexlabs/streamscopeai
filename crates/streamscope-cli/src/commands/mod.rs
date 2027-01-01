@@ -1,8 +1,11 @@
 pub mod forget;
+pub mod given_mcp;
+pub mod own_trust;
 pub mod installed_skills;
 pub mod login;
 pub mod logout;
 pub mod network;
+pub mod new_key;
 pub mod project_network;
 pub mod provision;
 pub mod access;

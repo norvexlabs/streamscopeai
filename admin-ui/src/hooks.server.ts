@@ -7,7 +7,7 @@ import { m } from '#lib/paraglide/messages.js';
 import { paraglideMiddleware } from '#lib/paraglide/server.js';
 import { getLocale, getTextDirection } from '#lib/paraglide/runtime.js';
 import { isHeaderAuth } from '#lib/server/auth-mode.js';
-import { isCrossOriginRequest } from '#lib/server/cross-origin.js';
+import { isCrossOriginRequest, ownLoopbackAddress } from '#lib/server/cross-origin.js';
 import { THEME_COOKIE, themeOf } from '#lib/theme.js';
 import { safeSlug } from '#lib/server/slug.js';
 import { adminServer } from '#lib/admin-server-client.js';
@@ -312,6 +312,9 @@ const authHandle: Handle = async ({ event, resolve }) => {
 
   // The probes' route answers before any auth mode's branch can redirect it.
   if (path === '/api/live') return addSecurityHeaders(await resolve(event));
+
+  const own = ownLoopbackAddress(event.request.method, event.request.headers, event.url);
+  if (own) redirect(307, own);
 
   // Before any branch: a cookie (or, in header mode, the proxy's identity
   // headers) would otherwise lend another site's page this browser's session.

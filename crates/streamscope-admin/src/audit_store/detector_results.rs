@@ -15,7 +15,7 @@ use streamscope_core::guardrail::{DetectorKind, GuardrailCategory};
 use uuid::Uuid;
 
 use super::filters::{since_sql, window_sql, A2A_AUDIT_JOIN};
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::routes::audit::Found;
 
 /// What came of one reading.
@@ -151,7 +151,7 @@ pub(crate) fn category_of(stored: Option<&str>, kind: DetectorKind) -> Option<Gu
 /// The results `filter` names; one more than `limit` when there are more.
 pub(crate) async fn list(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     filter: &DetectorResultFilter,
     limit: i64,
     offset: i64,
@@ -184,7 +184,7 @@ pub(crate) async fn list(
         result = filter.result.map_or("", DetectorResultIs::predicate),
     );
     sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(filter.window.0)
         .bind(filter.window.1)
         .bind(&filter.workspaces)
@@ -229,7 +229,7 @@ fn counts_sql() -> String {
 /// found something in counts once.
 pub(crate) async fn totals(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
 ) -> sqlx::Result<RequestCounts> {
@@ -239,7 +239,7 @@ pub(crate) async fn totals(
         window_sql(&["x.timestamp"], 2, 3),
     );
     sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(window.0)
         .bind(window.1)
         .bind(workspaces)
@@ -250,7 +250,7 @@ pub(crate) async fn totals(
 /// The same for each detector that read something, those that found most first.
 pub(crate) async fn tallies(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
 ) -> sqlx::Result<Vec<DetectorTally>> {
@@ -262,7 +262,7 @@ pub(crate) async fn tallies(
         window_sql(&["x.timestamp"], 2, 3),
     );
     sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(window.0)
         .bind(window.1)
         .bind(workspaces)
@@ -273,7 +273,7 @@ pub(crate) async fn tallies(
 /// In how many requests each detector could not read something, by why.
 pub(crate) async fn causes(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
 ) -> sqlx::Result<Vec<(Uuid, String, i64)>> {
@@ -285,7 +285,7 @@ pub(crate) async fn causes(
         DetectorResultIs::NotChecked.predicate(),
     );
     sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(window.0)
         .bind(window.1)
         .bind(workspaces)
@@ -415,7 +415,7 @@ pub(crate) struct Notified {
 }
 
 /// What each detector found since `since` that a profile asked to be told of.
-pub(crate) async fn to_notify(conn: &mut Scoped, tenant_id: Uuid, since: DateTime<Utc>) -> sqlx::Result<Vec<Notified>> {
+pub(crate) async fn to_notify(conn: &mut Scoped, tenant_id: TenantId, since: DateTime<Utc>) -> sqlx::Result<Vec<Notified>> {
     let sql = format!(
         "SELECT x.expert_id AS detector_id, (array_agg(x.expert ORDER BY x.timestamp DESC))[1] AS detector, \
                 COUNT(DISTINCT x.request_id) AS found, COUNT(DISTINCT x.request_id) FILTER ({}) AS blocked, \
@@ -425,7 +425,7 @@ pub(crate) async fn to_notify(conn: &mut Scoped, tenant_id: Uuid, since: DateTim
         since_sql(&["x.timestamp"], 2),
         DetectorResultIs::Flagged.predicate(),
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id).bind(since).fetch_all(&mut *conn).await
+    sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()).bind(since).fetch_all(&mut *conn).await
 }
 
 #[cfg(test)]

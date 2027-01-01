@@ -16,7 +16,7 @@ use crate::audit_store::filters::{
 use crate::audit_store::begin_without_jit;
 use crate::audit_store::failures::{self, final_in};
 use crate::audit_store::grain::Grain;
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::routes::audit::{AuditCacheFilter, AuditCacheMode, AuditKind};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
 use crate::routes::{
@@ -40,7 +40,7 @@ use crate::routes::analytics::{
 /// processing mix, the session count and the spend per currency.
 pub(crate) async fn usage_summary(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -86,7 +86,7 @@ pub(crate) async fn usage_summary(
 
     let summary_sql = format!("{summary_sql_base} WHERE tenant_id = $1{}", filters.where_sql());
     let summary_query =
-        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*summary_sql)).bind(tenant_id));
+        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*summary_sql)).bind(tenant_id.as_uuid()));
 
     // Fetched as a raw row because the per-unit spend columns are generated
     // from the `Unit` vocabulary and cannot be named by a derive; the scalar
@@ -133,7 +133,7 @@ pub(crate) async fn usage_summary(
         sess_filters.where_sql()
     );
     let sess_query =
-        sess_filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sess_sql)).bind(tenant_id));
+        sess_filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sess_sql)).bind(tenant_id.as_uuid()));
     let session_count: i64 = sess_query
         .fetch_one(&mut *conn)
         .await
@@ -152,7 +152,7 @@ pub(crate) async fn usage_summary(
     #[allow(clippy::type_complexity)]
     let sse_query = filters.apply_query_as(
         sqlx::query_as::<_, (Option<i64>, Option<i64>, Option<i64>, Option<i64>)>(sqlx::AssertSqlSafe(&*sse_sql))
-            .bind(tenant_id),
+            .bind(tenant_id.as_uuid()),
     );
     let sse_stats = sse_query.fetch_optional(&mut *conn).await.unwrap_or(None);
 
@@ -248,7 +248,7 @@ pub(crate) async fn usage_summary(
 /// join, which costs several times both.
 async fn period_totals(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: Option<&'static str>,
@@ -266,7 +266,7 @@ async fn period_totals(
 /// from the gateway rows alone.
 async fn gateway_counts(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: Option<&'static str>,
@@ -293,7 +293,7 @@ async fn gateway_counts(
     // Grouped by user, then added up: a hash of the users, where
     // `COUNT(DISTINCT user_id)` beside the counts would sort every request.
     let counts = filters
-        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()))
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -306,7 +306,7 @@ async fn gateway_counts(
 /// scope (it costs several times the read).
 async fn llm_spend(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
 ) -> Result<PeriodTotals, ApiError> {
@@ -328,7 +328,7 @@ async fn llm_spend(
         filters.where_sql()
     );
     let (tokens, amount, currency_count, currency): (i64, f64, i64, Option<String>) = filters
-        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()))
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| {
@@ -343,7 +343,7 @@ async fn llm_spend(
 /// when retention has removed part of it ([`previous_window`]).
 async fn previous_totals(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: Option<&'static str>,
@@ -360,7 +360,7 @@ async fn previous_totals(
 /// leave some out: a request no server was chosen for, and a response-cache hit.
 pub(crate) async fn usage_breakdown(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -576,7 +576,7 @@ pub(crate) async fn usage_breakdown(
     };
 
     let mut sqlx_query =
-        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id));
+        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()));
     if let Some(currency) = current {
         sqlx_query = sqlx_query.bind(currency.as_str().to_owned());
     }
@@ -642,7 +642,7 @@ fn breakdown_drill(
 /// Usage of the window per bucket ([`Grain::of`]).
 pub(crate) async fn usage_timeseries(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -712,7 +712,7 @@ pub(crate) async fn usage_timeseries(
     );
 
     let sqlx_query =
-        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id));
+        filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()));
 
     let mut tx = begin_without_jit(conn).await.map_err(|e| {
         tracing::error!("timeseries query: {e}");
@@ -1163,7 +1163,7 @@ pub(crate) async fn users_keys_dashboard(
 /// The proxy dashboard of the window.
 pub(crate) async fn proxy_dashboard(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     params: &WindowWorkspacesQuery,
@@ -1191,7 +1191,7 @@ pub(crate) async fn proxy_dashboard(
         final = final_in((2, 3)),
     );
     let mut proto_query = sqlx::query_as::<_, ProtocolRow>(sqlx::AssertSqlSafe(&*protocol_sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(start_ts)
         .bind(end_ts);
     if let Some(ref ws) = workspace_ids {
@@ -1221,7 +1221,7 @@ pub(crate) async fn proxy_dashboard(
     );
     let mut trans_query =
         sqlx::query_as::<_, (Option<String>, Option<String>, Option<i64>)>(sqlx::AssertSqlSafe(&*translation_sql))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(start_ts)
             .bind(end_ts);
     if let Some(ref ws) = workspace_ids {
@@ -1328,7 +1328,7 @@ pub(crate) async fn proxy_dashboard(
 /// The failed model requests of the window: by category, by status and by model.
 pub(crate) async fn error_analytics(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -1357,7 +1357,7 @@ pub(crate) async fn error_analytics(
          ORDER BY count DESC, category"
     );
     let cat_query = filters.apply_query_as(
-        sqlx::query_as::<_, ErrorCategoryEntry>(sqlx::AssertSqlSafe(&*cat_sql)).bind(tenant_id),
+        sqlx::query_as::<_, ErrorCategoryEntry>(sqlx::AssertSqlSafe(&*cat_sql)).bind(tenant_id.as_uuid()),
     );
     let mut by_category = cat_query.fetch_all(&mut *conn).await
         .map_err(|e| {
@@ -1386,7 +1386,7 @@ pub(crate) async fn error_analytics(
          ORDER BY count DESC, status_code"
     );
     let status_query = filters.apply_query_as(
-        sqlx::query_as::<_, StatusCodeEntry>(sqlx::AssertSqlSafe(&*status_sql)).bind(tenant_id),
+        sqlx::query_as::<_, StatusCodeEntry>(sqlx::AssertSqlSafe(&*status_sql)).bind(tenant_id.as_uuid()),
     );
     let by_status_code = status_query.fetch_all(&mut *conn).await
         .map_err(|e| {
@@ -1409,7 +1409,7 @@ pub(crate) async fn error_analytics(
          LIMIT 20"
     );
     let model_query = filters.apply_query_as(
-        sqlx::query_as::<_, ModelErrorEntry>(sqlx::AssertSqlSafe(&*model_sql)).bind(tenant_id),
+        sqlx::query_as::<_, ModelErrorEntry>(sqlx::AssertSqlSafe(&*model_sql)).bind(tenant_id.as_uuid()),
     );
     let by_model = model_query.fetch_all(&mut *conn).await
         .map_err(|e| {
@@ -1435,7 +1435,7 @@ pub(crate) async fn error_analytics(
 /// Media endpoint usage of the window.
 pub(crate) async fn media_analytics(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -1530,7 +1530,7 @@ pub(crate) async fn media_analytics(
     );
 
     let direction_rows: Vec<MediaDirectionRow> = {
-        let q = filters.apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*direction_sql)).bind(tenant_id));
+        let q = filters.apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*direction_sql)).bind(tenant_id.as_uuid()));
         // This query IS the response's `directions`, so a failure must surface
         // as one — zeros are indistinguishable from "no media traffic", and the
         // UI has no way to tell them apart.
@@ -1636,7 +1636,7 @@ pub(crate) async fn media_analytics(
 
     let user_rows: Vec<MediaUserRow> = {
         let q = filters
-            .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*user_sql)).bind(tenant_id))
+            .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*user_sql)).bind(tenant_id.as_uuid()))
             .bind(current.as_str().to_owned());
         q.fetch_all(&mut *conn).await.map_err(|e| {
             tracing::error!("media per-user aggregate: {e}");
@@ -1676,7 +1676,7 @@ pub(crate) async fn media_analytics(
          WHERE a.tenant_id = $1{scope} AND ({MEDIA_CALL_SQL} OR a.chat_media_summary IS NOT NULL)"
     );
     let total_requests: i64 = {
-        let q = filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*total_sql)).bind(tenant_id));
+        let q = filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*total_sql)).bind(tenant_id.as_uuid()));
         q.fetch_one(&mut *conn).await.map_err(|e| {
             tracing::error!("media request total: {e}");
             ApiError::internal("database query failed")
@@ -1689,7 +1689,7 @@ pub(crate) async fn media_analytics(
 /// Response-cache activity of the window.
 pub(crate) async fn cache_analytics(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     workspace_ids: Option<Vec<Uuid>>,
@@ -1737,7 +1737,7 @@ pub(crate) async fn cache_analytics(
 
     let rows: Vec<CacheAliasRow> = {
         let q = filters
-            .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+            .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()))
             .bind(current.as_str().to_owned());
         // Every headline figure below is derived from these rows, so a failed
         // query must surface as an error rather than as a zero-savings report
@@ -1763,7 +1763,7 @@ pub(crate) async fn cache_analytics(
         GROUP BY model_requested, cache_mode, b->>'code', b->>'reason'"#
     );
     let skip_rows: Vec<CacheSkipRow> = {
-        let q = filters.apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*skip_sql)).bind(tenant_id));
+        let q = filters.apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*skip_sql)).bind(tenant_id.as_uuid()));
         match q.fetch_all(&mut *conn).await {
             Ok(rows) => rows,
             // The savings figures above are still worth returning, but an empty
@@ -1924,7 +1924,7 @@ pub(crate) async fn cache_analytics(
 /// Gateway-wide totals of the window across every protocol.
 pub(crate) async fn cross_overview(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -1949,7 +1949,7 @@ pub(crate) async fn cross_overview(
         filters.where_sql()
     );
     let q = filters.apply_query_as(
-        sqlx::query_as::<_, CrossOverviewRow>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id),
+        sqlx::query_as::<_, CrossOverviewRow>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()),
     );
     let r = q.fetch_one(&mut *conn).await.map_err(|e| {
         tracing::error!("cross overview: {e}");
@@ -1970,7 +1970,7 @@ pub(crate) async fn cross_overview(
         sess_filters.where_sql()
     );
     let total_sessions: i64 = sess_filters
-        .apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sess_sql)).bind(tenant_id))
+        .apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sess_sql)).bind(tenant_id.as_uuid()))
         .fetch_one(&mut *conn)
         .await
         .unwrap_or_else(|e| {
@@ -2010,7 +2010,7 @@ pub(crate) async fn cross_overview(
 /// Gateway-wide traffic of the window per bucket, across every protocol.
 pub(crate) async fn cross_timeseries(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -2039,7 +2039,7 @@ pub(crate) async fn cross_timeseries(
         filters.where_sql()
     );
     let q = filters.apply_query_as(
-        sqlx::query_as::<_, CrossTimeseriesRow>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id),
+        sqlx::query_as::<_, CrossTimeseriesRow>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()),
     );
     let rows = q.fetch_all(&mut *conn).await.map_err(|e| {
         tracing::error!("cross timeseries: {e}");
@@ -2090,7 +2090,7 @@ pub(crate) async fn cross_timeseries(
 /// The top upstreams of the window per bucket.
 pub(crate) async fn cross_upstream_timeseries(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
@@ -2208,7 +2208,7 @@ pub(crate) async fn cross_upstream_timeseries(
 
     let q = filters.apply_query_as(
         sqlx::query_as::<_, UpstreamBucketRow>(sqlx::AssertSqlSafe(&*sql))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(start_ts)
             .bind(end_ts)
             .bind(limit),
@@ -2289,7 +2289,7 @@ pub(crate) struct TenantUsageTotals {
 async fn spend_by_currency(
     conn: &mut Scoped,
     head: &'static str,
-    tenant: Uuid,
+    tenant: TenantId,
     binds_tenant: bool,
     filters: &AnalyticsFilterBuilder,
 ) -> sqlx::Result<Vec<SpendBreakdown>> {
@@ -2300,7 +2300,7 @@ async fn spend_by_currency(
     );
     let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     if binds_tenant {
-        q = q.bind(tenant);
+        q = q.bind(tenant.as_uuid());
     }
     let rows = filters.apply_query(q).fetch_all(&mut *conn).await?;
     Ok(crate::routes::read_spend_breakdowns(&rows, tenant))
@@ -2309,7 +2309,7 @@ async fn spend_by_currency(
 /// One tenant's totals over the window, its agent workspace left out.
 pub(crate) async fn tenant_usage_totals(
     conn: &mut Scoped,
-    tenant: Uuid,
+    tenant: TenantId,
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
 ) -> sqlx::Result<TenantUsageTotals> {

@@ -10,6 +10,8 @@
 //!   seed updates (overwrites builtins, skips user-edited entries, adds new ones).
 //! - `sync_all_tenants()` — convenience wrapper that syncs all non-SYSTEM tenants.
 
+use streamscope_core::ids::ProfileId;
+
 use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::db::Global;
 use crate::seed_loader::SeedLoader;
@@ -85,7 +87,7 @@ impl SeedGroup {
     async fn write(
         self,
         c: &mut Scoped,
-        tid: uuid::Uuid,
+        tid: TenantId,
         loader: &SeedLoader,
         seeding: Seeding,
     ) -> Result<(), sqlx::Error> {
@@ -117,7 +119,7 @@ impl SeedGroup {
 /// for one that pre-dates a feature.
 async fn write_workspaces(
     c: &mut Scoped,
-    tid: uuid::Uuid,
+    tid: TenantId,
     seeding: Seeding,
 ) -> Result<(), sqlx::Error> {
     // Must precede agent provisioning — the agent key binds to a workspace.
@@ -159,6 +161,7 @@ async fn write_workspaces(
         seed_default_expert_membership(&mut *c, tid).await?;
         seed_default_expert_watermarks(&mut *c, tid).await?;
         crate::routes::client_access_profiles::create_default_profile(&mut *c, tid).await?;
+        crate::safe_start::start_safe(&mut *c, tid).await?;
     }
     // The Agent workspace — must precede agent provisioning (the agent key binds
     // here). Creating it also pins its QoS class; an existing one is left alone,
@@ -182,10 +185,9 @@ async fn write_workspaces(
 /// behind it. Follow the commit with [`finish_new_tenant`].
 pub async fn seed_new_tenant(tx: &mut Scoped, tenant_id: TenantId) -> Result<(), sqlx::Error> {
     let loader = SeedLoader::new();
-    let tid = tenant_id.as_uuid();
     for group in SEED_GROUPS {
         group
-            .write(tx, tid, &loader, Seeding::Create)
+            .write(tx, tenant_id, &loader, Seeding::Create)
             .await
             .inspect_err(|e| tracing::error!(%tenant_id, group = group.name(), "seed new tenant: {e}"))?;
     }
@@ -244,7 +246,7 @@ pub async fn sync_seeds_for_tenant(
     // keep two replicas booting together from handing two rows one handle.
     let seed_keys = loader.destination_list_keys();
     if !run_seed_group(pool, tenant_id, "destination list handles", async |c| {
-        crate::routes::destination_lists::assign_handles(c, tenant_id.as_uuid(), &seed_keys).await.map(|_| ())
+        crate::routes::destination_lists::assign_handles(c, tenant_id, &seed_keys).await.map(|_| ())
     })
     .await
     {
@@ -263,13 +265,12 @@ pub async fn sync_seeds_for_tenant(
         return;
     }
 
-    let tid = tenant_id.as_uuid();
     // `&=` and not `&&=`: every group must run even after one fails. `ok` gates
     // only the stamp write, so a failed group is retried on the next boot.
     let mut ok = true;
     for group in SEED_GROUPS {
         ok &= run_seed_group(pool, tenant_id, group.name(), async |c| {
-            group.write(c, tid, loader, Seeding::Reconcile).await
+            group.write(c, tenant_id, loader, Seeding::Reconcile).await
         })
         .await;
     }
@@ -306,7 +307,7 @@ async fn seed_tail(pool: &crate::db::Db, tenant_id: TenantId) -> bool {
     // Idempotent: ON CONFLICT DO NOTHING on every insert.
     ok &= match TenantConn::acquire(pool, tenant_id).await {
         Ok(mut db) => {
-            let tid = db.tenant_uuid();
+            let tid = db.tenant_id();
             seed_builtin_web(tid, db.conn()).await
         }
         Err(e) => {
@@ -451,7 +452,7 @@ pub async fn sync_all_tenants(pool: &crate::db::Db) {
 /// user-create, and startup sync.
 pub(crate) async fn ensure_default_workspace(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     // Idempotent on `role = 'default'` (one default workspace per tenant), so the
     // re-runnable seed never inserts a duplicate.
@@ -460,14 +461,14 @@ pub(crate) async fn ensure_default_workspace(
          SELECT $1, 'Default', 'The built-in workspace. Add members and grant it providers and MCP servers like any other.', 'default' \
          WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE tenant_id = $1 AND role = 'default')",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await?;
 
     sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'default'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *conn)
     .await
 }
@@ -496,7 +497,7 @@ pub(crate) async fn ensure_default_workspace(
 /// Returns the Agent workspace id.
 pub(crate) async fn ensure_agent_workspace(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     // Insert iff absent; RETURNING tells us whether THIS call created it, so the
     // one-time bootstrap (grants + all-policy-kinds-off) doesn't clobber later
@@ -508,7 +509,7 @@ pub(crate) async fn ensure_agent_workspace(
          ON CONFLICT DO NOTHING \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -524,7 +525,7 @@ pub(crate) async fn ensure_agent_workspace(
                  ON CONFLICT DO NOTHING",
             )
             .bind(id)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .execute(&mut *conn)
             .await?;
 
@@ -542,7 +543,7 @@ pub(crate) async fn ensure_agent_workspace(
                  ON CONFLICT (tenant_id, workspace_id, kind) DO NOTHING",
             )
             .bind(id)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .execute(&mut *conn)
             .await?;
 
@@ -559,7 +560,7 @@ pub(crate) async fn ensure_agent_workspace(
             sqlx::query_scalar::<_, uuid::Uuid>(
                 "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'agent'",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_one(&mut *conn)
             .await?
         }
@@ -581,7 +582,7 @@ pub(crate) async fn ensure_agent_workspace(
 /// (`inline_ai::provision_inline_ai_for_tenant`), like the agent's.
 pub(crate) async fn ensure_inline_ai_workspace(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<(), sqlx::Error> {
     // `counts_toward_tenant_budget = false`: an intercepted call is funded on
     // the end user's own provider account, so the organisation's budget is not
@@ -593,7 +594,7 @@ pub(crate) async fn ensure_inline_ai_workspace(
          WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE tenant_id = $1 AND role = 'inline') \
          ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await
     .map(drop)
@@ -604,21 +605,21 @@ pub(crate) async fn ensure_inline_ai_workspace(
 /// no-op. Returns the default profile id.
 pub(crate) async fn ensure_default_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     kind: &str,
     name: &str,
     description: &str,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     // The Default profile is the base — it inherits nothing, so it is itself
     // standalone (its bucket is its own content). A tool policy starts in
-    // Observe, written here and only here: the insert is a no-op on an existing
+    // Enforce, written here and only here: the insert is a no-op on an existing
     // tenant, so a restart never resets a mode an administrator chose.
     sqlx::query(
         "INSERT INTO profiles (tenant_id, kind, name, description, is_default, standalone, tool_enforcement) \
-         VALUES ($1, $2, $3, $4, true, true, CASE WHEN $2 = 'tools' THEN 'observe' END) \
+         VALUES ($1, $2, $3, $4, true, true, CASE WHEN $2 = 'tools' THEN 'enforce' END) \
          ON CONFLICT (tenant_id, kind, name) DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(kind)
     .bind(name)
     .bind(description)
@@ -628,7 +629,7 @@ pub(crate) async fn ensure_default_profile(
     sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM profiles WHERE tenant_id = $1 AND kind = $2 AND is_default = true",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(kind)
     .fetch_one(&mut *conn)
     .await
@@ -638,7 +639,7 @@ pub(crate) async fn ensure_default_profile(
 /// seeder can stamp each seeded rule's `profile_id`.
 pub(crate) async fn ensure_default_tool_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     ensure_default_profile(
         conn,
@@ -654,7 +655,7 @@ pub(crate) async fn ensure_default_tool_profile(
 /// is the built-in policy, so no content seed is required.
 pub(crate) async fn ensure_default_guardrail_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     ensure_default_profile(
         conn,
@@ -666,13 +667,12 @@ pub(crate) async fn ensure_default_guardrail_profile(
     .await
 }
 
-/// Provision the tenant's default **transform** profile (the shared base) — the
-/// fallback for workspaces with no explicit transform selection. Builtin programs
-/// seed onto it (`profile_id` NOT NULL); a Layered profile inherits them, a
-/// Standalone owns its own. Returns its id so the seeder can stamp each program.
+/// Provision the tenant's default **transform** profile: what a workspace with no
+/// choice of its own runs, and what a Layered profile is built on. It starts with
+/// every program off.
 pub(crate) async fn ensure_default_transform_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
     ensure_default_profile(
         conn,
@@ -685,74 +685,74 @@ pub(crate) async fn ensure_default_transform_profile(
 }
 
 /// Provision the tenant's default **expert** profile (the shared base). Its
-/// membership is seeded with all enabled experts via
-/// [`seed_default_expert_membership`]; a Layered profile inherits this set, a
-/// Standalone profile owns its own. Returns its id.
+/// experts are switched on by [`seed_default_expert_membership`]. Returns its id.
 pub(crate) async fn ensure_default_expert_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<uuid::Uuid, sqlx::Error> {
-    let id = ensure_default_profile(
+    // It names no LLM: its experts wait, asking nobody, until an administrator
+    // chooses one.
+    ensure_default_profile(
         conn,
         tenant_id,
         "expert",
         "Default",
         "The tenant default expert profile — the experts applied to every workspace that has not selected another profile.",
     )
-    .await?;
-
-    // The Default carries the tenant's baseline judge model (other expert
-    // profiles inherit it while their own `model` is NULL). Set only while
-    // unset — never overwrite an admin's choice on restart.
-    sqlx::query("UPDATE profiles SET model = $2 WHERE id = $1 AND model IS NULL")
-        .bind(id)
-        .bind(crate::agent::DEFAULT_AGENT_MODEL)
-        .execute(&mut *conn)
-        .await?;
-
-    Ok(id)
+    .await
 }
 
-/// Seed the Default expert profile's membership with every enabled, non-suppressed
-/// expert (the shared base). Called ONCE at tenant creation — NOT on restart sync,
-/// because the Default is admin-editable and re-seeding would silently revert a
-/// trim. Idempotent (`ON CONFLICT DO NOTHING`). To stop an expert everywhere,
-/// disable it (`agent_experts.enabled = false`); a builtin shipped after a tenant
-/// exists joins the Default via an explicit "Reset to seed".
+/// Switch every supplied expert on in the Default expert profile but [`crate::safe_start::STARTS_OFF`], ONCE, at tenant
+/// creation: from then on the Default is the administrator's, and a restart that
+/// wrote it again would silently undo a choice.
 pub(crate) async fn seed_default_expert_membership(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id) \
-         SELECT p.id, e.id, $1 FROM profiles p, agent_experts e \
+        "INSERT INTO expert_profile_members (profile_id, expert_id, tenant_id, enabled) \
+         SELECT p.id, e.id, $1, true FROM profiles p, agent_experts e \
          WHERE p.tenant_id = $1 AND p.kind = 'expert' AND p.is_default \
-           AND e.tenant_id = $1 AND e.enabled AND NOT e.suppressed \
+           AND e.tenant_id = $1 AND NOT e.suppressed AND (e.axis IS NULL OR e.axis <> ALL($2)) \
          ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
+    .bind(crate::safe_start::STARTS_OFF)
     .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-/// The questions a new organisation's guardrail starts with, in no profile: none is
-/// asked until an administrator adds it to one. Written once, at tenant creation:
+/// The questions a new organisation's guardrail starts with, on in its Default profile
+/// on the texts their seed names, where they only record. They name no model: none is
+/// asked until an administrator chooses one. Written once, at tenant creation:
 /// from then on they are the organisation's own.
-async fn create_guardrail_questions(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoader) -> Result<(), sqlx::Error> {
+async fn create_guardrail_questions(tenant_id: TenantId, conn: &mut Scoped, loader: &SeedLoader) -> Result<(), sqlx::Error> {
     for q in loader.load_guardrail_questions().map_err(sqlx::Error::Protocol)? {
         let answers = streamscope_core::decision::Answers::Noul { problem_from: q.problem_from };
-        sqlx::query(
+        let id: Option<uuid::Uuid> = sqlx::query_scalar(
             "INSERT INTO detectors (tenant_id, kind, name, type, instructions, criteria) VALUES ($1, 'question', $2, $3, $4, $5) \
-             ON CONFLICT (tenant_id, name) DO NOTHING",
+             ON CONFLICT (tenant_id, name) DO NOTHING RETURNING id",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&q.name)
         .bind(answers.kind())
         .bind(&q.instructions)
         .bind(answers.criteria())
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
+        for (at, id) in q.records_at.iter().filter_map(|at| id.map(|id| (at, id))) {
+            sqlx::query(
+                "INSERT INTO guardrail_checks (tenant_id, profile_id, checkpoint, kind, mode) \
+                 SELECT $1, id, $2, 'question:' || $3::text, 'observe' FROM profiles \
+                  WHERE tenant_id = $1 AND kind = 'guardrail' AND is_default",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(at.as_str())
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -764,7 +764,7 @@ async fn create_guardrail_questions(tenant_id: uuid::Uuid, conn: &mut Scoped, lo
 /// at first sight from "now" (`seed_profile_watermark`).
 async fn seed_default_expert_watermarks(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO expert_profile_watermarks \
@@ -775,7 +775,7 @@ async fn seed_default_expert_watermarks(
           WHERE m.tenant_id = $1 AND p.kind = 'expert' AND p.is_default \
          ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -807,8 +807,8 @@ const BUILTIN_WEB_VS_DESCRIPTION: &str =
 /// - virtual server `slug` —
 ///   [`streamscope_core::web::BUILTIN_WEB_VIRTUAL_SERVER_SLUG`]
 ///   (`"web"`); tenant-overridable via the standard PATCH endpoint later.
-async fn seed_builtin_web(
-    tenant_id: uuid::Uuid,
+pub(crate) async fn seed_builtin_web(
+    tenant_id: TenantId,
     conn: &mut Scoped,
 ) -> bool {
     use streamscope_core::web::{
@@ -816,7 +816,7 @@ async fn seed_builtin_web(
         BUILTIN_WEB_VIRTUAL_SERVER_SLUG,
     };
 
-    let upstream_id = builtin_upstream_id(tenant_id);
+    let upstream_id = builtin_upstream_id(streamscope_core::config::TenantId::from_config(tenant_id.as_uuid()));
 
     // 1. Upstream row.
     if let Err(e) = sqlx::query(
@@ -830,7 +830,7 @@ async fn seed_builtin_web(
          ON CONFLICT (tenant_id, id) DO NOTHING",
     )
     .bind(upstream_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(BUILTIN_WEB_UPSTREAM_NAME)
     .bind("Gateway-internal web search and fetch.")
     .bind(BUILTIN_WEB_UPSTREAM_URL)
@@ -852,7 +852,7 @@ async fn seed_builtin_web(
          ON CONFLICT (tenant_id, slug) DO NOTHING
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(BUILTIN_WEB_VIRTUAL_SERVER_SLUG)
     .bind("Built-in Web")
     .bind(BUILTIN_WEB_VS_DESCRIPTION)
@@ -873,7 +873,7 @@ async fn seed_builtin_web(
                 "SELECT id FROM mcp_virtual_servers
                  WHERE tenant_id = $1 AND slug = $2",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(BUILTIN_WEB_VIRTUAL_SERVER_SLUG)
             .fetch_one(&mut *conn)
             .await
@@ -895,7 +895,7 @@ async fn seed_builtin_web(
          ) VALUES ($1, $2, $3, '', true, 0)
          ON CONFLICT (tenant_id, virtual_server_id, prefix) DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(vs_id)
     .bind(upstream_id)
     .execute(&mut *conn)
@@ -927,7 +927,7 @@ const BYOK_UPSTREAM_NAMESPACE: uuid::Uuid =
 /// (`ON CONFLICT DO NOTHING`, so an operator's on/off choice survives every
 /// startup sync); called on tenant-create and on every startup sync.
 async fn seed_byok_downstreams(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
 ) -> Result<(), sqlx::Error> {
     for p in crate::seed_loader::provider_catalog().iter().filter(|p| p.byok_builtin) {
@@ -952,7 +952,7 @@ async fn seed_byok_downstreams(
              ON CONFLICT (tenant_id, id) DO NOTHING",
         )
         .bind(upstream_id)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(name)
         .bind(&p.provider)
         .bind(p.effective_byok_api_format())
@@ -972,7 +972,7 @@ async fn seed_byok_downstreams(
               WHERE s.id = $2
                 AND NOT EXISTS (SELECT 1 FROM upstream_server_endpoints e WHERE e.server_id = s.id)",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(upstream_id)
         .bind(url)
         .execute(&mut *conn)
@@ -989,7 +989,7 @@ async fn seed_byok_downstreams(
              ) VALUES ($1, $2, $3, $4, $5, true, true) \
              ON CONFLICT (tenant_id, name) DO NOTHING",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(name)
         .bind("Bring-your-own-key pass-through. Empty by default: every model passes through to the provider with the client's own credential. Add a route to override a specific model with your own (e.g. on-prem) upstream.")
         .bind(&p.provider)
@@ -1007,8 +1007,7 @@ async fn seed_byok_downstreams(
 // Expert enhancements
 // ---------------------------------------------------------------------------
 
-/// Seed expert enhancements (colors, prompt_snippets) for a single tenant connection.
-/// Backfill per-expert colours and prompt-snippet keys.
+/// Give a colour of the palette to each expert of a tenant that has none.
 ///
 /// Returns whether the pass was complete. Per-axis tolerance is deliberate — one
 /// expert's failed UPDATE must not stop the others — which is exactly why this
@@ -1017,81 +1016,22 @@ async fn seed_byok_downstreams(
 /// returned flag into the tenant's stamp, so a partial pass is retried next boot
 /// instead of being skipped until the next release.
 async fn seed_expert_enhancements(conn: &mut Scoped) -> bool {
-    use crate::agent::experts::{default_snippet_keys, EXPERT_COLORS};
+    use crate::agent::experts::EXPERT_COLORS;
 
-    let rows = sqlx::query_as::<_, (uuid::Uuid, String, Vec<String>, Vec<String>, Option<String>, Vec<String>, bool)>(
-        "SELECT id, axis, input_types, output_types, color, prompt_snippets, is_builtin FROM agent_experts ORDER BY axis"
-    )
-    .fetch_all(&mut *conn)
-    .await;
-
+    let rows = sqlx::query_as::<_, (uuid::Uuid, String, Option<String>)>("SELECT id, axis, color FROM agent_experts ORDER BY axis")
+        .fetch_all(&mut *conn)
+        .await;
     let Ok(experts) = rows else {
         tracing::error!("failed to fetch experts for enhancement seeding");
         return false;
     };
     let mut complete = true;
-
-    let used_colors: Vec<String> = experts.iter().filter_map(|e| e.4.clone()).collect();
-    let mut color_idx = 0;
-
-    for (id, axis, input_types, output_types, color, prompt_snippets, is_builtin) in &experts {
-        let mut snippets_changed = false;
-        let mut new_snippets = prompt_snippets.clone();
-        let mut color_changed = false;
-        let mut new_color = color.clone();
-
-        // Only update prompt_snippets for builtins — user-created experts keep theirs
-        if *is_builtin {
-            let expected = default_snippet_keys(input_types, output_types);
-            let has_unknown = prompt_snippets.iter().any(|k| !expected.contains(k));
-            if (prompt_snippets.is_empty() || has_unknown) && *prompt_snippets != expected {
-                new_snippets = expected;
-                snippets_changed = true;
-            }
-        }
-
-        // Color assignment is safe for all experts (only sets if missing)
-        if color.is_none() {
-            while color_idx < EXPERT_COLORS.len() && used_colors.contains(&EXPERT_COLORS[color_idx].to_string()) {
-                color_idx += 1;
-            }
-            if color_idx < EXPERT_COLORS.len() {
-                new_color = Some(EXPERT_COLORS[color_idx].to_string());
-                color_idx += 1;
-                color_changed = true;
-            }
-        }
-
-        // Update builtins: both snippets and color. User-created: color only.
-        if snippets_changed || color_changed {
-            let result = if *is_builtin {
-                sqlx::query(
-                    "UPDATE agent_experts SET prompt_snippets = $2, color = $3 WHERE id = $1 AND is_builtin = true"
-                )
-                .bind(id)
-                .bind(&new_snippets)
-                .bind(&new_color)
-                .execute(&mut *conn)
-                .await
-            } else if color_changed {
-                sqlx::query(
-                    "UPDATE agent_experts SET color = $2 WHERE id = $1"
-                )
-                .bind(id)
-                .bind(&new_color)
-                .execute(&mut *conn)
-                .await
-            } else {
-                continue;
-            };
-
-            match result {
-                Ok(_) => tracing::debug!(axis = %axis, "updated expert enhancements"),
-                Err(e) => {
-                    tracing::error!(axis = %axis, error = %e, "failed to update expert enhancements");
-                    complete = false;
-                }
-            }
+    let mut free = EXPERT_COLORS.iter().filter(|c| !experts.iter().any(|(_, _, used)| used.as_deref() == Some(**c)));
+    for (id, axis, _) in experts.iter().filter(|(_, _, color)| color.is_none()) {
+        let Some(color) = free.next() else { break };
+        if let Err(e) = sqlx::query("UPDATE agent_experts SET color = $2 WHERE id = $1").bind(id).bind(*color).execute(&mut *conn).await {
+            tracing::error!("failed to give the expert '{axis}' a colour: {e}");
+            complete = false;
         }
     }
     complete
@@ -1107,8 +1047,8 @@ async fn seed_expert_enhancements(conn: &mut Scoped) -> bool {
 /// user has not edited or suppressed, and only when a seeded column differs —
 /// the `IS DISTINCT FROM` tuples list exactly the columns `SET` writes (locked
 /// by `every_builtin_upsert_compares_exactly_the_columns_it_sets`).
-pub(crate) const SCRIPT_UPSERT: &str = "INSERT INTO transform_programs (tenant_id, name, description, source, phase, scope, priority, enabled, model_filter, app_filter, trigger_regex, match_mode, is_builtin, profile_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true, $13) \
+pub(crate) const SCRIPT_UPSERT: &str = "INSERT INTO transform_programs (tenant_id, name, description, source, phase, scope, priority, model_filter, app_filter, trigger_regex, match_mode, is_builtin) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true) \
              ON CONFLICT (tenant_id, name) DO UPDATE SET \
                description = EXCLUDED.description, \
                source = EXCLUDED.source, \
@@ -1124,48 +1064,77 @@ pub(crate) const SCRIPT_UPSERT: &str = "INSERT INTO transform_programs (tenant_i
                AND (transform_programs.description, transform_programs.source, transform_programs.phase, transform_programs.scope, transform_programs.priority, transform_programs.model_filter, transform_programs.app_filter, transform_programs.trigger_regex, transform_programs.match_mode) \
                    IS DISTINCT FROM (EXCLUDED.description, EXCLUDED.source, EXCLUDED.phase, EXCLUDED.scope, EXCLUDED.priority, EXCLUDED.model_filter, EXCLUDED.app_filter, EXCLUDED.trigger_regex, EXCLUDED.match_mode)";
 
-async fn sync_scripts(
-    tenant_id: uuid::Uuid,
-    conn: &mut Scoped,
-    loader: &SeedLoader,
-) -> Result<usize, sqlx::Error> {
-    let mut synced = 0usize;
+/// The same rows, written back whatever was done to them: an edited or a deleted
+/// one too. A program of the tenant's own that took the name is left alone.
+const SCRIPT_RESTORE: &str = "INSERT INTO transform_programs (tenant_id, name, description, source, phase, scope, priority, model_filter, app_filter, trigger_regex, match_mode, is_builtin) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true) \
+             ON CONFLICT (tenant_id, name) DO UPDATE SET \
+               description = EXCLUDED.description, \
+               source = EXCLUDED.source, \
+               phase = EXCLUDED.phase, \
+               scope = EXCLUDED.scope, \
+               priority = EXCLUDED.priority, \
+               model_filter = EXCLUDED.model_filter, \
+               app_filter = EXCLUDED.app_filter, \
+               trigger_regex = EXCLUDED.trigger_regex, \
+               match_mode = EXCLUDED.match_mode, \
+               version = transform_programs.version + 1, \
+               is_builtin = true, \
+               suppressed = false, \
+               updated_at = now() \
+             WHERE transform_programs.seeded AND (NOT transform_programs.is_builtin OR transform_programs.suppressed)";
 
-    // Builtin transform programs live on the Default transform profile (the shared
-    // base); profile_id is NOT NULL, so the Default must exist first.
-    let default_transform_id = ensure_default_transform_profile(&mut *conn, tenant_id)
-        .await
-        .inspect_err(|e| {
-            tracing::error!(%tenant_id, "sync scripts: ensure default transform profile failed: {e}")
-        })?;
-
-    for script in loader.load_scripts() {
-        // Upsert: insert new, update existing builtins, skip user-edited.
-        // Note: `enabled` is deliberately excluded from updates — operators may have
-        // toggled scripts on/off, and we don't want to override that choice on restart.
-        // `profile_id` is set only on INSERT (a fresh builtin lands on the Default);
-        // it is intentionally NOT updated, so a user who moved a builtin keeps it.
-        sqlx::query(SCRIPT_UPSERT)
-        .bind(tenant_id)
+async fn write_script(conn: &mut Scoped, tenant_id: TenantId, sql: &'static str, script: &crate::seed_loader::ScriptDef) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(sql)
+        .bind(tenant_id.as_uuid())
         .bind(&script.name)
         .bind(&script.description)
         .bind(&script.source)
         .bind(&script.phase)
         .bind(&script.scope)
         .bind(script.priority)
-        .bind(script.enabled)
         .bind(&script.model_filter)
         .bind(&script.app_filter)
         .bind(&script.trigger_regex)
         .bind(&script.match_mode)
-        .bind(default_transform_id)
         .execute(&mut *conn)
         .await
-        .inspect_err(|e| tracing::error!(name = %script.name, error = %e, "failed to sync script"))?;
-        synced += 1;
+        .inspect_err(|e| tracing::error!(name = %script.name, error = %e, "failed to write a supplied script"))?;
+    Ok(done.rows_affected())
+}
+
+/// Bring the supplied programs back as the release ships them. What a profile says
+/// of one is kept; one that was deleted comes back switched on nowhere. Returns how
+/// many came back.
+pub(crate) async fn restore_scripts(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    scripts: &[crate::seed_loader::ScriptDef],
+) -> Result<i64, sqlx::Error> {
+    let mut restored = 0;
+    for script in scripts {
+        restored += write_script(conn, tenant_id, SCRIPT_RESTORE, script).await?;
     }
-    tracing::debug!(%tenant_id, synced, "synced scripts");
-    Ok(synced)
+    Ok(i64::try_from(restored).unwrap_or(i64::MAX))
+}
+
+/// Write the supplied programs into the catalog: a new one is added, one as we
+/// shipped it is brought up to date, one that was edited or deleted is left alone.
+/// What a profile switches on is never touched, so a new program runs nowhere.
+async fn sync_scripts(
+    tenant_id: TenantId,
+    conn: &mut Scoped,
+    loader: &SeedLoader,
+) -> Result<usize, sqlx::Error> {
+    ensure_default_transform_profile(&mut *conn, tenant_id).await.inspect_err(|e| {
+        tracing::error!(%tenant_id, "sync scripts: ensure default transform profile failed: {e}")
+    })?;
+    let scripts = loader.load_scripts();
+    for script in &scripts {
+        write_script(conn, tenant_id, SCRIPT_UPSERT, script).await?;
+    }
+    tracing::debug!(%tenant_id, synced = scripts.len(), "synced scripts");
+    Ok(scripts.len())
 }
 
 /// Columns the catalog seed writes, in the order the UNNEST arrays are bound.
@@ -1261,7 +1230,7 @@ fn catalog_upsert_sql() -> String {
 /// by `the_catalog_upsert_locks_existing_rows_in_id_order`).
 async fn upsert_catalog_batch(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     entries: &[crate::seed_loader::CatalogEntry],
 ) -> Result<u64, sqlx::Error> {
     if entries.is_empty() {
@@ -1315,7 +1284,7 @@ async fn upsert_catalog_batch(
         .bind(&deprecation)
         .bind(&model_type)
         .bind(&vector_size)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(conn)
         .await?;
 
@@ -1323,7 +1292,7 @@ async fn upsert_catalog_batch(
 }
 
 pub(crate) async fn sync_catalog(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1357,7 +1326,7 @@ pub(crate) const MCP_CATALOG_UPSERT: &str = "INSERT INTO mcp_catalog (tenant_id,
 /// (suppressed) builtin is never overwritten or resurrected. A seed file that
 /// does not parse or validate writes nothing and fails the sync.
 pub(crate) async fn sync_mcp_catalog(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1370,14 +1339,14 @@ pub(crate) async fn sync_mcp_catalog(
 
 /// Upsert already-loaded catalog seed entries (see [`sync_mcp_catalog`]).
 pub(crate) async fn sync_mcp_catalog_entries(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     entries: &[crate::seed_loader::McpCatalogSeed],
 ) -> Result<usize, sqlx::Error> {
     let mut synced = 0usize;
     for entry in entries {
         sqlx::query(MCP_CATALOG_UPSERT)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&entry.source)
             .bind(&entry.source_name)
             .bind(sqlx::types::Json(&entry.server_json))
@@ -1396,8 +1365,8 @@ pub(crate) async fn sync_mcp_catalog_entries(
 /// user has not edited or suppressed, and only when a seeded column differs —
 /// the `IS DISTINCT FROM` tuples list exactly the columns `SET` writes (locked
 /// by `every_builtin_upsert_compares_exactly_the_columns_it_sets`).
-pub(crate) const EXPERT_UPSERT: &str = "INSERT INTO agent_experts (tenant_id, axis, description, prompt, enabled, is_builtin, input_types, output_types, merge_enabled) \
-             VALUES ($1, $2, $3, $4, true, true, $5, $6, $7) \
+pub(crate) const EXPERT_UPSERT: &str = "INSERT INTO agent_experts (tenant_id, axis, description, prompt, is_builtin, input_types, output_types, merge_enabled) \
+             VALUES ($1, $2, $3, $4, true, $5, $6, $7) \
              ON CONFLICT (tenant_id, axis) DO UPDATE SET \
                description = EXCLUDED.description, \
                prompt = EXCLUDED.prompt, \
@@ -1407,18 +1376,26 @@ pub(crate) const EXPERT_UPSERT: &str = "INSERT INTO agent_experts (tenant_id, ax
                AND (agent_experts.description, agent_experts.prompt, agent_experts.input_types, agent_experts.output_types) \
                    IS DISTINCT FROM (EXCLUDED.description, EXCLUDED.prompt, EXCLUDED.input_types, EXCLUDED.output_types)";
 
-async fn sync_experts(
-    tenant_id: uuid::Uuid,
-    conn: &mut Scoped,
-    loader: &SeedLoader,
-) -> Result<usize, sqlx::Error> {
-    let mut synced = 0usize;
+/// The same rows, written back whatever was done to them: an edited or a deleted
+/// one too. An expert of the tenant's own that took the name is left alone.
+const EXPERT_RESTORE: &str = "INSERT INTO agent_experts (tenant_id, axis, description, prompt, is_builtin, input_types, output_types, merge_enabled) \
+             VALUES ($1, $2, $3, $4, true, $5, $6, $7) \
+             ON CONFLICT (tenant_id, axis) DO UPDATE SET \
+               description = EXCLUDED.description, \
+               prompt = EXCLUDED.prompt, \
+               input_types = EXCLUDED.input_types, \
+               output_types = EXCLUDED.output_types, \
+               merge_enabled = EXCLUDED.merge_enabled, \
+               model_override = NULL, \
+               is_builtin = true, \
+               suppressed = false, \
+               updated_at = now() \
+             WHERE agent_experts.seeded \
+               AND (NOT agent_experts.is_builtin OR agent_experts.suppressed OR agent_experts.merge_enabled <> EXCLUDED.merge_enabled)";
 
-    for expert in loader.load_experts() {
-        // `merge_enabled` is set on INSERT only — it is admin state the sync
-        // must never revert (same treatment as `enabled`).
-        sqlx::query(EXPERT_UPSERT)
-        .bind(tenant_id)
+async fn write_expert(conn: &mut Scoped, tenant_id: TenantId, sql: &'static str, expert: &crate::seed_loader::ExpertSeed) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(sql)
+        .bind(tenant_id.as_uuid())
         .bind(&expert.axis)
         .bind(&expert.description)
         .bind(&expert.raw_prompt)
@@ -1427,11 +1404,39 @@ async fn sync_experts(
         .bind(expert.merge_enabled)
         .execute(&mut *conn)
         .await
-        .inspect_err(|e| tracing::error!(axis = %expert.axis, error = %e, "failed to sync expert"))?;
-        synced += 1;
+        .inspect_err(|e| tracing::error!(axis = %expert.axis, error = %e, "failed to write a supplied expert"))?;
+    Ok(done.rows_affected())
+}
+
+/// Bring the supplied experts back as the release ships them, as
+/// [`restore_scripts`] does for the programs.
+pub(crate) async fn restore_experts(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    experts: &[crate::seed_loader::ExpertSeed],
+) -> Result<i64, sqlx::Error> {
+    let mut restored = 0;
+    for expert in experts {
+        restored += write_expert(conn, tenant_id, EXPERT_RESTORE, expert).await?;
     }
-    tracing::debug!(%tenant_id, synced, "synced experts");
-    Ok(synced)
+    Ok(i64::try_from(restored).unwrap_or(i64::MAX))
+}
+
+/// Write the supplied experts into the catalog, as [`sync_scripts`] does the
+/// programs: one that a later release brings runs nowhere until a profile switches
+/// it on. `merge_enabled` is written with a new expert only: it is the
+/// administrator's from then on.
+async fn sync_experts(
+    tenant_id: TenantId,
+    conn: &mut Scoped,
+    loader: &SeedLoader,
+) -> Result<usize, sqlx::Error> {
+    let experts = loader.load_experts();
+    for expert in &experts {
+        write_expert(conn, tenant_id, EXPERT_UPSERT, expert).await?;
+    }
+    tracing::debug!(%tenant_id, synced = experts.len(), "synced experts");
+    Ok(experts.len())
 }
 
 /// The builtin upsert for `prompt_snippets`: it rewrites only a builtin the
@@ -1448,7 +1453,7 @@ pub(crate) const SNIPPET_UPSERT: &str = "INSERT INTO prompt_snippets \
                    IS DISTINCT FROM (EXCLUDED.label, EXCLUDED.content)";
 
 async fn sync_snippets(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1466,7 +1471,7 @@ async fn sync_snippets(
     let mut synced = 0usize;
     for s in &seed_snippets {
         sqlx::query(SNIPPET_UPSERT)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&s.key)
         .bind(&s.label)
         .bind(&s.content)
@@ -1510,7 +1515,7 @@ pub(crate) const QOS_CLASS_UPSERT: &str = "INSERT INTO qos_classes \
 /// class of its own with that name. Skipping one builtin is a far better outcome
 /// than aborting the seed group, which would leave the tenant unstamped.
 async fn sync_qos_classes(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1532,7 +1537,7 @@ async fn sync_qos_classes(
         "SELECT EXISTS (SELECT 1 FROM qos_classes \
          WHERE tenant_id = $1 AND is_default AND NOT suppressed)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *conn)
     .await?;
     // The Agent workspace's pin is the other rule: it is placed once, when the
@@ -1540,14 +1545,14 @@ async fn sync_qos_classes(
     // workspace an admin deliberately put back on the tenant default.
     let first_time: bool =
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM qos_classes WHERE tenant_id = $1")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_one(&mut *conn)
             .await?
             == 0;
     let mut synced = 0usize;
     for c in &classes {
         sqlx::query(QOS_CLASS_UPSERT)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&c.key)
         .bind(&c.name)
         .bind(&c.description)
@@ -1579,7 +1584,7 @@ async fn sync_qos_classes(
 /// guard is what keeps a mint star an admin REMOVED from coming back.
 pub(crate) async fn ensure_qos_class_stars(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     loader: &SeedLoader,
 ) -> Result<(), sqlx::Error> {
     for c in loader.load_qos_classes() {
@@ -1590,7 +1595,7 @@ pub(crate) async fn ensure_qos_class_stars(
                    AND NOT EXISTS (SELECT 1 FROM qos_classes q \
                                    WHERE q.tenant_id = $1 AND q.is_default)",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&c.key)
             .execute(&mut *conn)
             .await?;
@@ -1602,7 +1607,7 @@ pub(crate) async fn ensure_qos_class_stars(
                    AND NOT EXISTS (SELECT 1 FROM qos_classes q \
                                    WHERE q.tenant_id = $1 AND q.mint_default_for = $3)",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&c.key)
             .bind(kind)
             .execute(&mut *conn)
@@ -1620,7 +1625,7 @@ pub(crate) async fn ensure_qos_class_stars(
 /// default must not find it pinned again after a restart.
 pub(crate) async fn ensure_agent_workspace_qos_class(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE workspaces SET qos_class_id = q.id \
@@ -1629,7 +1634,7 @@ pub(crate) async fn ensure_agent_workspace_qos_class(
            AND workspaces.qos_class_id IS NULL \
            AND q.tenant_id = $1 AND q.mint_default_for = 'automation' AND NOT q.suppressed",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(conn)
     .await
     .map(drop)
@@ -1651,7 +1656,7 @@ pub(crate) const APP_UPSERT: &str = "INSERT INTO apps \
                    IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.description, EXCLUDED.url, EXCLUDED.ua_patterns, EXCLUDED.referer_patterns, EXCLUDED.prompt_patterns)";
 
 async fn sync_app_registry(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1668,7 +1673,7 @@ async fn sync_app_registry(
     let mut synced = 0usize;
     for b in &builtins {
         sqlx::query(APP_UPSERT)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&b.id)
         .bind(&b.name)
         .bind(&b.description)
@@ -1701,7 +1706,7 @@ pub(crate) const CLIENT_PROFILE_UPSERT: &str = "INSERT INTO client_profiles \
                    IS DISTINCT FROM (EXCLUDED.label, EXCLUDED.homepage, EXCLUDED.supports_llm, EXCLUDED.supports_mcp, EXCLUDED.launch_command, EXCLUDED.templates)";
 
 async fn sync_client_profiles(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1723,7 +1728,7 @@ async fn sync_client_profiles(
             }
         };
         sqlx::query(CLIENT_PROFILE_UPSERT)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&b.id)
         .bind(&b.label)
         .bind(&b.homepage)
@@ -1748,7 +1753,7 @@ async fn sync_client_profiles(
         "DELETE FROM client_profiles \
          WHERE tenant_id = $1 AND is_builtin AND NOT suppressed AND profile_key <> ALL($2)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&keys)
     .execute(&mut *conn)
     .await
@@ -1776,7 +1781,7 @@ pub(crate) const SKILL_UPSERT: &str = "INSERT INTO skill_library \
 /// Offer the shipped skills: each skill's card, and the version the seed names
 /// beside the ones the library has. It approves nothing and takes nothing away:
 /// a version an administrator approved stays when the seed names a later one.
-async fn sync_skills(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoader) -> Result<usize, sqlx::Error> {
+async fn sync_skills(tenant_id: TenantId, conn: &mut Scoped, loader: &SeedLoader) -> Result<usize, sqlx::Error> {
     let seeds = loader.load_skills().map_err(|e| {
         tracing::error!(%tenant_id, error = %e, "skills seed unusable, nothing synced");
         sqlx::Error::Protocol(e)
@@ -1790,7 +1795,7 @@ async fn sync_skills(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoad
             "SELECT EXISTS (SELECT 1 FROM skill_library WHERE tenant_id = $1 AND name = $2 AND source = $3 \
                AND NOT suppressed AND seed_key IS DISTINCT FROM $4)",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&s.name)
         .bind(&s.source)
         .bind(&s.key)
@@ -1799,7 +1804,7 @@ async fn sync_skills(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoad
         .inspect_err(failed)?;
         if !taken {
             sqlx::query(SKILL_UPSERT)
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(&s.key)
                 .bind(&s.name)
                 .bind(&s.description)
@@ -1817,7 +1822,7 @@ async fn sync_skills(tenant_id: uuid::Uuid, conn: &mut Scoped, loader: &SeedLoad
               WHERE tenant_id = $1 AND name = $2 AND source = $3 AND NOT suppressed \
              ON CONFLICT (tenant_id, skill_id, hash) DO NOTHING",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&s.name)
         .bind(&s.source)
         .bind(&s.hash)
@@ -1852,7 +1857,7 @@ pub(crate) const DESTINATION_LIST_UPSERT: &str = "INSERT INTO destination_lists 
 /// both read.
 async fn convert_network_profiles(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     seed_keys: &[String],
     internet_read: bool,
 ) -> Result<(), sqlx::Error> {
@@ -1861,7 +1866,7 @@ async fn convert_network_profiles(
 }
 
 async fn sync_destination_lists(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1882,7 +1887,7 @@ async fn sync_destination_lists(
             "SELECT EXISTS (SELECT 1 FROM destination_lists \
              WHERE tenant_id = $1 AND (name = $2 OR handle = $3) AND seed_key IS DISTINCT FROM $3)",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&s.name)
         .bind(&s.key)
         .fetch_one(&mut *conn)
@@ -1892,7 +1897,7 @@ async fn sync_destination_lists(
             continue;
         }
         sqlx::query(DESTINATION_LIST_UPSERT)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&s.key)
             .bind(&s.name)
             .bind(&s.description)
@@ -1923,7 +1928,7 @@ async fn sync_destination_lists(
         "SELECT 1 FROM destination_lists \
          WHERE tenant_id = $1 AND is_builtin AND NOT suppressed AND seed_key <> ALL($2) FOR UPDATE",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&keys)
     .execute(&mut *tx)
     .await?;
@@ -1937,7 +1942,7 @@ async fn sync_destination_lists(
                            WHERE p.tenant_id = l.tenant_id \
                              AND (p.document->'allow_lists' ? l.handle OR p.document->'block_lists' ? l.handle))",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&keys)
     .execute(&mut *tx)
     .await
@@ -1948,7 +1953,7 @@ async fn sync_destination_lists(
 }
 
 async fn sync_tool_rules(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
@@ -1992,7 +1997,7 @@ async fn sync_tool_rules(
             tenant_id,
             &rule,
             seq,
-            default_tool_id,
+            ProfileId::new(default_tool_id),
         )
         .await
         .inspect_err(|e| tracing::error!(%tenant_id, error = %e, "failed to sync tool rule"))?;
@@ -2007,7 +2012,7 @@ async fn sync_tool_rules(
 /// still there. A profile the administrator deleted is not made again, and a
 /// rule they edited or deleted stays as they left it ([`crate::routes::tool_rules::upsert_builtin_rule`]).
 async fn sync_tool_profiles(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<(), sqlx::Error> {
@@ -2017,7 +2022,7 @@ async fn sync_tool_profiles(
         "UPDATE seeded_profiles s SET profile_id = NULL FROM profiles p \
          WHERE s.tenant_id = $1 AND p.tenant_id = $1 AND p.id = s.profile_id AND p.is_default",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await?;
     for profile in loader.load_tool_profiles().unwrap_or_default() {
@@ -2026,7 +2031,7 @@ async fn sync_tool_profiles(
         let first = sqlx::query(
             "INSERT INTO seeded_profiles (tenant_id, seed_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&profile.key)
         .execute(&mut *conn)
         .await?
@@ -2035,7 +2040,7 @@ async fn sync_tool_profiles(
         if first {
             let id = create_seeded_tool_profile(conn, tenant_id, &profile.name, &profile.description).await?;
             sqlx::query("UPDATE seeded_profiles SET profile_id = $3 WHERE tenant_id = $1 AND seed_key = $2")
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(&profile.key)
                 .bind(id)
                 .execute(&mut *conn)
@@ -2046,12 +2051,12 @@ async fn sync_tool_profiles(
             "SELECT p.id FROM seeded_profiles s JOIN profiles p ON p.tenant_id = s.tenant_id AND p.id = s.profile_id \
              WHERE s.tenant_id = $1 AND s.seed_key = $2 FOR KEY SHARE OF p",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&profile.key)
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(id) = id {
-            crate::routes::tool_rules::upsert_builtin_rules(conn, tenant_id, &profile.rules, id).await?;
+            crate::routes::tool_rules::upsert_builtin_rules(conn, tenant_id, &profile.rules, ProfileId::new(id)).await?;
         }
     }
     Ok(())
@@ -2062,7 +2067,7 @@ async fn sync_tool_profiles(
 /// profile, and this one takes another.
 async fn create_seeded_tool_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     name: &str,
     description: &str,
 ) -> Result<uuid::Uuid, sqlx::Error> {
@@ -2073,7 +2078,7 @@ async fn create_seeded_tool_profile(
              VALUES ($1, $2, 'tools', $3, $4, false, true, 'enforce') \
              ON CONFLICT (tenant_id, kind, name) DO NOTHING",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(id)
         .bind(&name)
         .bind(description)
@@ -2101,7 +2106,7 @@ async fn create_seeded_tool_profile(
 // (set on delete) keeps a deleted builtin from resurrecting on restart.
 
 async fn sync_tool_field_profiles(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     conn: &mut Scoped,
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {

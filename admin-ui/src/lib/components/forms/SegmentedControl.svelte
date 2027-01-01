@@ -36,7 +36,7 @@
   }: Props = $props();
 
   const selectedClass = $derived(tone === 'success' ? 'bg-(--success) text-(--success-fg)' : 'bg-(--accent) text-(--accent-fg)');
-  const sizeClass = $derived(size === 'xs' ? 'px-2 py-0.5 text-[10px] rounded-sm' : 'px-2.5 py-1 text-xs rounded-md');
+  const sizeClass = $derived(size === 'xs' ? 'px-2 py-0.5 text-xs rounded-sm' : 'px-2.5 py-1 text-xs rounded-md');
   const frameClass = $derived(
     framed
       ? `rounded-lg border border-(--border) p-0.5 ${surface === 'secondary' ? 'bg-(--bg-secondary)' : 'bg-(--bg-primary)'}`
@@ -50,7 +50,7 @@
   }
 </script>
 
-<div class="flex items-center {frameClass}" role="group" aria-label={label}>
+<div class="flex w-fit max-w-full flex-wrap items-center {frameClass}" role="group" aria-label={label}>
   {#each options as opt (opt.value)}
     <button
       type="button"

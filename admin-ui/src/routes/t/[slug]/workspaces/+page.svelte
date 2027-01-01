@@ -1,195 +1,132 @@
 <script lang="ts">
-  import Callout from '#lib/components/Callout.svelte';
-  import { adminApi } from '#lib/api-client.js';
-  import { extractError } from '#lib/api-helpers.js';
-  import type { WorkspaceSummary } from '#lib/api-types.js';
   import { goto } from '$app/navigation';
+  import { adminApi } from '#lib/api-client.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import type { WorkspaceSummary } from '#lib/api-types.js';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import { formatNumber } from '#lib/formatters.js';
   import { thref } from '#lib/tenant.js';
+  import { m } from '#lib/paraglide/messages.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
+  import Page from '#lib/components/page/Page.svelte';
   import type { PageProps } from './$types';
 
   let { params }: PageProps = $props();
-
-  let slug = $derived(params.slug);
-  import Icon from '#lib/components/Icon.svelte';
-  import Page from '#lib/components/page/Page.svelte';
-  import Modal from '#lib/components/Modal.svelte';
-  import FormField from '#lib/components/forms/FormField.svelte';
-  import TextInput from '#lib/components/forms/TextInput.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
-  import TagBadge from '#lib/components/TagBadge.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
-  import { m } from '#lib/paraglide/messages.js';
+  const slug = $derived(params.slug);
 
   let workspaces = $state<WorkspaceSummary[]>([]);
   let loading = $state(true);
-  let loadError = $state('');
-
-  // Create form
-  let showCreate = $state(false);
-  let newName = $state('');
-  let newDescription = $state('');
-  let creating = $state(false);
-  let createError = $state('');
+  let failure = $state('');
 
   async function load() {
-    loading = true;
-    loadError = '';
-    const { data, error } = await adminApi.GET('/api/v1/admin/workspaces', {
-      params: { query: { offset: 0, limit: 200 } },
-    });
-    if (error) {
-      loadError = extractError(error, m.mcp_grant_load_failed());
-    } else {
-      workspaces = data?.items ?? [];
+    try {
+      workspaces = await fetchAllPages<WorkspaceSummary>((offset, limit) =>
+        adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }));
+      failure = '';
+    } catch (e: unknown) {
+      failure = extractError(e);
     }
     loading = false;
   }
+  $effect(() => void load());
 
-  $effect(() => {
-    load();
-  });
+  const form = useDirtyForm();
+  let creating = $state(false);
+  let saving = $state(false);
+  let draft = $state({ name: '', description: '' });
+  let createError = $state('');
 
   function openCreate() {
-    newName = '';
-    newDescription = '';
+    draft = { name: '', description: '' };
     createError = '';
-    showCreate = true;
+    form.markClean();
+    creating = true;
   }
 
-  async function createWorkspace() {
-    if (!newName.trim()) return;
-    creating = true;
+  async function create() {
+    saving = true;
     createError = '';
     const { data, error } = await adminApi.POST('/api/v1/admin/workspaces', {
-      body: {
-        name: newName.trim(),
-        description: newDescription.trim() || undefined,
-      },
+      body: { name: draft.name.trim(), description: draft.description.trim() || undefined },
     });
+    saving = false;
     if (error) {
       createError = extractError(error, m.ws_list_err_create());
-    } else {
-      showCreate = false;
-      if (data?.id) {
-        await goto(thref(slug, `/workspaces/${data.id}`));
-      } else {
-        await load();
-      }
+      return;
     }
+    form.markClean();
     creating = false;
+    await goto(thref(slug, `/workspaces/${data.id}`));
+  }
+
+  /** The workspaces the gateway keeps for itself, by what each is for. */
+  const ROLE: Partial<Record<WorkspaceSummary['role'], () => string>> = {
+    default: m.common_default,
+    agent: m.ws_list_agent,
+    inline: () => 'Inline AI', // i18n-ok: a product name
+  };
+
+  /** The workspace's own tool policy, when it does not follow the Default's. */
+  function toolPolicy(ws: WorkspaceSummary): string | null {
+    const own = ws.assigned_profiles.find((p) => p.kind === 'tools');
+    if (!own) return null;
+    return own.profile_id ? m.ws_list_tools({ name: own.name ?? '' }) : m.ws_list_tools_off();
   }
 </script>
 
-<Page
-  title={m.common_workspaces()}
-  subtitle={m.ws_list_subtitle()}
->
+<Page title={m.common_workspaces()} subtitle={m.ws_list_subtitle()}>
   {#snippet actions()}
-    <button
-      onclick={openCreate}
-      class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium transition-colors"
-    >
-      {m.ws_list_new()}
-    </button>
+    <button type="button" onclick={openCreate} class="btn-primary">{m.ws_list_new()}</button>
   {/snippet}
 
-  {#if loadError}
-    <Callout severity="error" title={loadError} />
-  {/if}
-
-  {#if loading}
-    <div class="space-y-2">
-      <Skeleton variant="row" />
-      <Skeleton variant="row" />
-      <Skeleton variant="row" />
-    </div>
-  {:else if workspaces.length === 0}
-    <EmptyState title={m.ws_list_empty()} body={m.ws_list_empty_body()}>
-      {#snippet icon()}<Icon name="building" size="lg" tone="neutral" />{/snippet}
-    </EmptyState>
-  {:else}
-    <div class="card overflow-x-auto">
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_name()}</th>
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_tool_profile()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_members()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.common_providers()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.ws_list_mcp()}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each workspaces as ws (ws.id)}
-            {const toolsProfile = $derived(ws.assigned_profiles?.find((p) => p.kind === 'tools'))}
-            <tr
-              class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) cursor-pointer"
-              onclick={(e) => {
-                // The name is the link; the rest of the row is a larger target for it.
-                if (!(e.target as Element).closest('a')) goto(thref(slug, `/workspaces/${ws.id}`));
-              }}
-            >
-              <td class="px-6 py-3">
-                <span class="inline-flex items-center gap-2 text-(--text-primary) font-medium">
-                  <Icon name="building" size="sm" tone="neutral" />
-                  <a href={thref(slug, `/workspaces/${ws.id}`)} class="hover:underline">{ws.name}</a>
-                  {#if ws.role === 'default'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{m.common_default()}</span>
-                  {/if}
-                  {#if ws.role === 'agent'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{m.ws_list_agent()}</span>
-                  {/if}
-                  {#if ws.role === 'inline'}
-                    <span class="px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{/* i18n-ok: a product name */ 'Inline AI'}</span>
-                  {/if}
-                </span>
-              </td>
-              <td class="px-6 py-3">
-                {#if toolsProfile}
-                  <TagBadge color="teal">{toolsProfile.name}</TagBadge>
-                {:else}
-                  <span class="text-xs text-(--text-tertiary)">{m.common_default()}</span>
-                {/if}
-              </td>
-              <td class="px-6 py-3 text-right font-mono tabular-nums text-(--text-secondary)">{ws.member_count}</td>
-              <td class="px-6 py-3 text-right font-mono tabular-nums text-(--text-secondary)">
-                {ws.provider_count}
-              </td>
-              <td class="px-6 py-3 text-right font-mono tabular-nums text-(--text-secondary)">
-                {ws.mcp_server_count}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
+  <ListCard
+    {loading}
+    error={failure}
+    errorTitle={m.ws_list_err_load()}
+    onretry={() => void load()}
+    empty={workspaces.length === 0}
+    emptyTitle={m.ws_list_empty()}
+    emptyBody={m.ws_list_empty_body()}
+  >
+    {#each workspaces as ws (ws.id)}
+      {const role = $derived(ROLE[ws.role])}
+      {const tools = $derived(toolPolicy(ws))}
+      <ListRow testid="workspace-row" name={ws.name} href={thref(slug, `/workspaces/${ws.id}`)} description={ws.description}>
+        {#snippet badges()}
+          {#if role}<TagBadge color="blue">{role()}</TagBadge>{/if}
+          {#if tools}<TagBadge color="teal">{tools}</TagBadge>{/if}
+        {/snippet}
+        {#snippet figures()}
+          <span>{ws.member_count === 1 ? m.ws_list_members_one() : m.ws_list_members_other({ count: formatNumber(ws.member_count) })}</span>
+          <span>{ws.provider_count === 1 ? m.ws_list_providers_one() : m.ws_list_providers_other({ count: formatNumber(ws.provider_count) })}</span>
+          <span>{ws.mcp_server_count === 1 ? m.ws_list_mcp_one() : m.ws_list_mcp_other({ count: formatNumber(ws.mcp_server_count) })}</span>
+        {/snippet}
+      </ListRow>
+    {/each}
+  </ListCard>
 </Page>
 
-<Modal open={showCreate} title={m.ws_list_new_title()} onclose={() => (showCreate = false)} maxWidth="max-w-md">
-  <div class="space-y-4">
-    <FormField label={m.automation_name()}>
-      <TextInput bind:value={newName} placeholder={m.ws_list_name_example()} />
-    </FormField>
-    <FormField label={m.common_description()}>
-      <TextInput bind:value={newDescription} placeholder={m.common_optional()} />
-    </FormField>
-    <FormError message={createError} />
-    <div class="flex items-center justify-end gap-2">
-      <button
-        onclick={() => (showCreate = false)}
-        class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors"
-      >
-        {m.common_cancel()}
-      </button>
-      <button
-        onclick={createWorkspace}
-        disabled={creating || !newName.trim()}
-        class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50"
-      >
-        {creating ? m.common_creating() : m.common_create()}
-      </button>
-    </div>
-  </div>
-</Modal>
+<FormModal
+  open={creating}
+  title={m.ws_list_new_title()}
+  {form}
+  error={createError}
+  {saving}
+  saveLabel={m.common_create()}
+  saveDisabled={!draft.name.trim()}
+  saveDisabledHint={m.form_name_required()}
+  onclose={() => (creating = false)}
+  onsave={create}
+>
+  <FormField label={m.common_name()} for="ws-new-name">
+    <TextInput id="ws-new-name" bind:value={draft.name} oninput={form.markDirty} placeholder={m.ws_list_name_example()} />
+  </FormField>
+  <FormField label={m.common_description()} for="ws-new-description">
+    <TextInput id="ws-new-description" bind:value={draft.description} oninput={form.markDirty} placeholder={m.common_optional()} />
+  </FormField>
+</FormModal>

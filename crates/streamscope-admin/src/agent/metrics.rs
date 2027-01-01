@@ -73,7 +73,7 @@ impl Backlog {
 
 /// The agent's backlog across every organisation but the platform's (which
 /// never has the agent on), in one read on `db` (the scrape passes
-/// [`Db::unmetered`]): the `agent_backlog` lookup function (migration 021),
+/// [`Db::unmetered`]): the `agent_backlog` lookup function,
 /// which reads every organisation at once and answers only the two sums.
 /// It reads only the organisations the agent cycle runs now (the agent on,
 /// its key set, inside its run window), so an organisation that waits for its
@@ -83,11 +83,11 @@ impl Backlog {
 ///
 /// Per organisation it reads what the agent cycle reads from: the slowest
 /// live (profile, expert) pair's stored position (session or cluster path) —
-/// a pair the cycle runs being an enabled, unsuppressed expert reading
-/// sessions or clusters, an effective member of an expert profile that
+/// a pair the cycle runs being an unsuppressed expert reading
+/// sessions or clusters, run by an expert profile that
 /// reaches a workspace (the Default always; another through an assignment
 /// naming it), as `analysis::load_expert_profile_partition` and
-/// `effective_expert_ids` decide it, a pair with no position yet reading from
+/// `profile_switches::runs` decide it, a pair with no position yet reading from
 /// the start. Waiting is every session other than the agent's own whose
 /// latest turn landed after that position and before every transaction still
 /// running (`audit_store::sessions::landing_bound`'s bound), active after that

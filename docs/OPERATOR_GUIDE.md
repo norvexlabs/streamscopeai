@@ -48,7 +48,7 @@ With the default settings, only your computer can reach the services.
    The installer creates two administrator accounts with separate passwords.
 3. [Set up the organisation](#step-2--set-up-the-organisation-in-the-console). You need access
    to a model provider to complete the test.
-4. [Send a test request](#step-3--check-it-works). Look for it in **Audit Log** to see how
+4. [Send a test request](#step-3--check-it-works). Look for it in **Audit log** to see how
    many tokens it used and which policies applied.
 
 ## Operating tasks
@@ -1187,7 +1187,8 @@ release.
 releases can ignore unfamiliar changes unless the changelog identifies an incompatible migration. When you upgrade
 again, a setting that an administrator changed after the rollback can have its earlier value: the changelog says which.
 
-If the check fails, the refusal names the reason and the database dump taken before the upgrade. To go
+If the check fails, the refusal names the reason and the database dump taken before the upgrade. The VM keeps the last three
+dumps, [encrypted to your backup recipients](#backups) when you have set some. To go
 back, you need the [pre-upgrade backup](#backup--restore). The automatic boot check uses the same
 rule. It leaves the new system running and `status` shows
 `kept on this system, as going back is refused: …`.
@@ -1205,7 +1206,7 @@ Look for `OPERATOR_AK` in `credentials.txt` on VM or Docker, or in the Kubernete
 `<release>-stowage-provision`. If you need a new key, follow these steps once.
 
 1. Sign in to the admin API as the platform administrator to obtain a session token.
-2. In the system tenant, open **Auth → Service Accounts** and create a service account.
+2. In the system tenant, open **Auth → Service accounts** and create a service account.
    Use **Keys** or the admin API to issue it an `ak-…` key with **operator** scope.
 3. Save the key in your secret store. Discard the personal session token.
 
@@ -1665,8 +1666,10 @@ installation directory on VM and Docker, or in the release Secret on Kubernetes.
 | `TENANT_ADMIN_EMAIL` | Its administrator (default: the platform administrator's address); empty skips it |
 | `METRICS_ALLOW` | The sources allowed to scrape metrics, as addresses or CIDR prefixes (VM and Docker; see *Monitoring*) |
 
-The organisation administrator then uses the console to configure users, providers, workspace access,
-API keys, MCP servers and policies. See *Getting started* in the [Admin Guide](ADMIN_GUIDE.md).
+The organisation is ready for safe work: its administrator adds a provider and a person, and nothing else is
+needed. The three steps are in *Getting started* in the
+[Admin Guide](ADMIN_GUIDE.md#getting-started). People's AI tools must run in the `ssai` sandbox from the start.
+An organisation that exists already keeps its settings after an update.
 
 **If provisioning stops**, check which account it names. The first run generates account passwords and
 saves them with an operator key and organisation key. Later runs reuse these credentials. Look in
@@ -1701,9 +1704,10 @@ Once the service is running, connect it in the console.
 1. **Install the extension** and note the endpoint it prints.
 2. For a private endpoint, ask the platform super-admin to add its hostname, address or prefix to
    `extensions` under **Settings → Egress**. Public endpoints need no entry.
-3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web**, or to add the
-   classifier as a detector under **Governance → Guardrail → Definitions**, then add it to texts in a profile. There is no platform default. Grant workspace access to the
-   built-in web tool in the console.
+3. Ask each organisation administrator to choose SearXNG under **Gateways → MCP → Web**, or to add the
+   classifier as a detector under **Governance → Guardrail → Definitions**. The first classifier of an organisation starts to read by itself: it
+   records what it finds in web pages, MCP results and the results of the users' tools, and blocks nothing until the administrator
+   chooses **Block**. There is no platform default. In a new organisation, the **Default** workspace already has the built-in web tool.
 
 **Hosted web search.** An organisation can enter its own **Staan** API key in the console to use this
 European search API without installing an extension. Allow outbound HTTPS to `api.staan.ai` from the
@@ -2500,10 +2504,10 @@ the model of each expert profile, and that the gateway has a route to it.
 
 ##### StreamscopeDeliveriesFailing
 
-In the last hour, a notification did not reach its channel, or sessions and security events were given up after 24
-hours of attempts.
+In the last hour, notifications, sessions or security events were given up after 24 hours of attempts.
 
-- **Notifications.** Check the email or webhook settings, and that the address answers.
+- **Notifications.** Ask the organisation's administrator to open **Settings → Notifications**. It shows the last error
+  of each channel. If the address is private, add it under **Settings → Egress → Notification channels**.
 - **Exports.** Ask the organisation's administrator to open **Session export**. It shows the last error of each
   destination:
 
@@ -3230,11 +3234,11 @@ directory, run `streamscopeai/ssai-stow status` to see all the addresses.
 
 | Service | Default address |
 |---|---|
-| User portal | `http://127.0.0.1:3000/` |
-| Organisation console | `http://127.0.0.1:3000/admin` |
-| Platform console | `http://127.0.0.1:3000/system` |
-| Gateway | `http://127.0.0.1:8080/v1` |
-| Admin API | `http://127.0.0.1:9090` |
+| User portal | `http://localhost:3000/` |
+| Organisation console | `http://localhost:3000/admin` |
+| Platform console | `http://localhost:3000/system` |
+| Gateway | `http://localhost:8080/v1` |
+| Admin API | `http://localhost:9090` |
 
 **Install without prompts.** Supply `--no-input` and at least
 `--set SETUP_ADMIN_EMAIL=you@example.com`. Choose how to provide the remaining answers.
@@ -3281,52 +3285,54 @@ image.
 ### Step 2 — Set up the organisation in the console
 
 If your provider runs on a private network, allow access first. For example, for a local
-vLLM or Ollama server, sign in at `http://127.0.0.1:3000/system` as the **platform administrator**.
+vLLM or Ollama server, sign in at `http://localhost:3000/system` as the **platform administrator**.
 Add the server to the `llm` list under **Settings → Egress**.
 
-Sign in at `http://127.0.0.1:3000/admin` as the **organisation administrator**.
+Sign in at `http://localhost:3000/admin` as the **organisation administrator**.
 Use the password in `credentials.txt`. For the full walkthrough, see the [Admin Guide](ADMIN_GUIDE.md).
 
-1. Open **Gateways → LLM** and select **+ Add Server**. Enter the provider's API key or
+1. Open **Gateways → LLM** and select **+ Add server**. Enter the provider's API key or
    the address of your self-hosted server.
 2. Open **Governance → Workspaces → Default**. On the **Access** tab, allow the workspace
    to use the provider.
-3. Add yourself and any other users to the workspace. On **Keys**, create an API key for
-   each user. Only workspace members can have a key for that workspace.
+3. Open **Auth → Service accounts** and create an account for your test, for example `trial`. Add it to the **Default**
+   workspace and create a gateway key for it. People have no keys of their own in a new organisation, and
+   a person's request is accepted only from the sandbox. A service account is not asked for the sandbox.
 
 ### Step 3 — Check it works
 
-Replace the two placeholders with your API key and a model name from the console.
+Replace the two placeholders with the key of the service account and a model name from the console.
 
 ```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer <the API key you created>" \
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer <the key of the service account>" \
   -H "Content-Type: application/json" \
   -d '{"model":"<a model listed in the console>","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Open **Audit Log** in the console. Within a second or two you should see the request, its cost, token
+Open **Audit log** in the console. Within a second or two you should see the request, its cost, token
 counts and policy decisions.
 
 ### Step 4 — Connect a coding agent or the CLI
 
+A new organisation accepts people's tools only from the sandbox. On Linux and macOS
+the sandbox works with this installation too, without HTTPS. Add yourself to the **Default** workspace, then:
+
 ```bash
-curl http://127.0.0.1:3000/api/v1/cli/install.sh | sh
-ssai login http://127.0.0.1:3000/portal/t/<your organisation>
+curl http://localhost:3000/api/v1/cli/install.sh | sh
+ssai login http://localhost:3000/portal/t/<your organisation>
 ssai provision
 ```
 
 On Windows, use PowerShell to install the CLI with
-`irm http://127.0.0.1:3000/api/v1/cli/install.ps1 | iex`. Then run the same `login` and
+`irm http://localhost:3000/api/v1/cli/install.ps1 | iex`. Then run the same `login` and
 `provision` commands.
 
 The CLI discovers your settings from the console address. `provision` configures the client you choose
 and gives it its own key.
 
-**For sandbox access, use HTTPS.** `ssai run` works on loopback. `ssai run --sandbox` intercepts
-encrypted connections and needs an HTTPS gateway. Follow the [TLS
-instructions](#going-beyond-your-own-machine) below. See the [Portal Guide](PORTAL_GUIDE.md) for
-running agents.
+Start the tool in your project folder with `ssai run`, for example `ssai run claude-code`. The [Portal
+Guide](PORTAL_GUIDE.md#quick-start-your-first-session) explains each step.
 
 ### Going beyond your own machine
 
@@ -3419,10 +3425,9 @@ streamscopeai/ssai-stow rollback --dir ./streamscopeai
 **Check the rollback result.** The previous release normally tolerates unfamiliar database changes,
 including completed steps of a failed upgrade. The installer checks compatibility before changing
 anything. If a migration prevents rollback, the changelog identifies it and the installer points to
-the pre-upgrade snapshot. Restore that snapshot instead.
+the pre-upgrade snapshot, with the command that loads it.
 
-Keep `streamscopeai/snapshots/` for as long as you might need to recover. Copy the snapshots off the
-host.
+The installer keeps the last three snapshots. To keep one for longer, copy it off the host.
 
 **If a release starts a new database baseline**, stop and review the **BREAKING** entry. You cannot
 upgrade across that boundary or roll back across it. The installer refuses before making changes,
@@ -3513,13 +3518,25 @@ Follow [local backup instructions](#backups-kept-on-the-appliance) for `backup e
 Docker upgrades write snapshots separately from retained backups. Check free space on both the
 installation filesystem and the Docker data filesystem. The disk monitor checks only the latter.
 
-**Delete old snapshots yourself.** A snapshot is a full copy of the database, with every conversation. It is not encrypted
-(only root can read it), and nothing deletes it, also when your retention has removed the same conversations from the
-gateway. When an upgrade works and you have a newer backup, remove the older files:
+**Encrypt the snapshots.** A snapshot is a full copy of the database, with every conversation. It is encrypted to your backup
+recipients. With no recipient it is plain, only its owner can read it, and the upgrade warns you. To encrypt the next ones, set a recipient:
 
 ```bash
-sudo ls -lh streamscopeai/snapshots/
-sudo rm streamscopeai/snapshots/<file>.sql.gz
+sudo streamscopeai/ssai-stow backup config --dir ./streamscopeai --keep-local 3 --recipient age1…
+```
+
+Do you upgrade without `sudo`? Your user must then be able to read these settings. If it cannot, the upgrade changes nothing and prints
+the `sudo chown` command to run once.
+
+**Old snapshots go away.** Each upgrade keeps the last three, and always the one that `rollback` needs. It deletes the older ones.
+The upgrade that brings version 2027.1.1 also deletes older plain ones. A snapshot can hold conversations that your
+retention has removed from the gateway.
+
+**Load a snapshot.** The database becomes what it was before the upgrade, and the installed release then updates it again. When `rollback` is refused, it prints the exact
+command. Give your private age key for an encrypted snapshot:
+
+```bash
+sudo streamscopeai/ssai-stow restore --dir ./streamscopeai --input streamscopeai/snapshots/<file> --identity key.txt
 ```
 
 **Rebuild on another host.** Store your encrypted secrets export with your backups. Export again after

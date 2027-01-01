@@ -1,8 +1,8 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   // Settings → Budget: the organisation's ceiling, one cap across every
-  // workspace (a workspace's own budget is set on the workspace), and the default
-  // agent loop guard, what every workspace runs unless it sets its own. The Agent
+  // workspace (a workspace's own budget is set on the workspace), the level every
+  // budget alerts from, and the default agent loop guard, what every workspace runs unless it sets its own. The Agent
   // workspace is never guarded.
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
@@ -11,20 +11,21 @@
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
   import LoopGuardFields from '#lib/components/limits/LoopGuardFields.svelte';
   import { accountingCurrency } from '#lib/currency.svelte.js';
-  import { LOOP_GUARD_DEFAULT, loopGuardHelp, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
+  import { loopGuardHelp, loopGuardProblem, type LoopGuardSettings } from '#lib/loop-guard.js';
   import { useSettingsForm } from '#lib/settingsForm.svelte.js';
   import { onMount } from 'svelte';
 
   const form = useSettingsForm(
     m.settings_budget_name(),
-    {
-      tenant_daily_budget: 0,
-      tenant_monthly_budget: 0,
-      tenant_budget_mode: 'enforce',
-      loop_guard_mode: LOOP_GUARD_DEFAULT.mode,
-      loop_guard_nudge_at: LOOP_GUARD_DEFAULT.nudge_at,
-      loop_guard_stop_at: LOOP_GUARD_DEFAULT.stop_at,
-    },
+    [
+      'tenant_daily_budget',
+      'tenant_monthly_budget',
+      'tenant_budget_mode',
+      'budget_alert_percent',
+      'loop_guard_mode',
+      'loop_guard_nudge_at',
+      'loop_guard_stop_at',
+    ],
     // The API stores the loop guard whole.
     [['loop_guard_mode', 'loop_guard_nudge_at', 'loop_guard_stop_at']],
   );
@@ -39,9 +40,10 @@
     set stop_at(v) { form.value.loop_guard_stop_at = v; },
   };
 
+  const alertError = $derived(form.range('budget_alert_percent'));
   const uncapped = $derived(form.value.tenant_daily_budget <= 0 && form.value.tenant_monthly_budget <= 0);
   const problem = $derived(
-    loopGuardProblem(guard) ? m.common_correct_marked() : form.draft.blank ? m.settings_number_everywhere() : null,
+    loopGuardProblem(guard) || alertError ? m.common_correct_marked() : form.draft.blank ? m.settings_number_everywhere() : null,
   );
 
   onMount(form.load);
@@ -84,6 +86,18 @@
         {m.settings_budget_uncapped()}
       </p>
     {/if}
+  </div>
+
+  <div class="pt-4">
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_budget_alert_title()}</h3>
+    <p class="text-sm text-(--text-secondary) mt-1">{m.settings_budget_alert_help()}</p>
+  </div>
+  <div class="card p-6">
+    <div class="sm:w-1/3">
+      <FormField label={m.settings_budget_alert_level()} for="budget-alert-percent" error={alertError ?? undefined}>
+        <NumberInput id="budget-alert-percent" bind:value={form.value.budget_alert_percent} min="1" max="99" step="1" mono />
+      </FormField>
+    </div>
   </div>
 
   <div class="pt-4">

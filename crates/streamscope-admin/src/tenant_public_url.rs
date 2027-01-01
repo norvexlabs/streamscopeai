@@ -17,7 +17,6 @@
 //! tenants, so the lookup is two tenant-scoped reads (caller's tenant, then
 //! SYSTEM) rather than one unscoped one — an unscoped read would see neither row.
 
-use uuid::Uuid;
 
 use crate::db::Db;
 use crate::db::tenant::TenantId;
@@ -87,7 +86,7 @@ impl PublicUrlKey {
 /// `AdminPublicUrlUnset` and the UI shows the configuration CTA.
 pub async fn resolve_public_url(
     pool: &Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     key: PublicUrlKey,
 ) -> Result<String, ApiError> {
     try_resolve_public_url(pool, tenant_id, key)
@@ -105,7 +104,7 @@ pub async fn resolve_public_url(
 /// only happens when there is no override.
 pub async fn try_resolve_public_url(
     pool: &Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     key: PublicUrlKey,
 ) -> Result<Option<String>, ApiError> {
     let read_for = async |t: TenantId| -> Result<Option<serde_json::Value>, ApiError> {
@@ -132,7 +131,7 @@ pub async fn try_resolve_public_url(
             .map(str::to_string)
     };
 
-    if let Some(s) = pick(read_for(TenantId::from_row(tenant_id)).await?) {
+    if let Some(s) = pick(read_for(tenant_id).await?) {
         return Ok(Some(s));
     }
     Ok(pick(read_for(TenantId::SYSTEM).await?))
@@ -174,7 +173,7 @@ impl OauthDiscoveryOrigins {
 /// [`OauthDiscoveryOrigins::from_layered`].
 pub async fn resolve_oauth_discovery_origins(
     pool: &Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> Result<OauthDiscoveryOrigins, ApiError> {
     let admin = try_resolve_public_url(pool, tenant_id, PublicUrlKey::Admin).await?;
     let api = try_resolve_public_url(pool, tenant_id, PublicUrlKey::Api).await?;

@@ -6,6 +6,7 @@
    * shown first and are changed on the Default.
    */
   import RichText from '#lib/components/RichText.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { untrack } from 'svelte';
@@ -13,15 +14,15 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { guardUnsaved } from '#lib/draft.svelte.js';
-  import { expertName } from '#lib/expertQuestions.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
   import {
-    CATEGORIES, detects, LEVELS, newRule, ruleProblem, sameRules, TRIGGERS, triggerText, withDestination, withSends, withTrigger,
-    type ContentLevel, type Destination, type ExportRule, type TriggerType,
+    CATEGORIES, chosenRaisers, detects, LEVELS, newRule, raiserLabel, raiserOptions, ruleProblem, sameRules, TRIGGERS, triggerText, withDestination, withSends, withTrigger,
+    type ContentLevel, type Destination, type ExportRaiser, type ExportRule, type TriggerType,
   } from '#lib/exportRules.js';
   import FormField from '#lib/components/forms/FormField.svelte';
+  import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import ChipMultiSelect from '#lib/components/forms/ChipMultiSelect.svelte';
@@ -29,15 +30,12 @@
 
   interface Props {
     profileId: string;
-    isDefault: boolean;
-    standalone: boolean;
   }
 
-  let { profileId, isDefault, standalone }: Props = $props();
+  let { profileId }: Props = $props();
   const slug = $derived(page.params.slug ?? '');
-  const layered = $derived(!isDefault && !standalone);
 
-  type Content = { destinations: Destination[]; experts: { value: string; label: string }[]; inherited: ExportRule[]; saved: ExportRule[] };
+  type Content = { destinations: Destination[]; raisers: ExportRaiser[]; inherited: ExportRule[]; saved: ExportRule[] };
   const shown = new KeyedContent<Content>();
   const content = $derived(shown.value);
   let rules = $state<ExportRule[]>([]);
@@ -46,44 +44,36 @@
 
   const dirty = $derived(content !== null && !sameRules(rules, content.saved));
   const problems = $derived(rules.map(ruleProblem));
+  const problem = $derived(problems.find((p) => p !== null) ?? null);
 
-  async function rulesOf(id: string): Promise<ExportRule[]> {
-    const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}/export', { params: { path: { id } } });
-    if (error || !data) throw new Error(extractError(error, m.export_rules_load_failed()));
-    return data.rules;
-  }
-
-  async function load(id: string, withDefault: boolean) {
+  async function load(id: string) {
     const visit = shown.show(id);
     loadError = '';
     try {
-      const [destinations, experts, detectors, saved, profiles] = await Promise.all([
+      const [destinations, experts, detectors, own] = await Promise.all([
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/export/destinations', { params: { query: { offset, limit } } })),
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } })),
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/detectors', { params: { query: { offset, limit } } })),
-        rulesOf(id),
-        withDefault
-          ? fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind: 'export', offset, limit } } }))
-          : Promise.resolve([]),
+        adminApi.GET('/api/v1/admin/profiles/{id}/export', { params: { path: { id } } }),
       ]);
-      const base = profiles.find((p) => p.is_default);
-      const inherited = base ? await rulesOf(base.id) : [];
+      if (own.error) throw new Error(extractError(own.error));
+      const { rules: saved, inherited } = own.data;
       if (!shown.isCurrent(visit)) return;
       rules = structuredClone(saved);
-      // A rule names either by its name alone: what a question of the guardrail flags is an alert too.
-      const raisers = [
-        ...experts.map((e) => ({ value: e.axis, label: expertName(e) })),
-        ...detectors.filter((d) => d.kind === 'question' && !experts.some((e) => e.axis === d.name)).map((d) => ({ value: d.name, label: m.export_detector_option({ name: d.name }) })),
+      // What a question of the guardrail flags is an alert too.
+      const raisers: ExportRaiser[] = [
+        ...experts.map((e) => ({ kind: 'expert' as const, id: e.id, name: e.axis })),
+        ...detectors.filter((d) => d.kind === 'question').map((d) => ({ kind: 'question' as const, id: d.id, name: d.name })),
       ];
-      shown.land(visit, { destinations, experts: raisers.sort((a, b) => a.label.localeCompare(b.label)), inherited, saved });
+      shown.land(visit, { destinations, raisers: raisers.sort((a, b) => raiserLabel(a).localeCompare(raiserLabel(b))), inherited, saved });
     } catch (e: unknown) {
       if (visit === shown.visit) loadError = e instanceof Error ? e.message : String(e);
     }
   }
 
   $effect(() => {
-    const [id, withDefault] = [profileId, layered];
-    untrack(() => void load(id, withDefault));
+    const id = profileId;
+    untrack(() => void load(id));
   });
 
   function discard() {
@@ -138,7 +128,7 @@
 {/snippet}
 
 {#if loadError}
-  <FormError message={loadError} />
+  <ReadFailure title={m.export_rules_load_failed()} error={loadError} onretry={() => void load(profileId)} />
 {:else if !content}
   <Skeleton variant="card" />
 {:else if content.destinations.length === 0}
@@ -171,7 +161,7 @@
         type="button"
         onclick={() => (rules = [...rules, newRule(content.destinations[0]?.id ?? '')])}
         disabled={saving}
-        class="btn-primary px-3 py-1.5 text-xs"
+        class="btn-secondary shrink-0"
       >{m.export_add_rule()}</button>
     </div>
 
@@ -208,8 +198,8 @@
                 </SelectInput>
               </FormField>
               <FormField label={m.export_raisers()} help={m.export_raisers_help()}>
-                <ChipMultiSelect options={content.experts} disabled={saving}
-                  bind:selected={() => t.experts ?? [], (v) => edit(i, { ...rule, trigger: { ...t, experts: v } })} />
+                <ChipMultiSelect options={raiserOptions(content.raisers, t.raisers ?? [])} disabled={saving}
+                  bind:selected={() => (t.raisers ?? []).map((r) => r.id), (ids) => edit(i, { ...rule, trigger: { ...t, raisers: chosenRaisers(content.raisers, t.raisers ?? [], ids) } })} />
               </FormField>
             {:else if t.type === 'guardrail'}
               <FormField label={m.export_found()} help={m.export_found_help()}>
@@ -254,19 +244,13 @@
                 bind:value={() => rule.at_once ?? false, (v) => edit(i, { ...rule, at_once: v })} />
             {/if}
           {/if}
-          {#if problems[i]}<p class="text-xs text-(--error)" role="alert">{problems[i]}</p>{/if}
+          <FormError message={problems[i]} />
         </div>
       {/each}
     </div>
   </section>
 
   {#if dirty}
-    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-(--shadow-pop)">
-      <span class="text-sm text-(--text-primary)">{m.export_unsaved()}</span>
-      <div class="flex gap-2">
-        <button type="button" onclick={discard} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">{m.common_discard()}</button>
-        <button type="button" onclick={save} disabled={saving || problems.some((p) => p !== null)} class="btn-primary py-1.5">{saving ? m.common_saving() : m.common_save()}</button>
-      </div>
-    </div>
+    <SaveBar {saving} {problem} ondiscard={discard} onsave={save} />
   {/if}
 {/if}

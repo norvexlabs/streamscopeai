@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::client_access_profiles::{local_server_given_sql, resolved_profile_sql};
 use super::portal_auth::PortalUser;
 use super::{ApiError, ApiErrorResponse, PageQuery, TotalPage};
-use crate::db::tenant::TenantConn;
+use crate::db::tenant::{TenantConn, TenantId};
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 pub struct PortalMcpVirtualServer {
@@ -59,6 +59,9 @@ pub struct PortalMcpVirtualServer {
     /// `true` when a workspace the list is for sets this server to "Search and
     /// call": its AI clients reach it through the workspace's shared connection.
     pub searched: bool,
+    /// `true` when a workspace the list is for gives this server to everyone:
+    /// `ssai` writes it in each tool, and asks nobody.
+    pub installed: bool,
     /// `true` when one of those workspaces also lets models run code with the
     /// tools reached that way.
     pub runs_code: bool,
@@ -120,7 +123,7 @@ pub struct PortalMcpSignInNeeded {
 pub(crate) async fn servers_needing_sign_in(
     conn: &mut crate::db::tenant::Scoped,
     user: &PortalUser,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     limit: i64,
 ) -> sqlx::Result<Vec<PortalMcpSignInNeeded>> {
     sqlx::query_as::<_, PortalMcpSignInNeeded>(sqlx::AssertSqlSafe(format!(
@@ -129,7 +132,7 @@ pub(crate) async fn servers_needing_sign_in(
     )))
     .bind(user.user_id)
     .bind(user.key_workspace_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(limit)
     .fetch_all(&mut *conn)
     .await
@@ -140,14 +143,14 @@ pub(crate) async fn servers_needing_sign_in(
 pub(crate) async fn count_servers_needing_sign_in(
     conn: &mut crate::db::tenant::Scoped,
     user: &PortalUser,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> sqlx::Result<i64> {
     sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM mcp_virtual_servers vs WHERE {VISIBLE_VS} AND {NEEDS_CONNECTION}"
     )))
     .bind(user.user_id)
     .bind(user.key_workspace_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *conn)
     .await
 }
@@ -245,6 +248,15 @@ pub async fn list_virtual_servers(
                          AND wm.user_id = $1
                          AND ($2::uuid IS NULL OR wm.workspace_id = $2)
                   ) AS searched,
+                  EXISTS (
+                      SELECT 1
+                        FROM workspace_mcp_access wma
+                        JOIN workspace_members wm ON wm.workspace_id = wma.workspace_id
+                       WHERE wma.virtual_server_id = vs.id
+                         AND wma.installed
+                         AND wm.user_id = $1
+                         AND ($2::uuid IS NULL OR wm.workspace_id = $2)
+                  ) AS installed,
                   EXISTS (
                       SELECT 1
                         FROM workspace_mcp_access wma

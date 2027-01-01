@@ -1,5 +1,7 @@
 <script lang="ts">
   import FormError from '#lib/components/forms/FormError.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
   import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import { page } from '$app/state';
@@ -103,8 +105,7 @@
         <h2 class="text-lg font-semibold text-(--text-primary) mb-6">{tenant.name}</h2>
         <FormError message={failureLabel} class="mb-4" />
         <a href={oidcHref} data-sveltekit-reload
-          class="block w-full py-2.5 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium text-center
-                 hover:bg-(--accent-hover) transition-colors">
+          class="btn-primary block w-full text-center">
           {m.login_sign_in_with_sso()}
         </a>
       </div>
@@ -118,37 +119,20 @@
           {/if}
         </h2>
 
-        {#if form?.error}
-          <FormError message={form.error} class="mb-4" />
-        {/if}
+        <FormError message={form?.error} class="mb-4" />
 
         <form method="POST" {@attach fromAction(enhance, () => () => {
           loading = true;
           return async ({ update }) => { loading = false; await update(); };
         })}>
           <div class="space-y-4">
-            <div>
-              <label for="email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.login_email()}</label>
-              <input id="email" name="email" type="email" required autocomplete="email"
-                value={form?.email || ''}
-                placeholder={m.login_email_placeholder()}
-                class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                       text-(--text-primary) text-sm
-                       focus:outline-hidden focus:border-(--accent)
-                       transition-colors" />
-            </div>
-            <div>
-              <label for="password" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.login_password()}</label>
-              <input id="password" name="password" type="password" required autocomplete="current-password"
-                class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                       text-(--text-primary) text-sm
-                       focus:outline-hidden focus:border-(--accent)
-                       transition-colors" />
-            </div>
-            <button type="submit" disabled={loading}
-              class="w-full py-2.5 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium
-                     hover:bg-(--accent-hover) transition-colors
-                     disabled:opacity-50 disabled:cursor-not-allowed">
+            <FormField label={m.login_email()} for="email">
+              <TextInput id="email" name="email" type="email" required autocomplete="email" value={form?.email || ''} placeholder={m.login_email_placeholder()} />
+            </FormField>
+            <FormField label={m.login_password()} for="password">
+              <TextInput id="password" name="password" type="password" required autocomplete="current-password" />
+            </FormField>
+            <button type="submit" disabled={loading} class="btn-primary w-full">
               {#if loading}{m.login_signing_in()}{:else}{m.login_sign_in()}{/if}
             </button>
           </div>

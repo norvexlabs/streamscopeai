@@ -208,13 +208,13 @@ sh streamscopeai.sh
 ```
 
 1. **Answer the questions.** Type your email address, then press Enter for the others.
-2. **Sign in** at <http://127.0.0.1:3000/admin>. Your password is in the file `streamscopeai/credentials.txt`: use the
+2. **Sign in** at <http://localhost:3000/admin>. Your password is in the file `streamscopeai/credentials.txt`: use the
    organization administrator's.
 3. **Send your first request.** The Admin Guide's **[Getting started](docs/ADMIN_GUIDE.md#getting-started)** shows each
-   step: connect a provider, create a key, send a request, and see it in the console.
+   step: connect a provider, add a person, start an AI tool, and see its session in the console.
 4. **Connect a coding agent.** The Portal Guide's
-   **[Quick start](docs/PORTAL_GUIDE.md#quick-start-your-first-session)** shows how. The sandbox needs a gateway with
-   HTTPS, so it is not available in this first installation.
+   **[Quick start](docs/PORTAL_GUIDE.md#quick-start-your-first-session)** shows how. The tool runs in a sandbox: it
+   changes only your project, and reaches only what you allow.
 
 Is your model on your own network, for example with Ollama or vLLM? The gateway refuses private addresses until you
 [allow them](docs/ADMIN_GUIDE.md#allow-private-destinations).

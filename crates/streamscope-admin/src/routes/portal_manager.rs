@@ -24,6 +24,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
+use streamscope_core::ids::{UserId, WorkspaceId};
 
 use crate::agent::AGENT_EMAIL;
 // A manager op's target must be on this workspace's roster (404 otherwise).
@@ -59,7 +60,7 @@ pub(crate) async fn verify_workspace_manager(
         return Err(ApiError::forbidden("this key belongs to another workspace")
             .code(ApiErrorCode::WorkspaceManagerRequired));
     }
-    let role = crate::routes::workspaces::member_role(db, workspace_id, user.user_id).await?;
+    let role = crate::routes::workspaces::member_role(db, WorkspaceId::new(workspace_id), UserId::new(user.user_id)).await?;
     match role.as_deref() {
         Some("manager") => Ok(()),
         Some(_) => Err(ApiError::forbidden("you are not a manager of this workspace")
@@ -157,7 +158,7 @@ pub struct WorkspaceMemberInfo {
     pub user_id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
-    pub role: String,
+    pub role: super::workspaces::MemberRole,
     /// The member's non-revoked, non-expired keys **in this workspace**.
     pub active_keys: i64,
     /// A service account: an administrator makes its gateway keys, not a manager.
@@ -242,19 +243,20 @@ pub async fn list_member_keys(
     Query(page): Query<PageQuery>,
 ) -> Result<Json<OffsetPage<PortalKeyInfo>>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    require_member(&mut db, workspace_id, member_id).await?;
+    require_member(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
     let (limit, offset) = page.resolve();
-    let mut rows = sqlx::query_as::<_, PortalKeyInfo>(
+    let mut rows = sqlx::query_as::<_, PortalKeyInfo>(sqlx::AssertSqlSafe(format!(
         r#"SELECT k.id, k.name, k.key_prefix, k.workspace_id,
                   w.name AS workspace_name, k.forward_auth,
-                  k.created_at, k.expires_at, k.revoked_at,
+                  k.created_at, k.expires_at, k.revoked_at, {} AS status,
                   k.daily_budget, k.monthly_budget, k.budget_mode, k.qos_class_id
            FROM api_keys k
            JOIN workspaces w ON w.id = k.workspace_id
            WHERE k.user_id = $1 AND k.workspace_id = $2
            ORDER BY k.created_at DESC
            LIMIT $3 OFFSET $4"#,
-    )
+        super::keys::key_status_sql("k"),
+    )))
     .bind(member_id)
     .bind(workspace_id)
     .bind(limit + 1)
@@ -267,10 +269,8 @@ pub async fn list_member_keys(
     })?;
     // Fill current per-key spend, in the tenant's accounting currency, so a
     // budgeted key shows spend-vs-cap.
-    let tenant = db.tenant_uuid();
-    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key")
-        .await
-        .unwrap_or_default();
+    let tenant = db.tenant_id();
+    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key").await?;
     for r in &mut rows {
         if let Some((daily, monthly)) = spend.get(&r.id) {
             r.daily_spent = *daily;
@@ -359,7 +359,7 @@ pub async fn member_stats(
 
 /// A manager makes keys for people. A service account is asked for no sandbox,
 /// and one an administrator made takes no member limit: a lasting key of it would
-/// take the manager out of both. (An automation account makes its own keys with
+/// take the manager out of both. (A service account makes its own keys with
 /// its `ak-`, for a day at most: `PortalUser::may_make_key_until`.)
 async fn refuse_service_account(db: &mut TenantConn, member_id: Uuid) -> Result<(), ApiError> {
     let service: bool = sqlx::query_scalar(
@@ -431,7 +431,7 @@ pub async fn mint_member_key(
     // Gate first: an unauthorized caller always gets a 403, never a 400 that
     // would confirm the route shape.
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    require_member(&mut db, workspace_id, member_id).await?;
+    require_member(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
     // Audit this as a manager-on-member action regardless of outcome below.
     audit_target.set(member_id);
     refuse_service_account(&mut db, member_id).await?;
@@ -454,7 +454,7 @@ pub async fn mint_member_key(
         None
     };
     if let Some(dp) = bound_downstream_id {
-        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, workspace_id)
+        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, WorkspaceId::new(workspace_id))
         .await
         .map_err(|e| {
             tracing::error!("manager mint member key validate byok downstream: {e}");
@@ -478,14 +478,7 @@ pub async fn mint_member_key(
     // manager who provisioned it. Workspace-bound, so it reaches nothing the
     // member couldn't already reach in this workspace — no escalation. A manager's
     // key for themselves is an owner's.
-    let (daily_budget, monthly_budget, budget_mode) = match &body.budget {
-        Some(b) => (
-            b.daily_budget,
-            b.monthly_budget,
-            crate::routes::workspaces::norm_budget_mode(&b.budget_mode),
-        ),
-        None => (None, None, crate::routes::workspaces::default_budget_mode()),
-    };
+    let (daily_budget, monthly_budget, budget_mode) = crate::routes::keys::KeyBudget::columns(body.budget.as_ref())?;
 
     // Minted for a member to use on their own machine: the interactive default,
     // clamped to the workspace. A manager cannot hand out a better class than
@@ -494,7 +487,7 @@ pub async fn mint_member_key(
         Some(_) => {
             crate::routes::qos_classes::resolve_key_class(
                 db.conn(),
-                workspace_id,
+                WorkspaceId::new(workspace_id),
                 body.qos_class_id,
                 crate::routes::qos_classes::ClassAuthority::Delegated,
             )
@@ -567,7 +560,7 @@ pub async fn mint_member_key(
     // Every gateway key is exercised against the proxy origin — a standard key on
     // `/v1/...`, a BYOK key on `/fwd/{key}/v1/...`. Carry the configured public
     // URL so the reveal-card curl never falls back to the console origin.
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // The connection goes back first: the resolver takes its own, and a request that
     // held one while it waited for a second could stop the whole pool.
     drop(db);
@@ -649,54 +642,54 @@ pub async fn revoke_member_key(
 }
 
 // ---------------------------------------------------------------------------
-// PUT /workspaces/{id}/members/{uid}/keys/{key_id}/budget
+// PATCH /workspaces/{id}/members/{uid}/keys/{key_id}
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
-pub struct SetMemberKeyBudgetRequest {
-    /// New per-key budget. Null caps clear the cap; omitted budget clears it too.
-    #[serde(default)]
-    pub budget: Option<crate::routes::keys::KeyBudget>,
+#[serde(deny_unknown_fields)]
+pub struct UpdateMemberKeyRequest {
+    /// The key's own budget, whole: a cap left out of it is no cap. `null` takes the
+    /// budget away; a request without it changes nothing.
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<crate::routes::keys::KeyBudget>)]
+    pub budget: Option<Option<crate::routes::keys::KeyBudget>>,
 }
 
 #[utoipa::path(
-    put,
-    path = "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/budget",
+    patch,
+    path = "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}",
     tag = "Portal",
-    operation_id = "portal_manager_set_member_key_budget",
+    operation_id = "portal_manager_update_member_key",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
         ("uid" = Uuid, Path, description = "Member user id"),
         ("key_id" = Uuid, Path, description = "API key id"),
     ),
-    request_body = SetMemberKeyBudgetRequest,
+    request_body = UpdateMemberKeyRequest,
     responses(
-        (status = 200, description = "Member key budget updated", body = ActionResponse),
+        (status = 200, description = "Member key updated", body = ActionResponse),
+        (status = 400, description = "A budget that is not above 0", body = ApiErrorResponse),
         (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
         (status = 404, description = "Key not found in this workspace for that member", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn set_member_key_budget(
+pub async fn update_member_key(
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
     Extension(audit_target): Extension<PortalAuditTarget>,
     Path((workspace_id, member_id, key_id)): Path<(Uuid, Uuid, Uuid)>,
-    Json(body): Json<SetMemberKeyBudgetRequest>,
+    Json(body): Json<UpdateMemberKeyRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    require_member(&mut db, workspace_id, member_id).await?;
+    require_member(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
     audit_target.set(member_id);
 
-    let (daily, monthly, mode) = match &body.budget {
-        Some(b) => (
-            b.daily_budget,
-            b.monthly_budget,
-            crate::routes::workspaces::norm_budget_mode(&b.budget_mode),
-        ),
-        None => (None, None, crate::routes::workspaces::default_budget_mode()),
+    let Some(budget) = body.budget else {
+        return Ok(Json(ActionResponse::ok().with_message("Nothing to change.")));
     };
+    let (daily, monthly, mode) = crate::routes::keys::KeyBudget::columns(budget.as_ref())?;
 
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
@@ -708,7 +701,7 @@ pub async fn set_member_key_budget(
     // (crate::budget_seed). Only a write setting a cap can: it locks the key
     // row and reads its budget as it stands, so two such writes take turns.
     let could_cap = crate::budget_seed::sets_a_cap(daily, monthly);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
     let before = if could_cap {
         crate::budget_seed::lock_key_budget(&mut tx, key_id).await.map_err(failed("lock"))?
@@ -738,11 +731,11 @@ pub async fn set_member_key_budget(
     // is seeded.
     if let Some(before) = before {
         let after = crate::budget_seed::Caps::of(daily, monthly);
-        crate::budget_seed::seed_key(&mut tx, tenant_id, key_id, before, after).await;
+        crate::budget_seed::seed_key(&mut tx, tenant_id, streamscope_core::ids::KeyId::new(key_id), before, after).await;
     }
     tx.commit().await.map_err(failed("commit"))?;
 
-    Ok(Json(ActionResponse::ok().with_message("Member key budget updated.")))
+    Ok(Json(ActionResponse::ok().with_message("Member key updated.")))
 }
 
 // ---------------------------------------------------------------------------
@@ -784,7 +777,7 @@ pub async fn limits_overview(
     operation_id = "portal_manager_list_member_exceptions",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
-        (status = 200, description = "Member exceptions in this workspace", body = OffsetPage<crate::routes::workspaces::UserRateLimitOverride>),
+        (status = 200, description = "Member exceptions in this workspace", body = OffsetPage<crate::routes::workspaces::MemberException>),
         (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -795,7 +788,7 @@ pub async fn list_member_exceptions(
     Extension(user): Extension<PortalUser>,
     Path(workspace_id): Path<Uuid>,
     Query(page): Query<PageQuery>,
-) -> Result<Json<OffsetPage<crate::routes::workspaces::UserRateLimitOverride>>, ApiError> {
+) -> Result<Json<OffsetPage<crate::routes::workspaces::MemberException>>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     let mut listed = crate::routes::workspaces::list_member_exceptions(&mut db, workspace_id, page).await?;
     // An administrator's address belongs to the console, not the portal: the
@@ -831,9 +824,9 @@ pub async fn member_limits(
     Path((workspace_id, member_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<crate::limits::EffectiveLimitStack>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    require_member(&mut db, workspace_id, member_id).await?;
-    let tenant_id = db.tenant_uuid();
-    crate::limits::effective_stack(db.conn(), tenant_id, workspace_id, member_id, crate::limits::StackViewer::Manager)
+    require_member(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
+    let tenant_id = db.tenant_id();
+    crate::limits::effective_stack(db.conn(), tenant_id, WorkspaceId::new(workspace_id), UserId::new(member_id), crate::limits::StackViewer::Manager)
         .await
         .map(Json)
         .map_err(|e| {
@@ -848,11 +841,11 @@ pub async fn member_limits(
 async fn refuse_manager_target(
     db: &mut TenantConn,
     user: &PortalUser,
-    workspace_id: Uuid,
-    member_id: Uuid,
+    workspace_id: WorkspaceId,
+    member_id: UserId,
 ) -> Result<(), ApiError> {
     let role = crate::routes::workspaces::member_role(db, workspace_id, member_id).await?;
-    manager_may_change(user, member_id, role.as_deref())
+    manager_may_change(user, member_id.uuid(), role.as_deref())
 }
 
 /// [`refuse_manager_target`], on the member's role as the caller read it.
@@ -877,9 +870,9 @@ pub(super) fn manager_may_change(user: &PortalUser, member_id: Uuid, role: Optio
         ("id" = Uuid, Path, description = "Workspace id"),
         ("uid" = Uuid, Path, description = "Member user id"),
     ),
-    request_body = crate::routes::workspaces::PutRateLimitOverrideRequest,
+    request_body = crate::limits::LimitSet,
     responses(
-        (status = 200, description = "Member exception set", body = crate::routes::workspaces::UserRateLimitOverride),
+        (status = 200, description = "Member exception set", body = crate::routes::workspaces::MemberException),
         (status = 400, description = "Invalid value", body = ApiErrorResponse),
         (status = 403, description = "Not a manager of this workspace, or the caller's own exception", body = ApiErrorResponse),
         (status = 404, description = "User is not a member of this workspace", body = ApiErrorResponse),
@@ -893,14 +886,14 @@ pub async fn set_member_exception(
     Extension(audit_target): Extension<PortalAuditTarget>,
     Extension(audit_sink): Extension<crate::middleware::AuditDiffSink>,
     Path((workspace_id, member_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<crate::routes::workspaces::PutRateLimitOverrideRequest>,
-) -> Result<Json<crate::routes::workspaces::UserRateLimitOverride>, ApiError> {
+    Json(req): Json<crate::limits::LimitSet>,
+) -> Result<Json<crate::routes::workspaces::MemberException>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    refuse_manager_target(&mut db, &user, workspace_id, member_id).await?;
+    refuse_manager_target(&mut db, &user, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
     audit_target.set(member_id);
     let setter = crate::routes::workspaces::ExceptionSetter { via: "manager", email: Some(user.email.clone()) };
     let (before, row) =
-        crate::routes::workspaces::upsert_member_exception(&mut db, workspace_id, member_id, &req, setter).await?;
+        crate::routes::workspaces::upsert_member_exception(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id), &req, setter).await?;
     audit_sink.record(before.as_ref(), Some(&row));
     Ok(Json(row))
 }
@@ -929,10 +922,10 @@ pub async fn remove_member_exception(
     Path((workspace_id, member_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
-    refuse_manager_target(&mut db, &user, workspace_id, member_id).await?;
+    refuse_manager_target(&mut db, &user, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
     audit_target.set(member_id);
-    let removed = crate::routes::workspaces::delete_member_exception(&mut db, workspace_id, member_id).await?;
-    audit_sink.record(removed.as_ref(), None::<&crate::routes::workspaces::UserRateLimitOverride>);
+    let removed = crate::routes::workspaces::delete_member_exception(&mut db, WorkspaceId::new(workspace_id), UserId::new(member_id)).await?;
+    audit_sink.record(removed.as_ref(), None::<&crate::routes::workspaces::MemberException>);
     Ok(Json(ActionResponse::ok().with_message("Member exception removed.")))
 }
 
@@ -946,7 +939,7 @@ mod workspace_member_tests {
         let caller = |key_workspace_id: Option<Uuid>| PortalUser {
             user_id: Uuid::from_u128(9),
             email: "bot@test.com".into(),
-            tenant_id: Uuid::from_u128(8),
+            tenant_id: crate::db::tenant::TenantId::from_row(Uuid::from_u128(8)),
             key_id: key_workspace_id.map(|_| Uuid::from_u128(7)),
             key_workspace_id,
             session_iat: None,

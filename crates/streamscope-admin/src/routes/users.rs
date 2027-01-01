@@ -14,6 +14,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::analytics::DEFAULT_USAGE_DAYS;
@@ -24,7 +26,8 @@ use super::{
     ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
     SpendTotal, TotalPage, WindowWorkspacesQuery,
 };
-use crate::db::tenant::TenantConn;
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use streamscope_core::ids::UserId;
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateUserRequest {
@@ -64,6 +67,7 @@ macro_rules! sso_linked_sql {
                          OR lower(rtrim(c.oidc_issuer_url, '/')) LIKE '%/adfs' END) AS sso_linked"
     };
 }
+pub(super) use sso_linked_sql;
 
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct UserResponse {
@@ -95,9 +99,11 @@ pub struct WorkspaceMembershipInfo {
     pub workspace_name: String,
     /// The user's **membership** role in this workspace (`member`/`manager`),
     /// distinct from `workspace_role` below.
-    pub role: String,
+    pub role: super::workspaces::MemberRole,
     /// The **workspace's** role — its `default`/`agent`/`inline`/`standard` axis.
     pub workspace_role: WorkspaceRole,
+    /// People make no API key of their own here.
+    pub no_personal_keys: bool,
 }
 
 /// User detail = the user row plus the workspaces they're a member of.
@@ -130,7 +136,7 @@ pub struct UserUsageSummary {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/users",
+    path = "/users",
     tag = "Users",
     request_body = CreateUserRequest,
     responses(
@@ -154,9 +160,7 @@ pub async fn create_user(
         return Err(ApiError::bad_request("email is required").code(ApiErrorCode::ValidationFailed));
     }
 
-    let id = Uuid::new_v4();
-    let tenant_id = db.tenant_uuid();
-    let now = chrono::Utc::now();
+    let tenant_id = db.tenant_id();
 
     // Hash password if provided; otherwise inherit the one already set on a
     // sibling console admin row for this email. Granting gateway access to an
@@ -181,14 +185,33 @@ pub async fn create_user(
         ApiError::internal("failed to create user")
     })?;
 
+    let user = insert_user(&mut tx, tenant_id, &req.email, req.display_name.as_deref(), password_hash.as_deref()).await?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("create user commit: {e}");
+        ApiError::internal("failed to create user")
+    })?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+/// A new gateway user, with the one password and beside the console account the
+/// address may already have. It joins no workspace.
+pub(super) async fn insert_user(
+    tx: &mut Scoped,
+    tenant_id: TenantId,
+    email: &str,
+    display_name: Option<&str>,
+    password_hash: Option<&str>,
+) -> Result<UserResponse, ApiError> {
+    let id = Uuid::new_v4();
+    let now = chrono::Utc::now();
     sqlx::query(
         "INSERT INTO users (id, tenant_id, email, display_name, password_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(id)
-    .bind(tenant_id)
-    .bind(&req.email)
-    .bind(&req.display_name)
-    .bind(&password_hash)
+    .bind(tenant_id.as_uuid())
+    .bind(email)
+    .bind(display_name)
+    .bind(password_hash)
     .bind(now)
     .execute(&mut *tx)
     .await
@@ -202,29 +225,32 @@ pub async fn create_user(
 
     // One identity, one password: propagate to a sibling console admin row if
     // one exists for this email (no-op otherwise).
-    if let Some(hash) = &password_hash {
-        super::admin_auth::sync_password_for_email(&mut tx, tenant_id, &req.email, hash).await?;
+    if let Some(hash) = password_hash {
+        super::admin_auth::sync_password_for_email(tx, tenant_id, email, hash).await?;
     }
 
-    tx.commit().await.map_err(|e| {
-        tracing::error!("create user commit: {e}");
-        ApiError::internal("failed to create user")
-    })?;
+    Ok(UserResponse {
+        id,
+        email: email.to_string(),
+        display_name: display_name.map(str::to_string),
+        tenant_id: tenant_id.as_uuid(),
+        is_active: true,
+        created_at: now,
+        sso_linked: false,
+        workspaces: Vec::new(),
+    })
+}
 
-
-    Ok((
-        StatusCode::CREATED,
-        Json(UserResponse {
-            id,
-            email: req.email,
-            display_name: req.display_name,
-            tenant_id,
-            is_active: true,
-            created_at: now,
-            sso_linked: false,
-            workspaces: Vec::new(),
-        }),
-    ))
+/// Which accounts `GET /users` lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UserKind {
+    /// People.
+    #[default]
+    Human,
+    /// Service accounts.
+    Service,
+    All,
 }
 
 /// Query for `GET /users` — pagination plus an optional case-insensitive
@@ -236,14 +262,15 @@ pub struct UserListQuery {
     pub offset: Option<i64>,
     /// Case-insensitive substring on email or display name. Omit for all.
     pub q: Option<String>,
-    /// `human` (default — accounts surfaces and the member picker never want
-    /// service principals) | `service` | `all`.
-    pub kind: Option<String>,
+    /// Omit for people only.
+    pub kind: Option<UserKind>,
+    /// Leaves out the members of this workspace.
+    pub not_in_workspace: Option<Uuid>,
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/users",
+    path = "/users",
     tag = "Users",
     params(UserListQuery),
     responses(
@@ -262,28 +289,29 @@ pub async fn list_users(
         offset: query.offset,
     }
     .resolve();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Trimmed search term as a NULL-tolerant ILIKE pattern: a NULL `$2`
     // matches every row.
     let pattern = crate::sql_pattern::search_pattern(query.q.as_deref());
-    // Default to HUMANS: every existing consumer (Accounts table, workspace
-    // member picker) wants people; service principals have their own surfaces.
-    // NULL = no kind filter (`all`).
-    let service_only: Option<bool> = match query.kind.as_deref() {
-        Some("service") => Some(true),
-        Some("all") => None,
-        _ => Some(false),
+    // NULL = no kind filter.
+    let service_only: Option<bool> = match query.kind.unwrap_or_default() {
+        UserKind::Human => Some(false),
+        UserKind::Service => Some(true),
+        UserKind::All => None,
     };
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM users \
          WHERE tenant_id = $1 \
            AND ($2::text IS NULL OR email ILIKE $2 OR display_name ILIKE $2) \
-           AND ($3::bool IS NULL OR (auth_source IS NOT DISTINCT FROM 'service') = $3)",
+           AND ($3::bool IS NULL OR (auth_source IS NOT DISTINCT FROM 'service') = $3) \
+           AND ($4::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM workspace_members m \
+                 WHERE m.tenant_id = $1 AND m.workspace_id = $4 AND m.user_id = users.id))",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&pattern)
     .bind(service_only)
+    .bind(query.not_in_workspace)
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -297,13 +325,16 @@ pub async fn list_users(
          WHERE tenant_id = $1 \
            AND ($2::text IS NULL OR email ILIKE $2 OR display_name ILIKE $2) \
            AND ($5::bool IS NULL OR (auth_source IS NOT DISTINCT FROM 'service') = $5) \
+           AND ($6::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM workspace_members m \
+                 WHERE m.tenant_id = $1 AND m.workspace_id = $6 AND m.user_id = users.id)) \
          ORDER BY created_at DESC LIMIT $3 OFFSET $4"),
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&pattern)
     .bind(limit)
     .bind(offset)
     .bind(service_only)
+    .bind(query.not_in_workspace)
     .fetch_all(db.conn())
     .await
     .map_err(|e| {
@@ -311,8 +342,13 @@ pub async fn list_users(
         ApiError::internal("failed to list users")
     })?;
 
-    // Batch-load workspace memberships for the page (one query, grouped by user)
-    // so the Accounts view renders each user's gateway role list without N+1.
+    with_memberships(db.conn(), tenant_id, &mut rows).await?;
+
+    Ok(Json(TotalPage::new(rows, limit, offset, total)))
+}
+
+/// Fills each user's workspaces, in one query for all of them.
+pub(super) async fn with_memberships(conn: &mut Scoped, tenant_id: TenantId, rows: &mut [UserResponse]) -> Result<(), ApiError> {
     let user_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     if !user_ids.is_empty() {
         #[derive(sqlx::FromRow)]
@@ -320,7 +356,7 @@ pub async fn list_users(
             user_id: Uuid,
             workspace_id: Uuid,
             workspace_name: String,
-            role: String,
+            role: super::workspaces::MemberRole,
             workspace_role: WorkspaceRole,
         }
         let memberships = sqlx::query_as::<_, MembershipRow>(
@@ -331,15 +367,16 @@ pub async fn list_users(
              WHERE m.tenant_id = $1 AND m.user_id = ANY($2) \
              ORDER BY (w.role = 'default') DESC, w.name",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&user_ids)
-        .fetch_all(db.conn())
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| {
             tracing::error!("list user memberships: {e}");
             ApiError::internal("failed to list users")
         })?;
 
+        let without_keys = super::client_access_profiles::workspaces_without_personal_keys(conn).await?;
         let mut by_user: HashMap<Uuid, Vec<WorkspaceMembershipInfo>> = HashMap::new();
         for m in memberships {
             by_user.entry(m.user_id).or_default().push(WorkspaceMembershipInfo {
@@ -347,21 +384,21 @@ pub async fn list_users(
                 workspace_name: m.workspace_name,
                 role: m.role,
                 workspace_role: m.workspace_role,
+                no_personal_keys: without_keys.contains(&m.workspace_id),
             });
         }
-        for r in &mut rows {
+        for r in rows {
             if let Some(ws) = by_user.remove(&r.id) {
                 r.workspaces = ws;
             }
         }
     }
-
-    Ok(Json(TotalPage::new(rows, limit, offset, total)))
+    Ok(())
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/users/{id}",
+    path = "/users/{id}",
     tag = "Users",
     params(("id" = Uuid, Path, description = "User ID")),
     responses(
@@ -388,15 +425,17 @@ pub async fn get_user(
     })?
     .ok_or_else(|| ApiError::not_found("user not found", ApiErrorCode::UserNotFound))?;
 
+    let without_keys = super::client_access_profiles::workspaces_without_personal_keys(db.conn()).await?;
     let workspace_memberships = sqlx::query_as::<_, WorkspaceMembershipInfo>(
         "SELECT w.id as workspace_id, w.name as workspace_name, \
-                m.role, w.role AS workspace_role \
+                m.role, w.role AS workspace_role, w.id = ANY($2) AS no_personal_keys \
          FROM workspace_members m \
          JOIN workspaces w ON w.id = m.workspace_id \
          WHERE m.user_id = $1 \
          ORDER BY (w.role = 'default') DESC, w.name",
     )
     .bind(id)
+    .bind(&without_keys)
     .fetch_all(db.conn())
     .await
     .map_err(|e| {
@@ -417,7 +456,7 @@ pub async fn get_user(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/users/{id}",
+    path = "/users/{id}",
     tag = "Users",
     params(("id" = Uuid, Path, description = "User ID")),
     request_body = UpdateUserRequest,
@@ -476,19 +515,42 @@ pub async fn update_user(
     // Atomic partial update + cross-plane sync (email rename / password /
     // display name propagate to the sibling console-admin row) in one
     // transaction so the two planes can't diverge on a partial failure.
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("update user begin tx: {e}");
         ApiError::internal("failed to update user")
     })?;
+    let change = UserChange { email: req.email, display_name: req.display_name, is_active: req.is_active, password_hash };
+    let row = change_user(&mut tx, tenant_id, id, &change).await?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("update user commit: {e}");
+        ApiError::internal("failed to update user")
+    })?;
+
+
+    Ok(Json(row))
+}
+
+/// What an edit of a gateway user changes: an absent field stays as it is.
+#[derive(Default)]
+pub(super) struct UserChange {
+    /// Normalised ([`super::normalize_email`]).
+    pub email: Option<String>,
+    pub display_name: Option<Option<String>>,
+    pub is_active: Option<bool>,
+    pub password_hash: Option<String>,
+}
+
+/// Changes a gateway user, and with it the console account of the same address.
+pub(super) async fn change_user(tx: &mut Scoped, tenant_id: TenantId, id: Uuid, req: &UserChange) -> Result<UserResponse, ApiError> {
     // An edit that reaches the console sibling (address, password, name) takes
     // the console-account rows before the user row: the console's account
     // update takes them in that order, and the opposite order deadlocks an edit
     // of one identity from both planes at once. All of the tenant's, not the
     // sibling's by address: the address is read below, under this lock, so a
     // concurrent rename cannot leave the lock on a row that no longer matches.
-    if req.email.is_some() || password_hash.is_some() || req.display_name.is_some() {
-        super::admin_auth::lock_tenant_admins(&mut tx, tenant_id).await?;
+    if req.email.is_some() || req.password_hash.is_some() || req.display_name.is_some() {
+        super::admin_auth::lock_tenant_admins(&mut *tx, tenant_id).await?;
     }
 
     // Snapshot the prior email inside the transaction so a rename can be
@@ -532,27 +594,28 @@ pub async fn update_user(
     })?
     .ok_or_else(|| ApiError::not_found("user not found", ApiErrorCode::UserNotFound))?;
 
+    let row_tenant = TenantId::from_row(row.tenant_id);
     // Email is the identity key: propagate a rename to the sibling console admin
     // row so the two planes stay correlated.
     if let Some(b) = &before
         && b.email != row.email
     {
-        super::admin_auth::sync_email_rename(&mut tx, row.tenant_id, &b.email, &row.email, super::admin_auth::LoginPlane::Portal).await?;
+        super::admin_auth::sync_email_rename(&mut *tx, row_tenant, &b.email, &row.email, super::admin_auth::LoginPlane::Portal).await?;
     }
 
     // Synced password (one identity ⇒ one credential): the one writer of both
     // rows, which also ends the identity's sign-ins. Uses the updated email so a same-call rename stays
     // consistent.
-    if let Some(hash) = &password_hash {
-        super::admin_auth::sync_password_for_email(&mut tx, row.tenant_id, &row.email, hash).await?;
+    if let Some(hash) = &req.password_hash {
+        super::admin_auth::sync_password_for_email(&mut *tx, row_tenant, &row.email, hash).await?;
     }
 
     // Synced display name: keep the sibling console-admin row equal so the one
     // identity reads the same everywhere.
     if let Some(name) = &req.display_name {
         super::admin_auth::sync_display_name_for_email(
-            &mut tx,
-            row.tenant_id,
+            &mut *tx,
+            row_tenant,
             &row.email,
             name.as_deref(),
         )
@@ -568,7 +631,7 @@ pub async fn update_user(
     // header inputs: they proxy a third-party grant that should be
     // re-consented after a suspension, not silently resumed.
     if req.is_active == Some(false) {
-        let tokens = super::oauth_common::revoke_mcp_access_tokens(&mut tx, id).await?;
+        let tokens = super::oauth_common::revoke_mcp_access_tokens(&mut *tx, id).await?;
         if tokens > 0 {
             tracing::info!(user_id = %id, revoked_access_tokens = tokens, "user disable cascade");
         }
@@ -603,18 +666,12 @@ pub async fn update_user(
         }
     }
 
-    tx.commit().await.map_err(|e| {
-        tracing::error!("update user commit: {e}");
-        ApiError::internal("failed to update user")
-    })?;
-
-
-    Ok(Json(row))
+    Ok(row)
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/users/{id}/actions/sign-out",
+    path = "/users/{id}/actions/sign-out",
     tag = "Users",
     params(("id" = Uuid, Path, description = "User ID")),
     responses(
@@ -629,7 +686,7 @@ pub async fn sign_out_user(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |e: sqlx::Error| {
         tracing::error!("sign out user: {e}");
         ApiError::internal("failed to sign the user out")
@@ -654,7 +711,7 @@ pub async fn sign_out_user(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/users/{id}/actions/unlink-sso",
+    path = "/users/{id}/actions/unlink-sso",
     tag = "Users",
     params(("id" = Uuid, Path, description = "User ID")),
     responses(
@@ -670,7 +727,7 @@ pub async fn unlink_sso(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |e: sqlx::Error| {
         tracing::error!("unlink sso: {e}");
         ApiError::internal("failed to update user")
@@ -697,7 +754,7 @@ pub async fn unlink_sso(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/users/{id}",
+    path = "/users/{id}",
     tag = "Users",
     params(("id" = Uuid, Path, description = "User ID"), DryRunQuery),
     responses(
@@ -755,18 +812,7 @@ pub async fn delete_user(
     // Counted per login rather than per row, because one login is a chain of
     // rotating pairs and reporting "6 sessions" for three machines would not
     // help anybody decide.
-    let oauth_sessions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT login_chain)::bigint \
-           FROM oauth_issued_tokens \
-          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
-    )
-    .bind(id)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("count oauth sessions for user: {e}");
-        ApiError::internal("failed to count sessions")
-    })?;
+    let oauth_sessions = count_sign_ins(db.conn(), id).await?;
 
     if dry_run {
         let impact = key_lifecycle::count_keys_for_user(db.conn(), id)
@@ -791,6 +837,40 @@ pub async fn delete_user(
         tracing::error!("delete user begin: {e}");
         ApiError::internal("failed to delete user")
     })?;
+    let revoked = remove_user(&mut tx, id).await?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("delete user commit: {e}");
+        ApiError::internal("failed to delete user")
+    })?;
+
+
+    Ok(Json(DeletionResponse {
+        dry_run: false,
+        affected_keys: revoked,
+        affected_users: 1,
+        affected_oauth_sessions: oauth_sessions,
+    }))
+}
+
+/// The MCP and CLI sign-ins a user has open.
+pub(super) async fn count_sign_ins(conn: &mut Scoped, id: Uuid) -> Result<i64, ApiError> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT login_chain)::bigint \
+           FROM oauth_issued_tokens \
+          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("count oauth sessions for user: {e}");
+        ApiError::internal("failed to count sessions")
+    })
+}
+
+/// Deletes a user with everything that signs them in; how many keys it revoked.
+/// The built-in service accounts are the caller's to refuse.
+pub(super) async fn remove_user(tx: &mut Scoped, id: Uuid) -> Result<i64, ApiError> {
     // The user's row first, as every writer of their sign-ins takes it before the
     // tokens and keys below (`cli_oauth::lock_subject`).
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.map_err(|e| {
@@ -896,7 +976,7 @@ pub async fn delete_user(
         tracing::error!("delete user: lock: {e}");
         ApiError::internal("failed to delete user")
     })?;
-    super::access_requests::forget_requests(&mut tx, Some(id), None).await?;
+    super::access_requests::forget_requests(&mut *tx, Some(UserId::new(id)), None).await?;
 
     // Delete user.
     let result = sqlx::query("DELETE FROM users WHERE id = $1")
@@ -911,24 +991,12 @@ pub async fn delete_user(
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("user not found", ApiErrorCode::UserNotFound));
     }
-
-    tx.commit().await.map_err(|e| {
-        tracing::error!("delete user commit: {e}");
-        ApiError::internal("failed to delete user")
-    })?;
-
-
-    Ok(Json(DeletionResponse {
-        dry_run: false,
-        affected_keys: revoked,
-        affected_users: 1,
-        affected_oauth_sessions: oauth_sessions,
-    }))
+    Ok(revoked)
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/users/{id}/usage",
+    path = "/users/{id}/usage",
     tag = "Users",
     params(
         ("id" = Uuid, Path, description = "User ID"),
@@ -970,3 +1038,12 @@ pub async fn get_user_usage(
     Ok(Json(summary))
 }
 
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(create_user, list_users))
+        .routes(routes!(get_user, update_user, delete_user))
+        .routes(routes!(sign_out_user))
+        .routes(routes!(unlink_sso))
+        .routes(routes!(get_user_usage))
+}

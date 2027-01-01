@@ -312,6 +312,7 @@ mod tests {
             is_builtin: false,
             profile_id: None,
             forked_from: None,
+            origin_id: None,
         }
     }
 

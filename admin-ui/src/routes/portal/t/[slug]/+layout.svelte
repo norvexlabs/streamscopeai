@@ -10,7 +10,6 @@
   import PortalWorkspaceSelector from '#lib/components/PortalWorkspaceSelector.svelte';
   import { setPortalSlug } from '#lib/portal-client.js';
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
-  import CommandPalette from '#lib/components/nav/CommandPalette.svelte';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
@@ -115,12 +114,11 @@
       {#if !collapsed}
         <div class="overflow-hidden whitespace-nowrap flex-1">
           <h1 class="text-lg font-bold text-(--text-primary) leading-tight">Streamscope AI</h1><!-- i18n-ok: product name -->
-          <p class="text-[10px] text-(--text-secondary) leading-tight">{m.portal_layout_subtitle()}</p>
+          <p class="text-xs text-(--text-secondary) leading-tight">{m.portal_layout_subtitle()}</p>
         </div>
       {/if}
     </div>
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
-      <CommandPalette nav={filteredPortalNav} {collapsed} />
       <SidebarNav nav={filteredPortalNav} {collapsed} />
     </div>
     <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
@@ -143,7 +141,7 @@
           <div class="flex flex-col">
             <span class="text-sm text-(--text-primary) font-medium leading-tight">{data.portalUser.display_name || data.portalUser.email.split('@')[0] || data.portalUser.email}</span>
             {#if data.portalUser.tenant_name}
-              <span class="text-[10px] text-(--text-secondary) leading-tight">{data.portalUser.tenant_name}</span>
+              <span class="text-xs text-(--text-secondary) leading-tight">{data.portalUser.tenant_name}</span>
             {/if}
           </div>
         </div>

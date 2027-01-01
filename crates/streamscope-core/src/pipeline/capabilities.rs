@@ -272,7 +272,7 @@ fn has_content_type(request: &ApiRequest, pred: impl Fn(&ContentPart) -> bool) -
             match &req.input {
                 ResponseInput::Messages(msgs) => msgs.iter().any(|msg| match &msg.content {
                     MessageContent::Parts(parts) => parts.iter().any(&pred),
-                    _ => false,
+                    MessageContent::Text(_) => false,
                 }),
                 // A `Raw` item is any Responses input item — a message, a
                 // `function_call_output`, … — and the whole input degrades to
@@ -342,7 +342,7 @@ fn has_content_type(request: &ApiRequest, pred: impl Fn(&ContentPart) -> bool) -
                     }
                     _ => false,
                 }),
-                _ => false,
+                AnthropicContent::Text(_) => false,
             })
         }
         ApiRequest::GoogleGemini(req) => req.contents.iter().any(|c| {

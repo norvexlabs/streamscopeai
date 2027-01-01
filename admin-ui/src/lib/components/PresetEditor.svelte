@@ -9,6 +9,7 @@
   import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import { onMount } from 'svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -34,8 +35,10 @@
     vllm?: boolean;
     onsaved: () => void;
     oncancel: () => void;
+    /** A choice made with a button, which sends no `input` or `change` event. */
+    onedited?: () => void;
   }
-  let { modelId, preset, vllm = false, onsaved, oncancel }: Props = $props();
+  let { modelId, preset, vllm = false, onsaved, oncancel, onedited }: Props = $props();
 
   const KNOB_LABELS: Record<Knob, string> = {
     reasoning: m.llm_preset_knob_reasoning(),
@@ -79,23 +82,28 @@
   let rows = $derived<PresetParameter[]>(parameters?.parameters ?? []);
   let outcomes = $derived(new Map((preview?.parameters ?? []).map((p) => [p.knob, p])));
 
-  onMount(async () => {
+  onMount(() => {
     name = preset?.name ?? '';
     posture = preset?.client_posture ?? 'enforced';
     allowed = [...(preset?.client_params ?? [])];
+    void load();
+  });
+
+  async function load() {
     const { data, error: err } = await adminApi.GET('/api/v1/admin/upstream-models/{model_id}/preset-parameters', {
       params: { path: { model_id: modelId } },
     });
     if (err || !data) {
-      loadError = extractError(err, m.llm_preset_load_failed());
+      loadError = extractError(err);
       return;
     }
+    loadError = '';
     parameters = data;
     const draft = draftFromSettings(data.parameters, (preset?.settings ?? {}) as Record<string, unknown>);
     values = draft.values;
     extrasText = Object.keys(draft.extras).length ? JSON.stringify(draft.extras, null, 2) : '';
     void runPreview();
-  });
+  }
 
   /** The draft as settings, or an error to show. */
   function draftSettings(): { settings: Record<string, unknown> } | { error: string } {
@@ -145,7 +153,9 @@
   }
 
   function setPosture(p: Posture) {
+    if (p === posture) return;
     posture = p;
+    onedited?.();
     void runPreview();
   }
 
@@ -194,7 +204,7 @@
 
 <div class="border border-(--border) rounded-lg p-4 space-y-4" data-testid="preset-editor">
   {#if loadError}
-    <FormError message={loadError} />
+    <ReadFailure title={m.llm_preset_load_failed()} error={loadError} onretry={() => void load()} />
   {:else if !parameters}
     <Skeleton />
   {:else}
@@ -205,7 +215,7 @@
       <div class="pb-2"><TagBadge color="neutral">{parameters.protocol}</TagBadge></div>
     </div>
     {#if vllm}
-      <p class="text-[11px] text-(--text-secondary)">
+      <p class="text-xs text-(--text-secondary)">
         <RichText text={m.llm_preset_vllm_note()} />
       </p>
     {/if}
@@ -233,12 +243,12 @@
     <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
       <div class="border border-(--border) rounded-lg overflow-x-auto">
         <table class="w-full text-sm">
-          <thead class="bg-(--bg-secondary) text-[11px] uppercase tracking-wider text-(--text-tertiary)">
+          <thead class="bg-(--bg-secondary) text-xs text-(--text-secondary)">
             <tr>
-              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_parameter()}</th>
-              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_value()}</th>
-              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_user_may_set()}</th>
-              <th class="text-left font-semibold px-3 py-2">{m.llm_preset_col_result()}</th>
+              <th class="text-left font-medium px-3 py-2">{m.llm_preset_col_parameter()}</th>
+              <th class="text-left font-medium px-3 py-2">{m.llm_preset_col_value()}</th>
+              <th class="text-left font-medium px-3 py-2">{m.llm_preset_col_user_may_set()}</th>
+              <th class="text-left font-medium px-3 py-2">{m.llm_preset_col_result()}</th>
             </tr>
           </thead>
           <tbody>
@@ -247,13 +257,13 @@
               <tr class="border-t border-(--border) align-top" data-testid="preset-row-{row.knob}">
                 <td class="px-3 py-2.5">
                   <span class="font-medium text-(--text-primary)">{KNOB_LABELS[row.knob]}</span>
-                  {#if row.required}<span class="block text-[11px] text-(--text-tertiary)">{m.llm_preset_required_by_api()}</span>{/if}
+                  {#if row.required}<span class="block text-xs text-(--text-tertiary)">{m.llm_preset_required_by_api()}</span>{/if}
                 </td>
                 <td class="px-3 py-2">
                   <div class="flex flex-wrap gap-2">
                     {#each row.fields as field (field.path)}
                       <label class="flex flex-col gap-1 min-w-32">
-                        <span class="text-[11px] text-(--text-tertiary) font-mono">{fieldLabel(field.path)}</span>
+                        <span class="text-xs text-(--text-tertiary) font-mono">{fieldLabel(field.path)}</span>
                         {#if field.kind.type === 'choice'}
                           <SelectInput bind:value={values[field.path]} onchange={runPreview} aria-label={field.path}>
                             <option value="">{m.llm_preset_not_stated()}</option>
@@ -307,7 +317,7 @@
         <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-2">
           <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_preset_preview_sample()}</h3>
           {#if previewError}
-            <p class="text-xs text-(--warning)">{previewError}</p>
+            <FormError severity="warning" message={previewError} />
           {:else if preview}
             <div class="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
               <span class="text-(--text-tertiary)">{m.llm_preset_col_parameter()}</span><span class="text-(--text-tertiary)">{m.llm_preset_client_sends()}</span><span class="text-(--text-tertiary)">{m.llm_preset_upstream_gets()}</span>
@@ -318,7 +328,7 @@
               {/each}
             </div>
             {#if preview.changes.length}
-              <ul class="pt-2 border-t border-(--border) space-y-1 text-[11px] text-(--text-secondary)">
+              <ul class="pt-2 border-t border-(--border) space-y-1 text-xs text-(--text-secondary)">
                 {#each preview.changes as c, i (i)}<li>{c.field}: {c.content}</li>{/each}
               </ul>
             {/if}
@@ -328,7 +338,7 @@
           <div class="rounded-lg border border-(--border) bg-(--bg-secondary) p-3 space-y-1">
             <h3 class="text-sm font-semibold text-(--text-primary)">{m.llm_preset_dev_title()}</h3>
             <p class="text-xs text-(--text-secondary)">{developerNote}</p>
-            <p class="text-[11px] text-(--text-tertiary)"><RichText text={m.llm_preset_dev_sync()} /></p>
+            <p class="text-xs text-(--text-tertiary)"><RichText text={m.llm_preset_dev_sync()} /></p>
           </div>
         {/if}
       </aside>
@@ -340,7 +350,7 @@
       </summary>
       <div class="mt-2 space-y-1">
         <TextArea bind:value={extrasText} rows={4} mono onchange={runPreview} placeholder={'{\n  "stop": ["###"]\n}'} />
-        <span class="text-[10px] text-(--text-secondary) block">
+        <span class="text-xs text-(--text-secondary) block">
           {m.llm_preset_advanced_help()}
         </span>
       </div>
@@ -348,9 +358,9 @@
 
     <FormError message={error} />
     <div class="flex justify-end gap-2">
-      <button type="button" onclick={oncancel} class="px-3 py-1.5 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
-      <button type="button" onclick={save} disabled={saving} data-testid="preset-save" class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors">
-        {saving ? m.common_saving() : preset ? m.llm_preset_update() : m.llm_preset_add()}
+      <button type="button" onclick={oncancel} class="btn-secondary">{m.common_cancel()}</button>
+      <button type="button" onclick={save} disabled={saving} data-testid="preset-save" class="btn-primary">
+        {saving ? m.common_saving() : preset ? m.common_save() : m.llm_preset_add()}
       </button>
     </div>
   {/if}

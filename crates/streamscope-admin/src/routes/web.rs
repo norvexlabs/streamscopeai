@@ -31,10 +31,12 @@ use streamscope_core::web::{
     StaanMarket, WebAuditRecord, WebContext, WebProvider, WebSettings, WebSurface,
 };
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
-use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn};
+use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn, TenantId};
 
 const WEB_SETTINGS_KEY: &str = "web";
 
@@ -138,7 +140,7 @@ pub struct WebTestResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/web",
+    path = "/settings/web",
     tag = "Web",
     responses(
         (status = 200, description = "Current web settings", body = WebSettingsResponse),
@@ -162,7 +164,7 @@ pub async fn get_web_settings(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/settings/web",
+    path = "/settings/web",
     tag = "Web",
     request_body = UpdateWebSettingsRequest,
     responses(
@@ -179,7 +181,7 @@ pub async fn update_web_settings(
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(body): Json<UpdateWebSettingsRequest>,
 ) -> Result<Json<WebSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // Build the partial patch (only the fields the caller set, normalized as the
     // typed struct expects) and the full fresh-row base.
@@ -406,7 +408,7 @@ fn web_patch_json(body: &UpdateWebSettingsRequest) -> serde_json::Value {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/web/actions/test",
+    path = "/web/actions/test",
     tag = "Web",
     request_body = WebTestRequest,
     responses(
@@ -448,7 +450,7 @@ pub async fn test_web(
     // Released before the outbound search: the request holds one connection
     // at a time, and the audit row below is written on the ingest door's own.
     drop(db);
-    let upstream_id = streamscope_core::web::builtin_upstream_id(tenant_id);
+    let upstream_id = streamscope_core::web::builtin_upstream_id(streamscope_core::config::TenantId::from_config(tenant_id));
 
     // The test endpoint runs a single search end-to-end through the same
     // `service::search` path the proxy uses. We capture the audit record
@@ -482,7 +484,7 @@ pub async fn test_web(
             search_clients: &search_clients,
             audit_tx: Some(&audit_tx),
             request_id,
-            tenant_id,
+            tenant_id: streamscope_core::config::TenantId::from_config(tenant_id),
             // Operator probe — not tied to a customer workspace.
             workspace_id: Uuid::nil(),
             user_id: admin_account_id,
@@ -610,7 +612,7 @@ pub async fn test_web(
 // helpers
 // ---------------------------------------------------------------------------
 
-async fn load_settings(
+pub(super) async fn load_settings(
     conn: &mut Scoped,
 ) -> Result<WebSettings, ApiError> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
@@ -671,7 +673,7 @@ async fn load_builtin_credential(
 
 async fn rotate_builtin_credential(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     plain: &str,
 ) -> Result<(), ApiError> {
     let new_value: Option<Vec<u8>> = if plain.is_empty() {
@@ -697,7 +699,7 @@ async fn rotate_builtin_credential(
     )
     .bind(new_value)
     .bind(BUILTIN_WEB_UPSTREAM_NAME)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await
     .map_err(|e| {
@@ -715,6 +717,17 @@ async fn rotate_builtin_credential(
         .code(ApiErrorCode::TenantSeedingIncomplete));
     }
     Ok(())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Web — settings + operator test runner for the built-in Web
+        // virtual MCP (search + fetch). Settings live in
+        // `system_settings.web`; the credential rotates on the synthetic
+        // `builtin-web` row in `mcp_upstream_servers`.
+        .routes(routes!(get_web_settings, update_web_settings))
+        .routes(routes!(test_web))
 }
 
 #[cfg(test)]

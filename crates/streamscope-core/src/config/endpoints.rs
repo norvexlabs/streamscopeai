@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ids::ServerId;
+
 /// One enabled endpoint of a server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EndpointConfig {
@@ -129,8 +131,8 @@ impl EndpointTable {
     /// `None` when the table knows no endpoint for the server, `Some(empty)`
     /// when the server has endpoints but none serves the model — either way
     /// the target cannot be forwarded.
-    pub fn members(&self, server_id: Uuid, model_id: Option<Uuid>) -> Option<Vec<&EndpointConfig>> {
-        let eps = self.servers.get(&server_id).filter(|v| !v.is_empty())?;
+    pub fn members(&self, server_id: ServerId, model_id: Option<Uuid>) -> Option<Vec<&EndpointConfig>> {
+        let eps = self.servers.get(&server_id.uuid()).filter(|v| !v.is_empty())?;
         Some(match model_id.and_then(|m| self.model_members.get(&m)) {
             Some(ids) => eps.iter().filter(|e| ids.contains(&e.id)).collect(),
             None => eps.iter().collect(),
@@ -235,7 +237,7 @@ mod tests {
     #[test]
     fn an_unknown_server_has_no_members() {
         let t = EndpointTable::default();
-        assert!(t.members(Uuid::from_u128(1), None).is_none());
+        assert!(t.members(ServerId::new(Uuid::from_u128(1)), None).is_none());
     }
 
     #[test]
@@ -244,11 +246,11 @@ mod tests {
         let mut t = EndpointTable::default();
         t.servers.insert(server, vec![ep(1, 1), ep(2, 1)]);
         t.model_members.insert(Uuid::from_u128(100), vec![Uuid::from_u128(2)]);
-        assert_eq!(ids(&t.members(server, Some(Uuid::from_u128(50))).unwrap()), vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
-        assert_eq!(ids(&t.members(server, Some(Uuid::from_u128(100))).unwrap()), vec![Uuid::from_u128(2)]);
+        assert_eq!(ids(&t.members(ServerId::new(server), Some(Uuid::from_u128(50))).unwrap()), vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
+        assert_eq!(ids(&t.members(ServerId::new(server), Some(Uuid::from_u128(100))).unwrap()), vec![Uuid::from_u128(2)]);
         // A model whose members are all gone is known and unservable.
         t.model_members.insert(Uuid::from_u128(101), vec![Uuid::from_u128(7)]);
-        assert!(t.members(server, Some(Uuid::from_u128(101))).unwrap().is_empty());
+        assert!(t.members(ServerId::new(server), Some(Uuid::from_u128(101))).unwrap().is_empty());
     }
 
     #[test]

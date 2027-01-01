@@ -77,6 +77,7 @@ use crate::auth;
 use crate::error::AppError;
 use crate::middleware::attribution;
 use crate::middleware::debug_echo;
+use crate::pipeline::sanitize::FitNames;
 
 use self::client::UpstreamClient;
 use crate::settings::core_settings;
@@ -391,7 +392,7 @@ pub struct ContentMeta {
 pub struct RequestMeta {
     pub request_id: uuid::Uuid,
     pub user_id: uuid::Uuid,
-    pub tenant_id: uuid::Uuid,
+    pub tenant_id: crate::config::TenantId,
     /// Workspace the request's key belongs to — carried into the audit row.
     pub workspace_id: uuid::Uuid,
     /// Whether any applicable bucket carries an enforceable TPM cap (workspace, or
@@ -536,6 +537,10 @@ pub struct RequestMeta {
     /// names and route them through the bound intercept handler instead of
     /// forwarding to the client.
     pub intercept_bindings: Vec<crate::proxy::content::InterceptBinding>,
+    /// The client's tools the request sent under another name
+    /// (`TransformResult::sent_names`): the answer is given the client's names
+    /// before anything reads its calls.
+    pub sent_names: Arc<crate::pipeline::sanitize::SentNames>,
     /// The tools tool policy withheld from the request, each with its rule
     /// (`TransformResult::withheld_tools`): a call to one of them is refused in
     /// the answer.
@@ -549,6 +554,21 @@ pub struct RequestMeta {
     pub reader: crate::guardrail::Reader,
 }
 
+impl RequestMeta {
+    pub fn user(&self) -> crate::ids::UserId {
+        crate::ids::UserId::new(self.user_id)
+    }
+
+    pub fn workspace(&self) -> crate::ids::WorkspaceId {
+        crate::ids::WorkspaceId::new(self.workspace_id)
+    }
+
+    /// [`crate::auth::UserContext::budgeted_key`].
+    pub fn budgeted_key(&self) -> Option<crate::ids::KeyId> {
+        self.key_id.filter(|_| self.key_budget_capped).map(crate::ids::KeyId::new)
+    }
+}
+
 /// The user's latest words in `request`, where the workspace has the answer's
 /// tool calls judged against them.
 fn words_for_calls(config: &crate::config::TenantConfig, workspace: uuid::Uuid, request: &ApiRequest) -> Option<Arc<str>> {
@@ -559,15 +579,15 @@ fn words_for_calls(config: &crate::config::TenantConfig, workspace: uuid::Uuid, 
 /// Context available at the point of failure, used to enrich error audit records.
 struct ErrorAuditContext<'a> {
     request_id: uuid::Uuid,
-    user_id: uuid::Uuid,
-    tenant_id: uuid::Uuid,
+    user_id: crate::ids::UserId,
+    tenant_id: crate::config::TenantId,
     /// Workspace that owns the spend on this row. Nil only for a pre-auth
     /// failure, which has no workspace and no cost; once the request has
     /// authenticated it must be set, because an error row can now carry real
     /// money (a bought embedding) and a nil workspace is excluded from every
     /// workspace-scoped spend view.
-    workspace_id: uuid::Uuid,
-    key_id: Option<uuid::Uuid>,
+    workspace_id: crate::ids::WorkspaceId,
+    credential: Option<crate::ids::CredentialId>,
     provenance: crate::auth::provenance::Provenance,
     /// The tenant's accounting currency once authenticated: what any cost on the
     /// row is in, and the one currency its group of rows should hold.
@@ -715,7 +735,7 @@ fn error_row(state: &AppState, ctx: &ErrorAuditContext<'_>, error: &AppError) ->
         ctx.user_id,
         ctx.tenant_id,
         ctx.workspace_id,
-        ctx.key_id,
+        ctx.credential,
         ctx.currency,
         error,
     );
@@ -847,7 +867,7 @@ impl AttemptLog {
 /// route's slot is settled.
 pub(crate) fn record_failed_attempt(
     state: &AppState,
-    tenant_id: uuid::Uuid,
+    tenant_id: crate::config::TenantId,
     target: &routing::UpstreamTarget,
     error: &AppError,
     sent: provider_call::Sent,
@@ -920,7 +940,7 @@ impl ReplicaSignal {
 /// separately.
 pub(crate) fn note_forward_outcome(
     state: &AppState,
-    tenant_id: uuid::Uuid,
+    tenant_id: crate::config::TenantId,
     target: &routing::UpstreamTarget,
     outcome: Result<(), &AppError>,
 ) {
@@ -961,7 +981,7 @@ pub(crate) fn note_forward_outcome(
 /// or the bounded channel is full — a lost transition self-heals on the next one.
 fn emit_health_transition(
     state: &AppState,
-    tenant_id: uuid::Uuid,
+    tenant_id: crate::config::TenantId,
     target: &routing::UpstreamTarget,
     transition: health::Transition,
     reason: &str,
@@ -974,7 +994,7 @@ fn emit_health_transition(
         health::Transition::Recovered { episode_epoch } => ("up", episode_epoch),
     };
     let event = health::HealthTransitionEvent {
-        tenant_id,
+        tenant_id: tenant_id.uuid(),
         upstream_server_id: target.upstream_server_id.clone(),
         endpoint_id: target.endpoint_id,
         endpoint_url: target.endpoint_id.map(|_| target.url.clone()),
@@ -998,7 +1018,7 @@ fn report_health(tx: &tokio::sync::mpsc::Sender<health::EdgeHealthEvent>, event:
 
 /// Report a replica endpoint that answered "model not found" (best-effort,
 /// at most once per endpoint and model every few minutes per process).
-pub(crate) fn emit_model_missing(state: &AppState, tenant_id: uuid::Uuid, target: &routing::UpstreamTarget) {
+pub(crate) fn emit_model_missing(state: &AppState, tenant_id: crate::config::TenantId, target: &routing::UpstreamTarget) {
     let Some(endpoint_id) = target.endpoint_id else {
         return;
     };
@@ -1011,7 +1031,7 @@ pub(crate) fn emit_model_missing(state: &AppState, tenant_id: uuid::Uuid, target
     );
     if let Some(tx) = &state.health_event_tx {
         report_health(tx, health::EdgeHealthEvent::ModelMissing(health::EndpointModelMissing {
-            tenant_id,
+            tenant_id: tenant_id.uuid(),
             endpoint_id,
             url: target.url.clone(),
             model: target.model.clone(),
@@ -1412,18 +1432,18 @@ fn describe_refused(
     let content = content::extract_request_content(request, bytes.len());
     let mut sent_by = sent_by.clone();
     sent_by.classify_by_system_prompt(content.detection_prompt(), app_patterns);
-    let key_id = user.key_id.unwrap_or(uuid::Uuid::nil());
+    let (user_id, credential) = (user.user(), user.credential());
     let session = sent_by.session_id.as_deref();
     let conversation = detector.conversation_of_refused(
-        user.user_id,
-        key_id,
-        user.tenant_id,
+        user_id,
+        credential,
+        user.tenant(),
         &content.session_hashes,
         content.thread_root.filter(|_| !sent_by.mcp_sampling),
         session,
         session_detector::request_key(
-            user.user_id,
-            key_id,
+            user_id,
+            credential,
             session,
             request.api_version().as_str(),
             &model,
@@ -1473,12 +1493,12 @@ async fn proxy_request(
         spilled: false,
         over_limit_admitted: None,
         request_id,
-        user_id: uuid::Uuid::nil(),
+        user_id: crate::ids::UserId::new(uuid::Uuid::nil()),
         // Default to SYSTEM tenant for pre-auth errors. With RLS, nil UUID
         // records would be invisible to all tenants.
-        tenant_id: uuid::Uuid::from_u128(1),
-        workspace_id: uuid::Uuid::nil(),
-        key_id: None,
+        tenant_id: crate::config::TenantId::SYSTEM,
+        workspace_id: crate::ids::WorkspaceId::new(uuid::Uuid::nil()),
+        credential: None,
         provenance: Default::default(),
         currency: crate::pricing::Currency::USD,
         model_requested: "",
@@ -1530,10 +1550,10 @@ async fn proxy_request(
     };
 
     // Enrich context with user info.
-    err_ctx.user_id = ctx.user.user_id;
-    err_ctx.tenant_id = ctx.user.tenant_id;
-    err_ctx.workspace_id = ctx.user.workspace_id;
-    err_ctx.key_id = ctx.user.key_id;
+    err_ctx.user_id = ctx.user.user();
+    err_ctx.tenant_id = ctx.user.tenant();
+    err_ctx.workspace_id = ctx.user.workspace();
+    err_ctx.credential = ctx.user.credential();
     err_ctx.provenance = ctx.user.provenance;
     err_ctx.currency = ctx.config.pricing.accounting_currency;
 
@@ -1658,13 +1678,13 @@ async fn proxy_request(
     //    provider's prompt cache keeps hitting across turns. This detection
     //    result is reused for audit/session-linkage below so detection runs
     //    exactly once per request.
-    let key_id = ctx.user.key_id.unwrap_or(uuid::Uuid::nil());
+    let (user_id, credential) = (ctx.user.user(), ctx.user.credential());
     // What makes a later request this same one sent again: read by the
     // detector (a re-send is the same turn) and the dispatch gate (it replaces
     // its waiting copy). Taken from the request as the client sent it.
     let request_key = session_detector::request_key(
-        ctx.user.user_id,
-        key_id,
+        user_id,
+        credential,
         attr.session_id.as_deref(),
         client_api_version.as_str(),
         api_request.model(),
@@ -1677,9 +1697,9 @@ async fn proxy_request(
     // Served from here until the request is over by any path: a copy of it
     // arriving meanwhile is this turn again (`SessionDetector::detect_serving`).
     let (session_info, serving) = state.session_detector.detect_serving(
-        ctx.user.user_id,
-        key_id,
-        ctx.user.tenant_id,
+        user_id,
+        credential,
+        ctx.user.tenant(),
         &pre_content.session_hashes,
         // The gateway's MCP sampling loopback is activity of the MCP session
         // its `X-Session-Id` names, never a conversation of its own.
@@ -1720,7 +1740,7 @@ async fn proxy_request(
     let qos_class = ctx
         .config
         .qos
-        .effective_class(ctx.user.workspace_id, ctx.user.qos_class_id, ctx.user.qos_class_elevated)
+        .effective_class(ctx.user.workspace(), ctx.user.qos_class_id.map(crate::ids::QosClassId::new), ctx.user.qos_class_elevated)
         .cloned();
 
     // A route target may accept only some classes — that is how "background work
@@ -1733,7 +1753,7 @@ async fn proxy_request(
     if let Some(class) = &qos_class {
         let allowed: Vec<routing::UpstreamTarget> = all_targets
             .iter()
-            .filter(|t| t.route_id.is_none_or(|r| ctx.config.qos.route_accepts(r, class.id)))
+            .filter(|t| t.route_id.is_none_or(|r| ctx.config.qos.route_accepts(r, class.typed_id())))
             .cloned()
             .collect();
         if !allowed.is_empty() {
@@ -1864,7 +1884,7 @@ async fn proxy_request(
     // own account.
     let chat_usage_asked = api_request.chat_usage_asked();
     let chat_choices = api_request.chat_choices();
-    let reader = decide::reader(&state, &ctx.config, ctx.user.workspace_id, ctx.user.tenant_id, ctx.user.user_id);
+    let reader = decide::reader(&state, &ctx.config, ctx.user.workspace(), ctx.user.tenant(), ctx.user.user());
     err_ctx.detector_results = reader.results().clone();
     let mut phase = match crate::pipeline::run_request_phase(
         &mut api_request,
@@ -1882,7 +1902,7 @@ async fn proxy_request(
         ctx.config.effective_tool_enforcement(ctx.user.workspace_id),
         Some(&ctx.config.tool_field_profiles),
         Some(&ctx.config.mcp),
-        ctx.config.sanitize_tool_names,
+        if ctx.config.sanitize_tool_names { FitNames::All } else { FitNames::Off },
         ctx.config.script_fail_mode(),
         Some(&pre_content),
         Some(session_info.session_id),
@@ -1919,6 +1939,7 @@ async fn proxy_request(
     let flags = transform_result.flags;
     let mut injection_blocks = transform_result.injection_blocks;
     let intercept_bindings = transform_result.intercept_bindings;
+    let sent_names = Arc::new(transform_result.sent_names);
     let withheld_tools = transform_result.withheld_tools;
     // Per-message guardrail findings (anchored by reverse message index) so the
     // session / audit trace can render a banner on the exact flagged message.
@@ -1977,8 +1998,8 @@ async fn proxy_request(
         is_baseline,
     };
     state.session_detector.record(
-        ctx.user.user_id,
-        key_id,
+        user_id,
+        credential,
         request_id,
         &final_info,
         &pre_content.session_hashes,
@@ -2013,12 +2034,12 @@ async fn proxy_request(
             // message: the pass reads and summarises the whole history.
             request_messages_json: known_bodies::capture(
                 pre_content.messages_json,
-                (!pre_content.media_scan_needed).then_some(ctx.user.tenant_id),
+                (!pre_content.media_scan_needed).then_some(ctx.user.tenant()),
                 pre_content.opening,
             ),
             media_scan_needed: pre_content.media_scan_needed,
-            request_tools: known_bodies::capture_tools(pre_content.tools, Some(ctx.user.tenant_id)),
-            effective_tools: known_bodies::capture_tools(effective_tools, Some(ctx.user.tenant_id)),
+            request_tools: known_bodies::capture_tools(pre_content.tools, Some(ctx.user.tenant())),
+            effective_tools: known_bodies::capture_tools(effective_tools, Some(ctx.user.tenant())),
             request_params: pre_content.params,
             system_prompt: pre_content.system_prompt,
             transform_diff: serde_json::to_value(&transform_diff).ok(),
@@ -2048,9 +2069,9 @@ async fn proxy_request(
             &ctx.config,
             &upstream_target,
             &api_request,
-            ctx.user.tenant_id,
-            ctx.user.workspace_id,
-            ctx.user.user_id,
+            ctx.user.tenant(),
+            ctx.user.workspace(),
+            ctx.user.user(),
             &headers,
             // The response-shaping policy is part of the answer's identity: a stored
             // body already had these programs applied, and a hit does not re-run
@@ -2229,7 +2250,7 @@ async fn proxy_request(
         RequestMeta {
             request_id,
             user_id: ctx.user.user_id,
-            tenant_id: ctx.user.tenant_id,
+            tenant_id: ctx.user.tenant(),
             workspace_id: ctx.user.workspace_id,
             // What a request over its limit uses is not counted against the
             // limit (`rate_limit::admit_llm`); its cost still is, against every
@@ -2251,7 +2272,7 @@ async fn proxy_request(
             session_id: attr
                 .session_id
                 .as_deref()
-                .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)),
+                .map(|sid| content::session_id_from_client(sid, ctx.user.tenant(), ctx.user.user())),
             user_agent: attr.user_agent.clone(),
             detection_method: attr.detection_method.clone(),
             client_ip: attr.client_ip.clone(),
@@ -2297,6 +2318,7 @@ async fn proxy_request(
             serving: Some(Arc::new(serving)),
             outcome: outcome::OutcomeCell::current(),
             intercept_bindings,
+            sent_names,
             withheld_tools,
             inbound_scan: err_ctx.inbound_scan.clone(),
             user_words,
@@ -2484,7 +2506,7 @@ async fn proxy_request(
                 class_id: qos_class.as_ref().map(|c| c.id),
                 sheddable: qos_class.as_ref().is_some_and(|c| c.sheddable),
                 over_limit: over_limit.is_some(),
-                scope: (ctx.user.workspace_id, ctx.user.user_id),
+                scope: (ctx.user.workspace(), ctx.user.user()),
                 weight: ctx.config.qos.weight(ctx.user.workspace_id),
                 input_tokens: estimated_input_tokens,
                 output_weight: output_token_weight(target),
@@ -2701,7 +2723,7 @@ async fn proxy_request(
         ).await {
             Ok(resp) => {
                 // Server is reachable — closes the breaker if it was open.
-                note_forward_outcome(&state, ctx.user.tenant_id, target, Ok(()));
+                note_forward_outcome(&state, ctx.user.tenant(), target, Ok(()));
                 upstream_response = Some(resp);
                 break;
             }
@@ -2709,7 +2731,7 @@ async fn proxy_request(
                 row.failed();
                 if !record_failed_attempt(
                     &state,
-                    ctx.user.tenant_id,
+                    ctx.user.tenant(),
                     target,
                     &e,
                     sent,
@@ -2934,7 +2956,7 @@ async fn proxy_request(
     // (conditionally) moved into the pipeline, so it survives translated
     // paths where `api_request_for_pipeline` is dropped.
     let wants_structured_output = api_request.wants_json_schema();
-    let client_tools = crate::api::domain_request::ClientToolFacts::of(&api_request);
+    let client_tools = crate::api::domain_request::ClientToolFacts::of(&api_request, &row.sent_names);
     // Agent loop needs the original ApiRequest to splice messages and
     // re-serialize; the non-streaming response path also uses it for
     // upstream-model lookup when client and upstream protocols match.
@@ -3183,14 +3205,15 @@ fn count_anthropic_content_chars(content: &crate::api::messages::AnthropicConten
     }
 }
 
-/// The grammar a `/v1/models` caller speaks — for the list AND for its errors.
+/// The grammar a caller speaks on a path two specs share: `/v1/models`, for the
+/// list AND for its errors, and the forwarded paths, for the errors.
 ///
 /// `/v1/models` is speced by OpenAI AND by Anthropic, at the same path and the
 /// same method, in two different shapes — the path cannot tell them apart.
 /// `anthropic-version` is REQUIRED on every Anthropic API request, so its
 /// presence is a declaration by the client of which grammar it speaks, not a
 /// guess at the request's shape. Nothing else is sniffed.
-pub fn model_list_grammar(headers: &axum::http::HeaderMap) -> ApiVersion {
+pub fn declared_grammar(headers: &axum::http::HeaderMap) -> ApiVersion {
     if headers.contains_key("anthropic-version") {
         ApiVersion::AnthropicMessages
     } else {
@@ -3198,13 +3221,13 @@ pub fn model_list_grammar(headers: &axum::http::HeaderMap) -> ApiVersion {
     }
 }
 
-/// Route layer for `/v1/models`: its errors are rendered in the grammar
-/// [`model_list_grammar`] reads, the same one its list is.
-pub async fn render_model_list_errors(
+/// Route layer for `/v1/models` and the forwarded paths: their errors are
+/// rendered in the grammar [`declared_grammar`] reads.
+pub async fn render_errors_as_declared(
     req: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let grammar = model_list_grammar(req.headers());
+    let grammar = declared_grammar(req.headers());
     crate::error::envelope::render_as(grammar, next.run(req).await)
 }
 
@@ -3262,7 +3285,7 @@ pub async fn models_handler(
     // Return models from the user's per-key model_map + tenant config model_map.
     let mut models: Vec<serde_json::Value> = Vec::new();
 
-    let grammar = model_list_grammar(&headers);
+    let grammar = declared_grammar(&headers);
     let entries = resolved_entries(&ctx.user, model_list_callers(grammar), &headers)?;
 
     if grammar == ApiVersion::AnthropicMessages {
@@ -3984,7 +4007,7 @@ mod attempted_upstream_tests {
     #[test]
     fn a_refusal_names_the_server_and_no_replica_and_a_failed_send_names_both() {
         let (server, endpoint) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let target = routing::test_replica_target(server, endpoint, "http://replica-1");
+        let target = routing::test_replica_target(crate::ids::ServerId::new(server), endpoint, "http://replica-1");
         let mut row = AuditRecord::default();
         // The pool refused it: no replica had room, so none is named.
         AttemptedUpstream::refused_by_pool_of(&target).stamp(&mut row);
@@ -4024,9 +4047,9 @@ mod attempted_upstream_tests {
     fn a_request_moves_on_from_every_attempt_but_the_one_it_ends_with() {
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let (a1, a2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let replica_1 = routing::test_replica_target(a, a1, "http://a-1");
-        let replica_2 = routing::test_replica_target(a, a2, "http://a-2");
-        let fallback = routing::test_replica_target(b, uuid::Uuid::new_v4(), "http://b");
+        let replica_1 = routing::test_replica_target(crate::ids::ServerId::new(a), a1, "http://a-1");
+        let replica_2 = routing::test_replica_target(crate::ids::ServerId::new(a), a2, "http://a-2");
+        let fallback = routing::test_replica_target(crate::ids::ServerId::new(b), uuid::Uuid::new_v4(), "http://b");
         let ms = std::time::Duration::from_millis;
         let unreachable = AppError::UpstreamUnreachable { kind: "connection", detail: "refused".into(), model: None };
         let unbuildable = AppError::UpstreamUnbuildable("bad header".into());
@@ -4063,7 +4086,7 @@ mod attempted_upstream_tests {
 
         // A target naming no server is recorded without one: its time is not
         // the next target's.
-        let mut passthrough = routing::test_replica_target(a, a1, "http://p");
+        let mut passthrough = routing::test_replica_target(crate::ids::ServerId::new(a), a1, "http://p");
         passthrough.upstream_server_id = None;
         let mut log = super::AttemptLog::default();
         log.begin();
@@ -4165,10 +4188,11 @@ pub(crate) mod tests {
             fn inc_http11(&self) {}
         }
         let detector = session_detector::SessionDetector::new(20, std::time::Duration::from_secs(1800));
-        let (user, key) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let user = crate::ids::UserId::new(uuid::Uuid::new_v4());
+        let key = Some(crate::ids::CredentialId::new(uuid::Uuid::new_v4()));
         let hashes = vec![session_detector::LinkHash::of("a")];
         let request_key = session_detector::request_key(user, key, None, "chat_completions", "m", true, b"a");
-        let served = |d: &session_detector::SessionDetector| d.detect_serving(user, key, uuid::Uuid::nil(), &hashes, hashes.first().copied(), None, request_key);
+        let served = |d: &session_detector::SessionDetector| d.detect_serving(user, key, crate::config::TenantId::from_config(uuid::Uuid::nil()), &hashes, hashes.first().copied(), None, request_key);
         let (first, guard) = served(&detector);
         detector.record(user, key, uuid::Uuid::new_v4(), &first, &hashes, None);
         let audit_share = Arc::new(guard);
@@ -4206,7 +4230,7 @@ pub(crate) mod tests {
         RequestMeta {
             request_id: uuid::Uuid::nil(),
             user_id: uuid::Uuid::nil(),
-            tenant_id: uuid::Uuid::nil(),
+            tenant_id: crate::config::TenantId::from_credential(uuid::Uuid::nil()),
             workspace_id: uuid::Uuid::nil(),
             tpm_capped: false,
             rate_override: false,
@@ -4253,10 +4277,11 @@ pub(crate) mod tests {
             embedding_tokens: 0,
             cache_audit: None,
             intercept_bindings: Vec::new(),
+            sent_names: Default::default(),
             withheld_tools: Vec::new(),
             inbound_scan: None,
             user_words: None,
-            reader: crate::guardrail::Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil()),
+            reader: crate::guardrail::Reader::new(crate::config::TenantId::from_credential(uuid::Uuid::nil()), crate::ids::UserId::new(uuid::Uuid::nil())),
         }
     }
 
@@ -4412,7 +4437,7 @@ pub(crate) mod tests {
         meta.app_id = Some("my-app".to_string());
         // `meta.session_id` carries the already-hashed gateway session UUID
         // string; the record stores it verbatim.
-        let hashed = content::session_id_from_client("sess-123", meta.tenant_id, meta.user_id);
+        let hashed = content::session_id_from_client("sess-123", meta.tenant_id, crate::ids::UserId::new(meta.user_id));
         meta.session_id = Some(hashed);
         meta.is_streaming = false;
 

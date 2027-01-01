@@ -8,6 +8,7 @@
   import type { ToolInvocation } from '#lib/api-types.js';
   import ToolCallEvent from '#lib/components/events/ToolCallEvent.svelte';
   import ToolResultEvent from '#lib/components/events/ToolResultEvent.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
@@ -43,12 +44,12 @@
 
   <!-- Redaction diff -->
   {#if item.redaction}
-    <div class="rounded-lg border border-(--warning-border) bg-(--warning-bg) px-3 py-2 text-[11px]">
-      <div class="font-semibold text-(--warning) mb-1">{m.tool_call_redacted_by({ rule: item.redaction.rule_name })}</div>
-      <div class="text-(--text-secondary) mb-1">{item.redaction.reason}</div>
-      <div class="font-mono text-(--error)"><span class="text-(--text-secondary)">{m.tool_call_was()}</span> {item.redaction.original_content.slice(0, 240)}{item.redaction.original_content.length > 240 ? '…' : ''}</div>
-      <div class="font-mono text-(--success)"><span class="text-(--text-secondary)">{m.tool_call_now()}</span> {item.redaction.redacted_content.slice(0, 240)}{item.redaction.redacted_content.length > 240 ? '…' : ''}</div>
-    </div>
+    <FormError severity="warning">
+      <span class="font-semibold">{m.tool_call_redacted_by({ rule: item.redaction.rule_name })}</span>
+      <span class="block">{item.redaction.reason}</span>
+      <span class="mt-1 block font-mono text-(--text-primary)"><span class="text-(--text-secondary)">{m.tool_call_was()}</span> {item.redaction.original_content.slice(0, 240)}{item.redaction.original_content.length > 240 ? '…' : ''}</span>
+      <span class="block font-mono text-(--text-primary)"><span class="text-(--text-secondary)">{m.tool_call_now()}</span> {item.redaction.redacted_content.slice(0, 240)}{item.redaction.redacted_content.length > 240 ? '…' : ''}</span>
+    </FormError>
   {/if}
 
   <!-- Canonical call event — the backend always sets this to a `tool_call`

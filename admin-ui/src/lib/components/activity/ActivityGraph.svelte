@@ -88,7 +88,7 @@
 
 <div bind:clientWidth={width} data-testid="activity-graph">
   {#if view === 'cards'}
-    <div class="relative mb-2 h-4 text-[10px] font-semibold uppercase tracking-wider text-(--text-tertiary)">
+    <div class="relative mb-2 h-4 text-xs font-semibold text-(--text-tertiary)">
       {#each graph.columns as c, i (c)}
         <span class="absolute" style:left="{lefts[i]}px">{COLUMNS[c].label()}</span>
       {/each}
@@ -131,16 +131,16 @@
           <span class="h-5 w-1 shrink-0 rounded-full" style:background={color(n)}></span>
           <span class="min-w-0 flex-1 leading-tight">
             <span class="block truncate text-(--text-primary)">{n.id === focus ? '★ ' : ''}{n.label}</span>
-            {#if n.sub}<span class="block truncate text-[10px] text-(--text-tertiary)">{n.sub}</span>{/if}
+            {#if n.sub}<span class="block truncate text-xs text-(--text-tertiary)">{n.sub}</span>{/if}
           </span>
           {#if n.finding}<Icon name={SIGNALS[n.finding.level].icon} size="xs" tone={SIGNALS[n.finding.level].tone} class="shrink-0" />{/if}
           {#if widths[n.col] >= ROOMY}
             {#each MARKED.filter((s) => n[s] && n.column !== 'session') as s (s)}
-              <span class="flex shrink-0 items-center text-[10px] font-semibold {s === 'major' ? 'text-(--error-text)' : 'text-(--warning-text)'}">{n[s]}<Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} /></span>
+              <span class="flex shrink-0 items-center text-xs font-semibold {s === 'major' ? 'text-(--error-text)' : 'text-(--warning-text)'}">{n[s]}<Icon name={SIGNALS[s].icon} size="xs" tone={SIGNALS[s].tone} /></span>
             {/each}
           {/if}
-          {#if n.failed}<span class="shrink-0 text-[10px] font-semibold text-(--error)">{n.failed}✖</span>{/if}
-          <span class="shrink-0 font-mono text-[10px] text-(--text-secondary)">{filtering ? n.active : n.count}</span>
+          {#if n.failed}<span class="shrink-0 text-xs font-semibold text-(--error)">{n.failed}✖</span>{/if}
+          <span class="shrink-0 font-mono text-xs text-(--text-secondary)">{filtering ? n.active : n.count}</span>
         </button>
       {/each}
     </div>
@@ -153,7 +153,7 @@
               {const end = $derived(Math.max(...nodes.map((n) => n.x0 ?? 0)))}
               {#each flowHeads(nodes as unknown as { x0?: number; column: ColumnId }[]) as [x, label] (x)}
                 {const last = $derived(x > 0 && x === end)}
-                <text x={last ? x + 10 : x} y={-10} text-anchor={last ? 'end' : 'start'} class="fill-(--text-tertiary) text-[10px] font-semibold uppercase tracking-wider">{label}</text>
+                <text x={last ? x + 10 : x} y={-10} text-anchor={last ? 'end' : 'start'} class="fill-(--text-tertiary) text-xs font-semibold">{label}</text>
               {/each}
               {#each links as l (`${l.source.id}>${l.target.id}`)}
                 <path

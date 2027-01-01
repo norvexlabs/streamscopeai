@@ -11,31 +11,7 @@ import type { components } from './generated/api-types';
 
 /** Wire-shape of the per-tenant settings surface (GET/PATCH /api/v1/admin/settings). */
 export type TenantSettings = components['schemas']['TenantSettings'];
-
-/** Read-only block on `GET /api/v1/admin/settings` carrying the effective
- * value for every SYSTEM-defaulted setting after layering tenant override
- * over the SYSTEM default. A `null` field means *neither* layer is set. */
-export type InheritedDefaults = components['schemas']['InheritedDefaults'];
-
-/** Full settings response — flattened TenantSettings plus the read-only
- * `inherited` block. */
-export type GetSettingsResponse = components['schemas']['GetSettingsResponse'];
-
-/** Pull the inherited-defaults block off a settings response. Returns an
- * empty object when absent so callers can chain `inh.proxy_public_url`. */
-export function extractInheritedDefaults(
-  data: GetSettingsResponse | undefined | null,
-): InheritedDefaults {
-  return (data?.inherited ?? {}) as InheritedDefaults;
-}
-
-/** Identity accessor for a GET /api/v1/admin/settings response — returns the
- * typed settings object or an empty partial when the payload is absent. Kept
- * as a helper so callers share a single null-safe seam and can branch on
- * named fields (`s.agent_enabled`) instead of string-indexing a Record. */
-export function extractSettings(data: TenantSettings | undefined | null): Partial<TenantSettings> {
-  return (data ?? {}) as Partial<TenantSettings>;
-}
+export type UpdateTenantSettings = components['schemas']['UpdateTenantSettings'];
 
 export { extractError } from './server-errors';
 
@@ -75,12 +51,10 @@ export function isOverridableUpstreamError(code: string | null | undefined): boo
  * Any other `null` — an emptied number input binds one — is dropped, leaving
  * that setting as it is rather than resetting it behind the operator's back. */
 export function updateSettings(
-  settings: Partial<TenantSettings>,
-  clears: readonly (keyof TenantSettings)[] = [],
+  settings: UpdateTenantSettings,
+  clears: readonly (keyof UpdateTenantSettings)[] = [],
 ) {
-  return adminApi.PATCH('/api/v1/admin/settings', {
-    body: settingsPatchBody(settings, clears) as TenantSettings,
-  });
+  return adminApi.PATCH('/api/v1/admin/settings', { body: settingsPatchBody(settings, clears) });
 }
 
 

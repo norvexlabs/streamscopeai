@@ -27,9 +27,16 @@
     type ProviderSeeds,
     type ServerForm,
   } from '#lib/server-form.js';
+  import { forServers, proposedForServer } from '#lib/firstAccess.js';
+  import { consoleScope } from '#lib/scope.svelte.js';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
+  import ChipMultiSelect from '#lib/components/forms/ChipMultiSelect.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
+  import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
@@ -62,6 +69,8 @@
   let form = $state<ServerForm>(blank());
   let authMode = $state<'managed' | 'byok'>('managed');
   let autoSync = $state(true);
+  /** Who can use it, once changed; `null` while it is what the form proposes. */
+  let picked = $state<string[] | null>(null);
   let creating = $state(false);
   let error = $state('');
   let errorCode = $state<string | null>(null);
@@ -70,12 +79,15 @@
   // in. The fetch is cached process-wide, so only the first open ever waits.
   let seeds = $state<ProviderSeeds>({});
   let ready = $state(false);
+  // A step taken is not lost by a stray Escape: closing asks once something was typed.
+  const guard = useDirtyForm();
 
   function blank(): ServerForm {
     return {
       name: '',
       provider: 'openai',
       api_key: '',
+      expires_on: '',
       upstream_url: '',
       upstream_api_format: 'chat_completions',
       chat_endpoint_path: '',
@@ -93,7 +105,9 @@
       step = 'provider';
       authMode = 'managed';
       autoSync = true;
+      picked = null;
       creating = false;
+      guard.markClean();
       error = '';
       errorCode = null;
       ready = false;
@@ -109,6 +123,7 @@
         ready = true;
       });
     }
+    if (!open) guard.markClean();
     wasOpen = open;
   });
 
@@ -121,6 +136,11 @@
   // first sync, an explicit "Sync now" and the periodic worker all depend on
   // the same two facts, so the toggle promises exactly what it delivers.
   const discoverable = $derived(!byok && canModelSync(form));
+  // Access is given to a provider, and only these two make one now.
+  const hasProvider = $derived(byok || (discoverable && autoSync));
+  const users = $derived(
+    picked ?? proposedForServer(consoleScope.workspaces, { byok, decision: form.upstream_api_format === DECISION_FORMAT }),
+  );
   const providerLabel = $derived(
     PROVIDER_DEFAULTS.find((p) => p.value === form.provider)?.label ?? form.provider,
   );
@@ -145,6 +165,10 @@
 
   function pickTransport(next: string) {
     form = applyTransport(form, next, seeds);
+  }
+
+  async function cancel() {
+    if (await guard.confirmDiscard()) onclose();
   }
 
   function back() {
@@ -174,6 +198,7 @@
         api_key: form.api_key || undefined,
         auto_sync_enabled: autoSync,
         byok,
+        workspace_ids: hasProvider ? users : [],
         force: opts.force || undefined,
       },
     });
@@ -187,16 +212,18 @@
       if (isOverridableUpstreamError(errorCode)) step = 'connection';
       return;
     }
+    guard.markClean();
     oncreated(data.id);
   }
 </script>
 
-<Modal {open} title={m.llm_wizard_title()} {onclose} maxWidth="max-w-xl">
+<Modal {open} title={m.llm_wizard_title()} {onclose} onCloseRequest={guard.confirmDiscard} maxWidth="max-w-xl">
+  <div oninput={guard.markDirty} onchange={guard.markDirty}>
   <ol class="flex items-center gap-2 mb-5 text-xs">
     {#each STEPS as s, i (s)}
       <li class="flex items-center gap-2">
         <span
-          class="inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-semibold {i <= stepIndex
+          class="inline-flex items-center justify-center w-5 h-5 rounded-full text-xs font-semibold {i <= stepIndex
             ? 'bg-(--accent) text-(--accent-fg)'
             : 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)'}"
         >{i + 1}</span>
@@ -235,22 +262,19 @@
         </span>
       </div>
       <FormField label={m.llm_wizard_authentication()}>
-        <div class="flex items-center gap-1">
-          <button
-            type="button"
-            onclick={() => (authMode = 'managed')}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {authMode === 'managed'
-              ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)'
-              : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >{m.llm_wizard_auth_managed()}</button>
-          <button
-            type="button"
-            onclick={() => { authMode = 'byok'; form.api_key = ''; }}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {authMode === 'byok'
-              ? 'bg-(--warning) text-(--warning-fg) border border-(--warning)'
-              : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >{m.llm_wizard_auth_byok()}</button>
-        </div>
+        <SegmentedControl
+          label={m.llm_wizard_authentication()}
+          options={[
+            { value: 'managed', label: m.llm_wizard_auth_managed() },
+            { value: 'byok', label: m.llm_wizard_auth_byok() },
+          ]}
+          bind:value={authMode}
+          onchange={(next) => {
+            guard.markDirty();
+            // A pass-through stores no key.
+            if (next === 'byok') form.api_key = '';
+          }}
+        />
         {#if byok}
           <p class="mt-1.5 text-xs text-(--text-secondary)">
             {m.llm_wizard_byok_help()}
@@ -324,15 +348,20 @@
           {m.llm_wizard_add_by_name()}
         </Callout>
       {:else}
-        <label class="flex items-start gap-2.5 cursor-pointer">
-          <input type="checkbox" bind:checked={autoSync} class="mt-0.5 accent-(--accent)" />
-          <span class="text-sm text-(--text-primary)">
-            {m.llm_wizard_discover()}
-            <span class="block text-xs text-(--text-secondary)">
-              {m.llm_wizard_discover_help()}
-            </span>
-          </span>
-        </label>
+        <ToggleSetting label={m.llm_wizard_discover()} description={m.llm_wizard_discover_help()} bind:value={autoSync} />
+      {/if}
+
+      {#if hasProvider}
+        <FormField label={m.llm_wizard_users()} help={users.length === 0 ? m.llm_wizard_users_none() : byok ? m.llm_wizard_users_byok() : m.llm_wizard_users_help()}>
+          <div data-testid="wizard-users">
+            <ChipMultiSelect
+              options={forServers(consoleScope.workspaces)}
+              bind:selected={() => users, (next) => { picked = next; guard.markDirty(); }}
+            />
+          </div>
+        </FormField>
+      {:else}
+        <p class="text-xs text-(--text-secondary)" data-testid="wizard-no-users">{m.llm_wizard_users_later()}</p>
       {/if}
 
       <dl class="rounded-lg border border-(--border) divide-y divide-(--border) text-sm" data-testid="wizard-summary">
@@ -363,13 +392,16 @@
     </div>
   {/if}
 
+  </div>
+
   {#snippet footer()}
     <!-- Back on the left, forward on the right: the two directions a step can
          go, placed where a wizard puts them. -->
     <div class="flex items-center justify-between">
       <button
-        onclick={stepIndex === 0 ? onclose : back}
-        class="px-4 py-2 text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors"
+        type="button"
+        onclick={stepIndex === 0 ? () => void cancel() : back}
+        class="btn-secondary"
       >{stepIndex === 0 ? m.common_cancel() : m.llm_wizard_back()}</button>
       {#if step === 'discovery'}
         <button
@@ -392,3 +424,14 @@
     </div>
   {/snippet}
 </Modal>
+
+<ConfirmDialog
+  open={guard.confirmOpen}
+  title={m.form_discard_title()}
+  message={m.form_discard_body()}
+  confirmLabel={m.form_discard()}
+  cancelLabel={m.form_keep_editing()}
+  destructive
+  onconfirm={guard.acceptDiscard}
+  oncancel={guard.rejectDiscard}
+/>

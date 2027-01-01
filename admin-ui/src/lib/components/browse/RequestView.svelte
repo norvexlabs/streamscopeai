@@ -5,7 +5,7 @@
   import { untrack } from 'svelte';
   import { page } from '$app/state';
   import { afterNavigate, goto } from '$app/navigation';
-  import type { AuditOptions, BrowsePlane } from '#lib/browse/planes.js';
+  import { NO_OPTIONS, type AuditOptions, type BrowsePlane } from '#lib/browse/planes.js';
   import { useOneRequest } from '#lib/browse/oneRequest.svelte.js';
   import { activityOfRow, auditHref } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -15,8 +15,9 @@
   import AuditRowDetail from '#lib/components/audit/AuditRowDetail.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import ViewHead from '#lib/components/browse/ViewHead.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
+  import EmptyState from '#lib/components/EmptyState.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
   let { plane, requestId }: { plane: BrowsePlane; requestId: string } = $props();
@@ -38,7 +39,7 @@
 
   const request = useOneRequest(p);
   const row = $derived(request.row);
-  let options = $state.raw<Pick<AuditOptions, 'apps' | 'qosClassNames'>>({ apps: new Map(), qosClassNames: new Map() });
+  let options = $state.raw<Pick<AuditOptions, 'apps' | 'qosClassNames'>>(NO_OPTIONS);
   let diff = $state<DiffDetail | null>(null);
 
   $effect(() => {
@@ -46,7 +47,7 @@
     untrack(() => void request.read(id, 'all', viewedWorkspace()));
   });
   // Names alone: without them the page shows the ids.
-  void untrack(() => p.auditOptions()).then((read) => (options = read), () => {});
+  void untrack(() => p.options()).then(({ data }) => (options = data ?? options), () => {});
 
   const explore = $derived.by(() => {
     if (!row || pageHidden('activity', page.data)) return undefined;
@@ -65,8 +66,10 @@
         <AuditRowDetail {row} apps={options.apps} qosClassNames={options.qosClassNames} onfilteruser={ofUser} ondiff={(d) => (diff = d)} />
       </div>
     {/key}
+  {:else if request.gone}
+    <EmptyState title={m.audit_request_gone_title()} body={m.activity_detail_gone()} />
   {:else if request.problem}
-    <EmptyState title={request.problem} />
+    <div class="p-5"><ReadFailure title={m.activity_detail_err()} error={request.problem} onretry={() => void request.read(requestId, 'all', viewedWorkspace())} /></div>
   {:else}
     <div class="p-5"><Skeleton variant="text" count={6} /></div>
   {/if}

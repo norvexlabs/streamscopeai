@@ -5,7 +5,8 @@
    * date. The cursor is kept per expert and profile, so it moves for every
    * workspace using the profile: the section names them.
    */
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { analyzesAgain, leavesBehind, localDay, localInstant, parseTimeOfDay } from '#lib/analysisStart.js';
@@ -24,11 +25,9 @@
     isDefault: boolean;
     /** Changes when the page saved what this section reads (the profile's experts). */
     reloadKey?: number;
-    /** The page holds unsaved expert changes: a restart moves the saved experts only. */
-    unsaved?: boolean;
   }
 
-  let { profileId, isDefault, reloadKey = 0, unsaved = false }: Props = $props();
+  let { profileId, isDefault, reloadKey = 0 }: Props = $props();
 
   const opened = localDay(new Date());
   let today = $state(opened);
@@ -87,7 +86,7 @@
       return;
     }
     await load();
-    if (current?.restartable) confirming = true;
+    if (!loadError && current?.restartable) confirming = true;
   }
 
   // Bumped per load: a response for an earlier profile id is dropped.
@@ -101,7 +100,7 @@
     if (gen !== loadGen) return;
     // A failed read keeps the last position, and the button can read it again.
     if (data) current = data;
-    loadError = error ? extractError(error, m.analysis_load_failed()) : '';
+    loadError = error ? extractError(error) : '';
   }
 
   $effect(() => {
@@ -131,23 +130,20 @@
   }
 </script>
 
-<section class="card p-5 mb-6">
+<section class="card p-5">
+  {#if loadError}<div class="mb-4"><ReadFailure title={m.analysis_load_failed()} error={loadError} onretry={() => void load()} /></div>{/if}
   <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
     <div>
-      <h2 class="font-medium text-(--text-primary)">{m.analysis_title()}</h2>
+      <h2 class="text-sm font-semibold text-(--text-primary)">{m.analysis_title()}</h2>
       <p class="text-xs text-(--text-secondary) mt-1 leading-relaxed">
         {m.analysis_help()}
       </p>
-      {#if unsaved}
-        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_unsaved()}</p>
-      {/if}
-      <FormError message={loadError} class="mt-1.5" />
       {#if timeIncomplete}
-        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_time_invalid()}</p>
+        <p class="text-xs text-(--warning-text) mt-1.5">{m.analysis_time_invalid()}</p>
       {:else if day && time && !from}
-        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_time_missing()}</p>
+        <p class="text-xs text-(--warning-text) mt-1.5">{m.analysis_time_missing()}</p>
       {:else if !day}
-        <p class="text-xs text-(--warning) mt-1.5">{m.analysis_day_invalid()}</p>
+        <p class="text-xs text-(--warning-text) mt-1.5">{m.analysis_day_invalid()}</p>
       {/if}
       {#if current}
         <p class="text-xs text-(--text-secondary) mt-1.5">
@@ -164,17 +160,15 @@
       {/if}
     </div>
     <div class="flex items-end gap-2 flex-wrap">
-      <div class="flex-1 min-w-40">
-        <label for="analysis-start-date" class="block text-sm text-(--text-secondary) mb-1">{m.analysis_from()}</label>
+      <FormField label={m.analysis_from()} for="analysis-start-date" class="flex-1 min-w-40">
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <!-- A click on the calendar button focuses nothing in Safari: the press
              refreshes too, before the calendar opens on it. -->
         <div onfocusin={refreshToday} onpointerdowncapture={refreshToday}>
           <DateInput id="analysis-start-date" max={today} bind:value={day} disabled={saving} />
         </div>
-      </div>
-      <div class="w-44">
-        <label for="analysis-start-time" class="block text-sm text-(--text-secondary) mb-1">{m.analysis_time()}</label>
+      </FormField>
+      <FormField label={m.analysis_time()} for="analysis-start-time" class="w-44">
         <TextInput
           id="analysis-start-time"
           bind:value={time}
@@ -183,12 +177,12 @@
           maxlength={8}
           disabled={saving}
         />
-      </div>
+      </FormField>
       <button
         type="button"
         onclick={askToRestart}
-        disabled={saving || unsaved || current?.restartable === false || !from || day > today || timeIncomplete}
-        class="px-3 py-2 border border-(--border) rounded-lg text-sm text-(--text-primary) hover:bg-(--bg-primary) disabled:opacity-50"
+        disabled={saving || current?.restartable === false || !from || day > today || timeIncomplete}
+        class="btn-secondary"
       >
         {m.analysis_restart()}
       </button>

@@ -18,7 +18,7 @@
 //! (scoped by the baked `inline_ai` flag on its `UserContext`). Its workspace's
 //! guardrail / tool / transform profiles are the inline enforcement policy.
 
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::service_account::INLINE_AI_EMAIL;
 
 /// Provision the inline-AI service account + managed key for a single tenant
@@ -28,7 +28,7 @@ use crate::service_account::INLINE_AI_EMAIL;
 /// retried on the next boot rather than skipped until the next release.
 pub async fn provision_inline_ai_for_tenant(
     pool: &crate::db::Db,
-    tenant_id: crate::db::tenant::TenantId,
+    tenant_id: TenantId,
 ) -> bool {
     use crate::db::tenant::TenantConn;
 
@@ -36,10 +36,10 @@ pub async fn provision_inline_ai_for_tenant(
         Ok(mut db) => {
             // No inline-AI workloads in the SYSTEM platform tenant — nothing to
             // provision, so this is complete, not a failure.
-            if db.tenant_uuid() == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+            if db.tenant_id() == TenantId::SYSTEM {
                 return true;
             }
-            provision_inline_ai_for_conn(db.tenant_uuid(), db.conn()).await
+            provision_inline_ai_for_conn(db.tenant_id(), db.conn()).await
         }
         Err(e) => {
             tracing::error!(%tenant_id, "provision_inline_ai_for_tenant TenantConn acquire: {e}");
@@ -50,7 +50,7 @@ pub async fn provision_inline_ai_for_tenant(
 
 /// Inner helper: idempotently create the inline-AI service account on a scoped
 /// connection, then ensure its managed key. Returns whether both landed.
-async fn provision_inline_ai_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) -> bool {
+async fn provision_inline_ai_for_conn(tenant_id: TenantId, conn: &mut Scoped) -> bool {
     if let Err(e) = crate::service_account::ensure_service_account(
         &mut *conn,
         tenant_id,

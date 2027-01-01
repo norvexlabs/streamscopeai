@@ -47,6 +47,15 @@ struct Keepalive {
         streamscope_core::audit::AuditReceiver<streamscope_core::mcp::sse_events::McpSseEventRecord>,
 }
 
+/// An admin-api that answers.
+struct EveryIdIsTheCallers;
+
+impl crate::a2a::ownership::KnowsOwners for EveryIdIsTheCallers {
+    fn ask(&self, request: streamscope_edge_api::a2a_owner::OwnerRequest) -> futures::future::BoxFuture<'static, Result<Vec<bool>, String>> {
+        Box::pin(std::future::ready(Ok(vec![true; request.ids.len()])))
+    }
+}
+
 /// The production router over an offline `AppState`: an empty tenant registry (no
 /// config synced yet), no edge link (`health_event_tx` / `web_audit_tx` are
 /// `None` — the shape the state documents for test contexts), and no upstream.
@@ -100,7 +109,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
         audit_task_tracker: tokio_util::task::TaskTracker::new(),
             late_rows: Default::default(),
         config_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admission::AdminService::new())),
+        app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admin_service::AdminService::new())),
         dispatch_gate: std::sync::Arc::new(
             streamscope_core::proxy::dispatch_gate::DispatchGate::new(Default::default()),
         ),
@@ -122,6 +131,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
     let a2a_state = a2a::A2aRouterState {
         app: state.clone(),
         a2a_audit_tx,
+        owners: std::sync::Arc::new(EveryIdIsTheCallers),
     };
     let mcp = mcp_state.mcp.clone();
 
@@ -1100,7 +1110,7 @@ fn publish_mcp_tenant(rig: &TestRig) {
         downstream_provider_id: uuid::Uuid::new_v4().to_string(),
     }];
     cfg.keys.insert(streamscope_core::auth::virtual_key::key_digest("vk-signin"), Arc::new(signin));
-    let registry = Registry::new(std::collections::HashMap::from([(TenantId(tenant), Arc::new(cfg))]));
+    let registry = Registry::new(std::collections::HashMap::from([(TenantId::from_config(tenant), Arc::new(cfg))]));
     streamscope_core::config::publish(&rig.state.tenant_registry, registry);
 }
 
@@ -1293,7 +1303,7 @@ async fn an_agent_call_carries_extension_uris_and_nothing_else() {
     cfg.keys.insert(streamscope_core::auth::virtual_key::key_digest("sk-agent"), Arc::new(user));
     streamscope_core::config::publish(
         &rig.state.tenant_registry,
-        Registry::new(std::collections::HashMap::from([(TenantId(tenant), Arc::new(cfg))])),
+        Registry::new(std::collections::HashMap::from([(TenantId::from_config(tenant), Arc::new(cfg))])),
     );
 
     let (one, two) = ("https://example.com/extensions/geolocation/v1", "urn:example:citations");
@@ -1398,7 +1408,7 @@ async fn an_open_stream_ends_once_its_callers_access_is_gone() {
         before.keys.insert(key_digest(key), Arc::new(context));
     }
     let publish = |config: &TenantConfig| {
-        let tenants = std::collections::HashMap::from([(TenantId(tenant), Arc::new(config.clone()))]);
+        let tenants = std::collections::HashMap::from([(TenantId::from_config(tenant), Arc::new(config.clone()))]);
         streamscope_core::config::publish(&rig.state.tenant_registry, Registry::new(tenants));
     };
 

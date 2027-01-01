@@ -22,16 +22,20 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::ProfileKind;
+use streamscope_core::ids::{ProfileId, WorkspaceId};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
+use super::profiles::DefaultChange;
 use super::{stored_secret, ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::audit_store::exports::{self, ExportSession};
 use crate::conversation::export::{ExportLevel, SESSION_EXPORT_MAX_BYTES};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::export::build::{build, Wanted};
 use crate::export::queue::{self, Request, Retry};
-use crate::export::rules::{parse_level, ExportSends, ExportTrigger, TenantRules};
+use crate::export::rules::{parse_level, ExportRaiser, ExportSends, ExportTrigger, RaiserKind, TenantRules};
 use crate::export::{send, worker};
 use crate::middleware::AuditDiffSink;
 use crate::AdminState;
@@ -120,11 +124,21 @@ pub struct ExportRule {
     pub at_once: bool,
 }
 
-/// The rules of an export profile — its own; a Layered profile sends what the
-/// Default sends too.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Body for `PUT /api/v1/admin/profiles/{id}/export`: the profile's own rules,
+/// in order.
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct ExportRules {
     pub rules: Vec<ExportRule>,
+}
+
+/// The rules of an export profile.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExportProfileContent {
+    /// Its own.
+    pub rules: Vec<ExportRule>,
+    /// Those of the Default, which a Layered profile sends on too; empty for any
+    /// other.
+    pub inherited: Vec<ExportRule>,
 }
 
 /// How a delivery stands.
@@ -247,7 +261,7 @@ fn valid_url(raw: &str) -> Result<String, ApiError> {
     use streamscope_mcp_auth::{egress::Surface, ssrf::{check_url_for, Egress, SsrfError}};
     let url = check_url_for(raw.trim(), Egress::Surface(Surface::Export)).map_err(|e| {
         invalid(match e {
-            SsrfError::InternalAddress => "the address is private, and the platform's export egress list does not list it",
+            SsrfError::InternalAddress => "the address is private, and the platform does not allow it yet. A platform administrator can add it under Settings → Egress → Session export",
             _ => "the address must be an absolute http(s) URL",
         })
     })?;
@@ -285,9 +299,6 @@ fn check_rule(rule: &ExportRule, known: &HashMap<Uuid, bool>) -> Result<(), ApiE
         ExportTrigger::Sample { percent } if !(*percent > 0.0 && *percent <= 100.0) => {
             return Err(bad_rule("a sample is over 0 and at most 100 percent"));
         }
-        ExportTrigger::Alert { experts, .. } if experts.iter().any(|e| e.trim().is_empty()) => {
-            return Err(bad_rule("an expert is named by its axis"));
-        }
         _ => {}
     }
     if rule.sends.event() {
@@ -307,7 +318,7 @@ fn check_rule(rule: &ExportRule, known: &HashMap<Uuid, bool>) -> Result<(), ApiE
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/export/destinations",
+    path = "/destinations",
     tag = "Session export",
     params(PageQuery),
     responses(
@@ -339,7 +350,7 @@ async fn load(conn: &mut Scoped, id: Uuid) -> Result<ExportDestination, ApiError
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/export/destinations/{id}",
+    path = "/destinations/{id}",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Destination id")),
     responses(
@@ -364,7 +375,7 @@ fn name_taken(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/export/destinations",
+    path = "/destinations",
     tag = "Session export",
     request_body = CreateExportDestinationRequest,
     responses(
@@ -402,7 +413,7 @@ pub async fn create_destination(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/export/destinations/{id}",
+    path = "/destinations/{id}",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Destination id")),
     request_body = UpdateExportDestinationRequest,
@@ -487,7 +498,7 @@ pub async fn update_destination(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/export/destinations/{id}",
+    path = "/destinations/{id}",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Destination id")),
     responses(
@@ -527,7 +538,7 @@ fn send_failed(e: send::SendError) -> ApiError {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/export/destinations/{id}/actions/test",
+    path = "/destinations/{id}/actions/test",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Destination id")),
     responses(
@@ -555,7 +566,7 @@ pub async fn test_destination(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/export/destinations/{id}/actions/retry-failed",
+    path = "/destinations/{id}/actions/retry-failed",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Destination id")),
     responses(
@@ -597,7 +608,7 @@ struct DeliveryRow {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/export/deliveries",
+    path = "/deliveries",
     tag = "Session export",
     params(ExportDeliveryQuery, PageQuery),
     responses(
@@ -655,7 +666,7 @@ pub async fn list_deliveries(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/export/deliveries/{id}/actions/retry",
+    path = "/deliveries/{id}/actions/retry",
     tag = "Session export",
     params(("id" = Uuid, Path, description = "Delivery id")),
     responses(
@@ -685,7 +696,8 @@ async fn rules_of(conn: &mut Scoped, profile: Uuid) -> Result<Vec<ExportRule>, A
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load the export rules"))?;
-    rows.into_iter()
+    let mut rules: Vec<ExportRule> = rows
+        .into_iter()
         .map(|(id, destination_id, trigger, sends, level, at_once)| {
             let read = || {
                 Some(ExportRule {
@@ -702,24 +714,79 @@ async fn rules_of(conn: &mut Scoped, profile: Uuid) -> Result<Vec<ExportRule>, A
                 ApiError::internal("failed to load the export rules")
             })
         })
-        .collect()
+        .collect::<Result<_, ApiError>>()?;
+    name_raisers(conn, &mut rules).await?;
+    Ok(rules)
+}
+
+/// Give every raiser that `rules` name the name it has now; those that no longer
+/// exist keep theirs, and are answered.
+async fn name_raisers(conn: &mut Scoped, rules: &mut [ExportRule]) -> Result<Vec<ExportRaiser>, ApiError> {
+    let mut named: Vec<&mut ExportRaiser> = rules
+        .iter_mut()
+        .filter_map(|r| match &mut r.trigger {
+            ExportTrigger::Alert { raisers, .. } => Some(raisers),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = named.iter().map(|r| r.id).collect();
+    let now: HashMap<(bool, Uuid), String> = sqlx::query_as::<_, (bool, Uuid, String)>(
+        "SELECT false, id, axis FROM agent_experts WHERE id = ANY($1) AND NOT suppressed \
+         UNION ALL SELECT true, id, name FROM detectors WHERE id = ANY($1) AND kind = 'question'",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await
+    .map_err(failed("failed to load the export rules"))?
+    .into_iter()
+    .map(|(question, id, name)| ((question, id), name))
+    .collect();
+    let mut gone = Vec::new();
+    for raiser in &mut named {
+        match now.get(&(raiser.kind == RaiserKind::Question, raiser.id)) {
+            Some(name) => raiser.name.clone_from(name),
+            None => gone.push(raiser.clone()),
+        }
+    }
+    Ok(gone)
+}
+
+/// A profile's own rules and those it takes from the Default.
+async fn content_of(conn: &mut Scoped, profile: Uuid) -> Result<ExportProfileContent, ApiError> {
+    let base: Option<Uuid> = sqlx::query_scalar(
+        "SELECT d.id FROM profiles p JOIN profiles d ON d.tenant_id = p.tenant_id AND d.kind = p.kind AND d.is_default \
+          WHERE p.id = $1 AND NOT p.is_default AND NOT p.standalone",
+    )
+    .bind(profile)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(failed("failed to load the export rules"))?;
+    let inherited = match base {
+        Some(base) => rules_of(conn, base).await?,
+        None => Vec::new(),
+    };
+    Ok(ExportProfileContent { rules: rules_of(conn, profile).await?, inherited })
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles/{id}/export",
+    path = "/{id}/export",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Export profile id")),
     responses(
-        (status = 200, description = "The profile's own rules, in order", body = ExportRules),
+        (status = 200, description = "The profile's rules, in order", body = ExportProfileContent),
         (status = 404, description = "Not found, or not an export profile", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn get_profile_rules(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<ExportRules>, ApiError> {
-    super::profiles::ensure_profile_exists(db.conn(), id, ProfileKind::Export).await?;
-    Ok(Json(ExportRules { rules: rules_of(db.conn(), id).await? }))
+pub async fn get_profile_rules(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<ExportProfileContent>, ApiError> {
+    super::profiles::ensure_profile_exists(db.conn(), ProfileId::new(id), ProfileKind::Export).await?;
+    content_of(db.conn(), id).await.map(Json)
 }
 
 /// Replace the rules of an export profile. A rule sent back with its id stays
@@ -728,12 +795,12 @@ pub async fn get_profile_rules(mut db: TenantConn, Path(id): Path<Uuid>) -> Resu
 /// answers for what happens from now on.
 #[utoipa::path(
     put,
-    path = "/api/v1/admin/profiles/{id}/export",
+    path = "/{id}/export",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Export profile id")),
     request_body = ExportRules,
     responses(
-        (status = 200, description = "The rules as stored", body = ExportRules),
+        (status = 200, description = "The rules as stored", body = ExportProfileContent),
         (status = 400, description = "A rule cannot apply (`export_rule_invalid`)", body = ApiErrorResponse),
         (status = 404, description = "Not found, not an export profile, or no such destination", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -744,17 +811,17 @@ pub async fn replace_profile_rules(
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Path(id): Path<Uuid>,
-    Json(req): Json<ExportRules>,
-) -> Result<Json<ExportRules>, ApiError> {
+    Json(mut req): Json<ExportRules>,
+) -> Result<Json<ExportProfileContent>, ApiError> {
     let what = "failed to store the export rules";
     if req.rules.len() > MAX_RULES {
         return Err(bad_rule(format!("a profile holds at most {MAX_RULES} rules")));
     }
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     // Two writers of one profile follow each other, whole list after whole list.
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.map_err(failed(what))?;
-    super::profiles::ensure_profile_exists(&mut tx, id, ProfileKind::Export).await?;
+    super::profiles::ensure_profile_exists(&mut tx, ProfileId::new(id), ProfileKind::Export).await?;
     let known: HashMap<Uuid, bool> = sqlx::query_as::<_, (Uuid, bool)>("SELECT id, accepts_events FROM export_destinations FOR SHARE")
         .fetch_all(&mut *tx)
         .await
@@ -763,6 +830,19 @@ pub async fn replace_profile_rules(
         .collect();
     req.rules.iter().try_for_each(|r| check_rule(r, &known))?;
     let before = rules_of(&mut tx, id).await?;
+    // One that no longer exists stays only where it already is, under the name it had.
+    for gone in name_raisers(&mut tx, &mut req.rules).await? {
+        let known = before.iter().find_map(|r| match &r.trigger {
+            ExportTrigger::Alert { raisers, .. } => raisers.iter().find(|r| **r == gone).map(|r| r.name.clone()),
+            _ => None,
+        });
+        let Some(known) = known else { return Err(bad_rule("a rule names an expert or a question that does not exist")) };
+        for rule in &mut req.rules {
+            if let ExportTrigger::Alert { raisers, .. } = &mut rule.trigger {
+                raisers.iter_mut().filter(|r| **r == gone).for_each(|r| r.name.clone_from(&known));
+            }
+        }
+    }
     let own: HashSet<Uuid> = before.iter().filter_map(|r| r.id).collect();
     let mut named: HashSet<Uuid> = HashSet::new();
     for rule in &req.rules {
@@ -788,7 +868,7 @@ pub async fn replace_profile_rules(
              VALUES ($1, COALESCE($2, gen_random_uuid()), $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET position = EXCLUDED.position, sends = EXCLUDED.sends, content_level = EXCLUDED.content_level, at_once = EXCLUDED.at_once",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(rule.id.filter(|r| kept.contains(r)))
         .bind(id)
         .bind(rule.destination_id)
@@ -801,23 +881,23 @@ pub async fn replace_profile_rules(
         .await
         .map_err(failed(what))?;
     }
-    let after = rules_of(&mut tx, id).await?;
-    if after.iter().any(|r| r.trigger != ExportTrigger::Manual {}) {
+    let after = content_of(&mut tx, id).await?;
+    if after.rules.iter().any(|r| r.trigger != ExportTrigger::Manual {}) {
         crate::export::triggers::start_reading(&mut tx, tenant_id).await.map_err(|e| {
             tracing::error!("export: {what}: {e}");
             ApiError::internal(what)
         })?;
     }
     tx.commit().await.map_err(failed(what))?;
-    audit_sink.record(Some(&before), Some(&after));
-    Ok(Json(ExportRules { rules: after }))
+    audit_sink.record(Some(&before), Some(&after.rules));
+    Ok(Json(after))
 }
 
 // The content adapters of `ProfileKind::Export`.
 
-pub(super) async fn rule_count(conn: &mut Scoped, profile: Uuid) -> Result<i64, ApiError> {
+pub(super) async fn rule_count(conn: &mut Scoped, profile: ProfileId) -> Result<i64, ApiError> {
     sqlx::query_scalar("SELECT count(*) FROM export_rules WHERE profile_id = $1")
-        .bind(profile)
+        .bind(profile.uuid())
         .fetch_one(&mut *conn)
         .await
         .map_err(failed("failed to count the export rules"))
@@ -832,39 +912,28 @@ pub(super) async fn rule_counts(conn: &mut Scoped) -> Result<HashMap<Uuid, i64>,
 }
 
 /// What a reset leaves: no rule.
-pub(super) async fn remove_rules(conn: &mut Scoped, profile: Uuid) -> Result<i64, ApiError> {
+pub(super) async fn remove_rules(conn: &mut Scoped, profile: ProfileId) -> Result<i64, ApiError> {
     sqlx::query("DELETE FROM export_rules WHERE profile_id = $1")
-        .bind(profile)
+        .bind(profile.uuid())
         .execute(&mut *conn)
         .await
         .map_err(failed("failed to reset the export rules"))?;
     Ok(0)
 }
 
-/// A question of the guardrail has another name: the rules on its alerts name it by
-/// the new one. The old one stays where an expert has it too.
-pub(super) async fn rename_in_rules(conn: &mut Scoped, tenant_id: Uuid, from: &str, to: &str) -> Result<(), ApiError> {
-    sqlx::query(
-        "UPDATE export_rules SET trigger = jsonb_set(trigger, '{experts}', \
-                CASE WHEN EXISTS (SELECT 1 FROM agent_experts e WHERE e.tenant_id = $1 AND e.axis = $2) \
-                     THEN (trigger->'experts') - $3 ELSE (trigger->'experts') - $3 - $2 END || to_jsonb($3)) \
-          WHERE tenant_id = $1 AND trigger->>'type' = 'alert' AND trigger->'experts' ? $2",
-    )
-    .bind(tenant_id)
-    .bind(from)
-    .bind(to)
-    .execute(&mut *conn)
-    .await
-    .map(drop)
-    .map_err(failed("failed to rename the question in the export rules"))
-}
-
 /// The rules of the outgoing Default, moved to the profile promoted: they stay
-/// the same rules, so what they asked for goes on.
-pub(super) async fn move_rules(conn: &mut Scoped, from: Uuid, to: Uuid) -> Result<(), ApiError> {
-    sqlx::query("UPDATE export_rules SET profile_id = $2 WHERE profile_id = $1")
-        .bind(from)
-        .bind(to)
+/// the same rules, so what they asked for goes on. The outgoing Default gets equal
+/// rules of its own: both halves of the statement read the rows as they were.
+pub(super) async fn move_rules(conn: &mut Scoped, change: DefaultChange) -> Result<(), ApiError> {
+    sqlx::query(
+        "WITH kept AS ( \
+           INSERT INTO export_rules (tenant_id, profile_id, destination_id, position, trigger, sends, content_level, at_once) \
+           SELECT tenant_id, profile_id, destination_id, position, trigger, sends, content_level, at_once \
+           FROM export_rules WHERE profile_id = $1) \
+         UPDATE export_rules SET profile_id = $2 WHERE profile_id = $1",
+    )
+        .bind(change.old.uuid())
+        .bind(change.new.uuid())
         .execute(&mut *conn)
         .await
         .map(drop)
@@ -876,15 +945,23 @@ pub(super) async fn move_rules(conn: &mut Scoped, from: Uuid, to: Uuid) -> Resul
         })
 }
 
-pub(super) async fn copy_rules(conn: &mut Scoped, tenant_id: Uuid, from: Uuid, to: Uuid) -> Result<i64, ApiError> {
+/// Rules of its own for `to`, equal to those of the profiles `from` names, in order.
+/// One equal to a rule `to` inherits is left out: it would send twice.
+pub(super) async fn copy_rules(conn: &mut Scoped, tenant_id: TenantId, from: &super::profiles::CopiedFrom, to: ProfileId) -> Result<i64, ApiError> {
     sqlx::query(
         "INSERT INTO export_rules (tenant_id, profile_id, destination_id, position, trigger, sends, content_level, at_once) \
-         SELECT tenant_id, $3, destination_id, position, trigger, sends, content_level, at_once \
-         FROM export_rules WHERE tenant_id = $1 AND profile_id = $2",
+         SELECT tenant_id, $3, destination_id, \
+                (row_number() OVER (ORDER BY array_position($2, profile_id), position, created_at, id) - 1)::int, \
+                trigger, sends, content_level, at_once \
+         FROM export_rules r WHERE tenant_id = $1 AND profile_id = ANY($2) \
+           AND NOT EXISTS (SELECT 1 FROM export_rules d WHERE d.tenant_id = $1 AND d.profile_id = $4 \
+                AND (d.destination_id, d.trigger, d.sends, d.content_level, d.at_once) \
+                    IS NOT DISTINCT FROM (r.destination_id, r.trigger, r.sends, r.content_level, r.at_once))",
     )
-    .bind(tenant_id)
-    .bind(from)
-    .bind(to)
+    .bind(tenant_id.as_uuid())
+    .bind(&from.sources)
+    .bind(to.uuid())
+    .bind(from.inherits)
     .execute(&mut *conn)
     .await
     .map(|r| i64::try_from(r.rows_affected()).unwrap_or(i64::MAX))
@@ -924,7 +1001,7 @@ async fn session_to_send(conn: &mut Scoped, request: Uuid) -> Result<Option<Expo
     };
     let workspace = of.workspace.unwrap_or(session.workspace_id);
     if !of.is_turn
-        && let Some(conversation) = exports::conversation_at(&mut *conn, of.session, of.at, workspace).await.map_err(failed(what))?
+        && let Some(conversation) = exports::conversation_at(&mut *conn, of.session, of.at, WorkspaceId::new(workspace)).await.map_err(failed(what))?
     {
         session = conversation;
     }
@@ -942,7 +1019,7 @@ pub struct ExportOffersQuery {
 
 /// The level `session` may be sent to `destination` at by hand.
 fn by_hand(rules: &TenantRules, session: &ExportSession, destination: Uuid) -> Result<(ExportLevel, Vec<String>), ApiError> {
-    (!session.by_agent).then(|| rules.level(session.workspace_id, destination, &[], true)).flatten().ok_or_else(|| {
+    (!session.by_agent).then(|| rules.level(WorkspaceId::new(session.workspace_id), destination, &[], true)).flatten().ok_or_else(|| {
         ApiError::forbidden("the export profile of the session's workspace does not let you send a session to this product by hand")
             .code(ApiErrorCode::ExportNotOffered)
     })
@@ -950,7 +1027,7 @@ fn by_hand(rules: &TenantRules, session: &ExportSession, destination: Uuid) -> R
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}/export-destinations",
+    path = "/sessions/{session_id}/export-destinations",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), ExportOffersQuery),
     responses(
@@ -1016,7 +1093,7 @@ pub async fn session_destinations(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/sessions/{session_id}/actions/export",
+    path = "/sessions/{session_id}/actions/export",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID")),
     request_body = SendExportRequest,
@@ -1037,7 +1114,7 @@ pub async fn send_session(
     load(db.conn(), req.destination_id).await?;
     let rules = rules(db.conn()).await?;
     by_hand(&rules, &session, req.destination_id)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let quiet = crate::settings::admin_settings().export_quiet_secs;
     let request = Request { tenant_id, destination_id: req.destination_id, session_id, rules: &[], manual: true, at_once: false };
     queue::request(db.conn(), quiet, request).await.map_err(failed("failed to queue the session"))?;
@@ -1046,7 +1123,7 @@ pub async fn send_session(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/audit/{request_id}/actions/export",
+    path = "/audit/{request_id}/actions/export",
     tag = "Audit",
     params(("request_id" = Uuid, Path, description = "Request ID")),
     request_body = SendExportRequest,
@@ -1068,7 +1145,7 @@ pub async fn send_request(
     Json(req): Json<SendExportRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     let no_session_here = || ApiError::bad_request("this request belongs to no session, so there is nothing to send").code(ApiErrorCode::ExportRequestHasNoSession);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let session = session_to_send(db.conn(), request_id).await?.ok_or_else(no_session_here)?;
     let rules = rules(db.conn()).await?;
     let (target, _, enabled) = target_of(db.conn(), req.destination_id).await?;
@@ -1102,16 +1179,22 @@ pub async fn send_request(
 // ---------------------------------------------------------------------------
 
 /// Mounted at `/export`.
-pub fn export_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, post};
+pub fn export_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_destinations, create_destination))
+        .routes(routes!(get_destination, update_destination, delete_destination))
+        .routes(routes!(test_destination))
+        .routes(routes!(retry_failed))
+        .routes(routes!(list_deliveries))
+        .routes(routes!(retry_delivery))
+}
 
-    axum::Router::new()
-        .route("/destinations", get(list_destinations).post(create_destination))
-        .route("/destinations/{id}", get(get_destination).patch(update_destination).delete(delete_destination))
-        .route("/destinations/{id}/actions/test", post(test_destination))
-        .route("/destinations/{id}/actions/retry-failed", post(retry_failed))
-        .route("/deliveries", get(list_deliveries))
-        .route("/deliveries/{id}/actions/retry", post(retry_delivery))
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(session_destinations))
+        .routes(routes!(send_session))
+        .routes(routes!(send_request))
 }
 
 #[cfg(test)]
@@ -1127,7 +1210,7 @@ mod tests {
     fn a_rule_must_be_one_that_can_apply() {
         let takes = |events| HashMap::from([(Uuid::nil(), events)]);
         let code = |r: &ExportRule, events| check_rule(r, &takes(events)).err().map(|e| e.code);
-        let alert = || ExportTrigger::Alert { min_level: AlertLevel::Minor, experts: vec![] };
+        let alert = || ExportTrigger::Alert { min_level: AlertLevel::Minor, raisers: vec![] };
         assert_eq!(code(&rule(alert(), ExportSends::Both), true), None);
         assert_eq!(code(&rule(alert(), ExportSends::Event), false), Some(ApiErrorCode::ExportRuleInvalid), "takes no events");
         for trigger in [ExportTrigger::Manual {}, ExportTrigger::Sample { percent: 5.0 }] {

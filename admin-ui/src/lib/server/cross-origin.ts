@@ -36,3 +36,20 @@ export function isCrossOriginRequest(method: string, headers: Headers, origin: s
   }
   return host === null || fromHost !== host.toLowerCase();
 }
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * The address to send a browser to when it opened a console of this computer by
+ * another of the computer's own names (`127.0.0.1` for `localhost`): its forms
+ * would be refused there as another site's. `url` is the request's, on the
+ * console's pinned origin. `null` for every other request, a command's included.
+ */
+export function ownLoopbackAddress(method: string, headers: Headers, url: URL): string | null {
+  if (method !== 'GET' || !headers.get('accept')?.includes('text/html')) return null;
+  const host = headers.get('host')?.toLowerCase();
+  if (!host || host === url.host || !LOOPBACK_HOSTS.has(url.hostname)) return null;
+  const [, name, port] = /^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/.exec(host) ?? [];
+  if (name === undefined || !LOOPBACK_HOSTS.has(name) || (port ?? '80') !== (url.port || '80')) return null;
+  return url.href;
+}

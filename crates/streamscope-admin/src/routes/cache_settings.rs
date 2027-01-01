@@ -15,12 +15,15 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use std::sync::Arc;
-use streamscope_core::config::model_map::DECISION_FORMAT;
+use streamscope_core::api::sse::ApiVersion;
+use streamscope_core::config::model_map::UpstreamFormat;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Rates, Unit};
 use streamscope_core::proxy::response_cache::CacheSettings;
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::{ApiError, ApiErrorResponse};
 use crate::AdminState;
@@ -57,6 +60,35 @@ const MAX_ENTRY_KB_CEILING: u32 = 8192;
 /// that pays for it, so headroom here is cheap.
 const MIN_EMBEDDING_TIMEOUT_MS: u32 = 50;
 const MAX_EMBEDDING_TIMEOUT_MS: u32 = 15_000;
+
+/// The numbers a save accepts.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct CacheSettingRanges {
+    pub max_entry_kb: super::settings::NumberRange,
+    pub embedding_timeout_ms: super::settings::NumberRange,
+}
+
+/// The tenant's response-cache settings, with what each number may be.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct CacheSettingsResponse {
+    #[serde(flatten)]
+    #[schema(inline)]
+    pub settings: CacheSettings,
+    pub ranges: CacheSettingRanges,
+}
+
+impl From<CacheSettings> for CacheSettingsResponse {
+    fn from(settings: CacheSettings) -> Self {
+        let range = |min: u32, max: u32| super::settings::NumberRange { min: min.into(), max: max.into() };
+        Self {
+            settings,
+            ranges: CacheSettingRanges {
+                max_entry_kb: range(1, MAX_ENTRY_KB_CEILING),
+                embedding_timeout_ms: range(MIN_EMBEDDING_TIMEOUT_MS, MAX_EMBEDDING_TIMEOUT_MS),
+            },
+        }
+    }
+}
 
 /// Bound on the embeddings-probe response body. The probe only reads the
 /// vector's length, and the URL it reaches is tenant-admin-writable.
@@ -118,25 +150,25 @@ fn validate(body: &UpdateCacheSettingsRequest) -> Result<(), ApiError> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/cache",
+    path = "/settings/cache",
     tag = "Settings",
     responses(
-        (status = 200, description = "Tenant response-cache settings", body = CacheSettings),
+        (status = 200, description = "Tenant response-cache settings", body = CacheSettingsResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn get_cache_settings(mut db: TenantConn) -> Result<Json<CacheSettings>, ApiError> {
-    Ok(Json(load_cache_settings(&mut db).await?))
+pub async fn get_cache_settings(mut db: TenantConn) -> Result<Json<CacheSettingsResponse>, ApiError> {
+    Ok(Json(load_cache_settings(&mut db).await?.into()))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/settings/cache",
+    path = "/settings/cache",
     tag = "Settings",
     request_body = UpdateCacheSettingsRequest,
     responses(
-        (status = 200, description = "Updated settings", body = CacheSettings),
+        (status = 200, description = "Updated settings", body = CacheSettingsResponse),
         (status = 400, description = "Validation failed", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -146,9 +178,9 @@ pub async fn update_cache_settings(
     Extension(audit_sink): Extension<crate::middleware::AuditDiffSink>,
     mut db: TenantConn,
     Json(body): Json<UpdateCacheSettingsRequest>,
-) -> Result<Json<CacheSettings>, ApiError> {
+) -> Result<Json<CacheSettingsResponse>, ApiError> {
     validate(&body)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let patch = cache_patch_json(&body);
     let base = super::default_merged::<CacheSettings>(&patch);
 
@@ -163,7 +195,7 @@ pub async fn update_cache_settings(
 
     let before: Option<CacheSettings> = old.and_then(|v| serde_json::from_value(v).ok());
     audit_sink.record(before.as_ref(), Some(&current));
-    Ok(Json(current))
+    Ok(Json(current.into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +313,11 @@ async fn probe_one_target(
             0,
         );
     }
-    if matches!(row.api_format.as_str(), "google_gemini" | "anthropic_messages" | DECISION_FORMAT) {
+    let openai_compatible = match UpstreamFormat::parse(&row.api_format) {
+        UpstreamFormat::Protocol(ApiVersion::ChatCompletions | ApiVersion::Responses) | UpstreamFormat::Unknown => true,
+        UpstreamFormat::Protocol(ApiVersion::AnthropicMessages | ApiVersion::GoogleGemini) | UpstreamFormat::Decision => false,
+    };
+    if !openai_compatible {
         return (
             false,
             "provider_protocol_unsupported".into(),
@@ -474,7 +510,7 @@ fn embedding_dimensions(body: &serde_json::Value) -> Option<i32> {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/settings/cache/actions/probe-embedding",
+    path = "/settings/cache/actions/probe-embedding",
     tag = "Settings",
     request_body = ProbeEmbeddingRequest,
     responses(
@@ -732,7 +768,7 @@ pub struct EmbeddingAliasOption {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/cache/embedding-aliases",
+    path = "/settings/cache/embedding-aliases",
     tag = "Settings",
     responses(
         (status = 200, description = "Aliases selectable as an embedding source",
@@ -787,6 +823,19 @@ async fn load_cache_settings(db: &mut TenantConn) -> Result<CacheSettings, ApiEr
     Ok(raw
         .and_then(|v| serde_json::from_value::<CacheSettings>(v).ok())
         .unwrap_or_default())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Response cache — tenant-wide switch + entry-size ceiling. Per-alias
+        // policy rides the named cache preset a route references.
+        .routes(routes!(get_cache_settings, update_cache_settings))
+        // Check an embedding alias the way the cache would use it: same targets,
+        // same request shape, same timeout — so a green result means semantic
+        // matching will actually work.
+        .routes(routes!(probe_embedding_alias))
+        .routes(routes!(list_embedding_aliases))
 }
 
 #[cfg(test)]

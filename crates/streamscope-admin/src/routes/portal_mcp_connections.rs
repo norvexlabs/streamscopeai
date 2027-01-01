@@ -674,7 +674,7 @@ pub async fn connect_init(
     let tenant = db.tenant_id();
     drop(db);
     let origins =
-        crate::tenant_public_url::resolve_oauth_discovery_origins(&state.db, tenant.as_uuid()).await?;
+        crate::tenant_public_url::resolve_oauth_discovery_origins(&state.db, tenant).await?;
     let mut db = state.db.tenant(tenant).await.map_err(|e| {
         tracing::error!("portal connect_init connection: {e}");
         super::db_read_error(&e, "the database did not answer")
@@ -778,7 +778,7 @@ pub async fn oauth_callback(
     let tenant_id = Uuid::parse_str(tenant_prefix).map_err(|_| invalid())?;
     let admin_origin = crate::tenant_public_url::resolve_public_url(
         &state.db,
-        tenant_id,
+        crate::db::tenant::TenantId::unverified(tenant_id),
         crate::tenant_public_url::PublicUrlKey::Admin,
     )
     .await?;

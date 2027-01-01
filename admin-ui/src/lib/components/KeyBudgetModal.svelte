@@ -1,8 +1,8 @@
 <script lang="ts">
-  import Modal from '#lib/components/Modal.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
   import KeyBudgetFields from '#lib/components/KeyBudgetFields.svelte';
-  import { buildKeyBudget, spendVsCap, type KeyBudget } from '#lib/keyBudget.js';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import { readKeyBudget, spendVsCap, type KeyBudget } from '#lib/keyBudget.js';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
@@ -29,8 +29,8 @@
   const dailyLine = $derived(spendVsCap(daily, dailySpent));
   const monthlyLine = $derived(spendVsCap(monthly, monthlySpent));
 
-  let dailyStr = $state<string | number>('');
-  let monthlyStr = $state<string | number>('');
+  let dailyCap = $state<number | null>(null);
+  let monthlyCap = $state<number | null>(null);
   let modeSel = $state<'enforce' | 'alert_only'>('enforce');
   let saving = $state(false);
   let error = $state('');
@@ -41,21 +41,36 @@
   let seededId = $state<string | null>(null);
   $effect(() => {
     if (open && keyId !== null && keyId !== seededId) {
-      dailyStr = daily != null ? String(daily) : '';
-      monthlyStr = monthly != null ? String(monthly) : '';
+      // A stored 0 is no cap.
+      dailyCap = daily || null;
+      monthlyCap = monthly || null;
       modeSel = mode === 'alert_only' ? 'alert_only' : 'enforce';
       seededId = keyId;
+      seeded = JSON.stringify([dailyCap, monthlyCap, modeSel]);
+      error = '';
     } else if (!open && seededId !== null) {
       seededId = null;
     }
   });
 
+  // Back to what was loaded is clean again: Cancel then asks nothing.
+  const form = useDirtyForm();
+  let seeded = $state('');
+  $effect(() => {
+    if (open && JSON.stringify([dailyCap, monthlyCap, modeSel]) !== seeded) form.markDirty();
+    else form.markClean();
+  });
+
+  const read = $derived(readKeyBudget(dailyCap, monthlyCap, modeSel));
+
   async function save() {
+    if (!read.ok) return;
     saving = true;
     error = '';
     try {
-      // buildKeyBudget returns undefined when both caps are blank → clear (null).
-      await onSave(buildKeyBudget(dailyStr, monthlyStr, modeSel) ?? null);
+      // Both caps empty clears the budget.
+      await onSave(read.budget ?? null);
+      form.markClean();
       onClose();
     } catch (e: unknown) {
       error = e instanceof Error ? e.message : m.portal_comp_failed_save_budget();
@@ -65,21 +80,26 @@
   }
 </script>
 
-<Modal {open} title={m.portal_comp_budget_title({ name: keyName ?? m.portal_comp_key_noun() })} onclose={onClose} maxWidth="max-w-md">
-  <div class="space-y-4">
-    <KeyBudgetFields bind:daily={dailyStr} bind:monthly={monthlyStr} bind:mode={modeSel} />
-    {#if dailyLine || monthlyLine}
-      <div class="text-[10px] text-(--text-secondary) space-y-0.5">
-        <p class="font-medium text-(--text-primary)">{m.portal_comp_current_spend()}</p>
-        {#if dailyLine}<p>{m.portal_comp_daily_label()} {dailyLine}</p>{/if}
-        {#if monthlyLine}<p>{m.portal_comp_monthly_label()} {monthlyLine}</p>{/if}
-      </div>
-    {/if}
-    <p class="text-[10px] text-(--text-secondary)">{m.portal_comp_clear_caps_hint()}</p>
-    <FormError message={error} />
-    <div class="flex justify-end gap-2">
-      <button onclick={onClose} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.portal_comp_cancel()}</button>
-      <button onclick={save} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{saving ? m.portal_comp_saving() : m.portal_comp_save_budget()}</button>
+<FormModal
+  {open}
+  title={m.portal_comp_budget_title({ name: keyName ?? m.portal_comp_key_noun() })}
+  {form}
+  {saving}
+  {error}
+  saveLabel={m.common_save()}
+  saveDisabled={!read.ok}
+  saveDisabledHint={m.common_correct_marked()}
+  maxWidth="max-w-md"
+  onclose={onClose}
+  onsave={save}
+>
+  <KeyBudgetFields bind:daily={dailyCap} bind:monthly={monthlyCap} bind:mode={modeSel} />
+  {#if dailyLine || monthlyLine}
+    <div class="text-xs text-(--text-secondary) space-y-0.5">
+      <p class="font-medium text-(--text-primary)">{m.portal_comp_current_spend()}</p>
+      {#if dailyLine}<p>{m.portal_comp_daily_label()} {dailyLine}</p>{/if}
+      {#if monthlyLine}<p>{m.portal_comp_monthly_label()} {monthlyLine}</p>{/if}
     </div>
-  </div>
-</Modal>
+  {/if}
+  <p class="text-xs text-(--text-secondary)">{m.portal_comp_clear_caps_hint()}</p>
+</FormModal>

@@ -132,7 +132,7 @@
           <button
             type="button"
             onclick={() => (pickerOpen = false)}
-            class="px-3 py-1.5 rounded-sm text-xs text-(--text-secondary) hover:text-(--text-primary)"
+            class="btn-secondary"
           >
             {m.period_cancel()}
           </button>
@@ -140,7 +140,7 @@
             type="button"
             onclick={applyAbsolute}
             disabled={applyDisabled}
-            class="px-3 py-1.5 rounded-sm text-xs font-medium bg-(--accent) text-(--accent-fg) disabled:opacity-50 disabled:cursor-not-allowed"
+            class="btn-primary"
           >
             {m.period_apply()}
           </button>

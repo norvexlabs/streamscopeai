@@ -4,6 +4,7 @@
 
 pub mod guardrail;
 pub mod handler;
+pub mod ownership;
 pub mod policy;
 pub mod upstream;
 

@@ -6,6 +6,7 @@
 //! The special [`TenantId::SYSTEM`] tenant serves as the default in single-tenant
 //! deployments (platform operator only, no customer workloads).
 
+pub mod profile_switches;
 pub mod a2a;
 pub mod credentials;
 pub mod endpoints;
@@ -39,11 +40,32 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// copy carries axum extractor and RLS integration; this copy carries serde
 /// derives for wire format. Both define `SYSTEM = UUID(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct TenantId(pub uuid::Uuid);
+pub struct TenantId(uuid::Uuid);
 
 impl TenantId {
     /// The built-in system tenant (UUID = 1). Used as the default in single-tenant deployments.
     pub const SYSTEM: TenantId = TenantId(uuid::Uuid::from_u128(1));
+
+    /// A tenant id the admin API named: a config body, or an answer about one.
+    pub const fn from_config(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    /// A tenant id carried by a credential this process verified.
+    pub const fn from_credential(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    /// A tenant id named by something not verified yet, such as a token's `kid`. It only
+    /// selects what to verify against; it proves nothing about the caller.
+    pub const fn unverified(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    /// The UUID, for a record, a wire body or a map keyed by it.
+    pub const fn uuid(self) -> uuid::Uuid {
+        self.0
+    }
 }
 
 impl std::fmt::Display for TenantId {
@@ -73,7 +95,8 @@ pub enum ProfileKind {
     Tools,
     /// Inline guardrail posture (`system_settings.guardrail_profiles`, keyed by profile id).
     Guardrail,
-    /// Request/response transform programs (`transform_programs`, tagged by profile_id).
+    /// Which transform programs run (`transform_profile_programs`, on or off for
+    /// each program of the catalog `transform_programs`).
     Transform,
     /// Which agent experts analyze a workspace's conversations
     /// (`expert_profile_members`). Admin-side only — no proxy hot-path resolution.
@@ -337,18 +360,14 @@ pub struct TenantConfig {
     pub tool_observing_profiles: std::collections::HashSet<uuid::Uuid>,
     /// Client detection patterns from app registry (synced from admin-api).
     pub app_patterns: std::sync::Arc<[AppPattern]>,
-    /// Active transform programs (scripts) for this tenant — the **full**
-    /// flat list (every profile's programs, the Default included). Kept whole for
-    /// the script-engine warm-up (which pre-compiles the union of all reachable
-    /// programs); per-request resolution borrows a profile's pre-bucketed slice
+    /// Every transform program some profile of this tenant runs, each once. Kept
+    /// whole for the script-engine warm-up; a request borrows its profile's slice
     /// from [`Self::transform_programs_by_profile`].
     pub transform_programs: Vec<crate::scripting::TransformProgram>,
-    /// [`Self::transform_programs`] pre-bucketed by **transform** profile id,
-    /// built once at snapshot load so the per-request hot path borrows a profile's
-    /// slice with no allocation (Default-as-base): a Layered profile's bucket is
-    /// the Default's programs ∪ its own; the Default and any Standalone bucket is
-    /// its own. Resolved per request via [`Self::effective_transforms`].
-    /// Built via [`Self::build_transform_buckets`].
+    /// The programs each **transform** profile runs, in the order they run, built
+    /// once at snapshot load so a request borrows them with no allocation. The
+    /// control plane has settled which they are ([`profile_switches`]); a profile
+    /// that runs none is absent. Read through [`Self::effective_transforms`].
     pub transform_programs_by_profile:
         HashMap<uuid::Uuid, Vec<crate::scripting::TransformProgram>>,
     /// Catch-all route policies keyed by downstream_provider_id.
@@ -392,7 +411,7 @@ pub struct TenantConfig {
     /// Member EXCEPTIONS, keyed by `(workspace_id, user_id)`. Read through
     /// [`Self::member_limit_for`], never directly.
     pub member_limit_exceptions:
-        HashMap<(uuid::Uuid, uuid::Uuid), crate::auth::member_limits::MemberLimits>,
+        HashMap<(crate::ids::WorkspaceId, crate::ids::UserId), crate::auth::member_limits::MemberLimits>,
     /// Every server's enabled replica endpoints, and which serve which model.
     /// A route target is forwarded to its model's endpoints in the order
     /// [`crate::config::endpoints::order_endpoints`] gives each request; a server
@@ -591,13 +610,13 @@ impl TenantConfig {
     /// to exactly the limit the member's keys are.
     pub fn member_limit_for(
         &self,
-        workspace_id: uuid::Uuid,
-        user_id: uuid::Uuid,
+        workspace_id: crate::ids::WorkspaceId,
+        user_id: crate::ids::UserId,
     ) -> Option<crate::auth::RateLimitConfig> {
         // A spec-OAuth token is minted only for someone who signed in, and a
         // service account is never a login identity: this is a person.
         crate::auth::member_limits::resolve_member_limit(
-            self.member_limit_defaults.get(&workspace_id),
+            self.member_limit_defaults.get(&workspace_id.uuid()),
             self.member_limit_exceptions.get(&(workspace_id, user_id)),
             crate::auth::member_limits::MemberKind::Person,
         )
@@ -669,9 +688,7 @@ impl TenantConfig {
     /// the programs of the workspace's selected transform profile
     /// ([`Self::effective_profile`] for [`ProfileKind::Transform`]). Borrows the
     /// profile's pre-bucketed slice ([`Self::transform_programs_by_profile`]) with
-    /// no allocation on the hot path — that bucket already resolves the
-    /// Default-as-base model (a Layered profile's slice is the Default's programs ∪
-    /// its own; a Standalone's is its own only). **`Off` returns an empty set**
+    /// no allocation on the hot path. **`Off` returns an empty set**
     /// (the Agent workspace's default — it never transforms its own traffic). A
     /// tenant with no transform profile resolvable (degenerate / SYSTEM) degrades
     /// to an empty set.
@@ -732,7 +749,7 @@ impl TenantConfig {
     /// - **the Default** and **Standalone** profiles → their own rules only
     ///   (`profile_id = Some(P)`); the Default *is* the base.
     /// - a **Layered** profile → the Default's rules (`profile_id = default`) whose
-    ///   id is *not* forked by P, ∪ P-specific rules (`profile_id = Some(P)`).
+    ///   line ([`Rule::line`](crate::config::tool_rules::Rule::line)) is *not* forked by P, ∪ P-specific rules (`profile_id = Some(P)`).
     ///
     /// A Layered fork (a `Some(P)` rule with `forked_from = Some(default_rule_id)`)
     /// overrides its Default origin inside P by suppressing it and taking its own
@@ -758,7 +775,7 @@ impl TenantConfig {
                     .filter(|r| {
                         if r.profile_id == default_profile_id {
                             // a Default rule — keep unless this profile forked it
-                            !suppressed.contains(r.id.as_str())
+                            !suppressed.contains(r.line())
                         } else {
                             r.profile_id == Some(pid)
                         }
@@ -778,44 +795,24 @@ impl TenantConfig {
         by_profile
     }
 
-    /// Pre-bucket a tenant's transform programs into one ready-to-run ordered
-    /// slice per reachable transform profile, for the
-    /// [`Self::transform_programs_by_profile`] hot-path map (Default-as-base model —
-    /// no shared `profile_id = None` baseline).
-    ///
-    /// `reachable_profile_ids` is the set of transform profiles any workspace can
-    /// resolve to. `default_profile_id` is the kind's Default; `standalone` the set
-    /// of standalone profiles. For each profile P the bucket is, re-sorted by
-    /// `(priority, name)`:
-    /// - **Default** / **Standalone** → its own programs only (`profile_id = Some(P)`).
-    /// - **Layered** → the Default's programs (`profile_id = default`) ∪ P-specific
-    ///   (`profile_id = Some(P)`). Transforms have no fork — Layered is additive
-    ///   only (to omit a Default program, make the profile Standalone).
-    pub fn build_transform_buckets(
+    /// The programs of each transform profile, ready to run: `profiles` is what the
+    /// control plane settled, a profile's id with the ids of the programs it runs.
+    /// In the order they run, `(priority, name)`.
+    pub fn build_transform_buckets<'a>(
         programs: &[crate::scripting::TransformProgram],
-        reachable_profile_ids: &[uuid::Uuid],
-        default_profile_id: Option<uuid::Uuid>,
-        standalone: &std::collections::HashSet<uuid::Uuid>,
+        profiles: impl IntoIterator<Item = (uuid::Uuid, &'a [String])>,
     ) -> HashMap<uuid::Uuid, Vec<crate::scripting::TransformProgram>> {
-        let mut by_profile: HashMap<uuid::Uuid, Vec<crate::scripting::TransformProgram>> =
-            HashMap::new();
-        for &pid in reachable_profile_ids {
-            let layered = Some(pid) != default_profile_id && !standalone.contains(&pid);
-            let mut bucket: Vec<crate::scripting::TransformProgram> = programs
-                .iter()
-                .filter(|p| {
-                    if layered {
-                        p.profile_id == default_profile_id || p.profile_id == Some(pid)
-                    } else {
-                        p.profile_id == Some(pid)
-                    }
-                })
-                .cloned()
-                .collect();
-            bucket.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
-            by_profile.insert(pid, bucket);
-        }
-        by_profile
+        let by_id: HashMap<&str, &crate::scripting::TransformProgram> =
+            programs.iter().map(|p| (p.id.as_str(), p)).collect();
+        profiles
+            .into_iter()
+            .map(|(profile, ids)| {
+                let mut bucket: Vec<crate::scripting::TransformProgram> =
+                    ids.iter().filter_map(|id| by_id.get(id.as_str()).map(|p| (*p).clone())).collect();
+                bucket.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
+                (profile, bucket)
+            })
+            .collect()
     }
 }
 
@@ -939,7 +936,7 @@ impl Registry {
             for (id, user) in &cfg.keys {
                 // A key is accounted to the tenant it names: carried by another
                 // tenant's config it would route on that tenant's settings.
-                if user.tenant_id != tid.0 {
+                if user.tenant_id != tid.uuid() {
                     refuse(id, "it names another tenant than the one carrying it");
                     continue;
                 }
@@ -999,7 +996,7 @@ impl Registry {
             let Some(apps) = &cfg.apps else { continue };
             let issuer = apps.issuer.token_issuer.as_str();
             for app in apps.apps.values() {
-                if app.context.tenant_id != tid.0 {
+                if app.context.tenant_id != tid.uuid() {
                     refuse(issuer, &app.audience, "it names another tenant than the one carrying it");
                     continue;
                 }
@@ -1252,7 +1249,19 @@ mod profile_bucket_tests {
             is_builtin: false,
             profile_id,
             forked_from: forked_from.map(str::to_string),
+            origin_id: None,
         }
+    }
+
+    #[test]
+    fn a_version_stands_in_for_every_rule_of_its_line() {
+        let (base, team) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let copy = Rule { origin_id: Some("shipped".into()), ..rule("copy", Some(base), None) };
+        let rules = [rule("shipped", Some(base), None), copy, rule("other", Some(base), None), rule("mine", Some(team), Some("shipped"))];
+        let buckets = TenantConfig::build_profile_buckets(&rules, &[base, team], Some(base), &Default::default());
+        let ids = |p: &uuid::Uuid| buckets[p].for_request(Default::default()).iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(&team), ["other", "mine"]);
+        assert_eq!(ids(&base), ["shipped", "copy", "other"]);
     }
 
     #[test]
@@ -1323,6 +1332,40 @@ mod profile_bucket_tests {
         assert!(met(&p1, Provenance::NotAsked).is_empty(), "a request that was asked nothing is not outside");
         assert_eq!(met(&p2, run), vec!["default-x"], "a rule without the flag acts everywhere");
         assert_eq!(met(&p2, Provenance::Unattested), vec!["default-x"]);
+    }
+}
+
+#[cfg(test)]
+mod transform_bucket_tests {
+    use super::*;
+    use crate::scripting::TransformProgram;
+
+    fn program(id: &str, name: &str, priority: i32) -> TransformProgram {
+        TransformProgram {
+            id: id.into(),
+            name: name.into(),
+            source: String::new(),
+            phase: "request".into(),
+            scope: "global".into(),
+            priority,
+            version_hash: String::new(),
+            model_filter: None,
+            app_filter: None,
+            trigger_regex: None,
+            match_mode: None,
+        }
+    }
+
+    #[test]
+    fn a_profile_runs_its_programs_by_priority_then_name() {
+        let programs = [program("1", "b", 10), program("2", "a", 10), program("3", "z", 1), program("4", "other", 0)];
+        let (one, none) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        // Named in any order; an id with no program in the body runs nothing.
+        let ids = ["1", "gone", "2", "3"].map(String::from);
+        let buckets = TenantConfig::build_transform_buckets(&programs, [(one, &ids[..]), (none, &[][..])]);
+        let names = |p| buckets[&p].iter().map(|x| x.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(one), ["z", "a", "b"]);
+        assert!(names(none).is_empty());
     }
 }
 
@@ -1464,7 +1507,7 @@ mod mcp_slug_index_tests {
     fn registry_of(tenants: Vec<Arc<TenantConfig>>) -> Registry {
         let map = tenants
             .into_iter()
-            .map(|c| (TenantId(uuid::Uuid::new_v4()), c))
+            .map(|c| (TenantId::from_config(uuid::Uuid::new_v4()), c))
             .collect();
         Registry::new(map)
     }

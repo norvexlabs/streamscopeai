@@ -49,10 +49,12 @@ pub enum Surface {
     Extensions,
     /// The destinations a tenant sends its sessions to (OpenTelemetry).
     Export,
+    /// The chat channels and webhooks a tenant has its notifications sent to.
+    Notifications,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 9] = [
+    pub const ALL: [Surface; 10] = [
         Surface::Llm,
         Surface::Mcp,
         Surface::A2a,
@@ -62,7 +64,25 @@ impl Surface {
         Surface::UpstreamToken,
         Surface::Extensions,
         Surface::Export,
+        Surface::Notifications,
     ];
+
+    /// The name of this surface's list on the console's Egress page: what a refusal tells an
+    /// administrator to look for.
+    pub fn list_name(self) -> &'static str {
+        match self {
+            Surface::Llm => "LLM providers",
+            Surface::Mcp => "MCP servers",
+            Surface::A2a => "A2A agents",
+            Surface::Oidc => "Identity providers",
+            Surface::Web => "Web fetch",
+            Surface::Cimd => "Client metadata documents",
+            Surface::UpstreamToken => "Upstream token endpoints",
+            Surface::Extensions => "Extensions",
+            Surface::Export => "Session export",
+            Surface::Notifications => "Notification channels",
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -75,6 +95,7 @@ impl Surface {
             Surface::UpstreamToken => "upstream_token",
             Surface::Extensions => "extensions",
             Surface::Export => "export",
+            Surface::Notifications => "notifications",
         }
     }
 

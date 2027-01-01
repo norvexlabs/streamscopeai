@@ -90,11 +90,13 @@ pub struct WebSettings {
 
     /// Which extractor `web_fetch` uses.
     #[serde(default)]
+    #[schema(required = true)]
     pub fetch_provider: FetchProvider,
 
     /// Default maximum hits returned by `web_search` when the caller doesn't
     /// override. Hard upper bound: the service caps at 50 regardless.
     #[serde(default = "default_max_results")]
+    #[schema(required = true)]
     pub max_results: u32,
 
     /// The destination lists attached to the Web tool, resolved. Not part of
@@ -106,6 +108,7 @@ pub struct WebSettings {
     /// Maximum bytes the built-in fetcher will read from a single response.
     /// Larger responses abort with [`super::types::WebError::Oversized`].
     #[serde(default = "default_fetch_max_bytes")]
+    #[schema(required = true)]
     pub fetch_max_bytes: u64,
 
     /// The most characters of a fetched page one call hands the caller: a
@@ -113,12 +116,14 @@ pub struct WebSettings {
     /// notice saying where the rest starts. A page past a model's context
     /// window would otherwise fail the whole turn.
     #[serde(default = "default_fetch_max_content_chars")]
+    #[schema(required = true)]
     pub fetch_max_content_chars: u64,
 
     /// Cap on `web_audit.provider_response` size (KB). Oversized
     /// payloads are stored as a `Stripped` placeholder per the
     /// "Nothing is silently discarded" invariant.
     #[serde(default = "default_provider_response_max_kb")]
+    #[schema(required = true)]
     pub audit_provider_response_max_kb: u64,
 
     /// Maximum number of *substitution iterations* the agent loop may run
@@ -133,6 +138,7 @@ pub struct WebSettings {
     /// and forwards the upstream's last response (plus a synthetic text
     /// marker) so the client sees something rather than an empty stream.
     #[serde(default = "default_substitution_max_iterations")]
+    #[schema(required = true)]
     pub substitution_max_iterations: u32,
 
     /// Maximum number of intercepted tool-calls the substitution agent loop
@@ -143,6 +149,7 @@ pub struct WebSettings {
     /// SearXNG instance's modest concurrency budget; Staan accepts 20
     /// requests a second.
     #[serde(default = "default_substitution_max_parallel")]
+    #[schema(required = true)]
     pub substitution_max_parallel: u32,
 
     /// Maximum total bytes of buffered SSE events the substitution agent
@@ -153,6 +160,7 @@ pub struct WebSettings {
     /// already buffered to the client (no substitute) and emits an
     /// `injection_block` with `reason="round_byte_cap"`. Default 8 MB.
     #[serde(default = "default_substitution_round_max_bytes")]
+    #[schema(required = true)]
     pub substitution_round_max_bytes: u64,
 
     /// Maximum total bytes of the cumulative `DomainRequest` body re-sent
@@ -172,6 +180,7 @@ pub struct WebSettings {
     /// `reason="history_byte_cap"`, then breaks out via the existing
     /// serialize-failed path. Default 32 MB.
     #[serde(default = "default_substitution_history_max_bytes")]
+    #[schema(required = true)]
     pub substitution_history_max_bytes: u64,
 }
 

@@ -9,6 +9,7 @@ import { formatNumber } from './formatters.js';
 
 export type ExportRule = components['schemas']['ExportRule'];
 export type ExportTrigger = components['schemas']['ExportTrigger'];
+export type ExportRaiser = components['schemas']['ExportRaiser'];
 export type TriggerType = ExportTrigger['type'];
 export type ContentLevel = components['schemas']['ExportLevel'];
 export type Destination = components['schemas']['ExportDestination'];
@@ -21,11 +22,17 @@ export const TRIGGERS: readonly { value: TriggerType; label: string }[] = [
 	{ value: 'manual', get label() { return m.export_trigger_manual(); } },
 ];
 
-export const CATEGORIES: readonly { value: components['schemas']['GuardrailCategory']; label: string }[] = [
-	{ value: 'prompt_injection', get label() { return m.export_category_injection(); } },
-	{ value: 'jailbreak', get label() { return m.export_category_jailbreak(); } },
-	{ value: 'pii', get label() { return m.export_category_pii(); } },
-];
+type Category = components['schemas']['GuardrailCategory'];
+const CATEGORY_LABEL: Record<Category, () => string> = {
+	prompt_injection: m.export_category_injection,
+	jailbreak: m.export_category_jailbreak,
+	pii: m.export_category_pii,
+	policy: m.export_category_policy,
+};
+export const CATEGORIES: readonly { value: Category; label: string }[] = (Object.keys(CATEGORY_LABEL) as Category[]).map((value) => ({
+	value,
+	get label() { return CATEGORY_LABEL[value](); },
+}));
 
 export const LEVELS: readonly { value: ContentLevel; label: string; note: string }[] = [
 	{
@@ -41,7 +48,7 @@ export const LEVELS: readonly { value: ContentLevel; label: string; note: string
 export function newTrigger(type: TriggerType): ExportTrigger {
 	switch (type) {
 		case 'alert':
-			return { type, min_level: 'minor', experts: [] };
+			return { type, min_level: 'minor', raisers: [] };
 		case 'guardrail':
 			return { type, categories: [], blocked_only: false };
 		case 'sample':
@@ -87,13 +94,38 @@ export function newRule(destination: string): ExportRule {
 }
 
 const list = (words: string[]): string =>
-	words.length < 2 ? (words[0] ?? '') : m.export_list_or({ items: words.slice(0, -1).join(', '), last: words[words.length - 1] });
+	words.length < 2 ? words.join('') : m.export_list_or({ items: words.slice(0, -1).join(', '), last: words.slice(-1).join('') });
+
+const raiserName = (r: ExportRaiser): string => {
+	const name = r.name ?? '';
+	return r.kind === 'expert' ? expertTitle(name) : name;
+};
+
+/** One that can be chosen, as its chip says it. */
+export function raiserLabel(r: ExportRaiser): string {
+	return r.kind === 'question' ? m.export_detector_option({ name: raiserName(r) }) : raiserName(r);
+}
+
+/** The chips of a rule: every raiser there is, then those it names that no longer
+ *  exist, so that they can be seen and taken out. */
+export function raiserOptions(all: readonly ExportRaiser[], named: readonly ExportRaiser[]): { value: string; label: string }[] {
+	const gone = named.filter((r) => !all.some((a) => a.id === r.id));
+	return [
+		...all.map((r) => ({ value: r.id, label: raiserLabel(r) })),
+		...gone.map((r) => ({ value: r.id, label: m.export_raiser_gone({ name: raiserName(r) }) })),
+	];
+}
+
+/** The raisers of the chosen chips. */
+export function chosenRaisers(all: readonly ExportRaiser[], named: readonly ExportRaiser[], ids: readonly string[]): ExportRaiser[] {
+	return ids.flatMap((id) => [...all, ...named].find((r) => r.id === id) ?? []);
+}
 
 /** What a trigger says, after "When ". */
 export function triggerText(t: ExportTrigger): string {
 	switch (t.type) {
 		case 'alert': {
-			const who = t.experts?.length ? list(t.experts.map((e) => m.export_quoted({ name: expertTitle(e) }))) : m.export_when_any_expert();
+			const who = t.raisers?.length ? list(t.raisers.map((r) => m.export_quoted({ name: raiserName(r) }))) : m.export_when_any_expert();
 			const level = t.min_level === 'major' ? m.export_severity_major() : t.min_level === 'minor' ? m.export_severity_minor_up() : m.export_severity_info_up();
 			return m.export_when_alert({ who, level });
 		}

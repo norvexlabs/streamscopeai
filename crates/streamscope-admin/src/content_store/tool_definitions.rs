@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::tenant::{IngestConn, Scoped};
+use crate::db::tenant::{IngestConn, Scoped, TenantId};
 
 /// Insert content-addressed tool-definition sets (`{tenant_id, hash,
 /// definition, content_size}` elements, any tenants); a set already stored is
@@ -39,11 +39,11 @@ pub(crate) async fn insert_tool_definitions_jsonb(
 /// tenant holds no such set.
 pub(crate) async fn get(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     hash: &str,
 ) -> sqlx::Result<Option<(serde_json::Value, i32)>> {
     sqlx::query_as("SELECT definition, content_size FROM tool_definitions WHERE tenant_id = $1 AND hash = $2")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(hash)
         .fetch_optional(&mut *conn)
         .await
@@ -53,7 +53,7 @@ pub(crate) async fn get(
 /// A hash the tenant holds no set for is absent from the map.
 pub(crate) async fn get_many(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     hashes: &[String],
 ) -> sqlx::Result<HashMap<String, serde_json::Value>> {
     if hashes.is_empty() {
@@ -62,7 +62,7 @@ pub(crate) async fn get_many(
     let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT hash, definition FROM tool_definitions WHERE tenant_id = $1 AND hash = ANY($2::text[])",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(hashes)
     .fetch_all(&mut *conn)
     .await?;
@@ -79,7 +79,7 @@ pub(crate) const SET_CHUNK: usize = 16;
 /// is not visited.
 pub(crate) async fn for_each(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     hashes: &[String],
     mut visit: impl FnMut(&str, &serde_json::Value),
 ) -> sqlx::Result<()> {

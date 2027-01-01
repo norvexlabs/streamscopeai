@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::db::tenant::TenantId;
 use crate::db::{Db, Maintenance, MaintenanceConn, Global};
 
 /// A leader-elected worker's session advisory lock. Each variant is one worker;
@@ -90,7 +91,7 @@ impl WorkerLock {
 
     /// The advisory lock number. Never reuse one of the transaction locks
     /// ([`LOCK_EDGE_EVENTS`], [`LOCK_CONFIG_BUMPS`], [`LOCK_ORG_CEILING`],
-    /// [`LOCK_MCP_GRANTS`], [`LOCK_SESSION_LINKS`]).
+    /// [`LOCK_MCP_GRANTS`], [`LOCK_SESSION_LINKS`], [`LOCK_A2A_NAMED`]).
     pub const fn id(self) -> i64 {
         match self {
             Self::Retention => 737002,
@@ -140,13 +141,16 @@ pub const LOCK_CONFIG_BUMPS: i64 = 737011;
 /// the one-key locks above.
 pub const LOCK_ORG_CEILING: i32 = 737013;
 /// The class of the transaction lock that orders one tenant's MCP grants with
-/// what withdraws them (`mcp_oauth::share_mcp_grants`,
-/// `mcp_oauth::hold_mcp_grants`): two keys, as [`LOCK_ORG_CEILING`].
+/// what withdraws them (`mcp_oauth::IssueMcpGrant`,
+/// `mcp_oauth::WithdrawMcpGrants`): two keys, as [`LOCK_ORG_CEILING`].
 pub const LOCK_MCP_GRANTS: i32 = 737015;
 /// The class of the transaction lock that orders the links the experts write
 /// between one tenant's sessions (`agent::session_links::write_linkage_relation`):
 /// two keys, as [`LOCK_ORG_CEILING`].
 pub const LOCK_SESSION_LINKS: i32 = 737017;
+/// The class of the transaction lock that orders the claims of one A2A conversation a
+/// client named (`edge_v2::a2a_owner`): two keys, as [`LOCK_ORG_CEILING`].
+pub const LOCK_A2A_NAMED: i32 = 737018;
 
 /// This process's figures of the background workers, per [`WorkerLock`] index.
 pub struct WorkerMetrics {
@@ -251,11 +255,11 @@ pub async fn release_leader(mut leader: LeaderConn, succeeded: bool) {
 }
 
 /// Insert a manual agent trigger request for one tenant.
-pub async fn insert_agent_trigger(pool: &Db, tenant_id: uuid::Uuid) -> sqlx::Result<()> {
+pub async fn insert_agent_trigger(pool: &Db, tenant_id: TenantId) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO agent_trigger_requests (tenant_id) VALUES ($1)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(pool.global(Global::Infra))
     .await
     .map(|_| ())
@@ -314,7 +318,7 @@ mod tests {
         // Every worker lock has its own number, none a transaction lock's.
         let mut ids: Vec<i64> = WorkerLock::ALL.map(WorkerLock::id).to_vec();
         ids.extend([LOCK_EDGE_EVENTS, LOCK_CONFIG_BUMPS]);
-        ids.extend([LOCK_ORG_CEILING, LOCK_MCP_GRANTS, LOCK_SESSION_LINKS].map(i64::from));
+        ids.extend([LOCK_ORG_CEILING, LOCK_MCP_GRANTS, LOCK_SESSION_LINKS, LOCK_A2A_NAMED].map(i64::from));
         let mut distinct = ids.clone();
         distinct.sort_unstable();
         distinct.dedup();

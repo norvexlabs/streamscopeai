@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use streamscope_core::audit::Signal;
 use streamscope_core::guardrail::{DetectorKind, GuardrailCategory};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::audit::AuditKind;
@@ -181,7 +183,7 @@ pub struct DetectorResultsQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/detector-results",
+    path = "/",
     tag = "Guardrail",
     params(DetectorResultsQuery),
     responses(
@@ -196,7 +198,7 @@ pub async fn list_detector_results(
     mut db: TenantConn,
     Query(params): Query<DetectorResultsQuery>,
 ) -> Result<Json<OffsetPage<DetectorResultEntry>>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
     let offset = super::resolve_offset(params.offset);
     let filter = DetectorResultFilter {
@@ -260,7 +262,7 @@ pub struct DetectorResultsSummary {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/detector-results/summary",
+    path = "/summary",
     tag = "Guardrail",
     params(WindowWorkspacesQuery),
     responses(
@@ -275,7 +277,7 @@ pub async fn summarize_detector_results(
     mut db: TenantConn,
     Query(params): Query<WindowWorkspacesQuery>,
 ) -> Result<Json<DetectorResultsSummary>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let window = params.time_window().resolve(30)?;
     let workspaces = params.workspace_ids();
     let what = "failed to count what the detectors said";
@@ -320,8 +322,8 @@ fn counted(drill: &DrillScope, of: RequestCounts, detector: Option<Uuid>) -> Det
 }
 
 /// Mounted at `/detector-results`.
-pub fn detector_results_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::get;
-
-    axum::Router::new().route("/", get(list_detector_results)).route("/summary", get(summarize_detector_results))
+pub fn detector_results_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_detector_results))
+        .routes(routes!(summarize_detector_results))
 }

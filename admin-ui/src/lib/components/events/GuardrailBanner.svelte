@@ -104,7 +104,7 @@
         <span class="opacity-80">— {entityList}</span>
       {/if}
       {#if found.length > 0}
-        <div class="text-[10px] mt-0.5 break-all font-mono" data-testid="guardrail-found">
+        <div class="text-xs mt-0.5 break-all font-mono" data-testid="guardrail-found">
           {found.slice(0, QUOTED).join(' · ')}{#if found.length > QUOTED}{' '}+{found.length - QUOTED}{/if}
         </div>
       {/if}
@@ -121,10 +121,10 @@
       <span class="opacity-80">({guardrail.detector})</span>
     {/if}
     {#if guardrail.target}
-      <div class="text-[10px] opacity-70 mt-0.5 break-all font-mono">{guardrail.target}</div>
+      <div class="text-xs opacity-70 mt-0.5 break-all font-mono">{guardrail.target}</div>
     {/if}
     {#if guardrail.error}
-      <div class="text-[10px] opacity-70 mt-0.5 wrap-break-word">
+      <div class="text-xs opacity-70 mt-0.5 wrap-break-word">
         {guardrail.outcome === 'error' ? m.event_failed_open() : m.event_failed_closed()}
         {#if !selfScoped}{m.event_check_why({ cause: causeText(guardrail.error, getLocale()) })}{/if}
       </div>

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use uuid::Uuid;
+use streamscope_core::config::TenantId;
+use streamscope_core::ids::{McpAccount, UpstreamId};
 
 use super::modern::{UpstreamEra, UpstreamEraSupport};
 
@@ -112,23 +113,29 @@ struct CapDrops {
 
 /// The tenant a capped map's key leads with.
 trait TenantKeyed {
-    fn tenant(&self) -> Uuid;
+    fn tenant(&self) -> TenantId;
 }
 
-impl TenantKeyed for (Uuid, Uuid, String) {
-    fn tenant(&self) -> Uuid {
+impl TenantKeyed for (TenantId, McpAccount, String) {
+    fn tenant(&self) -> TenantId {
         self.0
     }
 }
 
-impl TenantKeyed for (Uuid, Uuid) {
-    fn tenant(&self) -> Uuid {
+impl TenantKeyed for (TenantId, UpstreamId) {
+    fn tenant(&self) -> TenantId {
         self.0
     }
 }
 
-impl TenantKeyed for (Uuid, Uuid, Uuid, Leg) {
-    fn tenant(&self) -> Uuid {
+impl TenantKeyed for (TenantId, McpAccount) {
+    fn tenant(&self) -> TenantId {
+        self.0
+    }
+}
+
+impl TenantKeyed for (TenantId, McpAccount, UpstreamId, Leg) {
+    fn tenant(&self) -> TenantId {
         self.0
     }
 }
@@ -144,7 +151,7 @@ impl TenantKeyed for (Uuid, Uuid, Uuid, Leg) {
 #[derive(Debug)]
 struct Held<K: Eq + Hash, V> {
     entries: DashMap<K, (V, usize)>,
-    tenants: DashMap<Uuid, usize>,
+    tenants: DashMap<TenantId, usize>,
     total: AtomicUsize,
 }
 
@@ -166,7 +173,7 @@ impl<K: Eq + Hash + TenantKeyed, V> Held<K, V> {
         self.entries.get(key).map(|e| e.1)
     }
 
-    fn tenant_weight(&self, tenant: Uuid) -> usize {
+    fn tenant_weight(&self, tenant: TenantId) -> usize {
         self.tenants.get(&tenant).map_or(0, |w| *w)
     }
 
@@ -174,12 +181,12 @@ impl<K: Eq + Hash + TenantKeyed, V> Held<K, V> {
         self.total.load(Ordering::Relaxed)
     }
 
-    fn add(&self, tenant: Uuid, weight: usize) {
+    fn add(&self, tenant: TenantId, weight: usize) {
         self.total.fetch_add(weight, Ordering::Relaxed);
         *self.tenants.entry(tenant).or_insert(0) += weight;
     }
 
-    fn sub(&self, tenant: Uuid, weight: usize) {
+    fn sub(&self, tenant: TenantId, weight: usize) {
         // Never below zero: `add` of the same weight always came first.
         let _ = self.total.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(weight)));
         let emptied = self.tenants.get_mut(&tenant).is_some_and(|mut w| {
@@ -290,7 +297,7 @@ pub struct McpSessionCounts {
 pub struct McpSessionMap {
     /// Keyed `(tenant, account, session)`: an upstream chooses its session ids,
     /// and two accounts may be given the same one.
-    map: Held<(Uuid, Uuid, String), SessionEntry>,
+    map: Held<(TenantId, McpAccount, String), SessionEntry>,
     /// Per-upstream `Mcp-Session-Id` map.
     ///
     /// Key: `(tenant_id, account, downstream_session_id, upstream_server_id)` —
@@ -308,22 +315,22 @@ pub struct McpSessionMap {
     /// once per [`use_refresh`]): the sweep keeps it while its session is in
     /// `map` or that use is recent, since a fan-out's parent need not be in
     /// `map`.
-    upstream_sessions: DashMap<(Uuid, Uuid, String, Uuid), (String, Instant)>,
+    upstream_sessions: DashMap<(TenantId, McpAccount, String, UpstreamId), (String, Instant)>,
     /// Gateway-owned upstream handshakes, for serving **modern** clients.
     ///
     /// A modern (`2026-07-28`) client sends no `initialize`, so there is
     /// nothing to forward: the gateway must open each upstream connection
     /// itself and remember that it did. Key is
-    /// `(tenant_id, user_id, upstream_server_id)`.
+    /// `(tenant_id, account, upstream_server_id)`.
     ///
     /// **Deliberately a separate map from [`Self::upstream_sessions`], not a
     /// reserved key inside it.** That map is keyed by a *client-supplied*
     /// downstream session id; a tenant member who guessed a sibling's key
     /// would be handed that sibling's upstream session id and would then
     /// address the upstream inside another user's session context. Keying
-    /// this map on the authenticated `user_id` — never on anything off the
+    /// this map on the authenticated account — never on anything off the
     /// wire — removes the guess.
-    /// Keyed `(tenant, user, upstream, is_modern)`. The era belongs in the key
+    /// Keyed `(tenant, account, upstream, is_modern)`. The era belongs in the key
     /// because a dual-era upstream is addressed in **both** — a modern client
     /// natively, a legacy one natively — and the two connections are unrelated:
     /// one holds a session and a live stream, the other holds nothing at all.
@@ -331,9 +338,9 @@ pub struct McpSessionMap {
     /// other's connection state on every alternating request.
     /// Each entry holds the inputs fingerprint it was opened under: a lookup
     /// under another one misses, and the next handshake replaces the entry —
-    /// one entry per `(tenant, user, upstream, era)`, never a caller riding a
+    /// one entry per `(tenant, account, upstream, era)`, never a caller riding a
     /// session another credential opened.
-    upstream_handshakes: Held<(Uuid, Uuid, Uuid, Leg), (UpstreamHandshake, u64)>,
+    upstream_handshakes: Held<(TenantId, McpAccount, UpstreamId, Leg), (UpstreamHandshake, u64)>,
     /// Which protocol eras each upstream implements. Key is `(tenant_id,
     /// upstream_server_id)` — **not** the user.
     ///
@@ -348,10 +355,10 @@ pub struct McpSessionMap {
     /// creates a handshake — it owns its own. Folding the two would make the
     /// common legacy-to-legacy path pay for a gateway-owned `initialize` it
     /// has no use for, on top of the one the client already sent.
-    upstream_eras: Held<(Uuid, Uuid), UpstreamEraEntry>,
+    upstream_eras: Held<(TenantId, UpstreamId), UpstreamEraEntry>,
     /// The `logging/setLevel` a legacy client last asked for, keyed on the
-    /// authenticated `(tenant_id, user_id)` — see [`Self::set_log_level`].
-    client_log_levels: Held<(Uuid, Uuid), (String, Instant)>,
+    /// authenticated `(tenant_id, account)` — see [`Self::set_log_level`].
+    client_log_levels: Held<(TenantId, McpAccount), (String, Instant)>,
     /// The entry cap of each map above but `upstream_sessions` (for
     /// `upstream_handshakes`, a quarter of it in [`HANDSHAKE_UNIT`]s of
     /// bytes); `None` reads `MCP_SESSION_MAX_ENTRIES`. One tenant holds at most
@@ -614,7 +621,7 @@ impl McpSessionMap {
     /// Touch a session id so the sweeper doesn't reap it and a subsequent
     /// `set_protocol_version` has an entry to land on. Called from the
     /// dispatch path right after a successful upstream call.
-    pub fn upsert(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) {
+    pub fn upsert(&self, tenant_id: TenantId, account: McpAccount, mcp_session_id: &str) {
         if mcp_session_id.is_empty() {
             return;
         }
@@ -646,8 +653,8 @@ impl McpSessionMap {
     /// No-op when the session id is empty or the entry isn't present.
     pub fn set_protocol_version(
         &self,
-        tenant_id: Uuid,
-        account: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
         mcp_session_id: &str,
         version: &str,
     ) {
@@ -664,18 +671,18 @@ impl McpSessionMap {
     /// Remember the level a legacy client set with `logging/setLevel`, so its
     /// later requests can opt their upstream calls into the same level.
     ///
-    /// **Keyed on the authenticated `(tenant, user)`, never on the client's
+    /// **Keyed on the authenticated `(tenant, account)`, never on the client's
     /// `Mcp-Session-Id`.** A session id is a client-supplied hint, so keying
     /// on it would let one tenant member turn upstream logging on or off for
     /// a colleague's calls by guessing — the same class of mistake the
-    /// user-keyed handshake map exists to avoid, for a smaller prize. The
+    /// account-keyed handshake map exists to avoid, for a smaller prize. The
     /// cost is that a user's concurrent sessions share one level, which is a
     /// user surprising only themselves.
-    pub fn set_log_level(&self, tenant_id: Uuid, user_id: Uuid, level: &str) {
+    pub fn set_log_level(&self, tenant_id: TenantId, account: McpAccount, level: &str) {
         if level.is_empty() {
             return;
         }
-        let key = (tenant_id, user_id);
+        let key = (tenant_id, account);
         if self.refuses(CappedMap::LogLevels, &self.client_log_levels, &key, 1) {
             return;
         }
@@ -683,8 +690,8 @@ impl McpSessionMap {
     }
 
     /// The level this caller last asked for, if it has not gone idle.
-    pub fn log_level(&self, tenant_id: Uuid, user_id: Uuid) -> Option<String> {
-        let key = (tenant_id, user_id);
+    pub fn log_level(&self, tenant_id: TenantId, account: McpAccount) -> Option<String> {
+        let key = (tenant_id, account);
         let (level, set_at) = self.client_log_levels.with(&key, |e| e.clone())?;
         if set_at.elapsed() > idle_ttl() {
             self.client_log_levels.remove(&key);
@@ -696,7 +703,7 @@ impl McpSessionMap {
     /// Convenience: look up the protocol version captured for this session.
     /// `None` when the entry doesn't exist or the version was never stamped
     /// (sibling instance handled `initialize`, etc.).
-    pub fn protocol_version(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) -> Option<String> {
+    pub fn protocol_version(&self, tenant_id: TenantId, account: McpAccount, mcp_session_id: &str) -> Option<String> {
         if mcp_session_id.is_empty() {
             return None;
         }
@@ -709,7 +716,7 @@ impl McpSessionMap {
     /// the map's documented invariants promise. Production reverse-path uses
     /// `ssrid.…` tokens, not this map.
     #[cfg(test)]
-    pub fn lookup(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) -> Option<SessionEntry> {
+    pub fn lookup(&self, tenant_id: TenantId, account: McpAccount, mcp_session_id: &str) -> Option<SessionEntry> {
         let key = (tenant_id, account, mcp_session_id.to_string());
         self.map.with_mut(&key, |entry| {
             entry.last_activity = Instant::now();
@@ -723,10 +730,10 @@ impl McpSessionMap {
     /// *its own* session-id rather than the one the agent sees.
     pub fn set_upstream_session(
         &self,
-        tenant_id: Uuid,
-        account: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
         downstream_session_id: &str,
-        upstream_id: Uuid,
+        upstream_id: UpstreamId,
         upstream_session_id: &str,
     ) {
         if downstream_session_id.is_empty() || upstream_session_id.is_empty() {
@@ -745,10 +752,10 @@ impl McpSessionMap {
     /// VS where downstream and upstream session-ids coincide.
     pub fn upstream_session(
         &self,
-        tenant_id: Uuid,
-        account: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
         downstream_session_id: &str,
-        upstream_id: Uuid,
+        upstream_id: UpstreamId,
     ) -> Option<String> {
         if downstream_session_id.is_empty() {
             return None;
@@ -778,7 +785,7 @@ impl McpSessionMap {
         let cutoff = now - idle_ttl();
         let n = self.map.retain(|_, v| v.last_activity >= cutoff);
         // Gateway-owned handshakes age on their own clock: they are keyed by
-        // `(tenant, user, upstream)` and never appear in `map`, so the loop
+        // `(tenant, account, upstream)` and never appear in `map`, so the loop
         // above cannot reach them. Missing this is a pure leak — one entry
         // per user per upstream, held for the process's lifetime.
         self.upstream_handshakes.retain(|_, v| v.0.established_at >= cutoff);
@@ -811,8 +818,8 @@ impl McpSessionMap {
     /// gets it re-probed on the next call after the window, with no restart.
     pub fn upstream_era_support(
         &self,
-        tenant_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        upstream_id: UpstreamId,
     ) -> Option<UpstreamEraSupport> {
         let key = (tenant_id, upstream_id);
         let entry = self.upstream_eras.with(&key, |e| *e)?;
@@ -832,8 +839,8 @@ impl McpSessionMap {
     /// nothing like its cause.
     pub fn set_upstream_era_support(
         &self,
-        tenant_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        upstream_id: UpstreamId,
         support: UpstreamEraSupport,
     ) {
         let key = (tenant_id, upstream_id);
@@ -846,14 +853,14 @@ impl McpSessionMap {
     /// Forget a resolved era so the next call re-probes. Called when a cached
     /// assumption fails, which § Backward Compatibility names as the one
     /// trigger for re-probing.
-    pub fn forget_upstream_era(&self, tenant_id: Uuid, upstream_id: Uuid) {
+    pub fn forget_upstream_era(&self, tenant_id: TenantId, upstream_id: UpstreamId) {
         self.upstream_eras.remove(&(tenant_id, upstream_id));
     }
 
     // ── Gateway-owned upstream handshakes (modern clients) ───────────────
 
     /// The handshake the gateway already performed against `upstream_id` for
-    /// this `(tenant, user)`, if it is still fresh.
+    /// this `(tenant, account)`, if it is still fresh.
     ///
     /// Expiry reuses the session idle TTL: an upstream that has heard nothing
     /// for that long may well have swept its own session, and presenting a
@@ -861,13 +868,13 @@ impl McpSessionMap {
     /// the tool is broken. Re-handshaking costs one round trip.
     pub fn handshake(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
         inputs: u64,
         leg: impl Into<Leg>,
     ) -> Option<UpstreamHandshake> {
-        let key = (tenant_id, user_id, upstream_id, leg.into());
+        let key = (tenant_id, account, upstream_id, leg.into());
         let (stale, same_inputs) =
             self.upstream_handshakes.with(&key, |e| (e.0.established_at.elapsed() > idle_ttl(), e.1 == inputs))?;
         if stale {
@@ -886,15 +893,15 @@ impl McpSessionMap {
     /// and the entry was not stored.
     pub fn set_handshake(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
         inputs: u64,
         handshake: UpstreamHandshake,
     ) -> UpstreamHandshake {
         // The leg comes off the handshake itself, so a caller cannot file a
         // modern connection under the legacy slot.
-        let key = (tenant_id, user_id, upstream_id, Leg::new(handshake.era, handshake.declared));
+        let key = (tenant_id, account, upstream_id, Leg::new(handshake.era, handshake.declared));
         let weight = handshake_weight(&handshake);
         if self.refuses(CappedMap::UpstreamHandshakes, &self.upstream_handshakes, &key, weight) {
             // Dropping the write costs a re-handshake on the next request,
@@ -916,13 +923,13 @@ impl McpSessionMap {
     /// recovery for "the upstream swept the session out from under us".
     pub fn forget_handshake(
         &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        tenant_id: TenantId,
+        account: McpAccount,
+        upstream_id: UpstreamId,
         leg: impl Into<Leg>,
     ) {
         self.upstream_handshakes
-            .remove(&(tenant_id, user_id, upstream_id, leg.into()));
+            .remove(&(tenant_id, account, upstream_id, leg.into()));
     }
 
     /// Test-only — current entry count.
@@ -941,16 +948,29 @@ impl McpSessionMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
-    const ACCOUNT: Uuid = Uuid::nil();
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
+
+    const ACCOUNT: McpAccount = McpAccount::new(Uuid::nil());
+
+    fn new_account() -> McpAccount {
+        McpAccount::new(Uuid::new_v4())
+    }
+
+    fn new_upstream() -> UpstreamId {
+        UpstreamId::new(Uuid::new_v4())
+    }
 
     #[test]
     fn a_gateway_handshake_round_trips_and_is_scoped_to_its_user() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let alice = Uuid::new_v4();
-        let bob = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let alice = new_account();
+        let bob = new_account();
+        let upstream = new_upstream();
 
         m.set_handshake(
             tenant,
@@ -973,7 +993,7 @@ mod tests {
         // reach Alice's upstream session context.
         assert!(m.handshake(tenant, bob, upstream, 0, UpstreamEra::Legacy).is_none());
         // Nor can another tenant.
-        assert!(m.handshake(Uuid::new_v4(), alice, upstream, 0, UpstreamEra::Legacy).is_none());
+        assert!(m.handshake(a_tenant(), alice, upstream, 0, UpstreamEra::Legacy).is_none());
     }
 
     #[test]
@@ -982,9 +1002,9 @@ mod tests {
         // session id* were what recorded the handshake, the gateway would
         // re-`initialize` such an upstream on every single request.
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let user = new_account();
+        let upstream = new_upstream();
         m.set_handshake(
             tenant,
             user,
@@ -1002,7 +1022,7 @@ mod tests {
     #[test]
     fn a_handshake_is_found_only_under_the_inputs_it_was_opened_with() {
         let m = McpSessionMap::new();
-        let (tenant, user, upstream) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (tenant, user, upstream) = (a_tenant(), new_account(), new_upstream());
         let handshake =
             |sid: &str| UpstreamHandshake::legacy(Some(sid.into()), serde_json::json!({}), "x".into(), None);
         m.set_handshake(tenant, user, upstream, 1, handshake("a"));
@@ -1023,9 +1043,9 @@ mod tests {
     #[test]
     fn forgetting_a_handshake_forces_a_re_establish() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let user = new_account();
+        let upstream = new_upstream();
         m.set_handshake(
             tenant,
             user,
@@ -1044,7 +1064,7 @@ mod tests {
     #[test]
     fn sessions_that_declare_differently_are_held_side_by_side() {
         let m = McpSessionMap::new();
-        let (t, user, up) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (t, user, up) = (a_tenant(), new_account(), new_upstream());
         let open = |sid: &str, d| {
             UpstreamHandshake::legacy(Some(sid.into()), serde_json::json!({}), "2025-11-25".into(), None).declaring(d)
         };
@@ -1067,9 +1087,9 @@ mod tests {
         // answers the question for the next. Keying it per user would
         // re-probe the same server once per caller.
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let other_tenant = Uuid::new_v4();
-        let upstream = Uuid::new_v4();
+        let tenant = a_tenant();
+        let other_tenant = a_tenant();
+        let upstream = new_upstream();
 
         assert!(m.upstream_era_support(tenant, upstream).is_none());
         m.set_upstream_era_support(tenant, upstream, UpstreamEraSupport::MODERN_ONLY);
@@ -1107,7 +1127,7 @@ mod tests {
     #[test]
     fn upsert_and_lookup_round_trip() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         m.upsert(tenant, ACCOUNT, "abc");
         assert!(m.lookup(tenant, ACCOUNT, "abc").is_some());
     }
@@ -1115,7 +1135,7 @@ mod tests {
     #[test]
     fn empty_session_id_is_a_noop() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         m.upsert(tenant, ACCOUNT, "");
         assert_eq!(m.len(), 0);
     }
@@ -1123,8 +1143,8 @@ mod tests {
     #[test]
     fn cross_tenant_isolation() {
         let m = McpSessionMap::new();
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
+        let t1 = a_tenant();
+        let t2 = a_tenant();
         m.upsert(t1, ACCOUNT, "shared");
         assert!(m.lookup(t1, ACCOUNT, "shared").is_some());
         assert!(m.lookup(t2, ACCOUNT, "shared").is_none());
@@ -1133,7 +1153,7 @@ mod tests {
     #[test]
     fn protocol_version_round_trip_and_preserve_on_reupsert() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         m.upsert(tenant, ACCOUNT, "s1");
         // Initially absent.
         assert!(m.protocol_version(tenant, ACCOUNT, "s1").is_none());
@@ -1153,9 +1173,9 @@ mod tests {
     #[test]
     fn upstream_session_per_upstream() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let up_a = Uuid::new_v4();
-        let up_b = Uuid::new_v4();
+        let tenant = a_tenant();
+        let up_a = new_upstream();
+        let up_b = new_upstream();
         m.set_upstream_session(tenant, ACCOUNT, "ds", up_a, "sid_a");
         m.set_upstream_session(tenant, ACCOUNT, "ds", up_b, "sid_b");
         assert_eq!(m.upstream_session(tenant, ACCOUNT, "ds", up_a).as_deref(), Some("sid_a"));
@@ -1184,8 +1204,8 @@ mod tests {
     #[test]
     fn upstream_sessions_evicted_with_parent() {
         let m = McpSessionMap::new();
-        let tenant = Uuid::new_v4();
-        let up = Uuid::new_v4();
+        let tenant = a_tenant();
+        let up = new_upstream();
         m.upsert(tenant, ACCOUNT, "ds");
         m.set_upstream_session(tenant, ACCOUNT, "ds", up, "sid");
         assert!(m.upstream_session(tenant, ACCOUNT, "ds", up).is_some());
@@ -1209,8 +1229,8 @@ mod tests {
     #[test]
     fn an_upstream_session_without_its_parent_is_swept_once_idle() {
         let m = McpSessionMap::with_cap(3);
-        let tenant = Uuid::new_v4();
-        let up = Uuid::new_v4();
+        let tenant = a_tenant();
+        let up = new_upstream();
         for sid in ["held", "a", "b"] {
             m.upsert(tenant, ACCOUNT, sid);
         }
@@ -1234,7 +1254,7 @@ mod tests {
         m.cap_drops()[which as usize].1
     }
 
-    fn last_activity(m: &McpSessionMap, tenant: Uuid, sid: &str) -> Instant {
+    fn last_activity(m: &McpSessionMap, tenant: TenantId, sid: &str) -> Instant {
         m.map.with(&(tenant, ACCOUNT, sid.to_string()), |e| e.last_activity).expect("the session is held")
     }
 
@@ -1243,7 +1263,7 @@ mod tests {
     #[test]
     fn a_live_session_at_the_cap_is_still_touched() {
         let m = McpSessionMap::with_cap(3);
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         for sid in ["a", "b", "c"] {
             m.upsert(tenant, ACCOUNT, sid);
         }
@@ -1261,7 +1281,7 @@ mod tests {
     #[test]
     fn a_new_session_is_stored_below_the_cap_and_refused_and_counted_at_it() {
         let m = McpSessionMap::with_cap(3);
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         m.upsert(tenant, ACCOUNT, "a");
         m.upsert(tenant, ACCOUNT, "b");
         m.upsert(tenant, ACCOUNT, "c");
@@ -1285,9 +1305,9 @@ mod tests {
     #[test]
     fn the_handshake_map_is_held_to_a_quarter_of_the_cap() {
         let m = McpSessionMap::with_cap(12);
-        let tenant = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        let upstreams: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let tenant = a_tenant();
+        let user = new_account();
+        let upstreams: Vec<UpstreamId> = (0..4).map(|_| new_upstream()).collect();
         let handshake =
             |sid: &str| UpstreamHandshake::legacy(Some(sid.into()), serde_json::json!({}), "x".into(), None);
 
@@ -1314,8 +1334,8 @@ mod tests {
     #[test]
     fn the_other_capped_maps_replace_an_existing_key_and_refuse_a_new_one_at_the_cap() {
         let m = McpSessionMap::with_cap(2);
-        let tenant = Uuid::new_v4();
-        let (u1, u2, u3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tenant = a_tenant();
+        let (u1, u2, u3) = (new_upstream(), new_upstream(), new_upstream());
 
         m.set_upstream_era_support(tenant, u1, UpstreamEraSupport::BOTH);
         m.set_upstream_era_support(tenant, u2, UpstreamEraSupport::BOTH);
@@ -1325,7 +1345,7 @@ mod tests {
         assert!(m.upstream_era_support(tenant, u3).is_none());
         assert_eq!(dropped(&m, CappedMap::UpstreamEras), 1);
 
-        let (v1, v2, v3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (v1, v2, v3) = (new_account(), new_account(), new_account());
         m.set_log_level(tenant, v1, "info");
         m.set_log_level(tenant, v2, "info");
         m.set_log_level(tenant, v1, "debug");
@@ -1341,7 +1361,7 @@ mod tests {
     #[test]
     fn one_tenant_holds_at_most_its_share_of_a_map() {
         let m = McpSessionMap::with_cap_shared(4);
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (a, b) = (a_tenant(), a_tenant());
         m.upsert(a, ACCOUNT, "a1");
         m.upsert(a, ACCOUNT, "a2");
         m.upsert(a, ACCOUNT, "a3");
@@ -1366,8 +1386,8 @@ mod tests {
     fn the_handshake_map_is_held_in_bytes() {
         // A quarter of 8 entries: two units of bytes.
         let m = McpSessionMap::with_cap(8);
-        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
-        let (u1, u2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (tenant, user) = (a_tenant(), new_account());
+        let (u1, u2) = (new_upstream(), new_upstream());
         m.set_handshake(tenant, user, u1, 0, handshake_with(HANDSHAKE_UNIT + 100));
         assert!(m.handshake(tenant, user, u1, 0, UpstreamEra::Legacy).is_some());
         let returned = m.set_handshake(tenant, user, u2, 0, handshake_with(10));
@@ -1413,7 +1433,7 @@ mod tests {
     #[test]
     fn every_removal_gives_back_its_weight() {
         let m = McpSessionMap::with_cap_shared(64);
-        let (t, user, up) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (t, user, up) = (a_tenant(), new_account(), new_upstream());
         m.upsert(t, ACCOUNT, "s");
         m.upsert(t, ACCOUNT, "s");
         m.set_protocol_version(t, ACCOUNT, "s", "2025-11-25");
@@ -1444,7 +1464,7 @@ mod tests {
     #[test]
     fn a_full_map_warns_once_until_the_next_sweep() {
         let m = McpSessionMap::with_cap(1);
-        let tenant = Uuid::new_v4();
+        let tenant = a_tenant();
         let warned = |m: &McpSessionMap| m.drops.warned[CappedMap::Sessions as usize].load(Ordering::Relaxed);
         m.upsert(tenant, ACCOUNT, "a");
         assert!(!warned(&m));

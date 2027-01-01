@@ -18,10 +18,12 @@ use streamscope_core::proxy::preset::{
     self, ClientPosture, FieldKind, Knob, Outcome, Preset, ReasoningControl,
 };
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 /// Which parameters the client may set — the posture's kind; `listed` names
 /// them in `client_params`.
@@ -155,7 +157,7 @@ struct ModelInvocationContext {
 
 async fn load_model_context(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     model_id: Uuid,
 ) -> Result<ModelInvocationContext, ApiError> {
     #[derive(sqlx::FromRow)]
@@ -184,7 +186,7 @@ async fn load_model_context(
         ),
     ))
     .bind(model_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(conn)
     .await
     .map_err(|e| {
@@ -359,7 +361,7 @@ fn check_field(knob: Knob, field: &preset::Field, value: &serde_json::Value) -> 
 /// (manual create, sync discovery).
 pub async fn ensure_default_preset(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     model_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -367,19 +369,19 @@ pub async fn ensure_default_preset(
            SELECT $1, $2, 'default', true, '{}'::jsonb, 'all'
            WHERE NOT EXISTS (SELECT 1 FROM model_presets WHERE model_id = $2)"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(model_id)
     .execute(conn)
     .await
     .map(|_| ())
 }
 
-async fn verify_model(conn: &mut Scoped, tenant_id: Uuid, model_id: Uuid) -> Result<(), ApiError> {
+async fn verify_model(conn: &mut Scoped, tenant_id: TenantId, model_id: Uuid) -> Result<(), ApiError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM upstream_models WHERE id = $1 AND tenant_id = $2)",
     )
     .bind(model_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(conn)
     .await
     .map_err(|e| {
@@ -394,7 +396,7 @@ async fn verify_model(conn: &mut Scoped, tenant_id: Uuid, model_id: Uuid) -> Res
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets",
+    path = "/upstream-models/{model_id}/presets",
     tag = "Model Presets",
     params(("model_id" = Uuid, Path, description = "Upstream model ID")),
     responses(
@@ -408,7 +410,7 @@ pub async fn list_presets(
     mut db: TenantConn,
     Path(model_id): Path<Uuid>,
 ) -> Result<Json<OffsetPage<PresetResponse>>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     verify_model(db.conn(), tenant_id, model_id).await?;
     let rows = sqlx::query_as::<_, PresetRow>(concat!(
         "SELECT ", preset_columns!(), " FROM model_presets WHERE model_id = $1 ORDER BY is_default DESC, name"
@@ -429,7 +431,7 @@ pub async fn list_presets(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets",
+    path = "/upstream-models/{model_id}/presets",
     tag = "Model Presets",
     params(("model_id" = Uuid, Path, description = "Upstream model ID")),
     request_body = CreatePresetRequest,
@@ -447,7 +449,7 @@ pub async fn create_preset(
     Path(model_id): Path<Uuid>,
     Json(req): Json<CreatePresetRequest>,
 ) -> Result<(StatusCode, Json<PresetResponse>), ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(invalid("Preset name is required"));
@@ -465,7 +467,7 @@ pub async fn create_preset(
         "INSERT INTO model_presets (tenant_id, model_id, name, is_default, settings, client_posture, client_params) \
          VALUES ($1, $2, $3, false, $4, $5, $6) RETURNING ", preset_columns!()
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(model_id)
     .bind(&name)
     .bind(&settings)
@@ -487,7 +489,7 @@ fn knob_names(knobs: &[Knob]) -> Vec<String> {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}",
+    path = "/upstream-models/{model_id}/presets/{preset_id}",
     tag = "Model Presets",
     params(
         ("model_id" = Uuid, Path, description = "Upstream model ID"),
@@ -508,7 +510,7 @@ pub async fn update_preset(
     Path((model_id, preset_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdatePresetRequest>,
 ) -> Result<Json<PresetResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let name = req.name.map(|n| n.trim().to_string());
     if let Some(n) = &name
         && n.is_empty()
@@ -527,7 +529,7 @@ pub async fn update_preset(
     ))
     .bind(preset_id)
     .bind(model_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
@@ -557,7 +559,7 @@ pub async fn update_preset(
     .bind(&settings)
     .bind(kind.as_str())
     .bind(knob_names(&params))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| map_preset_db_err(e, "update preset"))?;
@@ -599,7 +601,7 @@ pub struct PresetParameters {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/upstream-models/{model_id}/preset-parameters",
+    path = "/upstream-models/{model_id}/preset-parameters",
     tag = "Model Presets",
     params(("model_id" = Uuid, Path, description = "Upstream model ID")),
     responses(
@@ -613,7 +615,7 @@ pub async fn preset_parameters(
     mut db: TenantConn,
     Path(model_id): Path<Uuid>,
 ) -> Result<Json<PresetParameters>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let ctx = load_model_context(db.conn(), tenant_id, model_id).await?;
     let parameters = Knob::ALL
         .into_iter()
@@ -672,7 +674,7 @@ pub struct PresetPreview {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets/actions/preview",
+    path = "/upstream-models/{model_id}/presets/actions/preview",
     tag = "Model Presets",
     operation_id = "admin_preview_model_preset",
     params(("model_id" = Uuid, Path, description = "Upstream model ID")),
@@ -693,7 +695,7 @@ pub async fn preview_preset(
     Path(model_id): Path<Uuid>,
     Json(req): Json<PresetPreviewRequest>,
 ) -> Result<Json<PresetPreview>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let ctx = load_model_context(db.conn(), tenant_id, model_id).await?;
     let settings = if req.settings.is_null() { serde_json::json!({}) } else { req.settings };
     let posture = checked_posture(req.client_posture, &req.client_params)?;
@@ -751,7 +753,7 @@ fn sample_request(api: ApiVersion) -> serde_json::Value {
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}",
+    path = "/upstream-models/{model_id}/presets/{preset_id}",
     tag = "Model Presets",
     params(
         ("model_id" = Uuid, Path, description = "Upstream model ID"),
@@ -822,7 +824,7 @@ pub async fn delete_preset(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}/actions/set-default",
+    path = "/upstream-models/{model_id}/presets/{preset_id}/actions/set-default",
     tag = "Model Presets",
     params(
         ("model_id" = Uuid, Path, description = "Upstream model ID"),
@@ -904,4 +906,14 @@ fn map_preset_db_err(e: sqlx::Error, ctx: &str) -> ApiError {
     }
     tracing::error!("{ctx}: {e}");
     ApiError::internal("Failed to save preset")
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_presets, create_preset))
+        .routes(routes!(update_preset, delete_preset))
+        .routes(routes!(preview_preset))
+        .routes(routes!(set_default_preset))
+        .routes(routes!(preset_parameters))
 }

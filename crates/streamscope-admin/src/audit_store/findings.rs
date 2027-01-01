@@ -25,7 +25,7 @@ use super::filters::window_sql;
 use super::scope::AuditScope;
 use super::sessions::alerts_shown;
 use super::timeline::call_view_sql;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::routes::audit::Found;
 
 /// The most requests of one session whose findings are read, the most serious first,
@@ -253,8 +253,9 @@ enum Told {
     /// An administrator: everything.
     All,
     /// A member whose workspace shows them alerts: that something was found and
-    /// where, never by which detector or expert, nor its score.
-    ThatSomething,
+    /// where, never by which detector, nor a score. Of an expert, its name and what
+    /// it wrote when the session is their own (`own`), never of a teammate's.
+    Alerts { own: bool },
     /// Any other member: the same of the detectors, without what a question only
     /// recorded ([`Signal::of_own`]), and nothing of the experts.
     OnlyStopped,
@@ -350,6 +351,7 @@ struct SessionFound {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     correlation_id: Option<Uuid>,
+    user_id: Uuid,
     workspace_id: Uuid,
     turn_count: i32,
     flag: Option<i16>,
@@ -367,7 +369,7 @@ struct SessionFound {
 /// the session is theirs to read.
 pub(crate) async fn of_session(conn: &mut Scoped, session: Uuid, scope: &AuditScope) -> sqlx::Result<Option<Vec<Finding>>> {
     let row: Option<SessionFound> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT s.created_at, s.updated_at, s.correlation_id, s.workspace_id, s.turn_count, s.flag, s.flag_note, s.flagged_by, s.flagged_at, \
+        "SELECT s.created_at, s.updated_at, s.correlation_id, s.user_id, s.workspace_id, s.turn_count, s.flag, s.flag_note, s.flagged_by, s.flagged_at, \
                 ({}) AS alerts_shown FROM sessions s WHERE s.session_id = $1",
         alerts_shown(Some(scope)),
     )))
@@ -377,7 +379,7 @@ pub(crate) async fn of_session(conn: &mut Scoped, session: Uuid, scope: &AuditSc
     let Some(row) = row else { return Ok(None) };
     let told = match (scope.confined(), row.alerts_shown) {
         (false, _) => Told::All,
-        (true, true) => Told::ThatSomething,
+        (true, true) => Told::Alerts { own: scope.is_own(row.user_id) },
         (true, false) => Told::OnlyStopped,
     };
     let (user, workspaces) = scope.linked_view();
@@ -412,7 +414,15 @@ pub(crate) async fn of_session(conn: &mut Scoped, session: Uuid, scope: &AuditSc
         return Ok(Some(found));
     }
     let finished = afterwards(conn, &[session]).await?.into_iter().map(|(_, f)| f);
-    found.extend(finished.map(|f| if told == Told::All { f } else { Finding { at: f.at, ..Finding::new(f.signal(), f.by) } }));
+    let words_told = told == (Told::Alerts { own: true });
+    found.extend(finished.map(|f| {
+        if told == Told::All {
+            return f;
+        }
+        let (level, by, at) = (f.signal(), f.by, f.at);
+        let (name, note) = if words_told { (f.name, f.note) } else { (None, None) };
+        Finding { name, note, at, ..Finding::new(level, by) }
+    }));
     if let Some(signal) = row.flag.and_then(Signal::ranked) {
         let for_admins = |said: Option<String>| said.filter(|_| told == Told::All);
         let by = Finding::new(signal, FoundBy::Admin);
@@ -472,7 +482,7 @@ pub(crate) struct SessionWithFindings {
 /// more. A session is in the window by its last activity, as in the Sessions list.
 pub(crate) async fn sessions_with_findings(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
     limit: i64,
@@ -488,7 +498,7 @@ pub(crate) async fn sessions_with_findings(
           WHERE s.updated_at >= $2 AND s.updated_at < $3 AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4)) \
           ORDER BY f.finding DESC, s.updated_at DESC, s.session_id LIMIT $5 OFFSET $6",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(window.0)
     .bind(window.1)
     .bind(workspaces)
@@ -502,7 +512,7 @@ pub(crate) async fn sessions_with_findings(
 /// something minor at the most, once they were over.
 pub(crate) async fn sessions_by_worst(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
 ) -> sqlx::Result<(i64, i64)> {
@@ -513,7 +523,7 @@ pub(crate) async fn sessions_by_worst(
                   WHERE s.tenant_id = $1 AND s.updated_at >= $2 AND s.updated_at < $3 AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4)) \
                   GROUP BY sf.session_id) f",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(window.0)
     .bind(window.1)
     .bind(workspaces)
@@ -525,7 +535,7 @@ pub(crate) async fn sessions_by_worst(
 /// something minor at the most, once they were over: by the expert's name.
 pub(crate) async fn sessions_by_expert(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     workspaces: &Option<Vec<Uuid>>,
 ) -> sqlx::Result<HashMap<String, (i64, i64)>> {
@@ -537,7 +547,7 @@ pub(crate) async fn sessions_by_expert(
                   GROUP BY sf.expert, sf.session_id) f \
           GROUP BY expert",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(window.0)
     .bind(window.1)
     .bind(workspaces)
@@ -559,7 +569,7 @@ pub(crate) struct NewFinding<'a> {
 /// Keep `new` on `session` and raise the session to it. The same thing found again
 /// by a later reading stays one finding, with the latest score. The caller holds
 /// the session's row.
-pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, new: NewFinding<'_>) -> sqlx::Result<()> {
+pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: TenantId, session: Uuid, new: NewFinding<'_>) -> sqlx::Result<()> {
     // A finished session is only observed.
     let rank = Signal { level: new.level, blocked: false }.rank();
     let (answer, score, flag_from) = (new.said.map(|d| d.answer.as_str()), new.said.map(|d| d.probability), new.said.map(|d| d.problem_from));
@@ -578,7 +588,7 @@ pub(crate) async fn keep_afterwards(conn: &mut Scoped, tenant_id: Uuid, session:
     .await?;
     if again.rows_affected() == 0 {
         sqlx::query("INSERT INTO session_findings (tenant_id, session_id, expert, finding, note, score, flag_from, answer) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(session)
             .bind(new.expert)
             .bind(rank)

@@ -5,6 +5,7 @@
    * the code server-side; every step submits through SvelteKit form
    * actions — no client-side state, no JS required.
    */
+  import FormError from '#lib/components/forms/FormError.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import ConsentShell from '#lib/components/portal/ConsentShell.svelte';
   import ConsentError from '#lib/components/portal/ConsentError.svelte';
@@ -20,9 +21,7 @@
 <ConsentShell title={m.portal_cli_device_title()} slug={data.slug}>
   {#if form?.decided === 'approved'}
     <div data-testid="device-approved" class="space-y-3">
-      <div class="bg-(--success-bg) border border-(--success-border) text-(--success) p-3 rounded-lg text-sm">
-        {m.portal_cli_device_approved_message()}
-      </div>
+      <FormError severity="success" message={m.portal_cli_device_approved_message()} />
       <p class="text-xs text-(--text-secondary) text-center">
         <RichText text={m.portal_cli_device_approved_footer()} />
       </p>
@@ -43,7 +42,7 @@
       </p>
 
       <div class="bg-(--bg-primary) border border-(--border) rounded-lg p-4 text-center">
-        <div class="text-[10px] uppercase tracking-wide text-(--text-secondary) mb-1">{m.portal_cli_device_code_label()}</div>
+        <div class="text-xs text-(--text-secondary) mb-1">{m.portal_cli_device_code_label()}</div>
         <div data-testid="device-user-code" class="text-2xl font-mono font-semibold text-(--text-primary) tracking-widest">
           {form.preview.user_code}
         </div>
@@ -58,7 +57,7 @@
         <button
           data-testid="device-approve"
           type="submit"
-          class="w-full px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium transition-colors">
+          class="btn-primary w-full">
           {m.portal_consent_approve()}
         </button>
       </form>
@@ -67,7 +66,7 @@
         <button
           data-testid="device-deny"
           type="submit"
-          class="w-full px-4 py-2 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">
+          class="btn-secondary w-full">
           {m.portal_consent_deny()}
         </button>
       </form>
@@ -96,7 +95,7 @@
           <button
             data-testid="device-code-submit"
             type="submit"
-            class="w-full px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium transition-colors">
+            class="btn-primary w-full">
             {m.portal_cli_device_continue()}
           </button>
         </form>

@@ -41,6 +41,7 @@ use streamscope_core::middleware::body_deadline;
 use streamscope_core::proxy::client::UpstreamClient;
 use streamscope_core::proxy::{self, outcome, AppState};
 
+mod admin_service;
 mod admission;
 mod log_level;
 
@@ -367,7 +368,7 @@ async fn run() -> anyhow::Result<()> {
         late_rows: late_rows.clone(),
         config_ready: config_ready.clone(),
         dispatch_gate: dispatch_gate.clone(),
-        app_door: streamscope_core::proxy::app_door::AppDoor::new(Arc::new(admission::AdminService::new())),
+        app_door: streamscope_core::proxy::app_door::AppDoor::new(Arc::new(admin_service::AdminService::new())),
     });
 
     // Read each capacity-limited endpoint's own load, so several replicas of
@@ -546,6 +547,7 @@ async fn run() -> anyhow::Result<()> {
     let a2a_state = a2a::A2aRouterState {
         app: state.clone(),
         a2a_audit_tx,
+        owners: Arc::new(admin_service::AdminService::new()),
     };
 
     // One limiter for both unauthenticated discovery documents — see
@@ -1210,7 +1212,7 @@ fn build_app(
     let model_list_routes = Router::new()
         .route("/v1/models", get(proxy::models_handler))
         .route("/fwd/{key}/v1/models", get(proxy::fwd_models_handler))
-        .route_layer(axum::middleware::from_fn(proxy::render_model_list_errors));
+        .route_layer(axum::middleware::from_fn(proxy::render_errors_as_declared));
 
     // Every inbound body must arrive whole within its surface's deadline: the
     // model, MCP and A2A routes share one, the media and pass-through routes —
@@ -1240,9 +1242,10 @@ fn build_app(
         .route("/fwd/{key}/v1/images/variations", post(proxy::media::fwd_media_handler))
         .route("/fwd/{key}/v1/videos/generations", post(proxy::media::fwd_media_handler))
         .route("/fwd/{key}/v1/systemone", post(proxy::media::fwd_media_handler))
-        // Catch-all: forward unmatched /v1/* paths as-is
-        .route("/v1/{*path}", any(proxy::media::catchall_handler))
-        .route("/fwd/{key}/v1/{*path}", any(proxy::media::fwd_catchall_handler))
+        // Catch-all: forward unmatched /v1/* paths as-is. Both OpenAI and
+        // Anthropic have such paths, so the client's declaration decides the grammar.
+        .route("/v1/{*path}", any(proxy::media::catchall_handler).layer(axum::middleware::from_fn(proxy::render_errors_as_declared)))
+        .route("/fwd/{key}/v1/{*path}", any(proxy::media::fwd_catchall_handler).layer(axum::middleware::from_fn(proxy::render_errors_as_declared)))
         .route_layer(deadline(core.media_request_body_deadline))
         .route_layer(hold())
         .route_layer(observe(outcome::Surface::Media));

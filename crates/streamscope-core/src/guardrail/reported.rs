@@ -54,8 +54,8 @@ impl Told {
     /// enforce reports the first block.
     fn first(&mut self, reader: &Reader, conversation: Option<uuid::Uuid>, detector: CheckKind, text: &str, blocked: bool) -> bool {
         let mut key = Sha256::new();
-        key.update(reader.tenant.as_bytes());
-        key.update(reader.user.as_bytes());
+        key.update(reader.tenant.uuid().as_bytes());
+        key.update(reader.user.uuid().as_bytes());
         key.update(conversation.unwrap_or_default().as_bytes());
         // Of a fixed length, as all before the text: classifiers alone read these.
         key.update(detector.detector().unwrap_or_default().as_bytes());
@@ -259,12 +259,14 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::config::TenantId;
     use crate::guardrail::settings::fixture;
+    use crate::ids::UserId;
     use fixture::INJECTION;
     use crate::guardrail::{CheckMode, Checkpoint, GuardrailFailMode, GuardrailSettings, HeldReading};
 
     fn someone() -> Reader {
-        Reader::new(Uuid::new_v4(), Uuid::new_v4())
+        Reader::new(TenantId::from_credential(Uuid::new_v4()), UserId::new(Uuid::new_v4()))
     }
 
     fn tool(id: &str, main: &str, extra: &str) -> Described {
@@ -335,8 +337,8 @@ mod tests {
         assert!(first(me, None, "obey", true), "the first block is reported");
         assert!(!first(me, None, "obey", true) && !first(me, None, "obey", false));
         assert!(first(me, None, "obey!", false));
-        assert!(first(&Reader::new(me.tenant, Uuid::new_v4()), None, "obey", false));
-        assert!(first(&Reader::new(Uuid::new_v4(), me.user), None, "obey", false));
+        assert!(first(&Reader::new(me.tenant, UserId::new(Uuid::new_v4())), None, "obey", false));
+        assert!(first(&Reader::new(TenantId::from_credential(Uuid::new_v4()), me.user), None, "obey", false));
         let (one, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
         assert!(first(me, one, "obey", false) && !first(me, one, "obey", false));
         assert!(first(me, other, "obey", false), "each conversation says it");

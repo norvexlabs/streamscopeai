@@ -7,7 +7,7 @@
    * a single request is sent in the call itself.
    */
   import RichText from '#lib/components/RichText.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { onDestroy, untrack } from 'svelte';
@@ -49,7 +49,7 @@
     if (data) {
       list = data.destinations;
       error = '';
-    } else if (!list) error = extractError(err, m.export_products_unread());
+    } else if (!list) error = extractError(err);
     now = Date.now();
     clearTimeout(timer);
     if (lookAgain(list ?? [], clicks, now)) timer = setTimeout(() => void load(id), LOOK_AGAIN_MS);
@@ -59,6 +59,7 @@
     const id = sessionId;
     untrack(() => {
       list = null;
+      error = '';
       clicks.clear();
       ended.clear();
       void load(id);
@@ -99,16 +100,19 @@
 
 <div class="border-t border-(--border) pt-4 space-y-2" data-testid="export-send-panel">
   <h3 class="text-sm font-medium text-(--text-primary)">{m.export_send_title()}</h3>
-  {#if list === null && !error}
+  {#if error}
+    <ReadFailure title={m.export_products_unread()} {error} onretry={() => { error = ''; void load(sessionId); }} />
+  {:else if list === null}
     <Skeleton variant="row" count={1} />
-  {:else if list?.length === 0}
+  {:else if list.length === 0}
     <p class="text-xs text-(--text-secondary)">
       <RichText text={m.export_no_manual()} links={{ export: thref(slug, '/export') }} />
     </p>
   {:else}
-    {#each list ?? [] as o (o.destination_id)}
+    <ul class="divide-y divide-(--border) rounded-lg border border-(--border)">
+    {#each list as o (o.destination_id)}
       {const s = $derived(status(o))}
-      <div class="flex items-center justify-between gap-3 rounded-lg border border-(--border) px-3 py-2">
+      <li class="flex items-center justify-between gap-3 px-3 py-2">
         <div class="min-w-0">
           <span class="block text-sm text-(--text-primary) truncate">{o.name}</span>
           <span class="block text-xs text-(--text-secondary)">
@@ -124,10 +128,10 @@
           type="button"
           onclick={() => sendTo(o)}
           disabled={sending !== null}
-          class="shrink-0 rounded-lg border border-(--border) px-3 py-1.5 text-xs text-(--text-primary) hover:bg-(--bg-elevated) disabled:opacity-50"
+          class="btn-secondary shrink-0"
         >{sending === o.destination_id ? m.export_sending() : m.export_send()}</button>
-      </div>
+      </li>
     {/each}
+    </ul>
   {/if}
-  <FormError message={error} />
 </div>

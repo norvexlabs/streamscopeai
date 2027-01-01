@@ -9,6 +9,7 @@
   import { m } from '#lib/paraglide/messages.js';
   import RichText from '#lib/components/RichText.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { FILLER_HELP, FILLER_NAME } from '#lib/mcp/fillers.js';
@@ -30,7 +31,6 @@
   }
 
   let { rows = $bindable(), withFillers, oauth = false }: Props = $props();
-
 
   function addRow() {
     rows.push(emptyHeaderRow());
@@ -68,15 +68,15 @@
       <button
         type="button"
         data-testid="preset-bearer-shared"
-        class="px-2.5 py-1 text-xs border border-(--border) rounded-lg text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors disabled:opacity-50"
+        class="btn-secondary"
         disabled={oauth}
         title={oauth ? m.mcp_headers_oauth_owns() : m.mcp_headers_bearer_title()}
         onclick={addBearerPreset}>{m.mcp_headers_bearer()}</button>
       <button
         type="button"
         data-testid="add-header"
-        class="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-(--border) rounded-lg text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
-        onclick={addRow}><Icon name="plus" size="xs" tone="neutral" />{m.mcp_headers_add()}</button>
+        class="btn-secondary"
+        onclick={addRow}>{m.mcp_headers_add()}</button>
     </div>
   </div>
 
@@ -91,11 +91,11 @@
     <div class="border border-(--border) rounded-lg p-3 space-y-2 bg-(--bg-primary)" data-testid="header-row" data-header-name={row.name}>
       <div class="grid grid-cols-12 gap-2 items-end">
         <label class="col-span-5 block">
-          <span class="text-xs text-(--text-secondary)">{m.mcp_headers_name()}</span>
+          <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.mcp_headers_name()}</span>
           <TextInput mono bind:value={row.name} placeholder={'X-Api-Key' /* i18n-ok: a header name */} data-testid="header-name" />
         </label>
         <label class="col-span-6 block">
-          <span class="text-xs text-(--text-secondary)">{m.mcp_headers_value()}</span>
+          <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.mcp_headers_value()}</span>
           <SelectInput
             value={row.mode}
             onchange={(e) => setMode(row, e.currentTarget.value === 'fixed' ? 'fixed' : e.currentTarget.value === 'template' ? 'template' : 'input')}
@@ -118,7 +118,7 @@
 
       {#if row.mode !== 'input'}
         <label class="block">
-          <span class="text-xs text-(--text-secondary)">{row.mode === 'fixed' ? m.mcp_headers_fixed() : m.mcp_headers_template()}</span>
+          <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{row.mode === 'fixed' ? m.mcp_headers_fixed() : m.mcp_headers_template()}</span>
           <TextInput
             mono
             bind:value={row.value}
@@ -130,12 +130,12 @@
       {#if row.mode !== 'fixed'}
         <div class="grid grid-cols-2 gap-2">
           <label class="block">
-            <span class="text-xs text-(--text-secondary)">{m.common_description()}</span>
+            <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.common_description()}</span>
             <TextInput bind:value={row.description} data-testid="header-description" />
           </label>
           {#if row.mode === 'input'}
             <label class="block">
-              <span class="text-xs text-(--text-secondary)">{m.mcp_headers_placeholder()}</span>
+              <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.mcp_headers_placeholder()}</span>
               <TextInput bind:value={row.placeholder} />
             </label>
           {/if}
@@ -160,11 +160,11 @@
 
       {#if row.mode === 'template'}
         <div class="space-y-2 pl-3 border-l-2 border-(--border)">
-          <span class="text-xs text-(--text-secondary)">{m.mcp_headers_variables()}</span>
+          <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.mcp_headers_variables()}</span>
           {#each row.variables as v, vi (vi)}
             <div class="grid grid-cols-12 gap-2 items-center" data-testid="variable-row">
-              <div class="col-span-3"><TextInput mono bind:value={v.name} placeholder="token" data-testid="variable-name" /></div>
-              <div class="col-span-5"><TextInput bind:value={v.description} placeholder={m.mcp_headers_variable_description()} /></div>
+              <div class="col-span-3"><TextInput mono aria-label={m.common_name()} bind:value={v.name} placeholder="token" data-testid="variable-name" /></div>
+              <div class="col-span-5"><TextInput aria-label={m.common_description()} bind:value={v.description} placeholder={m.mcp_headers_variable_description()} /></div>
               <label class="col-span-2 flex items-center gap-1 text-xs text-(--text-primary)">
                 <input type="checkbox" class="accent-(--accent)" bind:checked={v.isSecret} />{m.mcp_headers_secret()}
               </label>
@@ -188,7 +188,7 @@
 
       {#if withFillers && row.mode !== 'fixed'}
         <label class="block">
-          <span class="text-xs text-(--text-secondary)">{m.mcp_headers_filled_by()}</span>
+          <span class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.mcp_headers_filled_by()}</span>
           <SelectInput bind:value={row.filler} data-testid="header-filler">
             <option value="admin">{FILLER_NAME.admin}</option>
             <option value="user">{FILLER_NAME.user}</option>
@@ -201,29 +201,19 @@
       {/if}
 
       {#each warnings as w}
-        <p class="text-xs text-(--warning-text)">{w}</p>
+        <FormError severity="warning" message={w} />
       {/each}
     </div>
   {/each}
 
   {#if oauth && authorizationDeclared}
-    <div data-testid="oauth-authorization-conflict" class="rounded-sm border border-(--warning-border) bg-(--warning-bg) p-2 text-xs text-(--warning-text)">
-      {m.mcp_headers_oauth_remove()}
-    </div>
+    <FormError severity="warning" message={m.mcp_headers_oauth_remove()} data-testid="oauth-authorization-conflict" />
   {/if}
 
   {#if clientHeaders.length > 0}
-    <div data-testid="client-header-note" class="rounded-sm border border-(--info-border) bg-(--info-bg) p-2 text-xs text-(--text-secondary) space-y-1">
-      <p>
-        <RichText text={m.mcp_headers_client_sends({ headers: clientHeaders.map((r) => `\`${r.name.trim()}\``).join(', ') })} codeClass="font-mono text-(--text-primary)" />
-      </p>
-      {#if clientAuthorization}
-        <p>
-          <RichText text={m.mcp_headers_client_authorization()} />
-        </p>
-      {:else}
-        <p><RichText text={m.mcp_headers_client_connects()} /></p>
-      {/if}
-    </div>
+    <FormError severity="info" data-testid="client-header-note">
+      <RichText text={m.mcp_headers_client_sends({ headers: clientHeaders.map((r) => `\`${r.name.trim()}\``).join(', ') })} />
+      <RichText text={clientAuthorization ? m.mcp_headers_client_authorization() : m.mcp_headers_client_connects()} />
+    </FormError>
   {/if}
 </div>

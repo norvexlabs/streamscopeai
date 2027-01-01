@@ -11,12 +11,16 @@
 //! named sandbox network profiles built from those lists. [`trust`] is what a
 //! workspace says of skills and local MCP servers, and the hash of a skill.
 
+// A test sets process variables, which is `unsafe`; the product needs none.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod blocked;
 pub mod companions;
 pub mod destination;
 pub mod fixture;
 pub mod network_profile;
 pub mod render;
+pub mod run_mcp;
 pub mod sandbox_image;
 pub mod skill;
 pub mod trust;
@@ -27,6 +31,7 @@ pub use render::{
     local_command_line, mcp_client_header_placeholder, mcp_header_item, mcp_local_server_item, render, RenderError, Value, API_KEY_PLACEHOLDER, MCP_ITEM_ENABLED, PROJECT_SCOPE, YAML_STRING_HELPER,
     UPSTREAM_API_KEY_PLACEHOLDER,
 };
+pub use run_mcp::{given_servers, gives_all};
 pub use types::{
     default_llm_template_index, composite_identity, keyed_entry_identity, scalar_identity, string_entry_identity, ClientProfile, ClientProfileTemplate, CompanionTemplate, companion_project_path,
     KeyDelivery, LocalMcpForm, McpAuthMode, McpDisabledForm, TemplateFormat, TemplateKind, STRING_ENTRIES,

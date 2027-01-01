@@ -17,7 +17,7 @@ use crate::audit_store::tool_activity::ToolCallScan;
 use crate::audit_store::filters::{
     AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder, window_sql,
 };
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::sql_pattern::contains_pattern;
 use crate::routes::audit::{AuditKind, LevelFilter};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, SessionsDrill, ToolCallsDrill};
@@ -43,7 +43,7 @@ const MAX_TOOLS: usize = 500;
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn tool_inventory_impl(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     time: (DateTime<Utc>, DateTime<Utc>),
     app_id: Option<String>,
     user_id: Option<Uuid>,
@@ -313,7 +313,7 @@ pub(crate) async fn tool_inventory_impl(
     }
 
     let blocked_query = filters.apply_query_as(
-        sqlx::query_as::<_, BlockedRow>(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id),
+        sqlx::query_as::<_, BlockedRow>(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id.as_uuid()),
     );
 
     // Propagated, not defaulted: a failure here would render as "nothing was
@@ -457,7 +457,7 @@ pub(crate) async fn tool_inventory_impl(
               {where_extra}"#
     );
     let redacted_count: i64 = filters
-        .apply_query_scalar(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*redacted_sql)).bind(tenant_id))
+        .apply_query_scalar(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*redacted_sql)).bind(tenant_id.as_uuid()))
         .fetch_one(&mut *conn)
         .await
         .unwrap_or(0);
@@ -577,7 +577,7 @@ const BATCH_SIZE: i64 = 500;
 /// search filters spliced in once; each batch binds the keyset cursor
 /// `(timestamp, request_id)` of the last row of the one before.
 pub(crate) struct ToolCallTurns {
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     filters: AnalyticsFilterBuilder,
     sql: String,
     search: Option<(String, String)>,
@@ -587,7 +587,7 @@ impl ToolCallTurns {
     /// `scope` is whose turns the walk may return; `search` is the term's
     /// `(contains, prefix)` pattern pair.
     pub(crate) fn new(
-        tenant_id: Uuid,
+        tenant_id: TenantId,
         window: (DateTime<Utc>, DateTime<Utc>),
         scope: &AuditScope,
         app_id: Option<&str>,
@@ -746,7 +746,7 @@ impl ToolCallTurns {
         cursor: Option<(DateTime<Utc>, Uuid)>,
     ) -> sqlx::Result<Vec<InvocationRow>> {
         let mut sqlx_query = self.filters.apply_query_as(
-            sqlx::query_as::<_, InvocationRow>(sqlx::AssertSqlSafe(&*self.sql)).bind(self.tenant_id),
+            sqlx::query_as::<_, InvocationRow>(sqlx::AssertSqlSafe(&*self.sql)).bind(self.tenant_id.as_uuid()),
         );
         // Cursor tuple — NULL on first iteration.
         sqlx_query = sqlx_query
@@ -914,7 +914,7 @@ pub(crate) async fn transform_stats(
 /// live server load.
 pub(crate) async fn cross_attention(
     db: &mut TenantConn,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     expiry_window_days: i32,
     query: &CrossAttentionQuery,
@@ -925,7 +925,6 @@ pub(crate) async fn cross_attention(
     // `INTERVAL` literal via `interval_days` (Postgres takes no bind inside an
     // INTERVAL literal); that helper's `i32` parameter is what keeps it safe.
     let (start, end) = window;
-    let expiry_sql = interval_days(expiry_window_days);
     let workspace_ids = parse_workspace_ids(&query.workspace_ids);
     // The budget tile's shared evaluator filters by a single workspace. The
     // other tiles aggregate over the whole `workspace_ids` set; to stay
@@ -975,7 +974,7 @@ pub(crate) async fn cross_attention(
            {sessions_window}{ws_alerts}"
     );
     let alerts: (Option<i64>, Option<i64>, Option<i64>) = {
-        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*alerts_sql)).bind(tenant_id).bind(start).bind(end);
+        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*alerts_sql)).bind(tenant_id.as_uuid()).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {
             q = q.bind(ws.clone());
         }
@@ -1014,7 +1013,7 @@ pub(crate) async fn cross_attention(
            AND {blocked_filter}{ws_blocked}"
     );
     let blocked: (Option<i64>, Option<String>) = {
-        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id).bind(start).bind(end);
+        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*blocked_sql)).bind(tenant_id.as_uuid()).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {
             q = q.bind(ws.clone());
         }
@@ -1037,34 +1036,28 @@ pub(crate) async fn cross_attention(
     //    (`automation_keys`) alike: the set the Keys page's "Expired or expiring keys"
     //    status lists, which reads every key. A key's expiry is no traffic of a
     //    workspace, so the workspace scope does not narrow it — an admin `ak-`
-    //    has no workspace at all. A key made to last 7 days or less (a
-    //    per-run CI or CLI key) is not counted, whatever the window, as
-    //    `keys::KEY_EXPIRY_NOTICE` leaves it out of the expiry notifications:
-    //    expiring is its design (keep the 7 days in step with it). An
+    //    has no workspace at all. `key_due_sql` says which keys count, here and
+    //    on each listed key (`due_for_renewal`). An
     //    MCP sign-in is not counted: its access token's expiry is renewed by
     //    the gateway, and only its user can sign in again.
     let expiring_sql = format!(
         "WITH all_expiring AS ( \
-            SELECT k.expires_at FROM api_keys k \
-            WHERE k.tenant_id = $1 AND k.revoked_at IS NULL \
-              AND k.expires_at IS NOT NULL AND k.expires_at < NOW() + {expiry_sql} \
-              AND k.created_at < k.expires_at - INTERVAL '7 days' \
+            SELECT k.expires_at FROM api_keys k WHERE k.tenant_id = $1 AND {gateway_due} \
             UNION ALL \
-            SELECT a.expires_at FROM automation_keys a \
-            WHERE a.tenant_id = $1 AND a.revoked_at IS NULL \
-              AND a.expires_at IS NOT NULL AND a.expires_at < NOW() + {expiry_sql} \
-              AND a.created_at < a.expires_at - INTERVAL '7 days' \
+            SELECT a.expires_at FROM automation_keys a WHERE a.tenant_id = $1 AND {automation_due} \
         ) \
         SELECT \
             COUNT(*)::bigint AS total, \
             COUNT(*) FILTER (WHERE expires_at <= NOW())::bigint AS expired, \
             COUNT(*) FILTER (WHERE expires_at > NOW() AND expires_at < NOW() + INTERVAL '24 hours')::bigint AS lt_24h, \
             COUNT(*)::bigint AS lt_7d \
-         FROM all_expiring"
+         FROM all_expiring",
+        gateway_due = crate::routes::keys::key_due_sql("k", expiry_window_days),
+        automation_due = crate::routes::keys::key_due_sql("a", expiry_window_days),
     );
     let expiring: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) =
         sqlx::query_as(sqlx::AssertSqlSafe(&*expiring_sql))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_one(db.conn())
             .await
             .map_err(|e| {
@@ -1076,7 +1069,7 @@ pub(crate) async fn cross_attention(
     let access_requests: AttentionAccessRequests = sqlx::query_as(
         "SELECT COUNT(*) AS pending, MIN(created_at) AS oldest FROM access_requests WHERE tenant_id = $1 AND status = 'open'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -1090,7 +1083,7 @@ pub(crate) async fn cross_attention(
         "SELECT COUNT(*)::bigint FROM ({}) left_keys",
         crate::key_maker::keys_of_left_makers()
     )))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -1113,7 +1106,7 @@ pub(crate) async fn cross_attention(
     };
     let mut tx = crate::audit_store::begin_without_jit(db.conn()).await.map_err(failed_read)?;
     let errors: Vec<(String, i64)> = {
-        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*errors_sql)).bind(tenant_id).bind(start).bind(end);
+        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*errors_sql)).bind(tenant_id.as_uuid()).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {
             q = q.bind(ws.clone());
         }
@@ -1126,7 +1119,7 @@ pub(crate) async fn cross_attention(
     //    daily/monthly window, via the shared evaluator (same query that backs
     //    the proactive-alert producer). Per-scope rows fold into the tile's
     //    breached / approaching counts + worst-offender subtitle.
-    let budget = match evaluate_budget_scopes(db.conn(), tenant_id, budget_workspace_id).await {
+    let budget = match evaluate_budget_scopes(db.conn(), tenant_id, budget_workspace_id.map(streamscope_core::ids::WorkspaceId::new)).await {
         Ok(scopes) => {
             let breached = scopes.iter().filter(|s| s.band() == 2).count() as i64;
             let approaching = scopes.iter().filter(|s| s.band() == 1).count() as i64;
@@ -1188,7 +1181,7 @@ pub(crate) async fn cross_attention(
                     {own_window}{ws_errors})"
     );
     let refused: i64 = {
-        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(&*refused_sql)).bind(tenant_id).bind(start).bind(end);
+        let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(&*refused_sql)).bind(tenant_id.as_uuid()).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {
             q = q.bind(ws.clone());
         }
@@ -1262,6 +1255,7 @@ pub(crate) async fn cross_attention(
             lt_7d: expiring.3.unwrap_or(0),
         },
         keys_of_left_makers,
+        setup_open: crate::routes::setup::is_open(db.conn(), tenant_id).await?,
         errors: AttentionErrors {
             total: errors_total,
             top_error_category: errors.into_iter().next().map(|(category, _)| category),
@@ -1278,18 +1272,4 @@ pub(crate) async fn cross_attention(
         end,
         expiry_window_days,
     })
-}
-
-/// Render a day count as a SQL `INTERVAL` literal.
-///
-/// Postgres will not accept a bind parameter inside an `INTERVAL '…'` literal, so
-/// the day count is the one request-derived value in this file that reaches the SQL
-/// as text rather than as a bound `$N`. Taking `i32` is what makes that safe, and it
-/// is the whole point of this function existing: an `i32`'s `Display` can emit only
-/// digits and a leading `-`, so no caller — however careless — can smuggle SQL
-/// through it. Keep the parameter an integer; never widen it to `&str` / `String`
-/// (a "30 days" or "1 week" string would be a straight injection). Callers clamp the
-/// value to a sane range separately; that is a product concern, not a safety one.
-fn interval_days(days: i32) -> String {
-    format!("INTERVAL '{days} days'")
 }

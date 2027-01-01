@@ -21,6 +21,25 @@ describe('Draft', () => {
 		expect(d.dirty).toBe(false);
 	});
 
+	it('measures an edit against what the form was seeded with', () => {
+		const d = new Draft({ name: 'a', url: 'http://one' });
+		d.value.name = 'b';
+		expect(d.stored).toEqual({ name: 'a', url: 'http://one' });
+		d.saved(d.snapshot(), { name: 'b', url: 'http://two' });
+		expect(d.stored.url).toBe('http://two');
+	});
+
+	it('takes a later read except where something is typed', () => {
+		const d = new Draft<{ name: string; url: string; cap?: number }>({ name: 'a', url: 'http://one', cap: 4 });
+		d.value.name = 'b';
+		d.reread({ name: 'c', url: 'http://two' });
+		expect(d.snapshot()).toEqual({ name: 'b', url: 'http://two' });
+		expect(d.stored).toEqual({ name: 'c', url: 'http://two' });
+		// One setting: typed in part, it is kept whole.
+		d.reread({ name: 'd', url: 'http://three' }, [['name', 'url']]);
+		expect(d.snapshot()).toEqual({ name: 'b', url: 'http://two' });
+	});
+
 	it('shows what the server kept of a save', () => {
 		const d = new Draft({ name: 'a' });
 		d.value.name = ' b ';

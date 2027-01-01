@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ConversationEvent } from '#lib/api-types.js';
-import { callFailed, isNestedCall, isProgram, programCalls, programSource, programWindow, type ProgramCall } from '#lib/programCalls.js';
+import { callFailed, isNestedCall, isProgram, programCalls, programSource, resultParts, type ProgramCall } from '#lib/programCalls.js';
 
 const mcp = (request_id: string, program?: string | null, extra: object = {}) =>
   ({ type: 'mcp_call', request_id, program_request_id: program, method: 'tools/call', timestamp: '', turn: 1, ...extra }) as ProgramCall;
@@ -52,10 +52,21 @@ describe("a program's source", () => {
   });
 });
 
-describe("the window of a program's calls", () => {
-  it("spans the program's length and a minute, before and after its row", () => {
-    expect(programWindow({ timestamp: '2026-12-01T10:00:00Z', latency_total_ms: 30_000 })).toEqual({ start: '2026-12-01T09:58:30.000Z', end: '2026-12-01T10:01:30.000Z' });
-    expect(programWindow({ timestamp: '2026-12-01T10:00:00Z', latency_total_ms: null })).toEqual({ start: '2026-12-01T09:59:00.000Z', end: '2026-12-01T10:01:00.000Z' });
+describe('what a call answered', () => {
+  it('is its text, its images and the rest as it came', () => {
+    const link = { type: 'resource_link', uri: 'note://a' };
+    const content = [{ type: 'text', text: 'one' }, { type: 'image', data: 'AA==', mimeType: 'image/png' }, link, { type: 'resource', resource: { uri: 'u', text: 'two' } }];
+    expect(resultParts({ content })).toEqual({ text: 'one\ntwo', images: ['data:image/png;base64,AA=='], others: [link] });
+    expect(resultParts({ contents: [{ uri: 'u', text: 'file' }] }).text).toBe('file');
+    expect(resultParts({ messages: [{ role: 'user', content: { type: 'text', text: 'a' } }, { role: 'user', content: [{ type: 'text', text: 'b' }] }] }).text).toBe('a\nb');
+  });
+  it('never makes an address of a type that is no picture', () => {
+    const svg = { type: 'image', data: 'AA==', mimeType: 'image/svg+xml' };
+    const page = { type: 'image', data: 'AA==', mimeType: 'image/png,x' };
+    expect(resultParts({ content: [svg, page] })).toEqual({ text: '', images: [], others: [svg, page] });
+  });
+  it('is nothing for no answer', () => {
+    for (const none of [null, undefined, 'x', {}, { content: 'x' }, { content: [null] }]) expect(resultParts(none)).toEqual({ text: '', images: [], others: [] });
   });
 });
 

@@ -11,6 +11,7 @@
   import type { AuditLogRow } from '#lib/api-types.js';
   import { formatDuration, formatNumber, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState, withUnit } from '#lib/formatters.js';
   import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory, refusalText } from '#lib/failures.js';
+  import StatusChip from '#lib/components/StatusChip.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SandboxTag from '#lib/components/browse/SandboxTag.svelte';
   import SignalBadge from '#lib/components/findings/SignalBadge.svelte';
@@ -87,7 +88,7 @@
 <!-- Why the request failed, in the colour of its class: one chip for every kind. -->
 {#snippet cause(color: string, detail: string | null | undefined)}
   <span
-    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap"
+    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border whitespace-nowrap"
     style="color: {color}; border-color: color-mix(in srgb, {color} 19%, transparent); background-color: color-mix(in srgb, {color} 6%, transparent)"
     title={refusalText(detail) ?? ''}
   >
@@ -100,7 +101,7 @@
   <!-- Header strip: kind chip + time + user + latency + status -->
   <div class="flex items-center gap-3 px-4 py-2.5 text-sm">
     {#if showKindChip}
-      <TagBadge color={auditKindColor[kind]} class="uppercase tracking-wider">
+      <TagBadge color={auditKindColor[kind]}>
         {auditKindLabel(kind)}
       </TagBadge>
     {/if}
@@ -152,14 +153,14 @@
         {#if row.error_category && !stopped}
           {@render cause(row.failure_class ? failureColor(row.failure_class) : errorCategoryColor(row.error_category), row.error_detail)}
           {#if row.failure_class === 'retried'}
-            <span class="text-[10px]" style="color: {failureColor('retried')}" title={failureHint('retried')}>{failureLabel('retried')}</span>
+            <span class="text-xs" style="color: {failureColor('retried')}" title={failureHint('retried')}>{failureLabel('retried')}</span>
           {/if}
         {/if}
       </div>
     {:else if causeText}
       {@render cause(row.error_category ? errorCategoryColor(row.error_category) : 'var(--error)', row.kind === 'web' || row.kind === 'decision' ? row.error_detail : row.error_message)}
     {:else if !stopped}
-      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">{m.audit_row_ok()}</span>
+      <StatusChip tone="success" icon="checkCircle" label={m.audit_row_ok()} />
     {/if}
     {#if explore !== undefined}<ExploreLink href={explore} />{/if}
   </div>
@@ -168,7 +169,7 @@
     {#if row.kind === 'decision'}
       {#each row.askers as said, at (at)}
         <span class="text-(--text-primary)">{said.name}</span>
-        <TagBadge color={VERDICTS[said.result].color} class="text-[10px]">{VERDICTS[said.result].label}</TagBadge>
+        <TagBadge color={VERDICTS[said.result].color}>{VERDICTS[said.result].label}</TagBadge>
         {#if said.probability !== null}<span class="font-mono">{scoreText(said.answer, said.probability, said.flag_from)}</span>{/if}
         <span>{askedAt(said.place === null ? m.audit_row_finished_session() : checkLabel(said.place), said.tool)}</span>
         <span>&middot;</span>
@@ -180,7 +181,7 @@
         <span class="font-mono">&rarr; {row.model_used}</span>
       {/if}
       {#if row.stream}
-        <span class="text-[9px] px-1 py-0.5 rounded-sm bg-(--accent)/10 text-(--accent) font-medium uppercase">sse</span>
+        <TagBadge>sse</TagBadge>
       {/if}
       <span>&middot;</span>
       <span class="font-mono">{m.audit_row_tokens({ total: formatTokens((row.prompt_tokens || 0) + (row.completion_tokens || 0)), input: formatTokens(row.prompt_tokens), output: formatTokens(row.completion_tokens) })}</span>
@@ -196,7 +197,7 @@
         <span class="font-mono text-(--text-primary)">{row.virtual_server_slug}</span>
         <span>&middot;</span>
       {/if}
-      <span class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary)">{row.method}</span>
+      <TagBadge class="font-mono">{row.method}</TagBadge>
       {#if row.tool_id || row.prompt_id || row.resource_uri}
         <span>&middot;</span>
         <span class="font-mono text-(--text-primary)">{row.tool_id || row.prompt_id || row.resource_uri}</span>
@@ -223,7 +224,7 @@
         <span class="font-mono text-(--text-primary)">{row.agent_slug}</span>
         <span>&middot;</span>
       {/if}
-      <span class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary)">{row.method}</span>
+      <TagBadge class="font-mono">{row.method}</TagBadge>
       {#if row.task_state}
         <span>&middot;</span>
         <span class="font-mono text-(--text-primary)">{formatTaskState(row.task_state)}</span>

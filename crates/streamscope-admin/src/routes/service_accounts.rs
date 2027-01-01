@@ -28,6 +28,8 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use streamscope_core::auth::virtual_key::{
@@ -65,7 +67,7 @@ pub struct ServiceAccountResponse {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts",
+    path = "/service-accounts",
     tag = "Service Accounts",
     request_body = CreateServiceAccountRequest,
     responses(
@@ -81,10 +83,7 @@ pub async fn create_service_account_handler(
     mut db: TenantConn,
     Json(req): Json<CreateServiceAccountRequest>,
 ) -> Result<(StatusCode, Json<ServiceAccountResponse>), ApiError> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("name is required").code(ApiErrorCode::ValidationFailed));
-    }
+    let name = super::given_name(&req.name)?.to_string();
 
     // Resolve the email: explicit, or auto-derived from name + tenant slug.
     let email = match req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -124,8 +123,8 @@ pub async fn create_service_account_handler(
         return Err(ApiError::conflict("an account with that email already exists", ApiErrorCode::UserEmailTaken));
     }
 
-    let tenant_uuid = db.tenant_uuid();
-    let user_id = create_service_account(db.conn(), tenant_uuid, &email, &name, None)
+    let tenant_id = db.tenant_id();
+    let user_id = create_service_account(db.conn(), tenant_id, &email, &name, None)
         .await
         .map_err(|e| {
             // A concurrent create can pass the check above and lose here.
@@ -138,7 +137,7 @@ pub async fn create_service_account_handler(
 
     Ok((
         StatusCode::CREATED,
-        Json(ServiceAccountResponse { id: user_id, email, name }),
+        Json(ServiceAccountResponse { id: user_id.uuid(), email, name }),
     ))
 }
 
@@ -146,14 +145,25 @@ pub async fn create_service_account_handler(
 // List / get service accounts
 // ---------------------------------------------------------------------------
 
+/// A service account the gateway makes and keeps for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum BuiltinAccount {
+    /// The analysis agent.
+    Agent,
+    /// The account of an inline gateway that calls `/v1/analyze`.
+    Inline,
+}
+
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct ServiceAccountListItem {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
     pub is_active: bool,
-    /// True for the built-in agent service account (read-only in the UI).
-    pub is_builtin: bool,
+    /// Which built-in account this is; `null` for one an administrator made.
+    pub builtin_kind: Option<BuiltinAccount>,
     pub created_at: DateTime<Utc>,
     /// Count of live (non-revoked, non-expired) keys the account owns, across
     /// both the admin and gateway key tables.
@@ -163,7 +173,7 @@ pub struct ServiceAccountListItem {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/service-accounts",
+    path = "/service-accounts",
     tag = "Service Accounts",
     params(PageQuery),
     responses(
@@ -181,7 +191,7 @@ pub async fn list_service_accounts(
     // Live-key count + last-used fold across both key tables.
     let rows = sqlx::query_as::<_, ServiceAccountListItem>(
         "SELECT u.id, u.email, u.display_name, u.is_active, \
-                (u.email = $1 OR u.email = $4) AS is_builtin, u.created_at, \
+                CASE u.email WHEN $1 THEN 'agent' WHEN $4 THEN 'inline' END AS builtin_kind, u.created_at, \
                 (COALESCE(g.cnt, 0) + COALESCE(a.cnt, 0))::bigint AS active_keys, \
                 GREATEST(g.last_used, a.last_used) AS last_used_at \
          FROM users u \
@@ -238,7 +248,7 @@ pub struct ServiceAccountKeyItem {
     pub last_used_at: Option<DateTime<Utc>>,
     pub daily_budget: Option<f64>,
     pub monthly_budget: Option<f64>,
-    pub budget_mode: Option<String>,
+    pub budget_mode: Option<crate::limits::BudgetMode>,
 }
 
 /// Both key tables as one row set: automation keys (`admin` / `portal` plane)
@@ -298,7 +308,7 @@ pub struct ServiceAccountDetail {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/service-accounts/{id}",
+    path = "/service-accounts/{id}",
     tag = "Service Accounts",
     params(("id" = Uuid, Path, description = "Service account ID")),
     responses(
@@ -348,7 +358,7 @@ pub async fn get_service_account(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/service-accounts/{id}/keys",
+    path = "/service-accounts/{id}/keys",
     tag = "Service Accounts",
     params(("id" = Uuid, Path, description = "Service account ID"), PageQuery),
     responses(
@@ -414,7 +424,7 @@ async fn require_non_agent_sa(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/actions/disable",
+    path = "/service-accounts/{id}/actions/disable",
     tag = "Service Accounts",
     params(("id" = Uuid, Path, description = "Service account ID")),
     responses(
@@ -464,7 +474,7 @@ async fn set_sa_active(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/actions/enable",
+    path = "/service-accounts/{id}/actions/enable",
     tag = "Service Accounts",
     params(("id" = Uuid, Path, description = "Service account ID")),
     responses(
@@ -485,7 +495,7 @@ pub async fn enable_service_account(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/actions/revoke",
+    path = "/service-accounts/{id}/actions/revoke",
     tag = "Service Accounts",
     params(("id" = Uuid, Path, description = "Service account ID")),
     responses(
@@ -599,11 +609,11 @@ pub struct MintServiceAccountKeyResponse {
 /// the caller gives its own back first.
 async fn admin_key_api_base_url(
     state: &AdminState,
-    tenant_uuid: Uuid,
+    tenant_id: TenantId,
 ) -> Result<Option<String>, ApiError> {
     crate::tenant_public_url::try_resolve_public_url(
         &state.db,
-        tenant_uuid,
+        tenant_id,
         crate::tenant_public_url::PublicUrlKey::Api,
     )
     .await
@@ -634,7 +644,7 @@ pub(crate) fn refuse_key_made_by_key(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/keys",
+    path = "/service-accounts/{id}/keys",
     tag = "Service Accounts",
     request_body = MintServiceAccountKeyRequest,
     params(("id" = Uuid, Path, description = "Service account ID")),
@@ -655,10 +665,7 @@ pub async fn mint_service_account_key(
     Path(id): Path<Uuid>,
     Json(req): Json<MintServiceAccountKeyRequest>,
 ) -> Result<(StatusCode, Json<MintServiceAccountKeyResponse>), ApiError> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("key name is required").code(ApiErrorCode::ValidationFailed));
-    }
+    let name = super::given_name(&req.name)?.to_string();
 
     // The service account must exist and be a real service principal.
     let sa_exists: bool = sqlx::query_scalar(
@@ -746,9 +753,9 @@ pub async fn mint_service_account_key(
                 ApiError::internal("failed to create key")
             })?;
 
-            let tenant_uuid = db.tenant_uuid();
+            let tenant_id = db.tenant_id();
             drop(db);
-            let api_base_url = admin_key_api_base_url(&state, tenant_uuid).await?;
+            let api_base_url = admin_key_api_base_url(&state, tenant_id).await?;
             Ok((
                 StatusCode::CREATED,
                 Json(MintServiceAccountKeyResponse {
@@ -782,19 +789,12 @@ pub async fn mint_service_account_key(
                     ApiError::bad_request("workspace not found").code(ApiErrorCode::WorkspaceNotFound)
                 );
             }
-            let tenant_uuid = db.tenant_uuid();
+            let tenant_id = db.tenant_id();
             let forward_auth = req.forward_auth.unwrap_or(false);
             let plaintext = if forward_auth { generate_forward_key() } else { generate_virtual_key() };
             let key_hash = hash_key(&plaintext);
             let key_prefix = &plaintext[..plaintext.len().min(12)];
-            let (daily, monthly, mode) = match &req.budget {
-                Some(b) => (
-                    b.daily_budget,
-                    b.monthly_budget,
-                    crate::routes::workspaces::norm_budget_mode(&b.budget_mode),
-                ),
-                None => (None, None, crate::routes::workspaces::default_budget_mode()),
-            };
+            let (daily, monthly, mode) = KeyBudget::columns(req.budget.as_ref())?;
             // Membership + key INSERT atomically — never add the SA to a workspace
             // without the key it was added for (or vice versa).
             let mut tx = db.conn().begin().await.map_err(|e| {
@@ -802,7 +802,7 @@ pub async fn mint_service_account_key(
                 ApiError::internal("failed to create key")
             })?;
             // The SA must be a member of the target workspace to hold a key in it.
-            ensure_workspace_membership(&mut tx, tenant_uuid, id, workspace_id)
+            ensure_workspace_membership(&mut tx, tenant_id, streamscope_core::ids::UserId::new(id), streamscope_core::ids::WorkspaceId::new(workspace_id))
                 .await
                 .map_err(|e| {
                     tracing::error!("mint key ensure membership: {e}");
@@ -821,7 +821,7 @@ pub async fn mint_service_account_key(
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'admin', $15, $16)",
             )
             .bind(key_id)
-            .bind(tenant_uuid)
+            .bind(tenant_id.as_uuid())
             .bind(workspace_id)
             .bind(id)
             .bind(&key_hash)
@@ -832,7 +832,7 @@ pub async fn mint_service_account_key(
             .bind(now)
             .bind(daily)
             .bind(monthly)
-            .bind(&mode)
+            .bind(mode)
             .bind(qos_class_id)
             .bind(maker.id)
             .bind(&maker.email)
@@ -852,7 +852,7 @@ pub async fn mint_service_account_key(
             drop(db);
             let proxy_base_url = crate::tenant_public_url::try_resolve_public_url(
                 &state.db,
-                tenant_uuid,
+                tenant_id,
                 crate::tenant_public_url::PublicUrlKey::Proxy,
             )
             .await?;
@@ -876,74 +876,13 @@ pub async fn mint_service_account_key(
     }
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/revoke",
-    tag = "Service Accounts",
-    params(
-        ("id" = Uuid, Path, description = "Service account ID"),
-        ("key_id" = Uuid, Path, description = "Key ID"),
-    ),
-    responses(
-        (status = 200, description = "Key revoked (row retained for audit linkage)", body = ActionResponse),
-        (status = 404, description = "Key not found", body = ApiErrorResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn revoke_service_account_key(
-    mut db: TenantConn,
-    Path((id, key_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    // Automation key first (either plane), then gateway — the id is unique to one
-    // table.
-    let admin = sqlx::query(
-        "UPDATE automation_keys SET revoked_at = NOW() \
-         WHERE id = $1 AND service_account_id = $2 AND revoked_at IS NULL",
-    )
-    .bind(key_id)
-    .bind(id)
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("revoke admin key: {e}");
-        ApiError::internal("failed to revoke key")
-    })?
-    .rows_affected();
-
-    let gw = if admin == 0 {
-        sqlx::query(
-            "UPDATE api_keys SET revoked_at = NOW() \
-             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(key_id)
-        .bind(id)
-        .execute(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("revoke gateway key: {e}");
-            ApiError::internal("failed to revoke key")
-        })?
-        .rows_affected()
-    } else {
-        0
-    };
-
-    if admin == 0 && gw == 0 {
-        return Err(ApiError::not_found("key not found", ApiErrorCode::KeyNotFound));
-    }
-
-    Ok(Json(ActionResponse::ok().with_message("Key revoked.")))
-}
-
 // ---------------------------------------------------------------------------
 // Rotate a service-account key (mint replacement + revoke old, one transaction)
 // ---------------------------------------------------------------------------
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/rotate",
+    path = "/service-accounts/{id}/keys/{key_id}/actions/rotate",
     tag = "Service Accounts",
     params(
         ("id" = Uuid, Path, description = "Service account ID"),
@@ -1002,7 +941,7 @@ pub async fn rotate_service_account_key(
         .code(ApiErrorCode::ValidationFailed));
     }
 
-    let tenant_uuid = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let now = Utc::now();
     let new_id = Uuid::new_v4();
     let maker = crate::key_maker::Maker::rotating(db.conn(), &ctx, key_id).await.map_err(|e| {
@@ -1064,7 +1003,7 @@ pub async fn rotate_service_account_key(
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(new_id)
-        .bind(tenant_uuid)
+        .bind(tenant_id.as_uuid())
         .bind(&plane)
         .bind(id)
         .bind(&key_hash)
@@ -1091,7 +1030,7 @@ pub async fn rotate_service_account_key(
         // Both rotated planes here are `ak-` (admin or portal) — scripted
         // against the admin-API.
         drop(db);
-        let api_base_url = admin_key_api_base_url(&state, tenant_uuid).await?;
+        let api_base_url = admin_key_api_base_url(&state, tenant_id).await?;
         return Ok((
             StatusCode::OK,
             Json(MintServiceAccountKeyResponse {
@@ -1109,7 +1048,7 @@ pub async fn rotate_service_account_key(
 
     // Gateway family.
     #[allow(clippy::type_complexity)]
-    let gw_row: Option<(Uuid, Option<String>, bool, Option<f64>, Option<f64>, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, bool, Option<Uuid>)> =
+    let gw_row: Option<(Uuid, Option<String>, bool, Option<f64>, Option<f64>, crate::limits::BudgetMode, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, bool, Option<Uuid>)> =
         sqlx::query_as(
             "SELECT workspace_id, name, forward_auth, daily_budget, monthly_budget, budget_mode, created_at, expires_at, \
                     qos_class_id, qos_class_elevated, downstream_provider_id \
@@ -1171,7 +1110,7 @@ pub async fn rotate_service_account_key(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(new_id)
-    .bind(tenant_uuid)
+    .bind(tenant_id.as_uuid())
     .bind(workspace_id)
     .bind(id)
     .bind(&key_hash)
@@ -1182,7 +1121,7 @@ pub async fn rotate_service_account_key(
     .bind(now)
     .bind(daily)
     .bind(monthly)
-    .bind(&mode)
+    .bind(mode)
     .bind(qos_class_id)
     .bind(qos_class_elevated)
     .bind(downstream_provider_id)
@@ -1205,7 +1144,7 @@ pub async fn rotate_service_account_key(
     drop(db);
     let proxy_base_url = crate::tenant_public_url::try_resolve_public_url(
         &state.db,
-        tenant_uuid,
+        tenant_id,
         crate::tenant_public_url::PublicUrlKey::Proxy,
     )
     .await?;
@@ -1226,190 +1165,119 @@ pub async fn rotate_service_account_key(
 }
 
 // ---------------------------------------------------------------------------
-// Rotate the built-in agent's key
+// Rotate the managed key of a built-in account
 // ---------------------------------------------------------------------------
 
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/service-accounts/{id}/actions/rotate-agent-key",
-    tag = "Service Accounts",
-    params(("id" = Uuid, Path, description = "Service account ID (must be the built-in agent)")),
-    responses(
-        (status = 200, description = "Agent key rotated: old key revoked, new key minted and stored", body = ActionResponse),
-        (status = 404, description = "Not the built-in agent service account", body = ApiErrorResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn rotate_agent_key(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    // Only the built-in agent has a managed key with a stored plaintext; any
-    // other account rotates by minting a new key and revoking the old one.
-    let is_agent: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND email = $2 AND auth_source = 'service')",
-    )
-    .bind(id)
-    .bind(AGENT_EMAIL)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("rotate agent key lookup: {e}");
-        ApiError::internal("failed to load service account")
-    })?;
-    if !is_agent {
-        return Err(ApiError::not_found("only the built-in agent service account has a rotatable key", ApiErrorCode::UserNotFound));
-    }
-
-    // One transaction: revoke the live key, then re-provision (mint + encrypt +
-    // store the plaintext in system_settings). A mid-way failure rolls back to
-    // the still-working old key — the agent is never left keyless.
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("rotate agent key begin tx: {e}");
-        ApiError::internal("failed to rotate agent key")
-    })?;
-    sqlx::query(
-        "UPDATE api_keys SET revoked_at = NOW() \
-         WHERE user_id = $1 AND name = 'agent-key' AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("rotate agent key revoke: {e}");
-        ApiError::internal("failed to rotate agent key")
-    })?;
-    crate::agent::provision_agent_key(&mut tx).await.map_err(|e| {
-        tracing::error!("rotate agent key re-provision: {e}");
-        ApiError::internal("failed to rotate agent key")
-    })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("rotate agent key commit: {e}");
-        ApiError::internal("failed to rotate agent key")
-    })?;
-
-
-    Ok(Json(ActionResponse::ok().with_message(
-        "Agent key rotated. The old key is revoked; edges receive the new key on the next config sync.",
-    )))
-}
-
-// ---------------------------------------------------------------------------
-// Rotate the built-in inline-AI key
-// ---------------------------------------------------------------------------
-
-/// The rotated inline-AI key, revealed ONCE so the operator can configure the
-/// external analyzer (the mint-key reveal contract).
 #[derive(Serialize, ToSchema)]
-pub struct RotateInlineAiKeyResponse {
-    /// The new plaintext key — returned ONCE, never again (rotate again for a
-    /// fresh one).
-    pub key: String,
+pub struct RotateBuiltinKeyResponse {
+    /// The new key of the inline account, returned ONCE: it is the credential the
+    /// operator gives to the external analyzer. `null` for the agent, whose key
+    /// only the gateway itself uses.
+    pub key: Option<String>,
     pub message: String,
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/service-accounts/{id}/actions/rotate-inline-ai-key",
+    path = "/service-accounts/{id}/actions/rotate-key",
     tag = "Service Accounts",
-    params(("id" = Uuid, Path, description = "Service account ID (must be the built-in inline-AI account)")),
+    params(("id" = Uuid, Path, description = "Service account ID (must be a built-in account)")),
     responses(
-        (status = 200, description = "Inline-AI key rotated: old key revoked, new key minted, stored, and revealed once", body = RotateInlineAiKeyResponse),
-        (status = 404, description = "Not the built-in inline-AI service account", body = ApiErrorResponse),
+        (status = 200, description = "Key rotated: old key revoked, new key minted and stored; the inline account's is revealed once", body = RotateBuiltinKeyResponse),
+        (status = 404, description = "Not a built-in service account", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn rotate_inline_ai_key(
+pub async fn rotate_builtin_key(
     Extension(ctx): Extension<AdminTenantCtx>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
-) -> Result<Json<RotateInlineAiKeyResponse>, ApiError> {
-    // Only the built-in inline-AI account has this managed key. Unlike the
-    // agent (whose plaintext only the gateway itself consumes), the rotated key
-    // is returned once — it is the credential the operator pastes into the
-    // external analyzer.
-    let is_inline_ai: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND email = $2 AND auth_source = 'service')",
-    )
-    .bind(id)
-    .bind(crate::service_account::INLINE_AI_EMAIL)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("rotate inline-ai key lookup: {e}");
-        ApiError::internal("failed to load service account")
-    })?;
-    if !is_inline_ai {
-        return Err(ApiError::not_found(
-            "only the built-in inline-AI service account has a rotatable managed key",
-            ApiErrorCode::UserNotFound,
-        ));
-    }
-
-    // One transaction: revoke the live key, then re-provision (mint + encrypt +
-    // store the plaintext in system_settings). A mid-way failure rolls back to
-    // the still-working old key — the analyzer is never left keyless.
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("rotate inline-ai key begin tx: {e}");
-        ApiError::internal("failed to rotate inline-ai key")
-    })?;
+) -> Result<Json<RotateBuiltinKeyResponse>, ApiError> {
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
-            tracing::error!("rotate inline-ai key ({what}): {e}");
-            ApiError::internal("failed to rotate inline-ai key")
+            tracing::error!("rotate built-in key ({what}): {e}");
+            ApiError::internal("failed to rotate the key")
         }
     };
+    let refused = |e: String| {
+        tracing::error!("rotate built-in key (provision): {e}");
+        ApiError::internal("failed to rotate the key")
+    };
+    // One transaction: revoke the live key, then mint and store the new one. A
+    // failure midway keeps the working old key: the account is never left without one.
+    let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
     // One rotation at a time: a second one waits here, then replaces the first
-    // one's key, and is never handed it.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed("lock"))?;
+    // one's key, and is never handed it. Only a built-in account has a managed
+    // key; any other rotates one of its keys at `/keys/{key_id}/actions/rotate`.
+    let email: Option<String> =
+        sqlx::query_scalar("SELECT email FROM users WHERE id = $1 AND auth_source = 'service' FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed("account"))?;
+    let (kind, name) = match email.as_deref() {
+        Some(AGENT_EMAIL) => (BuiltinAccount::Agent, "agent-key"),
+        Some(crate::service_account::INLINE_AI_EMAIL) => (BuiltinAccount::Inline, "inline-ai-key"),
+        _ => {
+            return Err(ApiError::not_found(
+                "only a built-in service account has a managed key to rotate",
+                ApiErrorCode::UserNotFound,
+            ));
+        }
+    };
     let replaced: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM api_keys WHERE user_id = $1 AND name = 'inline-ai-key' AND revoked_at IS NULL \
+        "SELECT id FROM api_keys WHERE user_id = $1 AND name = $2 AND revoked_at IS NULL \
           ORDER BY created_at DESC LIMIT 1",
     )
     .bind(id)
+    .bind(name)
     .fetch_optional(&mut *tx)
     .await
     .map_err(failed("live key"))?;
     let maker = crate::key_maker::Maker::rotating(&mut tx, &ctx, replaced.unwrap_or_default())
         .await
         .map_err(failed("maker"))?;
-    sqlx::query(
-        "UPDATE api_keys SET revoked_at = NOW() \
-         WHERE user_id = $1 AND name = 'inline-ai-key' AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(failed("revoke"))?;
-    crate::inline_ai::provision_inline_ai_key(&mut tx, &maker)
+    sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE user_id = $1 AND name = $2 AND revoked_at IS NULL")
+        .bind(id)
+        .bind(name)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            tracing::error!("rotate inline-ai key re-provision: {e}");
-            ApiError::internal("failed to rotate inline-ai key")
-        })?;
-    let key = crate::inline_ai::stored_inline_ai_key(&mut tx)
-        .await
-        .ok_or_else(|| {
-            tracing::error!("rotate inline-ai key: stored key unreadable after provision");
-            ApiError::internal("failed to rotate inline-ai key")
-        })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("rotate inline-ai key commit: {e}");
-        ApiError::internal("failed to rotate inline-ai key")
-    })?;
+        .map_err(failed("revoke"))?;
+    let key = match kind {
+        BuiltinAccount::Agent => {
+            crate::agent::provision_agent_key(&mut tx).await.map_err(refused)?;
+            None
+        }
+        BuiltinAccount::Inline => {
+            crate::inline_ai::provision_inline_ai_key(&mut tx, &maker).await.map_err(refused)?;
+            let key = crate::inline_ai::stored_inline_ai_key(&mut tx).await.ok_or_else(|| {
+                tracing::error!("rotate built-in key: stored key unreadable after provision");
+                ApiError::internal("failed to rotate the key")
+            })?;
+            Some(key)
+        }
+    };
+    tx.commit().await.map_err(failed("commit"))?;
 
+    let message = match kind {
+        BuiltinAccount::Agent => "Agent key rotated. The old key is revoked; edges receive the new key on the next config sync.",
+        BuiltinAccount::Inline => "Inline-AI key rotated. The old key is revoked; edges accept the new key after the next config sync. Store it now — it is not shown again.",
+    };
+    Ok(Json(RotateBuiltinKeyResponse { key, message: message.to_string() }))
+}
 
-    Ok(Json(RotateInlineAiKeyResponse {
-        key,
-        message: "Inline-AI key rotated. The old key is revoked; edges accept the new key after the next config sync. Store it now — it is not shown again."
-            .to_string(),
-    }))
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Service accounts — non-human automation principals + their keys (ak-/sk-)
+        .routes(routes!(create_service_account_handler, list_service_accounts))
+        .routes(routes!(get_service_account))
+        .routes(routes!(disable_service_account))
+        .routes(routes!(enable_service_account))
+        .routes(routes!(revoke_service_account))
+        .routes(routes!(rotate_builtin_key))
+        .routes(routes!(mint_service_account_key, list_service_account_keys))
+        .routes(routes!(rotate_service_account_key))
 }

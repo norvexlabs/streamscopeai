@@ -10,7 +10,8 @@
 //! user-notification listener held by the supervisor (the trampoline's parent
 //! after the fork), which reads the target `sockaddr` and permits only
 //! `127.0.0.1:<port>` / `[::1]:<port>` for the policy's connect ports (the
-//! guard, plus the engine port of an engine-backed client). Everything else
+//! guard, a gateway on this computer, and the engine port of an engine-backed
+//! client). Everything else
 //! gets `EPERM` without the syscall running.
 //!
 //! **Best-effort, never a regression.** If the kernel can't provide a notify
@@ -21,8 +22,8 @@
 //! **TOCTOU caveat.** An allowed `connect()` is resumed with
 //! `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, so the kernel re-reads the `sockaddr`
 //! from the (potentially racing) target memory. Combined with the Landlock-net
-//! port pin, the worst a deliberate race achieves is "any host on the guard
-//! port" — exactly the residual this interposer otherwise removes, so a race
+//! port pin, the worst a deliberate race achieves is "any host on one of
+//! those ports" — exactly the residual this interposer otherwise removes, so a race
 //! never drops below the baseline guarantee.
 
 use std::collections::BTreeMap;

@@ -13,6 +13,7 @@
 
 use serde_json::{json, Value};
 use streamscope_core::config::mcp::McpUpstreamServer;
+use streamscope_core::ids::CredentialId;
 use streamscope_core::web::{
     self, FetchRequest, SearchRequest, WebSettings, TOOL_WEB_FETCH, TOOL_WEB_SEARCH,
 };
@@ -329,10 +330,10 @@ fn build_ctx<'a>(
         audit_tx: Some(&auth.web_audit_tx),
         request_id,
         tenant_id: auth.tenant_id,
-        workspace_id: auth.workspace_id,
-        user_id: auth.user_id,
+        workspace_id: auth.workspace_id.uuid(),
+        user_id: auth.user_id.uuid(),
         upstream_server_id: upstream.id,
-        key_id: auth.key_id,
+        key_id: auth.key_id.map(CredentialId::uuid),
         provenance: auth.provenance,
         app_id: None,
         session_id: None,

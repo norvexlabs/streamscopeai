@@ -48,7 +48,7 @@
   type="button"
   onclick={handle}
   title={title ? `${id}: ${title}` : id}
-  class="inline-flex items-center {compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-xs'} rounded-sm font-mono font-medium border transition-colors {familyClass}"
+  class="inline-flex items-center {compact ? 'px-1.5 py-0.5 text-xs' : 'px-2 py-0.5 text-xs'} rounded-sm font-mono font-medium border transition-colors {familyClass}"
 >
   {id}
 </button>

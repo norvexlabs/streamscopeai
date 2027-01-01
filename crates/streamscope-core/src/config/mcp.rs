@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ids::{McpAccount, UpstreamId, VirtualServerId};
 use crate::mcp::header_inputs;
 
 /// Transport currently spoken to the upstream MCP server. Only
@@ -157,6 +158,10 @@ impl std::fmt::Debug for InputSpecsCache {
 }
 
 impl McpUpstreamServer {
+    pub fn typed_id(&self) -> UpstreamId {
+        UpstreamId::new(self.id)
+    }
+
     /// The upstream's input specs: [`header_inputs::validate_fillers`] over
     /// its `remote`, with `Authorization` reserved when `auth_mode` is
     /// `per_user_oauth`. Validated once and kept; an entry computed from a
@@ -268,6 +273,10 @@ pub struct McpVirtualServer {
 }
 
 impl McpVirtualServer {
+    pub fn typed_id(&self) -> VirtualServerId {
+        VirtualServerId::new(self.id)
+    }
+
     /// A merged connection of another workspace than `workspace`, which alone
     /// uses it, whatever another one's grants say.
     pub fn belongs_to_another(&self, workspace: Uuid) -> bool {
@@ -352,6 +361,13 @@ pub struct McpVirtualRoute {
     pub position: i32,
 }
 
+impl McpVirtualRoute {
+    /// The upstream the route leads to.
+    pub fn upstream(&self) -> UpstreamId {
+        UpstreamId::new(self.upstream_server_id)
+    }
+}
+
 /// Per-tenant MCP config snapshot — collated upstream servers + virtual
 /// servers + routes, indexed for the proxy's hot path. Built at config
 /// snapshot time; the proxy looks up by slug.
@@ -363,13 +379,13 @@ pub struct McpConfig {
     pub virtual_server_by_slug: HashMap<String, Uuid>,
     /// `virtual_server_id -> [routes]` ordered by `position` ASC, `id` tiebreaker.
     pub routes_by_virtual_server: HashMap<Uuid, Vec<McpVirtualRoute>>,
-    /// `(user_id, upstream_server_id) -> credential` lookup for the per-user
+    /// `(account, upstream_server_id) -> credential` lookup for the per-user
     /// OAuth dispatcher. Disabled upstreams are dropped on entry
     /// (mirrors `routes_by_virtual_server`'s "drop dependent rows" semantics).
-    pub user_credentials: HashMap<(Uuid, Uuid), McpUserCredential>,
-    /// `(user_id, upstream_server_id) -> filled inputs`. Like
+    pub user_credentials: HashMap<(McpAccount, UpstreamId), McpUserCredential>,
+    /// `(account, upstream_server_id) -> filled inputs`. Like
     /// `user_credentials`, rows of disabled upstreams are dropped.
-    pub user_inputs: HashMap<(Uuid, Uuid), McpUserInputs>,
+    pub user_inputs: HashMap<(McpAccount, UpstreamId), McpUserInputs>,
     /// Set of revoked or expired-but-recently-issued JWT `jti`s.
     /// The MCP handler rejects requests with a JWT bearer whose `jti` lives
     /// in this set. Populated by config sync from MCP-surface
@@ -518,10 +534,10 @@ impl McpConfig {
         }
 
         // Index credentials only for upstreams that survived the enabled filter.
-        let user_credentials: HashMap<(Uuid, Uuid), McpUserCredential> = user_credentials
+        let user_credentials: HashMap<(McpAccount, UpstreamId), McpUserCredential> = user_credentials
             .into_iter()
             .filter(|c| upstream_servers.contains_key(&c.upstream_server_id))
-            .map(|c| ((c.user_id, c.upstream_server_id), c))
+            .map(|c| ((McpAccount::new(c.user_id), UpstreamId::new(c.upstream_server_id)), c))
             .collect();
 
         let tool_names = std::sync::Arc::new(crate::config::tool_names::McpToolNames::new(
@@ -556,15 +572,15 @@ impl McpConfig {
         }
     }
 
-    /// Lookup a user's credential for a given upstream. Returns `None` when
+    /// Lookup an account's credential for a given upstream. Returns `None` when
     /// no credential is stored (the user has never connected) or the upstream
     /// is disabled.
     pub fn user_credential(
         &self,
-        user_id: Uuid,
-        upstream_id: Uuid,
+        account: McpAccount,
+        upstream_id: UpstreamId,
     ) -> Option<&McpUserCredential> {
-        self.user_credentials.get(&(user_id, upstream_id))
+        self.user_credentials.get(&(account, upstream_id))
     }
 
     /// Index the users' filled inputs, keeping only rows of indexed upstreams.
@@ -572,13 +588,13 @@ impl McpConfig {
         self.user_inputs = rows
             .into_iter()
             .filter(|r| self.upstream_servers.contains_key(&r.upstream_server_id))
-            .map(|r| ((r.user_id, r.upstream_server_id), r))
+            .map(|r| ((McpAccount::new(r.user_id), UpstreamId::new(r.upstream_server_id)), r))
             .collect();
     }
 
-    /// A user's filled inputs for an upstream.
-    pub fn user_inputs(&self, user_id: Uuid, upstream_id: Uuid) -> Option<&McpUserInputs> {
-        self.user_inputs.get(&(user_id, upstream_id))
+    /// An account's filled inputs for an upstream.
+    pub fn user_inputs(&self, account: McpAccount, upstream_id: UpstreamId) -> Option<&McpUserInputs> {
+        self.user_inputs.get(&(account, upstream_id))
     }
 
     /// The servers `connection` reaches now, by address: those granted to its

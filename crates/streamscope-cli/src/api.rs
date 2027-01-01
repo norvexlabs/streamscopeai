@@ -136,6 +136,9 @@ pub struct McpVirtualServer {
     /// The server is reached on `/fwd/<key>/mcp/<slug>` (a client header is
     /// `Authorization`), which a sign-in (spec-OAuth) client setup cannot use.
     pub fwd_mount: bool,
+    /// The workspace gives it to everyone. Absent from an earlier gateway.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 /// A local MCP server the workspace is handed: one this machine starts.

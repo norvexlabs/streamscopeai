@@ -10,6 +10,8 @@ use serde::Serialize;
 use streamscope_edge_api::digest::Digest;
 use streamscope_edge_api::sync::{Held, ResourceName};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::AdminState;
 use crate::db::Global;
@@ -83,7 +85,7 @@ fn settled_held(confirmed: Option<serde_json::Value>, predicted: Option<serde_js
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/edge-sync",
+    path = "/edge-sync",
     tag = "Edge Nodes",
     responses(
         (status = 200, description = "Edge instance sync state", body = EdgeSyncStatus),
@@ -173,7 +175,7 @@ pub struct TenantSyncStatus {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/config-sync/tenant-status",
+    path = "/config-sync/tenant-status",
     tag = "Edge Nodes",
     responses(
         (status = 200, description = "Whether the edge fleet holds this tenant's current config", body = TenantSyncStatus),
@@ -361,6 +363,13 @@ fn count_fleet(instances: &[InstanceSync]) -> (u64, u64) {
     let live = instances.iter().filter(|i| i.live).count() as u64;
     let synced = instances.iter().filter(|i| i.synced).count() as u64;
     (live, synced)
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Config sync status (tenant-scoped)
+        .routes(routes!(tenant_sync_status))
 }
 
 #[cfg(test)]

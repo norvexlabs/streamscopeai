@@ -11,7 +11,7 @@ use streamscope_core::guardrail::GuardrailCategory;
 use uuid::Uuid;
 
 use crate::conversation::export::ExportLevel;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// A busy session is sent at the latest this many quiet periods after it was
 /// first asked for.
@@ -22,7 +22,7 @@ pub const GIVE_UP_HOURS: i32 = 24;
 
 /// A request for a session.
 pub struct Request<'a> {
-    pub tenant_id: Uuid,
+    pub tenant_id: TenantId,
     pub destination_id: Uuid,
     pub session_id: Uuid,
     pub rules: &'a [Uuid],
@@ -55,7 +55,7 @@ pub async fn request(conn: &mut Scoped, quiet_secs: u64, r: Request<'_>) -> sqlx
                  ELSE LEAST(now() + make_interval(secs => $7), \
                             CASE WHEN d.state = 'waiting' THEN d.first_requested_at ELSE now() END + make_interval(secs => $7 * $8)) END",
     )
-    .bind(r.tenant_id)
+    .bind(r.tenant_id.as_uuid())
     .bind(r.destination_id)
     .bind(r.session_id)
     .bind(r.rules)
@@ -117,26 +117,29 @@ impl SecurityEvent {
     }
 }
 
+/// An event to send to a destination, and the rule that asks for it.
+#[derive(Debug, Clone, Copy)]
+pub struct EventRequest<'a> {
+    pub tenant_id: TenantId,
+    pub destination_id: Uuid,
+    pub session_id: Uuid,
+    pub rule: Uuid,
+    pub event: &'a SecurityEvent,
+}
+
 /// Ask for an event to be sent, once, whichever rules ask for it.
-pub async fn request_event(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    destination_id: Uuid,
-    session_id: Uuid,
-    rule: Uuid,
-    event: &SecurityEvent,
-) -> sqlx::Result<()> {
+pub async fn request_event(conn: &mut Scoped, r: EventRequest<'_>) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO export_deliveries AS d (tenant_id, destination_id, session_id, event_key, event, rule_ids) \
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, destination_id, session_id, event_key) DO UPDATE SET \
              rule_ids = d.rule_ids || EXCLUDED.rule_ids WHERE NOT d.rule_ids @> EXCLUDED.rule_ids",
     )
-    .bind(tenant_id)
-    .bind(destination_id)
-    .bind(session_id)
-    .bind(event.key())
-    .bind(sqlx::types::Json(event))
-    .bind([rule])
+    .bind(r.tenant_id.as_uuid())
+    .bind(r.destination_id)
+    .bind(r.session_id)
+    .bind(r.event.key())
+    .bind(sqlx::types::Json(r.event))
+    .bind([r.rule])
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -237,7 +240,7 @@ pub async fn sent(conn: &mut Scoped, row: &Delivery, url: &str, level: Option<Ex
 /// The audit entry of what left by itself: one for each destination and `round`
 /// of the worker, listing what it `sent` (an array) once each, so a busy rule does not bury what people
 /// did. It outlives the session, whose delivery row does not.
-pub async fn audit(conn: &mut Scoped, tenant: Uuid, round: Uuid, row: &Delivery, destination: &str, sent: serde_json::Value) -> sqlx::Result<()> {
+pub async fn audit(conn: &mut Scoped, tenant: TenantId, round: Uuid, row: &Delivery, destination: &str, sent: serde_json::Value) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO admin_audit AS a (tenant_id, id, request_id, actor_kind, method, path, action, resource_kind, resource_id, status_code, request_body) \
          VALUES ($1, $2, $2, 'system', 'SEND', '/export', 'export.send_automatic', 'export_destination', $3, 200, \
@@ -247,7 +250,7 @@ pub async fn audit(conn: &mut Scoped, tenant: Uuid, round: Uuid, row: &Delivery,
                  (SELECT jsonb_agg(new) FROM jsonb_array_elements(EXCLUDED.request_body -> 'sent') AS new \
                   WHERE NOT (a.request_body -> 'sent') @> jsonb_build_array(new)), '[]'))",
     )
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(round)
     .bind(row.destination_id.to_string())
     .bind(destination)

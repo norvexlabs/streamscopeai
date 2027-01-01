@@ -57,7 +57,7 @@ pub struct FoundQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/found",
+    path = "/found",
     tag = "Experts",
     params(FoundQuery),
     responses(
@@ -72,7 +72,7 @@ pub async fn list_found_by_experts(
     mut db: TenantConn,
     Query(params): Query<FoundQuery>,
 ) -> Result<Json<OffsetPage<FoundByExperts>>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     let offset = super::resolve_offset(params.offset);
     let window = TimeWindow { days: params.days, start: params.start, end: params.end }.resolve(30)?;

@@ -4,13 +4,13 @@
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { formatDate } from '#lib/formatters.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
+  import { LatestRead } from '#lib/latestRead.js';
   import { toast } from '#lib/toast.svelte.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -21,16 +21,17 @@
   let lines = $state<Line[]>([]);
   let loading = $state(true);
   let loadError = $state('');
-  let removing = $state<Line | null>(null);
 
+  const reads = new LatestRead();
   async function load() {
-    loading = true;
-    loadError = '';
+    const landed = reads.begin(null);
     try {
       const [skills, servers] = await Promise.all([
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/skill-blocks', { params: { query: { offset, limit } } })),
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/local-mcp-blocks', { params: { query: { offset, limit } } })),
       ]);
+      if (!landed()) return;
+      loadError = '';
       lines = [
         ...skills.map((b): Line => ({
           id: b.id, of: 'skill', what: b.name ? m.skills_block_skill_all() : m.skills_block_skill_one(), name: b.name ?? b.hash ?? '', reason: b.reason, created_at: b.created_at,
@@ -45,12 +46,12 @@
         })),
       ].sort((a, b) => b.created_at.localeCompare(a.created_at));
     } catch (e: unknown) {
-      loadError = extractError(e, m.skills_block_load_failed());
-    } finally {
-      loading = false;
+      if (!landed()) return;
+      loadError = extractError(e);
     }
+    loading = false;
   }
-  onMount(load);
+  onMount(() => void load());
 
   // ── Block ──
   const form = useDirtyForm();
@@ -88,10 +89,8 @@
     await load();
   }
 
-  async function remove() {
-    const line = removing;
-    removing = null;
-    if (!line) return;
+  async function remove(line: Line) {
+    if (!(await ask({ title: m.skills_unblock(), message: m.skills_unblock_body({ name: line.name }), confirmLabel: m.skills_unblock() }))) return;
     const params = { path: { id: line.id } };
     const { error } =
       line.of === 'skill'
@@ -106,31 +105,25 @@
   }
 </script>
 
-<p class="text-xs text-(--text-secondary) mb-4 max-w-3xl">
-  {m.skills_block_help()}
-</p>
+<p class="mb-3 max-w-3xl text-sm text-(--text-secondary)">{m.skills_block_help()}</p>
 
-<div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
-  {#if loadError}
-    <div class="p-4"><FormError message={loadError} /></div>
-  {:else if loading && lines.length === 0}
-    <div class="px-4 py-3"><Skeleton variant="row" /></div>
-  {:else if lines.length === 0}
-    <EmptyState title={m.skills_block_empty()} body={m.skills_block_empty_help()} />
-  {:else}
-    <div class="divide-y divide-(--border)">
-      {#each lines as l (l.id)}
-        <div class="px-4 py-3 flex items-center justify-between gap-4" data-testid="block-row">
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-(--text-primary) break-all">{l.name}</p>
-            <p class="text-xs text-(--text-secondary) mt-0.5">{l.what} · {formatDate(l.created_at)}{l.reason ? ` · ${l.reason}` : ''}</p>
-          </div>
-          <button type="button" onclick={() => (removing = l)} class="text-xs text-(--error-text) hover:underline shrink-0">{m.skills_unblock()}</button>
-        </div>
-      {/each}
-    </div>
-  {/if}
-</div>
+<ListCard
+  {loading}
+  error={loadError}
+  errorTitle={m.skills_block_load_failed()}
+  onretry={() => void load()}
+  empty={lines.length === 0}
+  emptyTitle={m.skills_block_empty()}
+  emptyBody={m.skills_block_empty_help()}
+>
+  {#each lines as l (l.id)}
+    <ListRow testid="block-row" name={l.name} description={[l.what, formatDate(l.created_at), l.reason].filter(Boolean).join(' · ')}>
+      {#snippet actions()}
+        <button type="button" onclick={() => void remove(l)} class="text-xs text-(--accent) hover:underline">{m.skills_unblock()}</button>
+      {/snippet}
+    </ListRow>
+  {/each}
+</ListCard>
 
 <FormModal
   open={adding}
@@ -163,12 +156,3 @@
     </FormField>
   </div>
 </FormModal>
-
-<ConfirmDialog
-  open={removing !== null}
-  title={m.skills_unblock()}
-  message={removing ? m.skills_unblock_body({ name: removing.name }) : ''}
-  confirmLabel={m.skills_unblock()}
-  onconfirm={remove}
-  oncancel={() => (removing = null)}
-/>

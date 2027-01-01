@@ -3,7 +3,7 @@ import * as fc from 'fast-check';
 import type { ActivityEvent } from '#lib/api-types.js';
 import { COLUMN_IDS, openingLimits } from './columns.js';
 import { at, event } from './fixture.js';
-import { buildGraph, hasSignal, matcher, neighbour, nodeId, promptTitle, sessionNode, signalCounts, toActivity, toLanes, totalsOf, type Activity } from './model.js';
+import { familyOf, buildGraph, hasSignal, matcher, neighbour, nodeId, promptTitle, sessionNode, signalCounts, toActivity, toLanes, totalsOf, type Activity } from './model.js';
 
 const ctx = { appLabel: (id: string) => id };
 const activity = (events: ActivityEvent[], titles: Record<string, string | null> = {}) =>
@@ -190,5 +190,24 @@ describe('signals', () => {
     expect(toLanes(a, null, 12).map((l) => l.finding?.level)).toEqual([undefined, 'minor', undefined]);
     const g = graphOf(a);
     expect(g.nodes.find((n) => n.id === sessionNode('s1'))).toMatchObject({ failed: 1, major: 1, minor: 1 });
+  });
+});
+
+describe('familyOf', () => {
+  const session = (session_id: string, parent_session_id?: string) => ({ session_id, parent_session_id });
+  const of = (id: string, ...sessions: ReturnType<typeof session>[]) => [...familyOf(id, sessions)].sort();
+
+  it('is the session, its sub-agents and theirs, and neither its parent nor what ran beside it', () => {
+    const all = [session('top'), session('chosen', 'top'), session('child', 'chosen'), session('grandchild', 'child'), session('sibling', 'top'), session('beside')];
+    expect(of('chosen', ...all)).toEqual(['chosen', 'child', 'grandchild'].map(sessionNode).sort());
+    expect(of('beside', ...all)).toEqual([sessionNode('beside')]);
+  });
+
+  it('is the session alone when nothing says more of it', () => {
+    expect(of('unknown')).toEqual([sessionNode('unknown')]);
+  });
+
+  it('ends on a loop of links', () => {
+    expect(of('a', session('a', 'b'), session('b', 'a'))).toEqual(['a', 'b'].map(sessionNode));
   });
 });

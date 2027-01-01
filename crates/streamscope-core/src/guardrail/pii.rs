@@ -79,10 +79,10 @@ pub(super) fn matches(text: &str, rules: &PiiRules) -> Vec<(usize, usize, &'stat
         let mut from = 0;
         while let Some(m) = pat.regex.find_at(text, from).filter(|m| !m.is_empty()) {
             let number = match &rec.processor {
-                Processor::Native(validate) if validate(m.as_str()) => Some(m.range()),
                 Processor::Native(validate) if entity == CARD => {
                     card_in(m.as_str(), *validate).map(|at| m.start() + at.start..m.start() + at.end)
                 }
+                Processor::Native(validate) if validate(m.as_str()) => Some(m.range()),
                 Processor::Native(_) => None,
                 Processor::None | Processor::ContextRequired { .. } => Some(m.range()),
             };
@@ -121,15 +121,42 @@ pub(super) fn matches(text: &str, rules: &PiiRules) -> Vec<(usize, usize, &'stat
 }
 
 /// How the digits of a card are grouped when they are written apart.
-const CARD_GROUPS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
+const CARD_GROUPS: &[&[usize]] = &[
+    // In fours, with what is left in a last group: every length from 13 to 19. The usual 16
+    // come before 17 and 18: two digits after them are more often the month they expire.
+    &[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 4, 4, 4, 2], &[4, 4, 4, 4, 1], &[4, 4, 4, 3], &[4, 4, 4, 2], &[4, 4, 4, 1],
+    // As American Express and Diners Club print them. Not 4-3-3-3, the first Visa cards: a
+    // row of sizes or coordinates is written so.
+    &[4, 6, 5], &[4, 6, 4],
+];
 
-/// The card inside `candidate`, a run of digits that is not one as a whole: the
-/// pattern takes the digits beside a card (its expiry date, its security code) for
-/// the card's own.
+/// Whether a card network numbers its cards like `digits`: the first digits, and how
+/// many there are. An identifier, a time or a counter seldom starts like one. The cards
+/// airlines give (15 digits after a 1) are left out: too much else is written so.
+fn of_a_network(digits: &str) -> bool {
+    let first = |n: usize| digits.get(..n).and_then(|d| d.parse::<u32>().ok()).unwrap_or(0);
+    match digits.len() {
+        13 => first(1) == 4,
+        14 => matches!(first(2), 30 | 36 | 38 | 39),
+        15 => matches!(first(2), 34 | 37),
+        16 => {
+            first(1) == 4
+                || matches!(first(2), 35 | 36 | 50..=58 | 60 | 62..=65 | 67 | 81 | 82)
+                || matches!(first(4), 2200..=2204 | 2221..=2720 | 9792)
+        }
+        17..=19 => first(1) == 4 || matches!(first(2), 35 | 36 | 50 | 56..=58 | 60 | 62..=65 | 67 | 81) || matches!(first(4), 2200..=2204),
+        _ => false,
+    }
+}
+
+/// The card in `candidate`, a run of digits: the pattern takes the digits beside a card
+/// (its expiry date, its security code) for the card's own, and any row of numbers for
+/// one (the coordinates of a drawing, the start of a UUID).
 ///
-/// Only digits written as a card is count: in one piece, or in [`CARD_GROUPS`]. One
-/// run in ten passes the checksum, so any shorter part of a row of numbers would
-/// often be taken for a card, and would cut through the number that is there.
+/// Only digits written as a card is count: in one piece, in [`CARD_GROUPS`], or the whole
+/// candidate in groups of four digits or more; and numbered as a network numbers them. One
+/// run in ten passes the checksum, so any other part of a row of numbers would often be taken
+/// for a card, and would cut through the number that is there.
 fn card_in(candidate: &str, validate: fn(&str) -> bool) -> Option<std::ops::Range<usize>> {
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
     let mut at = 0;
@@ -137,16 +164,20 @@ fn card_in(candidate: &str, validate: fn(&str) -> bool) -> Option<std::ops::Rang
         groups.push(at..at + group.len());
         at += group.len() + 1;
     }
-    (0..groups.len()).find_map(|first| {
+    let card_at = |card: std::ops::Range<usize>| {
+        let digits: String = candidate[card.clone()].chars().filter(char::is_ascii_digit).collect();
+        (of_a_network(&digits) && validate(&digits)).then_some(card)
+    };
+    let written_apart = (0..groups.len()).find_map(|first| {
         let one = (13..=19).contains(&groups[first].len()).then_some(1);
         let apart = CARD_GROUPS.iter().filter(|sizes| {
             groups.get(first..first + sizes.len()).is_some_and(|g| g.iter().map(|r| r.len()).eq(sizes.iter().copied()))
         });
         one.into_iter().chain(apart.map(|sizes| sizes.len())).find_map(|count| {
-            let card = groups[first].start..groups[first + count - 1].end;
-            validate(&candidate[card.clone()]).then_some(card)
+            card_at(groups[first].start..groups[first + count - 1].end)
         })
-    })
+    });
+    written_apart.or_else(|| if groups.iter().all(|g| g.len() >= 4) { card_at(0..candidate.len()) } else { None })
 }
 
 /// Drop findings whose char span overlaps any of `byte_spans` (byte ranges
@@ -449,10 +480,41 @@ mod tests {
             "card 4242 4242 4242 11",
             // A part passes the checksum and is not written as a card is.
             "card 2026-12-04 2026-12-05",
+            // Rows of numbers that pass the checksum: a drawing, a UUID, a time in
+            // milliseconds, an identifier no network gives.
+            "layers 4096 256 256 128",
+            "at 4120 840 220 885",
+            "180 840 220 882 220",
+            "348 840 250 790 250",
+            "11111111-1111-4111-8111-111111111111",
+            "1735689600005",
+            "9111111111111110",
             // No separator says where the card would end.
             "card 411111111111111112",
         ] {
             assert_eq!(masked(clean), clean);
+        }
+    }
+
+    /// Each network's first digits and lengths, by a number made up for the test.
+    #[test]
+    fn a_card_of_each_network_is_found() {
+        let masked = |text: &str| redact(text, &detect_pii(text, &rules()), "[{entity}]");
+        for (network, card) in [
+            ("Mir", "2200123456780000"),
+            ("Troy", "9792123456780009"),
+            ("RuPay82", "8212345678900008"),
+            ("RuPay60", "6074123456780004"),
+            ("UnionPay81", "8123456789010000007"),
+            ("JCB19", "3528123456789010009"),
+            ("Diners36 16", "3612345678900005"),
+            ("JCB17", "35281234567000006"),
+        ] {
+            assert_eq!(masked(&format!("card {card}")), "card [CREDIT_CARD]", "{network}");
+        }
+        // In groups no network prints.
+        for apart in ["3056 9309 0259 04", "3782 8224 6310 005", "4222 2222 2222 2", "3528 1234 5670 0000 6", "5018 1234 5678 9012 02", "41111111 11111111", "622588 1234567890104"] {
+            assert_eq!(masked(&format!("card {apart} ok")), "card [CREDIT_CARD] ok");
         }
     }
 
@@ -625,8 +687,9 @@ mod tests {
                 detect_pii(&text, &rules()).iter().filter(|f| f.entity_type == "CREDIT_CARD").map(|f| f.end).collect();
             let Processor::Native(luhn) = engine().recognizers.iter().find(|r| r.entity_type == "CREDIT_CARD").unwrap().processor
             else { panic!("a card has a checksum") };
-            let digits = text.chars().filter(char::is_ascii_digit).count();
-            let whole = digits <= 19 && luhn(&text);
+            // The one form of 19 digits written apart.
+            let all: String = text.chars().filter(char::is_ascii_digit).collect();
+            let whole = card.len() == 19 && after.len() == 3 && of_a_network(&all) && luhn(&all);
             proptest::prop_assert_eq!(ends, [if whole { text.len() } else { card.len() }]);
         }
     }

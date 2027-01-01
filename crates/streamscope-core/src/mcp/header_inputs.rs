@@ -802,6 +802,46 @@ pub fn validate_fillers(remote: &Remote, oauth: bool) -> Result<Vec<InputSpec>, 
     Ok(out)
 }
 
+/// The words of an input's name or help that say it is a place to connect to.
+const PLACE_WORDS: [&str; 8] = ["url", "host", "endpoint", "domain", "base", "site", "instance", "region"];
+
+/// Who fills one input when nobody said. One that names a place to connect to
+/// (a URL, a host) is the administrator's: a user who filled it would point the
+/// gateway at a host its egress check never saw. Everything else is the user's.
+fn default_filler(d: &DeclaredInput) -> Filler {
+    let is_url = |v: Option<&String>| {
+        v.is_some_and(|v| {
+            let v = v.to_ascii_lowercase();
+            v.starts_with("http://") || v.starts_with("https://")
+        })
+    };
+    let says_place = [Some(&d.id), d.input.description.as_ref(), d.input.placeholder.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            let text = text.to_ascii_lowercase();
+            PLACE_WORDS.iter().any(|word| text.contains(word))
+        });
+    if says_place || is_url(d.input.default.as_ref()) || is_url(d.input.placeholder.as_ref()) {
+        Filler::Admin
+    } else {
+        Filler::User
+    }
+}
+
+/// Who fills each input of a remote when nobody said. The inputs of one header
+/// share one filler ([`validate_fillers`] refuses a mix): the administrator
+/// when any of them is theirs.
+pub fn default_fillers(inputs: &[DeclaredInput]) -> BTreeMap<String, Filler> {
+    inputs
+        .iter()
+        .map(|d| {
+            let admin = inputs.iter().any(|o| o.header == d.header && default_filler(o) == Filler::Admin);
+            (d.id.clone(), if admin { Filler::Admin } else { Filler::User })
+        })
+        .collect()
+}
+
 /// The lowercased header names a client must send for an adopted remote.
 pub fn client_header_names(specs: &[InputSpec]) -> Vec<String> {
     specs

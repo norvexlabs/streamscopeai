@@ -8,6 +8,7 @@
   import { useOneRequest } from '#lib/browse/oneRequest.svelte.js';
   import AuditRowDetail from '#lib/components/audit/AuditRowDetail.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -25,13 +26,14 @@
   const row = $derived(read.row);
   let diff = $state<DiffDetail | null>(null);
 
+  function open({ id, kind }: Ev) {
+    // A newer gateway's kind: this build has no view of its detail.
+    if (isKnownKind(kind)) void read.read(id, kind, workspaceId);
+    else read.refuse(m.activity_detail_unknown());
+  }
   $effect(() => {
-    const { id, kind } = request;
-    untrack(() => {
-      // A newer gateway's kind: this build has no view of its detail.
-      if (isKnownKind(kind)) void read.read(id, kind, workspaceId);
-      else read.refuse(m.activity_detail_unknown());
-    });
+    const asked = request;
+    untrack(() => open(asked));
   });
 </script>
 
@@ -39,8 +41,10 @@
   {#key row.request_id}
     <AuditRowDetail {row} {apps} ondiff={(d) => (diff = d)} besideSession />
   {/key}
-{:else if read.problem}
-  <p class="py-6 text-center text-sm text-(--text-secondary)" role="alert">{read.problem}</p>
+{:else if read.problem && isKnownKind(request.kind)}
+  <ReadFailure title={m.activity_detail_err()} error={read.problem} onretry={() => open(request)} />
+{:else if read.gone || read.problem}
+  <p class="py-6 text-center text-sm text-(--text-secondary)">{read.problem || m.activity_detail_gone()}</p>
 {:else}
   <Skeleton variant="text" />
 {/if}

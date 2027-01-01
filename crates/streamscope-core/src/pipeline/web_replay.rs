@@ -48,6 +48,8 @@
 use crate::api::messages::{
     AnthropicContent, AnthropicMessage, CacheControl, ContentBlock, MessagesRequest, ToolResultContent,
 };
+use crate::config::TenantId;
+use crate::ids::UserId;
 use crate::proxy::content::{InjectionBlock, InterceptBinding};
 use crate::web::replay_seal::{self, SealBinding, SealedCall};
 
@@ -440,8 +442,8 @@ fn fate(
     call: &Value,
     result: &Value,
     key: Option<&[u8; 32]>,
-    tenant_id: uuid::Uuid,
-    user_id: uuid::Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
     bindings: &[InterceptBinding],
 ) -> Option<Fate> {
     let id = call.get("id").and_then(Value::as_str)?;
@@ -462,7 +464,8 @@ fn fate(
         .find_map(|s| key.and_then(|k| replay_seal::open_with(k, binding, s)));
     Some(match opened {
         Some(sealed)
-            if bindings.iter().any(|b| b.replaced_name == sealed.name)
+            // This request's names are not fitted yet; the sealed one was.
+            if bindings.iter().any(|b| super::sanitize::is_sent_as(&b.replaced_name, &sealed.name))
                 && serde_json::from_str::<Value>(&sealed.arguments).is_ok_and(|v| v.is_object()) =>
         {
             Fate::Restore(sealed)
@@ -494,8 +497,8 @@ fn rebuild(
     blocks: &[ContentBlock],
     Standing { deferral_left, at_end }: Standing,
     key: Option<&[u8; 32]>,
-    tenant_id: uuid::Uuid,
-    user_id: uuid::Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
     bindings: &[InterceptBinding],
     outcome: &mut ReplayOutcome,
 ) -> Option<Rebuilt> {
@@ -707,8 +710,8 @@ fn results_first(blocks: Vec<ContentBlock>) -> AnthropicMessage {
 pub fn restore(
     req: &mut MessagesRequest,
     key: Option<&[u8; 32]>,
-    tenant_id: uuid::Uuid,
-    user_id: uuid::Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
     bindings: &[InterceptBinding],
 ) -> ReplayOutcome {
     let mut outcome = ReplayOutcome::default();
@@ -838,8 +841,8 @@ mod tests {
     use serde_json::json;
 
     const KEY: [u8; 32] = [3u8; 32];
-    const T: uuid::Uuid = uuid::Uuid::from_u128(1);
-    const U: uuid::Uuid = uuid::Uuid::from_u128(2);
+    const T: TenantId = TenantId::from_credential(uuid::Uuid::from_u128(1));
+    const U: UserId = UserId::new(uuid::Uuid::from_u128(2));
 
     fn binding(name: &str, server_type: Option<&str>) -> InterceptBinding {
         InterceptBinding {
@@ -912,7 +915,7 @@ mod tests {
         vec![binding("web_search", Some("web_search_20250305"))]
     }
 
-    fn sealed(user: uuid::Uuid, id: &str, round: u32, ordinal: u32, query: &str) -> String {
+    fn sealed(user: UserId, id: &str, round: u32, ordinal: u32, query: &str) -> String {
         seal_with(
             &KEY,
             SealBinding { tenant_id: T, user_id: user, tool_use_id: id, tool_name: "web_search" },
@@ -949,6 +952,32 @@ mod tests {
 
     fn run(req: &mut MessagesRequest, bindings: &[InterceptBinding]) -> ReplayOutcome {
         restore(req, Some(&KEY), T, U, bindings)
+    }
+
+    /// A rule may give its tool a name no upstream takes: the search was made
+    /// under the name sent for it, and is that tool's.
+    #[test]
+    fn a_search_made_under_a_fitted_name_is_put_back() {
+        let fitted = crate::pipeline::sanitize::fit_name("web.search");
+        let sealed_as = |name: &str| {
+            let binding = SealBinding { tenant_id: T, user_id: U, tool_use_id: "toolu_1", tool_name: "web_search" };
+            let call =
+                SealedCall { round: 0, ordinal: 0, name: name.into(), arguments: "{}".into(), result: "r".into(), is_error: false };
+            seal_with(&KEY, binding, &call).unwrap()
+        };
+        for (declared, sent, restored) in
+            [("web.search", fitted.as_str(), true), ("websearch", &fitted, false), ("web.search", "websearch", false)]
+        {
+            let mut req = request(json!([
+                {"role": "user", "content": "find rust"},
+                {"role": "assistant", "content": [call("toolu_1", "rust"), result("toolu_1", &sealed_as(sent))]},
+                {"role": "user", "content": "thanks"},
+            ]));
+            let mut rule = binding("web_search", Some("web_search_20250305"));
+            rule.replaced_name = declared.into();
+            assert_eq!(run(&mut req, &[rule]).restored.len(), usize::from(restored), "{declared}, sent as {sent}");
+            assert_eq!(wire(&req)[1]["content"][0]["name"] == sent, restored, "{declared}, sent as {sent}");
+        }
     }
 
     #[test]
@@ -1037,7 +1066,7 @@ mod tests {
             {"role": "assistant", "content": [
                 fetch_call, fetch,
                 call("e", "q"), error,
-                call("o", "w"), result("o", &sealed(uuid::Uuid::from_u128(99), "o", 0, 0, "w")),
+                call("o", "w"), result("o", &sealed(UserId::new(uuid::Uuid::from_u128(99)), "o", 0, 0, "w")),
                 call("x", "v"), result("x", "ssw1.edited"),
                 {"type": "text", "text": "done"},
             ]},

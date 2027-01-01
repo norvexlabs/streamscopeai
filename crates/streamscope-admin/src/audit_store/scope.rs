@@ -121,6 +121,12 @@ impl AuditScope {
         self.user_id
     }
 
+    /// Whether a session of `user` is the reader's own: a signed-in person's, also
+    /// while they look at a workspace they share. Never for an `ak-` key.
+    pub(crate) fn is_own(&self, user: Uuid) -> bool {
+        self.person == Some(user)
+    }
+
     /// The workspace filter; `None` for every workspace.
     pub(crate) fn workspace_ids(&self) -> Option<&[Uuid]> {
         self.workspace_ids.as_deref()
@@ -149,6 +155,8 @@ impl AuditScope {
 
 #[cfg(test)]
 mod tests {
+    use streamscope_core::ids::{UserId, WorkspaceId};
+
     use super::*;
 
     const USER: Uuid = Uuid::from_u128(1);
@@ -158,11 +166,11 @@ mod tests {
     fn a_portal_scope_over_own_rows_keeps_the_user() {
         // `resolve`'s answer for a request that names no workspace (a human
         // session): the caller's own rows, never every row of the tenant.
-        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), None));
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(UserId::new(USER)), None));
         assert_eq!(own.user_id(), Some(USER));
         assert_eq!(own.workspace_ids(), None);
         // An `ak-` key's own rows: the user and its one workspace.
-        let key = AuditScope::portal(&PortalDataScope::for_test(Some(USER), Some(WS)));
+        let key = AuditScope::portal(&PortalDataScope::for_test(Some(UserId::new(USER)), Some(WorkspaceId::new(WS))));
         assert_eq!(key.user_id(), Some(USER));
         assert_eq!(key.workspace_ids(), Some(&[WS][..]));
         assert!(!key.include_keyless());
@@ -171,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_widened_portal_scope_keeps_the_workspace() {
-        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WS)));
+        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WorkspaceId::new(WS))));
         assert_eq!(shared.user_id(), None);
         assert_eq!(shared.workspace_ids(), Some(&[WS][..]));
         assert!(!shared.include_keyless());
@@ -198,10 +206,10 @@ mod tests {
         let filtered = AuditScope::tenant(Some(USER), Some(WorkspaceIds(vec![WS])));
         assert_eq!(filtered.linked_view(), (None, None));
         // The portal names only what it admits: the shared workspace's.
-        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WS)));
+        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WorkspaceId::new(WS))));
         assert_eq!(shared.linked_view(), (None, Some(vec![WS])));
         // The caller's own rows.
-        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), None));
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(UserId::new(USER)), None));
         assert_eq!(own.linked_view(), (Some(USER), None));
     }
 
@@ -214,7 +222,7 @@ mod tests {
         assert_eq!(scope.linked_view(), (None, None), "its links are still named");
         // Without it, a session's calls follow the reader's view.
         assert_eq!(AuditScope::tenant(None, None).calls_view(), (None, None));
-        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), Some(WS)));
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(UserId::new(USER)), Some(WorkspaceId::new(WS))));
         assert_eq!(own.calls_view(), own.linked_view());
     }
 
@@ -228,15 +236,15 @@ mod tests {
     #[test]
     fn a_portal_reader_is_shown_its_scopes_turns_and_a_person_their_own_sessions() {
         // A shared workspace: its turns, and the person's own sessions whole.
-        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WS)).asked_by(USER));
+        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WorkspaceId::new(WS))).asked_by(USER));
         assert_eq!(shared.turns_view(), TurnsView { person: Some(USER), user: None, workspaces: Some(vec![WS]) });
         assert!(!shared.turns_view().is_everything());
-        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), None).asked_by(USER));
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(UserId::new(USER)), None).asked_by(USER));
         assert_eq!(own.turns_view(), TurnsView { person: Some(USER), user: Some(USER), workspaces: None });
         assert!(!own.turns_view().is_everything());
         // An `ak-` key: its workspace's, also of its own account's sessions.
         for user in [Some(USER), None] {
-            let key = AuditScope::portal(&PortalDataScope::for_test(user, Some(WS)));
+            let key = AuditScope::portal(&PortalDataScope::for_test(user.map(UserId::new), Some(WorkspaceId::new(WS))));
             assert_eq!(key.turns_view(), TurnsView { person: None, user, workspaces: Some(vec![WS]) });
         }
     }

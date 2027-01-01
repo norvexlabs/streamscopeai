@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::AdminState;
-use crate::db::tenant::TenantConn;
+use crate::db::tenant::{TenantConn, TenantId};
 use crate::leader;
 use crate::notifications::{NewNotification, NotificationKind, NOTIFY_PENDING_CHANNEL};
 use crate::routes::analytics::evaluate_budget_scopes;
@@ -53,6 +53,8 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
     // The periodic tick keeps its own time: neither wakes that follow each other
     // closely nor a lost listener put it off.
     let mut ticked = tokio::time::Instant::now();
+    // When a channel is next due something: a retry, or a notification that grew.
+    let mut due_next: Option<tokio::time::Instant> = None;
 
     // Outer loop: (re)connect the PG listener on failure.
     loop {
@@ -85,7 +87,9 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
         loop {
             let interval =
                 Duration::from_secs(crate::settings::admin_settings().alert_dispatch_interval_secs);
-            leader::WORKER_METRICS.set_interval(leader::WorkerLock::Alerts, interval);
+            // A pass that sends takes its budget: without it in the figure, one
+            // would read as a stalled worker.
+            leader::WORKER_METRICS.set_interval(leader::WorkerLock::Alerts, interval + crate::notify::worker::PASS_BUDGET);
             // Producers (e.g. agent major-session alerts) fire
             // `pg_notify('notify_pending')` when they insert a row. An
             // event-driven wake only needs to DELIVER pending rows — it must not
@@ -108,15 +112,23 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
                     ticked = tokio::time::Instant::now();
                     true
                 } // periodic tick: produce + dispatch
+                _ = async { match due_next { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => false,
             };
 
             // Try to acquire leader lock. Non-leaders skip.
             let Some(leader_conn) =
                 leader::try_acquire_leader(&state.db, leader::WorkerLock::Alerts).await
             else {
+                // Another replica sends: this one waits for its own next tick.
+                due_next = None;
                 continue;
             };
-            let succeeded = run_cycle(&state.db, produce).await;
+            let (succeeded, next) = tokio::select! {
+                // A message in flight at shutdown is sent again.
+                _ = token.cancelled() => (false, None),
+                done = run_cycle(&state.db, produce) => done,
+            };
+            due_next = next.map(|wait| tokio::time::Instant::now() + wait);
             leader::release_leader(leader_conn, succeeded).await;
         }
     }
@@ -129,22 +141,29 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
 ///
 /// Whether the job is done: every step of every tenant worked. A wake that only
 /// delivers proves nothing of the steps that produce, so it never says so.
-async fn run_cycle(pool: &crate::db::Db, produce: bool) -> bool {
+///
+/// What the channels are sent leaves after every tenant was read, with no
+/// connection held: see [`crate::notify::worker`]. Also how long until a
+/// channel is due something next.
+async fn run_cycle(pool: &crate::db::Db, produce: bool) -> (bool, Option<Duration>) {
+    let channels: std::sync::Mutex<ChannelsDue> = std::sync::Mutex::default();
+    let channels = &channels;
     let res = crate::db::tenant::for_each_tenant(pool, |mut db| async move {
-        let tenant_id = db.tenant_uuid();
+        let tenant_id = db.tenant_id();
         // One step that fails keeps no other from its work.
         let mut failed = Vec::new();
         let mut step = |done: anyhow::Result<()>| failed.extend(done.err().map(|e| format!("{e:#}")));
         if produce {
             step(produce_left_key_makers(&mut db, tenant_id).await);
         }
-        if produce && tenant_id != crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+        if produce && tenant_id != TenantId::SYSTEM {
             step(produce_budget_crossings(&mut db, tenant_id).await);
             step(produce_expiring_credentials(&mut db, tenant_id).await);
             step(produce_guardrail_detections(&mut db, tenant_id).await);
             step(produce_unusable_mcp_upstreams(&mut db, tenant_id).await);
         }
         step(dispatch_pending(&mut db, tenant_id).await);
+        step(channels_due(&mut db, tenant_id, produce, channels).await);
         anyhow::ensure!(failed.is_empty(), "alerts: {}", failed.join("; "));
         Ok(())
     })
@@ -152,22 +171,82 @@ async fn run_cycle(pool: &crate::db::Db, produce: bool) -> bool {
     if let Err(e) = &res {
         tracing::warn!("alert dispatcher: iterate tenants failed: {e}");
     }
-    produce && matches!(res, Ok(0))
+    let ChannelsDue { now, next } = std::mem::take(&mut *channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    // What was sent, and what a channel refused, moved when each is due: read
+    // again at once. A step of ours that failed moved nothing, and the same
+    // messages would leave again each second: that waits.
+    let any = !now.is_empty();
+    let sent = !any || crate::notify::worker::pass(pool, now).await;
+    let next = match (any, sent) {
+        (true, true) => Some(Duration::from_secs(1)),
+        (true, false) => Some(crate::notify::worker::PASS_BUDGET),
+        (false, _) => next.map(|at| (at - Utc::now()).to_std().unwrap_or_default().max(Duration::from_secs(1))),
+    };
+    (produce && sent && matches!(res, Ok(0)), next)
+}
+
+/// The channels to send to, as (tenant, channel).
+#[derive(Default)]
+struct ChannelsDue {
+    now: Vec<(TenantId, Uuid)>,
+    /// When something is due next at one that is not.
+    next: Option<DateTime<Utc>>,
+}
+
+/// Add the tenant's channels to `channels`.
+async fn channels_due(
+    db: &mut TenantConn,
+    tenant_id: TenantId,
+    produce: bool,
+    channels: &std::sync::Mutex<ChannelsDue>,
+) -> anyhow::Result<()> {
+    use crate::notify::queue;
+    if produce {
+        queue::forget_old(db.conn(), tenant_id).await.context("forgetting old deliveries")?;
+    }
+    let (due, given_up) = queue::due(db.conn(), tenant_id).await.context("reading what a channel is due")?;
+    let next = queue::next_due(db.conn(), tenant_id).await.context("reading when a channel is due next")?;
+    for _ in 0..given_up {
+        NOTIFICATIONS_DISPATCHED.record(false);
+    }
+    let mut held = channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.now.extend(due.into_iter().map(|channel| (tenant_id, channel)));
+    held.next = [held.next, next].into_iter().flatten().min();
+    Ok(())
 }
 
 /// Evaluate budget scopes for one tenant and emit a notification for each scope
-/// that has reached the approaching (≥80%) or breached (≥100%) band.
+/// that has reached the approaching (the organisation's level) or breached (≥100%) band.
 ///
 /// Member scopes are ROLLED UP per workspace: a default member limit applies to
 /// every member, so one notification per member could flood the feed (and the
 /// dispatcher's per-cycle batch) the day a team hits its default. One
 /// notification per (workspace, window, band) names how many members crossed.
-async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let mut failed = None;
     let scopes = evaluate_budget_scopes(db.conn(), tenant_id, None).await.context("budget evaluation")?;
 
     // Read once per tenant per cycle: every scope below is denominated in it.
     let currency = crate::routes::pricing::accounting_currency(db.conn()).await;
+
+    // What a crossing is about, named: its text is read outside the console too.
+    let crossing: Vec<Uuid> =
+        scopes.iter().filter(|s| s.band() > 0).flat_map(|s| [s.workspace_id, s.scope_id]).filter(|id| !id.is_nil()).collect();
+    let names: std::collections::HashMap<Uuid, String> = if crossing.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, name FROM workspaces WHERE id = ANY ($1) \
+             UNION ALL SELECT id, COALESCE(NULLIF(btrim(name), ''), key_prefix, id::text) FROM api_keys WHERE id = ANY ($1)",
+        )
+        .bind(&crossing)
+        .fetch_all(db.conn())
+        .await
+        .context("naming what crossed its budget")?
+        .into_iter()
+        .collect()
+    };
+    let name_of = |id: Uuid| names.get(&id).cloned().unwrap_or_else(|| id.to_string());
 
     // (workspace, window_kind, window_start, band) → the members at that band.
     type MemberGroupKey = (Uuid, String, DateTime<Utc>, i16);
@@ -207,14 +286,13 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyho
         );
         let pct = (s.ratio() * 100.0).round() as i64;
         let verb = if band == 2 { "reached" } else { "approaching" };
-        let title = format!("Budget {verb}: {} {} cap", s.scope_kind, s.window_kind);
-        let summary = format!(
-            "{} {} spend is at {pct}% of cap ({:.2} of {:.2} {currency}).",
-            s.scope_kind,
-            s.window_kind,
-            s.spent,
-            s.cap,
-        );
+        let whose = match s.scope_kind.as_str() {
+            "tenant" => "the organisation".to_string(),
+            "workspace" => format!("the workspace {}", name_of(s.scope_id)),
+            _ => format!("the key {} of {}", name_of(s.scope_id), name_of(s.workspace_id)),
+        };
+        let title = format!("Budget {verb}: {} budget of {whose}", s.window_kind);
+        let summary = format!("{pct}% of the {} budget is spent ({:.2} of {:.2} {currency}).", s.window_kind, s.spent, s.cap);
         // scope_kind is one of 'tenant' | 'workspace' | 'key' here — mapped to
         // the notification's deep-link target kind. `tenant` has no per-row
         // detail page; it links to the settings page that owns the cap.
@@ -224,7 +302,8 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyho
             _ => "api_key",
         };
         let n = NewNotification {
-            workspace_id: Some(s.workspace_id),
+            // The organisation's own budget is of no workspace.
+            workspace_id: (!s.workspace_id.is_nil()).then_some(s.workspace_id),
             kind,
             dedup_key,
             title,
@@ -245,27 +324,18 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyho
     if member_groups.is_empty() {
         return failed.map_or(Ok(()), |e| Err(anyhow::Error::new(e).context("storing a notification")));
     }
-    let workspace_ids: Vec<Uuid> = member_groups.keys().map(|k| k.0).collect();
-    let names: std::collections::HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM workspaces WHERE id = ANY($1)")
-            .bind(&workspace_ids)
-            .fetch_all(db.conn())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
     for ((ws, window_kind, window_start, band), members) in member_groups {
         let kind = if band == 2 {
             NotificationKind::BudgetBreach
         } else {
             NotificationKind::BudgetApproaching
         };
-        let ws_name = names.get(&ws).cloned().unwrap_or_else(|| ws.to_string());
+        let ws_name = name_of(ws);
         let count = members.len();
         let worst = members
             .iter()
             .max_by(|a, b| a.ratio().partial_cmp(&b.ratio()).unwrap_or(std::cmp::Ordering::Equal));
-        let what = if band == 2 { "reached" } else { "passed 80% of" };
+        let what = if band == 2 { "reached".to_string() } else { format!("passed {}% of", members.first().map_or(0, |m| m.alert_percent)) };
         let noun = if count == 1 { "member" } else { "members" };
         let title = format!("Budget {}: {count} {noun} of {ws_name}", if band == 2 { "reached" } else { "approaching" });
         let summary = match worst {
@@ -293,11 +363,15 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyho
             }),
         };
         // The count grows as more members cross in the window: the row is
-        // refreshed in place, never re-delivered.
+        // refreshed in place.
         failed = crate::notifications::notify_rollup(db.conn(), tenant_id, n).await.err().or(failed);
     }
     failed.map_or(Ok(()), |e| Err(anyhow::Error::new(e).context("storing a notification")))
 }
+
+/// The providers' credentials with a stated end, shaped as a table of keys.
+const UPSTREAM_CREDENTIALS: &str = "(SELECT tenant_id, id, name, credential_expires_at AS expires_at \
+      FROM upstream_servers WHERE enabled AND encrypted_key IS NOT NULL AND credential_expires_at IS NOT NULL) c";
 
 /// Emit a notification for each long-lived key within the expiry window (or
 /// already past expiry but unrevoked) — gateway (`api_keys`) and automation
@@ -307,20 +381,26 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) -> anyho
 /// OAuth credentials are excluded — they auto-refresh. Keys *born* inside the
 /// warning window (lifetime ≤ 7 days — the CLI's per-run CI keys) never alert:
 /// expiring is their design, not an operator-attention event.
-async fn produce_expiring_credentials(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+///
+/// A provider's credential too, from the date an administrator stated for it.
+async fn produce_expiring_credentials(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let mut failed = None;
-    // (table, target kind, what the notification calls it)
-    for (table, target, noun) in [("api_keys", "api_key", "API key"), ("automation_keys", "automation_key", "Automation key")] {
+    // (table, its workspace, when to tell, target kind, what the notification calls it)
+    let sources = [
+        ("api_keys", "workspace_id", crate::routes::keys::KEY_EXPIRY_NOTICE, "api_key", "API key"),
+        ("automation_keys", "workspace_id", crate::routes::keys::KEY_EXPIRY_NOTICE, "automation_key", "Automation key"),
+        (UPSTREAM_CREDENTIALS, "NULL::uuid", "expires_at < NOW() + INTERVAL '7 days'", "upstream_server", "Provider credential"),
+    ];
+    for (table, workspace, coming_due, target, noun) in sources {
         // (id, workspace_id, name, expires_at, days_left)
         type ExpiringRow = (Uuid, Option<Uuid>, Option<String>, DateTime<Utc>, i64);
         let rows: Result<Vec<ExpiringRow>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, workspace_id, name, expires_at, \
+            "SELECT id, {workspace}, name, expires_at, \
                     FLOOR(EXTRACT(EPOCH FROM (expires_at - NOW())) / 86400)::int8 AS days_left \
                FROM {table} \
-              WHERE tenant_id = $1 AND {}",
-            crate::routes::keys::KEY_EXPIRY_NOTICE
+              WHERE tenant_id = $1 AND {coming_due}",
         )))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_all(db.conn())
         .await;
         let rows = rows.unwrap_or_else(|e| {
@@ -333,12 +413,12 @@ async fn produce_expiring_credentials(db: &mut TenantConn, tenant_id: Uuid) -> a
             // a new expires_at and so re-alerts; the same key/date is a no-op.
             let dedup_key = format!("cred_expiring:{target}:{id}:{}", expires_at.timestamp() / 86400);
             let label = name.unwrap_or_else(|| "Unnamed".to_string());
-            let summary = if days_left < 0 {
-                format!("{noun} \"{label}\" has expired and is not yet revoked.")
-            } else if days_left == 0 {
-                format!("{noun} \"{label}\" expires within a day.")
-            } else {
-                format!("{noun} \"{label}\" expires in {days_left} day(s).")
+            let what = if target == "upstream_server" { format!("{noun} of \"{label}\"") } else { format!("{noun} \"{label}\"") };
+            let summary = match days_left {
+                i64::MIN..0 if target == "upstream_server" => format!("{what} has expired."),
+                i64::MIN..0 => format!("{what} has expired and is not yet revoked."),
+                0 => format!("{what} expires within a day."),
+                days => format!("{what} expires in {days} day(s)."),
             };
             let n = NewNotification {
                 workspace_id,
@@ -367,12 +447,12 @@ const LEFT_MAKER: &str = "key_maker_left:";
 /// group sync has nobody at the screen. The count follows a growing list. Once a
 /// person has no such key any more, their notification is closed (its dedup key
 /// retired), so losing a role again later tells again.
-async fn produce_left_key_makers(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+async fn produce_left_key_makers(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let rows: Vec<(Uuid, Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT maker_id, MAX(maker_email), COUNT(*)::bigint FROM ({}) left_keys GROUP BY maker_id",
         crate::key_maker::keys_of_left_makers()
     )))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(db.conn())
     .await
     .context("left key makers")?;
@@ -385,7 +465,7 @@ async fn produce_left_key_makers(db: &mut TenantConn, tenant_id: Uuid) -> anyhow
           WHERE tenant_id = $1 AND dedup_key >= 'key_maker_left:' AND dedup_key < 'key_maker_left;' \
             AND NOT dedup_key = ANY($2)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&open)
     .execute(db.conn())
     .await;
@@ -425,7 +505,7 @@ const MCP_UNUSABLE_GRACE_MINUTES: i32 = 10;
 /// An upstream edited in the last [`MCP_UNUSABLE_GRACE_MINUTES`] is not
 /// reported yet: an administrator who just adopted it is still filling it in.
 /// A built-in upstream carries no declared inputs and is skipped.
-async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let mut failed = None;
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -449,7 +529,7 @@ async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: Uuid) ->
                                AND n.dedup_key = 'mcp_upstream_unusable:' || mcp_upstream_servers.id::text \
                                                  || ':' || mcp_upstream_servers.cred_version::text)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(MCP_UNUSABLE_GRACE_MINUTES)
     .fetch_all(db.conn())
     .await
@@ -487,7 +567,7 @@ async fn produce_unusable_mcp_upstreams(db: &mut TenantConn, tenant_id: Uuid) ->
 /// notification a day (UTC) for each detector, which opens the latest request it
 /// found something in. The agent's own traffic counts: a detection in content it
 /// fetched by itself is a security signal.
-async fn produce_guardrail_detections(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+async fn produce_guardrail_detections(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let mut failed = None;
     // The same midnight as the budget windows.
     let now_ms = streamscope_core::usage::now_ms();
@@ -526,14 +606,14 @@ fn detection_notice(of: crate::audit_store::detector_results::Notified, day_star
 }
 
 /// Deliver one tenant's pending notifications and mark each delivered/failed.
-async fn dispatch_pending(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Result<()> {
+async fn dispatch_pending(db: &mut TenantConn, tenant_id: TenantId) -> anyhow::Result<()> {
     let pending: Vec<PendingNotification> = sqlx::query_as(
         "SELECT id, kind, severity, title, summary, target_kind, target_id \
          FROM notifications \
          WHERE tenant_id = $1 AND delivery_state = 'pending' \
          ORDER BY created_at LIMIT 500",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(db.conn())
     .await
     .context("reading what waits")?;
@@ -542,18 +622,25 @@ async fn dispatch_pending(db: &mut TenantConn, tenant_id: Uuid) -> anyhow::Resul
     for n in pending {
         let delivered = deliver(tenant_id, &n);
         let new_state = if delivered { "delivered" } else { "failed" };
-        match sqlx::query(
-            "UPDATE notifications \
-                SET delivery_state = $2, attempts = attempts + 1, \
+        // With its mark or not at all: a notification is handed to the channels once.
+        let recorded = async {
+            let mut tx = db.conn().begin().await?;
+            crate::notify::queue::enqueue(&mut tx, tenant_id, n.id).await?;
+            sqlx::query(
+                "UPDATE notifications \
+                    SET delivery_state = $2, attempts = attempts + 1, \
                     delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE delivered_at END \
-             WHERE id = $1 AND tenant_id = $3",
-        )
-        .bind(n.id)
-        .bind(new_state)
-        .bind(tenant_id)
-        .execute(db.conn())
-        .await
-        {
+                 WHERE id = $1 AND tenant_id = $3",
+            )
+            .bind(n.id)
+            .bind(new_state)
+            .bind(tenant_id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        match recorded {
             // Left pending: the next cycle hands it over again and counts it then.
             Err(e) => unrecorded = Some(e),
             Ok(_) => NOTIFICATIONS_DISPATCHED.record(delivered),
@@ -588,10 +675,9 @@ impl DispatchCounts {
 /// This process's dispatch counts (`streamscope_admin_notifications_dispatched_total`).
 pub static NOTIFICATIONS_DISPATCHED: DispatchCounts = DispatchCounts::new();
 
-/// Deliver one notification. v1 ships the operator-log channel only; webhook /
-/// email channels slot in here (read per-tenant channel config, fan out) without
-/// touching producers or the dispatch loop. Returns whether delivery succeeded.
-fn deliver(tenant_id: Uuid, n: &PendingNotification) -> bool {
+/// Write one notification to the operator log. The channels an organisation
+/// set are sent it by [`crate::notify`]. Returns whether delivery succeeded.
+fn deliver(tenant_id: TenantId, n: &PendingNotification) -> bool {
     tracing::warn!(
         tenant_id = %tenant_id,
         kind = %n.kind,

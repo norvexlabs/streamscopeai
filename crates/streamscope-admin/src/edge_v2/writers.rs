@@ -55,10 +55,10 @@ pub(crate) async fn merge_usage_reports(
     reports: Vec<streamscope_core::usage::UsageCounterReport>,
     epoch: i64,
 ) -> UsageMerge {
-    let mut by_tenant: HashMap<uuid::Uuid, Vec<streamscope_core::usage::UsageCounterReport>> =
+    let mut by_tenant: HashMap<TenantId, Vec<streamscope_core::usage::UsageCounterReport>> =
         HashMap::new();
     for r in reports {
-        by_tenant.entry(r.key.tenant_id).or_default().push(r);
+        by_tenant.entry(TenantId::from_edge(r.key.tenant_id)).or_default().push(r);
     }
 
     // Deleted-tenant guard: an edge keeps a removed tenant's buffered cumulative
@@ -74,7 +74,7 @@ pub(crate) async fn merge_usage_reports(
 
     let mut clock: Option<(u64, std::time::Instant)> = None;
     for (tenant_id, items) in by_tenant {
-        let mut db = match TenantConn::acquire(&state.db, TenantId::from_edge(tenant_id)).await {
+        let mut db = match TenantConn::acquire(&state.db, tenant_id).await {
             Ok(db) => db,
             Err(e) => {
                 tracing::warn!(edge_instance_id = %edge_instance_id, %tenant_id, "usage merge: tenant connection failed: {e}");
@@ -153,7 +153,7 @@ fn highest_cumulatives(
 async fn mergeable(
     conn: &mut Scoped,
     edge_instance_id: uuid::Uuid,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     items: &[streamscope_core::usage::UsageCounterReport],
     clock: &mut Option<(u64, std::time::Instant)>,
     merge: &mut UsageMerge,
@@ -199,7 +199,7 @@ async fn mergeable(
 async fn merge_counter_alone(
     conn: &mut Scoped,
     edge_instance_id: uuid::Uuid,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     r: streamscope_core::usage::UsageCounterReport,
     window_start: chrono::DateTime<chrono::Utc>,
     epoch: i64,
@@ -262,7 +262,7 @@ fn chunk_index(ord: i64, len: usize) -> Result<usize, sqlx::Error> {
 async fn merge_counter_batch(
     conn: &mut Scoped,
     edge_instance_id: uuid::Uuid,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     chunk: &[(streamscope_core::usage::UsageCounterReport, chrono::DateTime<chrono::Utc>)],
     epoch: i64,
 ) -> Result<Option<Vec<streamscope_core::usage::UsageCounterAuthoritative>>, sqlx::Error> {
@@ -292,7 +292,7 @@ async fn merge_counter_batch(
          ON CONFLICT (edge_instance_id, tenant_id, scope_kind, scope_id, metric, window_kind, window_start) DO NOTHING",
     )
     .bind(edge_instance_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&kinds)
     .bind(&ids)
     .bind(&metrics)
@@ -313,7 +313,7 @@ async fn merge_counter_batch(
             FOR UPDATE OF w",
     )
     .bind(edge_instance_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&kinds)
     .bind(&ids)
     .bind(&metrics)
@@ -358,7 +358,7 @@ async fn merge_counter_batch(
                 AND w.window_kind = u.window_kind AND w.window_start = u.window_start",
         )
         .bind(edge_instance_id)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&kinds)
         .bind(&ids)
         .bind(&metrics)
@@ -378,7 +378,7 @@ async fn merge_counter_batch(
              ON CONFLICT (tenant_id, scope_kind, scope_id, metric, window_kind, window_start) \
              DO UPDATE SET total = usage_counters.total + EXCLUDED.total, updated_at = now()",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&kinds)
         .bind(&ids)
         .bind(&metrics)
@@ -399,7 +399,7 @@ async fn merge_counter_batch(
             AND c.window_kind = u.window_kind AND c.window_start = u.window_start \
           WHERE c.tenant_id = $1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&kinds)
     .bind(&ids)
     .bind(&metrics)
@@ -426,7 +426,7 @@ async fn merge_counter_batch(
 const CLOCK_REREAD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The database's clock now, in ms (logged and `None` when it cannot be read).
-async fn db_clock_ms(conn: &mut Scoped, edge_instance_id: uuid::Uuid, tenant_id: uuid::Uuid) -> Option<u64> {
+async fn db_clock_ms(conn: &mut Scoped, edge_instance_id: uuid::Uuid, tenant_id: TenantId) -> Option<u64> {
     match sqlx::query_scalar::<_, i64>("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
         .fetch_one(conn)
         .await
@@ -646,7 +646,7 @@ pub(crate) struct DroppedRow<'i, T> {
 /// rolled back drops nothing.
 pub(crate) async fn write_tenant_share_rows<'i, T: ShareRow>(
     db: &crate::db::Db,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     node_id: uuid::Uuid,
     channel: &'static str,
     items: &[&'i T],
@@ -722,8 +722,8 @@ pub(crate) async fn write_tenant_share_rows<'i, T: ShareRow>(
 /// names each row. Best-effort, since the rows are already gone either way.
 /// The SYSTEM tenant carries no workload and no operator reads its feed for
 /// one, so it is never notified.
-async fn notify_rows_dropped(db: &crate::db::Db, tenant_id: uuid::Uuid, channel: &'static str) {
-    if tenant_id == TenantId::SYSTEM.as_uuid() {
+async fn notify_rows_dropped(db: &crate::db::Db, tenant_id: TenantId, channel: &'static str) {
+    if tenant_id == TenantId::SYSTEM {
         return;
     }
     let n = crate::notifications::NewNotification {
@@ -739,7 +739,7 @@ async fn notify_rows_dropped(db: &crate::db::Db, tenant_id: uuid::Uuid, channel:
         payload: serde_json::json!({ "channel": channel }),
     };
     let notified: Result<bool, sqlx::Error> = async {
-        let mut tdb = TenantConn::acquire(db, TenantId::from_edge(tenant_id)).await?;
+        let mut tdb = TenantConn::acquire(db, tenant_id).await?;
         crate::notifications::notify(tdb.conn(), tenant_id, n).await
     }
     .await;
@@ -802,7 +802,7 @@ pub(crate) async fn ingest_llm_audit(
     // on its primary key with `ON CONFLICT DO NOTHING`, so `RETURNING` yields
     // exactly the turns landing for the first time. The session row is thus an
     // exact rollup of `conversation_turns`, incremented once per turn.
-    let mut fresh: HashSet<(uuid::Uuid, uuid::Uuid)> = HashSet::new();
+    let mut fresh: HashSet<(TenantId, uuid::Uuid)> = HashSet::new();
     let mut added: Vec<AddedMessages> = Vec::new();
     if !chat.is_empty() {
         let turns = ChatTurns::build(conn, &chat).await?;
@@ -813,13 +813,14 @@ pub(crate) async fn ingest_llm_audit(
     if !media_items.is_empty() {
         fresh.extend(bulk_insert_media_turns(conn, &json_array(&media_items)).await?);
     }
+    let turn_of = |r: &streamscope_core::audit::AuditRecord| (TenantId::from_edge(r.tenant_id), r.request_id);
     // Once per turn written: the same record twice in one request (two shares
     // of a tenant, a restated record) inserts one turn, so it counts once.
-    let mut counted: HashSet<(uuid::Uuid, uuid::Uuid)> = HashSet::new();
+    let mut counted: HashSet<(TenantId, uuid::Uuid)> = HashSet::new();
     let mut sessions: Vec<(&streamscope_core::audit::AuditRecord, uuid::Uuid)> = records
         .iter()
         .filter_map(|r| r.conversation_session_id.map(|s| (r, s)))
-        .filter(|(r, _)| fresh.contains(&(r.tenant_id, r.request_id)) && counted.insert((r.tenant_id, r.request_id)))
+        .filter(|(r, _)| fresh.contains(&turn_of(r)) && counted.insert(turn_of(r)))
         .collect();
     // One order for every writer, so two requests updating the same sessions
     // never wait on each other in a cycle.
@@ -830,14 +831,14 @@ pub(crate) async fn ingest_llm_audit(
     insert_session_messages(conn, &added, &fresh).await?;
     // What each new turn quotes of an earlier conversation, and what it can be
     // quoted by: the links between conversations (`content_links`).
-    let mut linked: HashSet<(uuid::Uuid, uuid::Uuid)> = HashSet::new();
+    let mut linked: HashSet<(TenantId, uuid::Uuid)> = HashSet::new();
     let mut landed: Vec<super::content_links::LandedTurn<'_>> = records
         .iter()
-        .filter(|r| !r.fingerprints.is_empty() && fresh.contains(&(r.tenant_id, r.request_id)))
-        .filter(|r| linked.insert((r.tenant_id, r.request_id)))
+        .filter(|r| !r.fingerprints.is_empty() && fresh.contains(&turn_of(r)))
+        .filter(|r| linked.insert(turn_of(r)))
         .filter_map(|r| {
             Some(super::content_links::LandedTurn {
-                tenant: r.tenant_id,
+                tenant: TenantId::from_edge(r.tenant_id),
                 user: r.user_id,
                 request: r.request_id,
                 session: r.conversation_session_id?,
@@ -869,7 +870,7 @@ struct ChatTurns {
 
 /// The messages one turn added to its session.
 struct AddedMessages {
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     request: uuid::Uuid,
     session: uuid::Uuid,
     hashes: Vec<String>,
@@ -885,24 +886,25 @@ impl ChatTurns {
         let uuid_of = |v: &serde_json::Value, k: &str| -> Option<uuid::Uuid> {
             v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
         };
+        let tenant_of = |v: &serde_json::Value| uuid_of(v, "tenant_id").map(TenantId::from_edge);
         // Each record's session-link hashes, one per message: what tells which
         // leading messages a turn repeats of its parent. `None` when the record
         // carries none, or not one per message — its turn is then a baseline.
         let links: Vec<Option<Vec<String>>> = chat.iter().map(|(v, hashes)| link_hashes(v, hashes.len())).collect();
-        let in_request: HashMap<(uuid::Uuid, uuid::Uuid), &Vec<String>> = chat
+        let in_request: HashMap<(TenantId, uuid::Uuid), &Vec<String>> = chat
             .iter()
             .zip(&links)
-            .filter_map(|((v, _), l)| Some(((uuid_of(v, "tenant_id")?, uuid_of(v, "request_id")?), l.as_ref()?)))
+            .filter_map(|((v, _), l)| Some(((tenant_of(v)?, uuid_of(v, "request_id")?), l.as_ref()?)))
             .collect();
-        let missing: Vec<(uuid::Uuid, uuid::Uuid)> = chat
+        let missing: Vec<(TenantId, uuid::Uuid)> = chat
             .iter()
-            .filter_map(|(v, _)| Some((uuid_of(v, "tenant_id")?, uuid_of(v, "parent_request_id")?)))
+            .filter_map(|(v, _)| Some((tenant_of(v)?, uuid_of(v, "parent_request_id")?)))
             .filter(|key| !in_request.contains_key(key))
             .collect();
-        let stored: HashMap<(uuid::Uuid, uuid::Uuid), (String, usize)> = if missing.is_empty() {
+        let stored: HashMap<(TenantId, uuid::Uuid), (String, usize)> = if missing.is_empty() {
             HashMap::new()
         } else {
-            let (tenants, requests): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = missing.iter().copied().unzip();
+            let (tenants, requests): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = missing.iter().map(|(t, r)| (t.as_uuid(), *r)).unzip();
             let rows: Vec<(uuid::Uuid, uuid::Uuid, String, i32)> = sqlx::query_as(
                 // A turn written before `link_head` existed named its messages
                 // by their link hashes, so its `history_head` IS its link head.
@@ -917,7 +919,7 @@ impl ChatTurns {
             .fetch_all(&mut *conn)
             .await?;
             rows.into_iter()
-                .map(|(t, r, head, n)| ((t, r), (head, usize::try_from(n).unwrap_or(0))))
+                .map(|(t, r, head, n)| ((TenantId::from_row(t), r), (head, usize::try_from(n).unwrap_or(0))))
                 .collect()
         };
 
@@ -926,9 +928,9 @@ impl ChatTurns {
             chunks: Vec::new(),
             added: Vec::new(),
         };
-        let mut seen_chunks: HashSet<(uuid::Uuid, String)> = HashSet::new();
+        let mut seen_chunks: HashSet<(TenantId, String)> = HashSet::new();
         for ((v, hashes), links) in chat.iter().zip(&links) {
-            let (Some(tenant), Some(request)) = (uuid_of(v, "tenant_id"), uuid_of(v, "request_id")) else {
+            let (Some(tenant), Some(request)) = (tenant_of(v), uuid_of(v, "request_id")) else {
                 continue;
             };
             // From the parent turn in this request, else as stored. A parent not
@@ -956,7 +958,7 @@ impl ChatTurns {
             for c in chunks {
                 if seen_chunks.insert((tenant, c.hash.clone())) {
                     turns.chunks.push(serde_json::json!({
-                        "tenant_id": tenant, "hash": c.hash, "parent_hash": c.parent, "hashes": c.hashes,
+                        "tenant_id": tenant.as_uuid(), "hash": c.hash, "parent_hash": c.parent, "hashes": c.hashes,
                     }));
                 }
             }
@@ -964,7 +966,7 @@ impl ChatTurns {
                 turns.added.push(AddedMessages { tenant, request, session, hashes: hashes[added_from..].to_vec() });
             }
             let mut row = serde_json::json!({
-                "tenant_id": tenant,
+                "tenant_id": tenant.as_uuid(),
                 "request_id": v.get("request_id"),
                 "timestamp": v.get("timestamp"),
                 "conversation_session_id": v.get("conversation_session_id"),
@@ -1027,12 +1029,12 @@ fn link_hashes(item: &serde_json::Value, count: usize) -> Option<Vec<String>> {
 async fn insert_session_messages(
     conn: &mut IngestConn,
     added: &[AddedMessages],
-    fresh: &HashSet<(uuid::Uuid, uuid::Uuid)>,
+    fresh: &HashSet<(TenantId, uuid::Uuid)>,
 ) -> Result<(), sqlx::Error> {
     let mut rows: Vec<(uuid::Uuid, uuid::Uuid, &str)> = added
         .iter()
         .filter(|a| fresh.contains(&(a.tenant, a.request)))
-        .flat_map(|a| a.hashes.iter().map(move |h| (a.tenant, a.session, h.as_str())))
+        .flat_map(|a| a.hashes.iter().map(move |h| (a.tenant.as_uuid(), a.session, h.as_str())))
         .collect();
     if rows.is_empty() {
         return Ok(());
@@ -1073,12 +1075,12 @@ pub(crate) async fn prune_deleted_tenants<T>(
     pool: &crate::db::Db,
     edge: uuid::Uuid,
     channel: &str,
-    by_tenant: &mut HashMap<uuid::Uuid, T>,
-) -> Vec<(uuid::Uuid, T)> {
+    by_tenant: &mut HashMap<TenantId, T>,
+) -> Vec<(TenantId, T)> {
     if by_tenant.is_empty() {
         return Vec::new();
     }
-    let ids: Vec<uuid::Uuid> = by_tenant.keys().copied().collect();
+    let ids: Vec<uuid::Uuid> = by_tenant.keys().map(|t| t.as_uuid()).collect();
     let existing: Vec<uuid::Uuid> =
         match sqlx::query_scalar("SELECT id FROM tenants WHERE id = ANY($1)")
             .bind(&ids)
@@ -1094,8 +1096,8 @@ pub(crate) async fn prune_deleted_tenants<T>(
     if existing.len() == by_tenant.len() {
         return Vec::new(); // common case: every tenant is live.
     }
-    let live: std::collections::HashSet<uuid::Uuid> = existing.into_iter().collect();
-    let deleted: Vec<(uuid::Uuid, T)> = by_tenant.extract_if(|tid, _| !live.contains(tid)).collect();
+    let live: std::collections::HashSet<TenantId> = existing.into_iter().map(TenantId::from_row).collect();
+    let deleted: Vec<(TenantId, T)> = by_tenant.extract_if(|tid, _| !live.contains(tid)).collect();
     for (tid, _) in &deleted {
         tracing::info!(edge = %edge, tenant_id = %tid, channel,
             "dropping buffered edge data for a deleted tenant (undeliverable)");
@@ -1103,14 +1105,20 @@ pub(crate) async fn prune_deleted_tenants<T>(
     deleted
 }
 
+/// One replica's report of its live load.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoadBeat {
+    /// The `edge_instances.id`.
+    pub instance_id: uuid::Uuid,
+    pub beat_id: uuid::Uuid,
+}
+
 /// Store one replica's live load on this tenant's replica endpoints as
-/// `upstream_load_samples` rows of beat `beat_id`, sampled now on the
-/// database clock.
+/// `upstream_load_samples` rows of its beat, sampled now on the database clock.
 pub(crate) async fn insert_load_samples(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
-    instance_id: uuid::Uuid,
-    beat_id: uuid::Uuid,
+    tenant_id: TenantId,
+    LoadBeat { instance_id, beat_id }: LoadBeat,
     rows: &[streamscope_core::proxy::qos_metrics::EndpointLoadReport],
 ) -> Result<(), sqlx::Error> {
     if rows.is_empty() {
@@ -1275,7 +1283,7 @@ pub(crate) async fn insert_load_samples(
                 u.kv_capacity_tokens, u.ranks \
          FROM k u",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(instance_id)
     .bind(&server_ids)
     .bind(&endpoint_ids)
@@ -1344,7 +1352,7 @@ pub(crate) async fn insert_load_samples(
 /// connection scoped to `tenant_id`.
 pub(crate) async fn record_endpoint_stands(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     instance_id: uuid::Uuid,
     epoch_started_at: chrono::DateTime<chrono::Utc>,
     states: &[streamscope_core::proxy::health::EndpointState],
@@ -1365,7 +1373,7 @@ pub(crate) async fn record_endpoint_stands(
              OR upstream_endpoint_stands.session_started_at IS DISTINCT FROM EXCLUDED.session_started_at \
              OR upstream_endpoint_stands.stated_at < EXCLUDED.stated_at - make_interval(secs => $7)"
     )))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&endpoint_ids)
     .bind(&urls)
     .bind(&breakers)
@@ -1379,7 +1387,7 @@ pub(crate) async fn record_endpoint_stands(
           WHERE st.tenant_id = $1 AND st.edge_instance_id = $5 \
             AND st.endpoint_id NOT IN (SELECT r.endpoint_id FROM ({STATED_ENDPOINTS}) r)"
     )))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&endpoint_ids)
     .bind(&urls)
     .bind(&breakers)
@@ -1652,9 +1660,10 @@ async fn insert_audit_jsonb(
 async fn upsert_gateway_only_sessions(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
-    fresh: &[(uuid::Uuid, uuid::Uuid)],
+    fresh: &[(TenantId, uuid::Uuid)],
 ) -> Result<(), sqlx::Error> {
-    let (fresh_tenants, fresh_requests): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = fresh.iter().copied().unzip();
+    let (fresh_tenants, fresh_requests): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) =
+        fresh.iter().map(|(t, r)| (t.as_uuid(), *r)).unzip();
     let (called, calls) = calls_of(payload, fresh);
     sqlx::query(
         // `session_id` is the hashed session UUID — typed on the wire, so it
@@ -1741,7 +1750,7 @@ const UPSTREAM_EVENTS: [&str; 3] = ["mcp_server_initiated", "mcp_list_changed", 
 
 /// The sessions `payload` has a call of, and those calls' request ids: a row this
 /// delivery inserted (`fresh`) that a request made.
-fn calls_of(payload: &serde_json::Value, fresh: &[(uuid::Uuid, uuid::Uuid)]) -> (Vec<uuid::Uuid>, Vec<uuid::Uuid>) {
+fn calls_of(payload: &serde_json::Value, fresh: &[(TenantId, uuid::Uuid)]) -> (Vec<uuid::Uuid>, Vec<uuid::Uuid>) {
     let id = |row: &serde_json::Value, key: &str| row.get(key)?.as_str()?.parse::<uuid::Uuid>().ok();
     let fresh: std::collections::HashSet<_> = fresh.iter().copied().collect();
     payload
@@ -1750,7 +1759,7 @@ fn calls_of(payload: &serde_json::Value, fresh: &[(uuid::Uuid, uuid::Uuid)]) -> 
         .flatten()
         .filter(|row| row.get("transform_diff").is_none_or(|d| UPSTREAM_EVENTS.iter().all(|event| d.get(event).is_none())))
         .filter_map(|row| Some((id(row, "tenant_id")?, id(row, "session_id")?, id(row, "request_id")?)))
-        .filter(|(tenant, _, request)| fresh.contains(&(*tenant, *request)))
+        .filter(|(tenant, _, request)| fresh.contains(&(TenantId::from_edge(*tenant), *request)))
         .map(|(_, session, request)| (session, request))
         .unzip()
 }
@@ -1967,6 +1976,11 @@ async fn insert_gateway_audit_jsonb(
     Ok(())
 }
 
+/// The `(tenant_id, request_id)` of each row an insert returned.
+fn inserted_keys(rows: Vec<(uuid::Uuid, uuid::Uuid)>) -> Vec<(TenantId, uuid::Uuid)> {
+    rows.into_iter().map(|(tenant, request)| (TenantId::from_row(tenant), request)).collect()
+}
+
 /// [`insert_gateway_audit_jsonb`], returning the `(tenant_id, request_id)` of
 /// each row it inserted (a row already stored is not among them) — what a
 /// gateway-only session upsert stamps by.
@@ -1974,7 +1988,7 @@ async fn insert_gateway_audit_jsonb_fresh(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
     kind: &str,
-) -> Result<Vec<(uuid::Uuid, uuid::Uuid)>, sqlx::Error> {
+) -> Result<Vec<(TenantId, uuid::Uuid)>, sqlx::Error> {
     let (found, by_rules) = stamps(payload, kind == "llm");
     sqlx::query_as(GATEWAY_AUDIT_INSERT_RETURNING)
         .bind(payload)
@@ -1984,6 +1998,7 @@ async fn insert_gateway_audit_jsonb_fresh(
         .bind(by_rules)
         .fetch_all(&mut *conn)
         .await
+        .map(inserted_keys)
         .map_err(|e| {
             tracing::debug!("bulk insert gateway_audit via jsonb: {e}");
             e
@@ -2550,7 +2565,7 @@ async fn insert_llm_audit_jsonb(
 async fn bulk_insert_chat_turns(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
-) -> Result<Vec<(uuid::Uuid, uuid::Uuid)>, sqlx::Error> {
+) -> Result<Vec<(TenantId, uuid::Uuid)>, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO conversation_turns ( \
              request_id, timestamp, tenant_id, session_id, turn_number, \
@@ -2593,6 +2608,7 @@ async fn bulk_insert_chat_turns(
     .bind(payload)
     .fetch_all(&mut *conn)
     .await
+    .map(inserted_keys)
 }
 
 /// Bulk INSERT media conversation turns via a single JSONB statement.
@@ -2603,7 +2619,7 @@ async fn bulk_insert_chat_turns(
 async fn bulk_insert_media_turns(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
-) -> Result<Vec<(uuid::Uuid, uuid::Uuid)>, sqlx::Error> {
+) -> Result<Vec<(TenantId, uuid::Uuid)>, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO conversation_turns ( \
              request_id, timestamp, tenant_id, session_id, turn_number, \
@@ -2630,6 +2646,7 @@ async fn bulk_insert_media_turns(
     .bind(payload)
     .fetch_all(&mut *conn)
     .await
+    .map(inserted_keys)
 }
 
 /// UPSERT the materialized `sessions` row for a turn (chat or media). Runs only
@@ -2946,7 +2963,7 @@ mod session_spend_currency_tests {
         }
         // Redelivered: not of this delivery's `fresh`.
         rows.push(row(30, 300, serde_json::json!({})));
-        let fresh: Vec<_> = [100, 101, 200, 201, 202].map(|r| (id(1), id(r))).to_vec();
+        let fresh: Vec<_> = [100, 101, 200, 201, 202].map(|r| (crate::db::tenant::TenantId::from_row(id(1)), id(r))).to_vec();
         assert_eq!(
             super::calls_of(&serde_json::Value::Array(rows), &fresh),
             (vec![id(10), id(11)], vec![id(100), id(101)])

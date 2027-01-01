@@ -3,6 +3,7 @@
   // refusal's threshold — shared by the tenant default (Settings → Budget) and
   // a workspace's own value (the workspace's Limits tab). Says why a save would
   // be refused; the admin API stays the authority on the bounds.
+  import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -38,6 +39,6 @@
     </FormField>
   </div>
   {#if problem && !disabled}
-    <p class="text-xs text-(--error)" data-testid="{idPrefix}-problem">{problem}</p>
+    <FormError message={problem} data-testid="{idPrefix}-problem" />
   {/if}
 </div>

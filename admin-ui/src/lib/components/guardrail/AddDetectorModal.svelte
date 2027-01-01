@@ -6,6 +6,8 @@
   import { KIND_NAME, type Addable } from '#lib/guardrailPolicy.js';
   import { thref } from '#lib/tenant.js';
   import Modal from '#lib/components/Modal.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
 
   interface Props {
@@ -19,24 +21,13 @@
 </script>
 
 <Modal open title={m.guardrail_add_title({ text })} maxWidth="max-w-md" autoFocus="container" {onclose}>
-  {#if detectors.length === 0}
-    <p class="text-sm text-(--text-secondary)">{m.guardrail_add_none()}</p>
-  {:else}
-    <ul class="space-y-2">
-      {#each detectors as d (d.kind)}
-        <li>
-          <button
-            type="button"
-            onclick={() => onadd(d)}
-            class="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border border-(--border) text-left text-sm text-(--text-primary) hover:border-(--accent) transition-colors"
-          >
-            <span class="wrap-anywhere">{d.name}</span>
-            <TagBadge color={d.type === 'question' ? 'blue' : d.type === 'classifier' ? 'teal' : 'neutral'} class="text-[10px] shrink-0">{KIND_NAME[d.type]}</TagBadge>
-          </button>
-        </li>
-      {/each}
-    </ul>
-  {/if}
+  <ListCard empty={detectors.length === 0} emptyTitle={m.guardrail_add_none()} label={m.detector_list_title()}>
+    {#each detectors as d (d.kind)}
+      <ListRow name={d.name} onopen={() => onadd(d)}>
+        {#snippet badges()}<TagBadge color={d.type === 'question' ? 'blue' : d.type === 'classifier' ? 'teal' : 'neutral'}>{KIND_NAME[d.type]}</TagBadge>{/snippet}
+      </ListRow>
+    {/each}
+  </ListCard>
   <p class="mt-4 text-xs text-(--text-secondary)">
     <RichText text={m.guardrail_add_note()} links={{ definitions: thref(page.params.slug ?? '', '/guardrail?tab=definitions') }} />
   </p>

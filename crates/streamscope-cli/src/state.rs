@@ -1162,6 +1162,12 @@ pub struct ManagedClient {
     /// reads `false` until the next `sync` rewrites it.
     #[serde(default)]
     pub usable_as_tool: bool,
+    /// The gateway's MCP servers `ssai run` gives this client at each start
+    /// ([`streamscope_client_templates::given_servers`]), as the gateway last
+    /// answered: every `sync` sets it. Empty for a client whose files hold
+    /// its servers.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub run_mcp: streamscope_client_templates::run_mcp::Servers,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2289,7 +2295,7 @@ mod scope_tests {
             // An absent directory is recorded absolute: on Windows a rooted
             // path without a drive gets the current one.
             ManifestScope::Project(root) => assert_eq!(root, std::path::absolute("/tmp/proj").unwrap()),
-            other => panic!("expected project, got {other:?}"),
+            other @ ManifestScope::Global => panic!("expected project, got {other:?}"),
         }
         assert!(matches!(
             resolve_scope(None, true, false).unwrap(),

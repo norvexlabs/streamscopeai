@@ -27,9 +27,6 @@ const AGENT_STARTUP_DELAY: Duration = Duration::from_secs(30);
 const AGENT_DISABLED_POLL: Duration = Duration::from_secs(60);
 
 // Agent config defaults — shared with routes/settings.rs for UI defaults.
-/// Built-in fallback judge model when the Default expert profile carries none
-/// (the profile's `model` column is the authoritative per-tenant value).
-pub const DEFAULT_AGENT_MODEL: &str = "gpt-4o";
 pub const DEFAULT_AGENT_INTERVAL_SECS: u64 = 3600;
 /// Floor for the global inter-cycle sleep. The single agent loop wakes at the
 /// *most frequent* enabled tenant's configured interval; this floor stops a
@@ -245,11 +242,11 @@ impl AgentConfig {
 pub async fn provision_agent_account(pool: &crate::db::Db) {
     let _ = for_each_tenant(pool, |mut db| async move {
         // Skip SYSTEM tenant — no agent workloads in the platform tenant.
-        if db.tenant_uuid() == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+        if db.tenant_id() == TenantId::SYSTEM {
             return Ok(());
         }
 
-        provision_agent_for_conn(db.tenant_uuid(), db.conn()).await;
+        provision_agent_for_conn(db.tenant_id(), db.conn()).await;
         Ok(())
     }).await;
 }
@@ -261,7 +258,7 @@ pub async fn provision_agent_for_tenant(pool: &crate::db::Db, tenant_id: crate::
     use crate::db::tenant::TenantConn;
 
     match TenantConn::acquire(pool, tenant_id).await {
-        Ok(mut db) => provision_agent_for_conn(db.tenant_uuid(), db.conn()).await,
+        Ok(mut db) => provision_agent_for_conn(db.tenant_id(), db.conn()).await,
         Err(e) => {
             tracing::error!(%tenant_id, "provision_agent_for_tenant TenantConn acquire: {e}");
             false
@@ -272,7 +269,7 @@ pub async fn provision_agent_for_tenant(pool: &crate::db::Db, tenant_id: crate::
 /// Inner helper: idempotently create agent service account on a scoped connection.
 ///
 /// Returns whether the account and its key are in place.
-async fn provision_agent_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) -> bool {
+async fn provision_agent_for_conn(tenant_id: TenantId, conn: &mut Scoped) -> bool {
     let agent_email = AGENT_EMAIL;
 
     // Check if agent user already exists.
@@ -280,7 +277,7 @@ async fn provision_agent_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) -> b
         "SELECT id FROM users WHERE email = $1 AND tenant_id = $2",
     )
     .bind(agent_email)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await
     {
@@ -302,7 +299,7 @@ async fn provision_agent_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) -> b
             "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active) VALUES ($1, $2, $3, $4, 'service', true)"
         )
         .bind(id)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(agent_email)
         .bind("Streamscope Agent")
         .execute(&mut *conn)
@@ -321,7 +318,7 @@ async fn provision_agent_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) -> b
              WHERE email = $1 AND tenant_id = $2 AND auth_source IS DISTINCT FROM 'service'",
         )
         .bind(agent_email)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await
         {
@@ -578,10 +575,10 @@ pub fn spawn_agent_task(
                     let triggered_tenants = triggered_tenants.clone();
                     let still_failing = still_failing.clone();
                     async move {
-                        let tenant_id = db.tenant_uuid();
+                        let tenant_id = db.tenant_id();
 
                         // Skip SYSTEM tenant — it has no workload data, users, or sessions.
-                        if tenant_id == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+                        if tenant_id == crate::db::tenant::TenantId::SYSTEM {
                             return Ok(());
                         }
 
@@ -600,7 +597,7 @@ pub fn spawn_agent_task(
                         // Manual "Run Now" triggers bypass the run window —
                         // operators clicking the button explicitly want a cycle
                         // regardless of off-hours scheduling.
-                        let manually_triggered = triggered_tenants.contains(&tenant_id);
+                        let manually_triggered = triggered_tenants.contains(&tenant_id.as_uuid());
 
                         if !manually_triggered {
                             let wait = config.secs_until_due(chrono::Utc::now());
@@ -640,7 +637,7 @@ pub fn spawn_agent_task(
                         }
                         // Recorded whether it worked or not: one that failed is tried
                         // again on the tenant's own clock, not at the fastest's.
-                        let mut db = TenantConn::acquire_again(&state.db, TenantId::from_row(tenant_id))
+                        let mut db = TenantConn::acquire_again(&state.db, tenant_id)
                             .await
                             .map_err(|e| anyhow::anyhow!("record the cycle: {}", e.message))?;
                         sqlx::query(

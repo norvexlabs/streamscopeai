@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FormError from '#lib/components/forms/FormError.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import type { components } from '#lib/generated/api-types.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -236,7 +237,7 @@
 <div class="border border-(--border) rounded-lg p-3 space-y-3 bg-(--bg-primary)/30">
   <div class="grid grid-cols-3 gap-3">
     <div class="col-span-1">
-      <label for="td-name" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.tool_def_name()}</label>
+      <label for="td-name" class="block text-xs text-(--text-secondary) mb-1">{m.tool_def_name()}</label>
       <input
         id="td-name"
         type="text"
@@ -247,7 +248,7 @@
       />
     </div>
     <div class="col-span-2">
-      <label for="td-desc" class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">{m.common_description()}</label>
+      <label for="td-desc" class="block text-xs text-(--text-secondary) mb-1">{m.common_description()}</label>
       <input
         id="td-desc"
         type="text"
@@ -261,7 +262,7 @@
 
   <div>
     <div class="flex items-center justify-between mb-2">
-      <span class="text-xs uppercase tracking-wider text-(--text-secondary)">{m.tool_def_parameters()}</span>
+      <span class="text-xs text-(--text-secondary)">{m.tool_def_parameters()}</span>
       <button
         type="button"
         onclick={toggleRawMode}
@@ -273,7 +274,7 @@
     </div>
 
     {#if modeBanner}
-      <div class="p-2 mb-2 rounded-sm bg-(--warning-bg) text-(--warning) text-[11px]">{modeBanner}</div>
+      <FormError severity="warning" message={modeBanner} class="mb-2" />
     {/if}
 
     {#if rawMode}
@@ -285,7 +286,7 @@
         spellcheck="false"
         class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono whitespace-pre focus:outline-hidden focus:border-(--accent) disabled:opacity-50"
       ></textarea>
-      <p class="text-[10px] mt-1 {rawError ? 'text-(--error)' : 'text-(--success)'}">
+      <p class="text-xs mt-1 {rawError ? 'text-(--error)' : 'text-(--success)'}">
         {#if rawError}✕ {rawError}{:else}✓ {m.tool_def_valid()}{/if}
       </p>
     {:else}
@@ -357,7 +358,7 @@
           </div>
         {/each}
         {#if properties.length === 0}
-          <p class="text-[10px] text-(--text-secondary) italic">{m.tool_def_no_properties()}</p>
+          <p class="text-xs text-(--text-secondary) italic">{m.tool_def_no_properties()}</p>
         {/if}
         <button
           type="button"

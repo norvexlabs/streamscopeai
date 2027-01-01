@@ -2,6 +2,8 @@
  * Which model an expert asks: its own, else the one of the profile that runs it
  * (an LLM only), else the organisation's default. The server resolves it the same way.
  */
+import { adminApi } from './api-client.js';
+import { extractError } from './api-helpers.js';
 import type { AgentExpert, AgentModelOption } from './api-types.js';
 
 /** The models the Agent workspace can be given, by what they answer with. */
@@ -13,6 +15,14 @@ export type AgentModels = {
 	/** Why it could not be read; empty otherwise. */
 	error: string;
 };
+
+/** The list, or why it could not be read over what was read `before`. */
+export async function readAgentModels(before: AgentModels): Promise<AgentModels> {
+	const { data, error } = await adminApi.GET('/api/v1/admin/agent/models');
+	return data
+		? { llm: data.models, decision: data.decision_models, loaded: true, error: '' }
+		: { ...before, loaded: false, error: extractError(error) };
+}
 
 /** The organisation's defaults; an empty decision model while none is chosen. */
 export type DefaultModels = { llm: string; decision: string };
@@ -47,7 +57,7 @@ export function askedLlm(expert: Pick<AgentExpert, 'model_override'>, ofProfile:
 	return { model, from: own ? 'expert' : profile ? 'profile' : 'default', unusable: models.loaded && !canCall(models.llm, model) };
 }
 
-/** Whether a chosen expert can do its work: it is on, and its model answers. */
-export function canRun(expert: Pick<AgentExpert, 'enabled' | 'question' | 'model_override'>, llm: Pick<AskedLlm, 'unusable'>): boolean {
-	return expert.enabled && (expert.question ? !expert.question.needs_model : !llm.unusable);
+/** Whether an expert that a profile runs can do its work: its model answers. */
+export function canRun(expert: Pick<AgentExpert, 'question' | 'model_override'>, llm: Pick<AskedLlm, 'unusable'>): boolean {
+	return expert.question ? !expert.question.needs_model : !llm.unusable;
 }

@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::sse::ApiVersion;
+
 /// Maps client-sent model aliases to upstream provider models.
 ///
 /// Each alias can map to multiple `UpstreamModel` targets for load balancing
@@ -146,6 +148,41 @@ fn group_index(total_weight: i32, affinity: Option<&str>, counter: &AtomicUsize)
 /// The `upstream_api_format` of a decision model: `POST /v1/systemone`.
 pub const DECISION_FORMAT: &str = "systemone";
 
+/// What an `upstream_api_format` names. The one place that reads the text: what
+/// acts on a format matches on this, so a new one is decided everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamFormat {
+    /// A protocol the gateway translates to and from.
+    Protocol(ApiVersion),
+    /// A decision model ([`DECISION_FORMAT`]).
+    Decision,
+    /// Text this build does not know. The console refuses it on a write; a stored
+    /// one is forwarded to as Chat Completions.
+    Unknown,
+}
+
+impl UpstreamFormat {
+    pub fn parse(upstream_api_format: &str) -> Self {
+        if upstream_api_format == DECISION_FORMAT {
+            return Self::Decision;
+        }
+        upstream_api_format.parse().map_or(Self::Unknown, Self::Protocol)
+    }
+
+    pub fn is_known(self) -> bool {
+        self != Self::Unknown
+    }
+
+    /// The protocol a request is sent in. A decision model is called by its own
+    /// door, which does not ask this.
+    pub fn protocol(self) -> ApiVersion {
+        match self {
+            Self::Protocol(protocol) => protocol,
+            Self::Decision | Self::Unknown => ApiVersion::ChatCompletions,
+        }
+    }
+}
+
 /// What a model can be asked. The two never answer each other's requests and
 /// nothing translates between them, so routing sends each request only to
 /// targets of its own kind.
@@ -160,7 +197,10 @@ pub enum ModelKind {
 impl ModelKind {
     /// The kind of a model reached in `upstream_api_format`.
     pub fn of(upstream_api_format: Option<&str>) -> Self {
-        if upstream_api_format == Some(DECISION_FORMAT) { Self::Decision } else { Self::General }
+        match upstream_api_format.map(UpstreamFormat::parse) {
+            Some(UpstreamFormat::Decision) => Self::Decision,
+            Some(UpstreamFormat::Protocol(_) | UpstreamFormat::Unknown) | None => Self::General,
+        }
     }
 }
 
@@ -469,6 +509,25 @@ pub fn test_upstream_model(provider: Provider, model: &str) -> UpstreamModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every spelling a server or a model may store, and what a text outside them is.
+    #[test]
+    fn an_upstream_format_is_read_in_one_place() {
+        use UpstreamFormat::{Decision, Protocol, Unknown};
+        for (text, format, sent_as) in [
+            ("chat_completions", Protocol(ApiVersion::ChatCompletions), ApiVersion::ChatCompletions),
+            ("responses", Protocol(ApiVersion::Responses), ApiVersion::Responses),
+            ("anthropic_messages", Protocol(ApiVersion::AnthropicMessages), ApiVersion::AnthropicMessages),
+            ("google_gemini", Protocol(ApiVersion::GoogleGemini), ApiVersion::GoogleGemini),
+            ("systemone", Decision, ApiVersion::ChatCompletions),
+            ("converse", Unknown, ApiVersion::ChatCompletions),
+            ("Responses", Unknown, ApiVersion::ChatCompletions),
+            ("", Unknown, ApiVersion::ChatCompletions),
+        ] {
+            let read = UpstreamFormat::parse(text);
+            assert_eq!((read, read.protocol(), read.is_known()), (format, sent_as, format != Unknown), "{text:?}");
+        }
+    }
 
     /// Every variant, by a match with no wildcard: a new variant does not
     /// compile until it is listed here.

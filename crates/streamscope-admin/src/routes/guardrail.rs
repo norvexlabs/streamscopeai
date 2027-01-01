@@ -22,17 +22,21 @@ use serde::{Deserialize, Serialize};
 use streamscope_core::audit::FindingLevel;
 use streamscope_core::guardrail::arguments::ARGUMENT_ENTITIES;
 use streamscope_core::guardrail::checks::{
-    can_fail, is_check, promoted, settle, takes_spotlight, unlocked, Check, CheckKind, CheckMode, Checkpoint, GuardrailProfileOwn,
+    can_fail, can_stop, is_check, promoted, settle, takes_spotlight, unlocked, Check, CheckKind, CheckMode, Checkpoint, GuardrailProfileOwn,
     PiiRules, Place, ProfilePolicy, StoredCheck, CLASSIFIERS_AT, PII_AT, QUESTIONS_AT,
 };
-use streamscope_core::guardrail::{Detectors, GuardrailFailMode, GuardrailSettings, PII_ENTITY_TYPES};
+use streamscope_core::guardrail::{DetectorKind, Detectors, GuardrailFailMode, GuardrailSettings, PII_ENTITY_TYPES};
+use streamscope_core::ids::ProfileId;
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::decision_questions::{refuse_unusable, set_default_model, valid_model, Area, Models};
 use super::detectors::{load_known, needs_a_model, Known};
+use super::profiles::{DefaultChange, FromTo};
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Locked, TxLock, Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 
 // ===========================================================================
@@ -62,14 +66,14 @@ pub struct UpdateGuardrailSettingsRequest {
     pub default_decision_model: Option<Option<String>>,
 }
 
-async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<GuardrailSettingsResponse, ApiError> {
+async fn load_settings(conn: &mut Scoped, tenant_id: TenantId) -> Result<GuardrailSettingsResponse, ApiError> {
     let models = Models::load(conn, tenant_id, Area::Guardrail).await?;
     Ok(GuardrailSettingsResponse { default_unusable: models.default_unusable(), default_decision_model: models.default })
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/guardrail",
+    path = "/settings/guardrail",
     tag = "Guardrail",
     responses(
         (status = 200, description = "The guardrail's default decision model", body = GuardrailSettingsResponse),
@@ -79,13 +83,13 @@ async fn load_settings(conn: &mut Scoped, tenant_id: Uuid) -> Result<GuardrailSe
     security(("bearer_auth" = []))
 )]
 pub async fn get_guardrail_settings(mut db: TenantConn) -> Result<Json<GuardrailSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     Ok(Json(load_settings(db.conn(), tenant_id).await?))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/settings/guardrail",
+    path = "/settings/guardrail",
     tag = "Guardrail",
     request_body = UpdateGuardrailSettingsRequest,
     responses(
@@ -103,7 +107,7 @@ pub async fn update_guardrail_settings(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Json(body): Json<UpdateGuardrailSettingsRequest>,
 ) -> Result<Json<GuardrailSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let before = load_settings(db.conn(), tenant_id).await?;
     let Some(wanted) = body.default_decision_model else { return Ok(Json(before)) };
     let model = wanted.as_deref().map_or(Ok(None), valid_model)?;
@@ -113,8 +117,7 @@ pub async fn update_guardrail_settings(
     }
     let mut tx = db.conn().begin().await.map_err(write_failed("default decision model (begin)"))?;
     if model.is_none() {
-        lock_profiles(&mut tx, tenant_id).await?;
-        super::detectors::refuse_while_default_is_asked(&mut tx, tenant_id).await?;
+        tx.lock(GuardrailLock(tenant_id)).await?.refuse_while_default_is_asked().await?;
     }
     set_default_model(&mut tx, tenant_id, Area::Guardrail, model.as_deref()).await?;
     tx.commit().await.map_err(write_failed("default decision model (commit)"))?;
@@ -139,6 +142,10 @@ pub struct GuardrailPolicyResponse {
     /// by name, each detector on each text where this profile has it, or takes it
     /// from the Default. A detector that is not here for a text does not read it.
     pub checks: Vec<GuardrailCheckView>,
+    /// The Default profile, whose locks hold in every other one, a Standalone included.
+    pub default_profile_id: Option<Uuid>,
+    /// Every text, with the kinds of detector that can read it.
+    pub texts: Vec<GuardrailText>,
     pub pii: PiiSettingsView,
     /// The closed set of PII entity types the in-process detector recognizes —
     /// the options the UI offers in the PII entity allowlist. Server-owned.
@@ -146,6 +153,58 @@ pub struct GuardrailPolicyResponse {
     /// Those of `pii_entity_types` that the `tool_arguments` check looks for. It
     /// finds a type that is here and among the profile's own `entities`.
     pub pii_argument_entity_types: Vec<String>,
+}
+
+/// A text a detector can read.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GuardrailText {
+    pub check: Checkpoint,
+    pub readers: Vec<GuardrailReader>,
+}
+
+/// A kind of detector on one text: what can be set there, and what a check does
+/// with no value set.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GuardrailReader {
+    pub kind: DetectorKind,
+    pub built_in: Check,
+    /// `mode` may be `enforce`; false where a finding is only recorded.
+    pub can_stop: bool,
+    /// `on_error` can be set.
+    pub can_fail: bool,
+    /// `spotlight` can be set.
+    pub takes_spotlight: bool,
+}
+
+/// Every text with its readers, from the rules the gateway itself follows.
+fn texts() -> Vec<GuardrailText> {
+    let mut all: Vec<Checkpoint> = Vec::new();
+    for at in CLASSIFIERS_AT.into_iter().chain(QUESTIONS_AT).chain(PII_AT.map(|(at, _)| at)) {
+        if !all.contains(&at) {
+            all.push(at);
+        }
+    }
+    let kinds = [
+        (DetectorKind::Classifier, CheckKind::Classifier(Uuid::nil())),
+        (DetectorKind::Question, CheckKind::Question(Uuid::nil())),
+        (DetectorKind::Pii, CheckKind::Pii),
+    ];
+    all.into_iter()
+        .map(|check| GuardrailText {
+            check,
+            readers: kinds
+                .into_iter()
+                .filter(|(_, kind)| is_check(*kind, check))
+                .map(|(named, kind)| GuardrailReader {
+                    kind: named,
+                    built_in: Check::built_in(kind, check),
+                    can_stop: can_stop(check),
+                    can_fail: can_fail(kind, check),
+                    takes_spotlight: takes_spotlight(kind, check),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// One detector on one text. Of the profile's own values, `null` is "no value of
@@ -268,7 +327,7 @@ pub struct PiiSettingsPatch {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles/{id}/guardrail",
+    path = "/{id}/guardrail",
     tag = "Guardrail",
     params(("id" = Uuid, Path, description = "Guardrail profile id")),
     responses(
@@ -282,7 +341,8 @@ pub async fn get_profile_guardrail_policy(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<GuardrailPolicyResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
     let profiles = GuardrailProfiles::load(db.conn(), tenant_id).await?;
     let detectors = load_known(db.conn(), tenant_id).await?;
     Ok(Json(profiles.view(profiles.get(id)?, &detectors)))
@@ -290,7 +350,7 @@ pub async fn get_profile_guardrail_policy(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/profiles/{id}/guardrail",
+    path = "/{id}/guardrail",
     tag = "Guardrail",
     params(("id" = Uuid, Path, description = "Guardrail profile id")),
     request_body = UpdateGuardrailPolicyRequest,
@@ -309,17 +369,17 @@ pub async fn update_profile_guardrail_policy(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateGuardrailPolicyRequest>,
 ) -> Result<Json<GuardrailPolicyResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(write_failed("policy (begin)"))?;
-    let before = lock_profiles(&mut tx, tenant_id).await?;
-    let detectors = load_known(&mut tx, tenant_id).await?;
+    let mut held = tx.lock(GuardrailLock(tenant_id)).await?;
+    let before = held.read().clone();
     let profile = before.get(id)?;
     let mut own = profile.own.clone();
     let no_default = GuardrailProfileOwn::default();
     let under = (!profile.is_default).then(|| before.default_own().unwrap_or(&no_default));
     apply_policy_patch(&mut own, under, body)?;
-    refuse_unasked(&detectors, &profile.own, &own)?;
-    store_own(&mut tx, tenant_id, &profile.own, &own).await?;
+    let detectors = held.change(own).await?;
     let after = GuardrailProfiles::load(&mut tx, tenant_id).await?;
     tx.commit().await.map_err(write_failed("policy (commit)"))?;
 
@@ -476,7 +536,7 @@ fn apply_check_patch(
 /// unassigned workspace.
 pub(crate) async fn load_default_resolved(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> Result<GuardrailSettings, ApiError> {
     let (classifiers, questions) = super::detectors::load_used(conn, tenant_id).await?;
     let detectors = Detectors::open(&classifiers, &questions, streamscope_core::crypto::get_encryption_key().as_ref());
@@ -487,7 +547,7 @@ pub(crate) async fn load_default_resolved(
 /// One guardrail profile of the tenant, with what it owns.
 #[derive(Debug, Clone)]
 pub(crate) struct ProfileState {
-    id: Uuid,
+    id: ProfileId,
     is_default: bool,
     standalone: bool,
     own: GuardrailProfileOwn,
@@ -581,12 +641,12 @@ impl From<CheckRow> for StoredCheck {
 
 impl GuardrailProfiles {
     /// Tenant bound explicitly (defense-in-depth on top of RLS).
-    pub(crate) async fn load(conn: &mut Scoped, tenant_id: Uuid) -> Result<Self, ApiError> {
+    pub(crate) async fn load(conn: &mut Scoped, tenant_id: TenantId) -> Result<Self, ApiError> {
         let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
             "SELECT id, is_default, standalone FROM profiles \
              WHERE tenant_id = $1 AND kind = 'guardrail' ORDER BY id",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_all(&mut *conn)
         .await
         .map_err(load_failed("profiles"))?;
@@ -594,7 +654,7 @@ impl GuardrailProfiles {
             "SELECT profile_id, checkpoint, kind, mode, on_error, level, notify, spotlight, locked \
              FROM guardrail_checks WHERE tenant_id = $1 ORDER BY profile_id, kind, checkpoint",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_all(&mut *conn)
         .await
         .map_err(load_failed("checks"))?;
@@ -602,7 +662,7 @@ impl GuardrailProfiles {
             "SELECT profile_id, own_pii_threshold, own_pii_entities, own_pii_placeholder \
              FROM guardrail_policies WHERE tenant_id = $1",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_all(&mut *conn)
         .await
         .map_err(load_failed("values"))?;
@@ -624,7 +684,7 @@ impl GuardrailProfiles {
             all: rows
                 .into_iter()
                 .map(|(id, is_default, standalone)| ProfileState {
-                    id,
+                    id: ProfileId::new(id),
                     is_default,
                     standalone,
                     own: GuardrailProfileOwn { profile_id: id, ..own.remove(&id).unwrap_or_default() },
@@ -633,7 +693,7 @@ impl GuardrailProfiles {
         })
     }
 
-    fn get(&self, id: Uuid) -> Result<&ProfileState, ApiError> {
+    fn get(&self, id: ProfileId) -> Result<&ProfileState, ApiError> {
         self.all
             .iter()
             .find(|p| p.id == id)
@@ -696,6 +756,8 @@ impl GuardrailProfiles {
             .collect();
         GuardrailPolicyResponse {
             checks,
+            default_profile_id: self.all.iter().find(|p| p.is_default).map(|p| p.id.uuid()),
+            texts: texts(),
             pii: PiiSettingsView {
                 entities: own.pii_entities.clone(),
                 threshold: score(own.pii_threshold),
@@ -710,7 +772,7 @@ impl GuardrailProfiles {
 
     /// A profile as an audit diff records it: what it owns, each check under
     /// `<kind>.<check>`, and its place among the others. `None` once deleted.
-    pub(crate) fn audit_view(&self, id: Uuid) -> Option<serde_json::Value> {
+    pub(crate) fn audit_view(&self, id: ProfileId) -> Option<serde_json::Value> {
         let profile = self.all.iter().find(|p| p.id == id)?;
         let own = &profile.own;
         // As typed: an f32 widened as it is reads 0.30000001192092896 for 0.3.
@@ -741,8 +803,8 @@ fn score(value: Option<f32>) -> Option<f32> {
 
 /// Refuse a check that is turned on, in a change of what a profile owns from
 /// `before` to `after`, when its detector is not there to be asked, or is a
-/// question with no model. INVARIANT: the caller read `detectors` under
-/// [`lock_profiles`], which every write takes before it takes a question's model
+/// question with no model. `detectors` is read under [`GuardrailLock`]
+/// ([`Locked::change`]), which every write takes before it takes a question's model
 /// or the default away. A model that goes later is no reason to change a profile:
 /// the check fails, and its on-error decides.
 fn refuse_unasked(detectors: &[Known], before: &GuardrailProfileOwn, after: &GuardrailProfileOwn) -> Result<(), ApiError> {
@@ -758,31 +820,90 @@ fn refuse_unasked(detectors: &[Known], before: &GuardrailProfileOwn, after: &Gua
     Ok(())
 }
 
-/// Take the lock every write of guardrail content takes before it reads what it
-/// replaces: all the tenant's guardrail profiles, in id order. A lock and a
+/// The lock every write of guardrail content takes before it reads what it
+/// replaces: all the tenant's guardrail profiles, in id order. A check's lock and a
 /// promotion each read several profiles, so one profile's row would not
 /// serialise them. `NO KEY` leaves a workspace's assignment (a foreign-key
 /// check) free to go on.
 ///
-/// A writer then calls [`store_own`] for each profile it changes.
-pub(crate) async fn lock_profiles(conn: &mut Scoped, tenant_id: Uuid) -> Result<GuardrailProfiles, ApiError> {
-    sqlx::query(
-        "SELECT id FROM profiles WHERE tenant_id = $1 AND kind = 'guardrail' ORDER BY id FOR NO KEY UPDATE",
-    )
-    .bind(tenant_id)
-    .execute(&mut *conn)
-    .await
-    .map_err(write_failed("profiles (lock)"))?;
-    // A statement of its own: it sees what the holders before this one left.
-    GuardrailProfiles::load(conn, tenant_id).await
+/// The writes are the methods of `Locked<'_, GuardrailLock>`.
+///
+/// Taken once in a transaction: a second time would meet the profiles created since
+/// the first, out of id order, and could wait for a writer that waits for this one.
+pub(crate) struct GuardrailLock(pub TenantId);
+
+impl TxLock for GuardrailLock {
+    type Read = GuardrailProfiles;
+
+    async fn take(&self, conn: &mut Scoped) -> Result<GuardrailProfiles, ApiError> {
+        sqlx::query(
+            "SELECT id FROM profiles WHERE tenant_id = $1 AND kind = 'guardrail' ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(self.0.as_uuid())
+        .execute(&mut *conn)
+        .await
+        .map_err(write_failed("profiles (lock)"))?;
+        GuardrailProfiles::load(conn, self.0).await
+    }
 }
 
-/// Write what a profile owns: the rows that differ from `before`, which the
-/// caller read under [`lock_profiles`]. A row this build cannot read stays as it
-/// is unless it is replaced or removed on purpose.
-async fn store_own(
+impl Locked<'_, GuardrailLock> {
+    /// Store what `after` says its profile owns.
+    async fn store(&mut self, after: GuardrailProfileOwn) -> Result<(), ApiError> {
+        let tenant_id = self.held().0;
+        let (conn, profiles) = self.parts();
+        let id = ProfileId::new(after.profile_id);
+        write_own(conn, tenant_id, &profiles.get(id)?.own, &after).await?;
+        profiles.all.iter_mut().filter(|p| p.id == id).for_each(|p| p.own = after.clone());
+        Ok(())
+    }
+
+    /// Store what an administrator made of a profile, unless it turns on a check
+    /// nobody can be asked for. Returns the detectors there are.
+    async fn change(&mut self, after: GuardrailProfileOwn) -> Result<Vec<Known>, ApiError> {
+        let tenant_id = self.held().0;
+        let detectors = load_known(self, tenant_id).await?;
+        refuse_unasked(&detectors, &self.read().get(ProfileId::new(after.profile_id))?.own, &after)?;
+        self.store(after).await?;
+        Ok(detectors)
+    }
+
+    /// Give a profile the built-in policy (the per-kind seed adapter for
+    /// `kind='guardrail'`). On the Default this removes its locks too.
+    pub(crate) async fn seed(&mut self, profile_id: ProfileId) -> Result<(), ApiError> {
+        let profiles = self.read();
+        let own = written_out(profiles.get(profile_id)?, &ProfilePolicy::default(), profiles);
+        let tenant_id = self.held().0;
+        self.store(own).await?;
+        start_finding_numbers(self, tenant_id, profile_id.uuid()).await.map_err(write_failed("supplied policy"))
+    }
+
+    /// Copy a profile's policy onto a new profile (the per-kind copy adapter for
+    /// `kind='guardrail'`).
+    pub(crate) async fn copy(&mut self, copy: FromTo) -> Result<(), ApiError> {
+        let profiles = self.read();
+        let own = copied(profiles.get(copy.from)?, profiles.get(copy.to)?, profiles);
+        self.store(own).await
+    }
+
+    /// Move the Default's locks to the profile about to take its place, with what
+    /// they held it to. The caller then changes which profile is the Default.
+    pub(crate) async fn promote(&mut self, change: DefaultChange) -> Result<(), ApiError> {
+        let profiles = self.read();
+        let (old, new) = (profiles.get(change.old)?, profiles.get(change.new)?);
+        let own = promoted(&new.own, &old.own, new.place());
+        let mut released = old.own.clone();
+        released.checks.iter_mut().for_each(|c| c.locked = false);
+        self.store(own).await?;
+        self.store(released).await
+    }
+}
+
+/// The statements of [`Locked::store`]: the rows that differ from `before`. A row
+/// this build cannot read stays as it is unless it is replaced or removed on purpose.
+async fn write_own(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     before: &GuardrailProfileOwn,
     after: &GuardrailProfileOwn,
 ) -> Result<(), ApiError> {
@@ -802,7 +923,7 @@ async fn store_own(
                mode = EXCLUDED.mode, on_error = EXCLUDED.on_error, level = EXCLUDED.level, \
                notify = EXCLUDED.notify, spotlight = EXCLUDED.spotlight, locked = EXCLUDED.locked, updated_at = now()",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(profile_id)
         .bind(&c.check)
         .bind(&c.kind)
@@ -828,7 +949,7 @@ async fn store_own(
             "DELETE FROM guardrail_checks \
              WHERE tenant_id = $1 AND profile_id = $2 AND checkpoint = $3 AND kind = $4",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(profile_id)
         .bind(&c.check)
         .bind(&c.kind)
@@ -844,7 +965,7 @@ async fn store_own(
     }
     if after.pii_threshold.is_none() && after.pii_entities.is_none() && after.pii_placeholder.is_none() {
         sqlx::query("DELETE FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(profile_id)
             .execute(&mut *conn)
             .await
@@ -858,7 +979,7 @@ async fn store_own(
            own_pii_threshold = EXCLUDED.own_pii_threshold, own_pii_entities = EXCLUDED.own_pii_entities, \
            own_pii_placeholder = EXCLUDED.own_pii_placeholder, updated_at = now()",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(profile_id)
     .bind(after.pii_threshold)
     .bind(after.pii_entities.as_deref())
@@ -902,7 +1023,7 @@ fn written_out(profile: &ProfileState, policy: &ProfilePolicy, profiles: &Guardr
         .filter(StoredCheck::states_something)
         .collect();
     GuardrailProfileOwn {
-        profile_id: profile.id,
+        profile_id: profile.id.uuid(),
         checks,
         pii_threshold: (every || policy.pii.threshold != built_in.pii.threshold).then_some(policy.pii.threshold),
         pii_entities: (every || policy.pii.entities != built_in.pii.entities).then(|| policy.pii.entities.clone()),
@@ -911,12 +1032,33 @@ fn written_out(profile: &ProfileState, policy: &ProfilePolicy, profiles: &Guardr
     }
 }
 
-/// Give a profile the built-in policy (the per-kind seed adapter for
-/// `kind='guardrail'`). On the Default this removes its locks too.
-pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), ApiError> {
-    let profiles = lock_profiles(conn, tenant_id).await?;
-    let profile = profiles.get(profile_id)?;
-    store_own(conn, tenant_id, &profile.own, &written_out(profile, &ProfilePolicy::default(), &profiles)).await
+/// The personal numbers a supplied guardrail profile looks for: those whose check digits or
+/// structure tell them from any other number, so that a port, an identifier or a hash in
+/// code is left alone. An address, an e-mail or a phone number is ordinary work.
+const NUMBERS: &[&str] = &["CREDIT_CARD", "IBAN_CODE", "FR_NIR", "IT_FISCAL_CODE"];
+
+/// Record those numbers in what people send, in a profile that says nothing of them.
+/// Masking them is the administrator's decision.
+pub(crate) async fn start_finding_numbers(conn: &mut Scoped, tenant_id: TenantId, profile_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO guardrail_checks (tenant_id, profile_id, checkpoint, kind, mode) VALUES ($1, $2, $3, 'pii', 'observe') \
+         ON CONFLICT (tenant_id, profile_id, checkpoint, kind) DO UPDATE SET mode = EXCLUDED.mode, updated_at = now()",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(profile_id)
+    .bind(Checkpoint::UserMessages.as_str())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO guardrail_policies (tenant_id, profile_id, own_pii_entities) VALUES ($1, $2, $3) \
+         ON CONFLICT (tenant_id, profile_id) DO UPDATE SET own_pii_entities = EXCLUDED.own_pii_entities, updated_at = now()",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(profile_id)
+    .bind(NUMBERS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// What a copy of `source` owns, for the profile `dest`. A Layered copy of a
@@ -927,35 +1069,17 @@ fn copied(source: &ProfileState, dest: &ProfileState, profiles: &GuardrailProfil
     if (source.place(), dest.place()) != (Place::Layered, Place::Layered) {
         return written_out(dest, &unlocked(Some(&source.own), profiles.default_own(), source.place()), profiles);
     }
-    let mut own = GuardrailProfileOwn { profile_id: dest.id, ..source.own.clone() };
+    let mut own = GuardrailProfileOwn { profile_id: dest.id.uuid(), ..source.own.clone() };
     own.checks.retain(StoredCheck::is_known);
     own
 }
 
-/// Copy a guardrail profile's policy onto a new profile (the per-kind copy
-/// adapter for `kind='guardrail'`).
-pub(crate) async fn copy_policy(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    source_id: Uuid,
-    dest_id: Uuid,
-) -> Result<(), ApiError> {
-    let profiles = lock_profiles(conn, tenant_id).await?;
-    let (source, dest) = (profiles.get(source_id)?, profiles.get(dest_id)?);
-    store_own(conn, tenant_id, &dest.own, &copied(source, dest, &profiles)).await
-}
-
-/// Move the Default's locks to the profile about to take its place, with what
-/// they held it to. The caller holds [`lock_profiles`], then changes which
-/// profile is the Default.
-pub(crate) async fn promote(conn: &mut Scoped, tenant_id: Uuid, old_id: Uuid, new_id: Uuid) -> Result<(), ApiError> {
-    let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
-    let (old, new) = (profiles.get(old_id)?, profiles.get(new_id)?);
-    let own = promoted(&new.own, &old.own, new.place());
-    store_own(conn, tenant_id, &new.own, &own).await?;
-    let mut released = old.own.clone();
-    released.checks.iter_mut().for_each(|c| c.locked = false);
-    store_own(conn, tenant_id, &old.own, &released).await
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Guardrail — the tenant-wide switches. Who reads is `/detectors`, what
+        // each check does is a profile's.
+        .routes(routes!(get_guardrail_settings, update_guardrail_settings))
 }
 
 #[cfg(test)]
@@ -970,7 +1094,7 @@ mod tests {
 
     fn state(is_default: bool, standalone: bool, checks: Vec<StoredCheck>) -> ProfileState {
         let id = Uuid::new_v4();
-        ProfileState { id, is_default, standalone, own: GuardrailProfileOwn { profile_id: id, checks, ..Default::default() } }
+        ProfileState { id: ProfileId::new(id), is_default, standalone, own: GuardrailProfileOwn { profile_id: id, checks, ..Default::default() } }
     }
 
     fn cell(kind: CheckKind, at: Checkpoint, mode: Option<CheckMode>, on_error: Option<GuardrailFailMode>, locked: bool) -> StoredCheck {
@@ -1174,6 +1298,23 @@ mod tests {
     }
 
     #[test]
+    fn each_text_names_its_readers_and_what_can_be_set_there() {
+        let all = texts();
+        let of = |at: Checkpoint| &all.iter().find(|t| t.check == at).unwrap().readers;
+        let kinds = |at| of(at).iter().map(|r| r.kind).collect::<Vec<_>>();
+        assert_eq!(all.len(), 9);
+        assert_eq!(kinds(Checkpoint::UserMessages), [DetectorKind::Classifier, DetectorKind::Question, DetectorKind::Pii]);
+        assert_eq!(kinds(Checkpoint::ToolDescriptions), [DetectorKind::Classifier]);
+        let [asked] = &of(Checkpoint::ToolCalls)[..] else { panic!("one kind reads a tool call") };
+        assert_eq!((asked.kind, asked.can_stop, asked.can_fail, asked.takes_spotlight), (DetectorKind::Question, false, false, false));
+        let [page, question] = &of(Checkpoint::WebPages)[..] else { panic!("two kinds read a page") };
+        assert!(page.takes_spotlight && !question.takes_spotlight && page.can_fail && question.can_stop);
+        assert_eq!((page.built_in.level, question.built_in.level), (FindingLevel::Major, FindingLevel::Minor));
+        assert_eq!(of(Checkpoint::UserMessages)[2].built_in.mode, CheckMode::Observe);
+        assert!(!of(Checkpoint::UserMessages)[2].can_fail);
+    }
+
+    #[test]
     fn a_copy_runs_what_its_source_ran_and_carries_no_lock() {
         use Checkpoint::{McpResults, ToolCalls, UserMessages, WebPages};
         let mut default = state(true, true, vec![
@@ -1193,7 +1334,7 @@ mod tests {
         for source in [&default, &layered, &alone, &empty] {
             for dest in [state(false, false, vec![]), state(false, true, vec![])] {
                 let own = copied(source, &dest, &profiles);
-                assert_eq!(own.profile_id, dest.id);
+                assert_eq!(own.profile_id, dest.id.uuid());
                 assert!(own.checks.iter().all(|c| !c.locked));
                 let runs = unlocked(Some(&own), Some(&default.own), dest.place());
                 let ran = unlocked(Some(&source.own), Some(&default.own), source.place());

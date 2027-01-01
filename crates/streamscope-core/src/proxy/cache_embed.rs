@@ -170,7 +170,7 @@ async fn embed_inner(
     // a dead embedding replica is taken out of rotation for chat and media too.
     // A call the hard timeout cancels reports nothing, so a slow replica is
     // never counted as a dead one.
-    super::note_forward_outcome(state, user.tenant_id, target, resp.as_ref().map(|_| ()));
+    super::note_forward_outcome(state, user.tenant(), target, resp.as_ref().map(|_| ()));
     let resp = resp.map_err(|_| "embedding_failed")?;
 
     // An embedding response is a fixed-width vector plus usage — kilobytes, not

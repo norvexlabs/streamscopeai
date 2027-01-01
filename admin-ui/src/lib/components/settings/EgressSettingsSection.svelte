@@ -3,9 +3,11 @@
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
+  import Callout from '#lib/components/Callout.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
+  import TextArea from '#lib/components/forms/TextArea.svelte';
   import { useDraft } from '#lib/draft.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { onMount } from 'svelte';
@@ -20,6 +22,7 @@
     { id: 'oidc', label: m.settings_egress_oidc(), hint: m.settings_egress_oidc_hint() },
     { id: 'extensions', label: m.settings_egress_extensions(), hint: m.settings_egress_extensions_hint() },
     { id: 'export', label: m.settings_egress_export(), hint: m.settings_egress_export_hint() },
+    { id: 'notifications', label: m.settings_egress_notifications(), hint: m.settings_egress_notifications_hint() },
     { id: 'upstream_token', label: m.settings_egress_token(), hint: m.settings_egress_token_hint() },
     { id: 'web', label: m.settings_egress_web(), hint: m.settings_egress_web_hint() },
     { id: 'cimd', label: m.settings_egress_cimd(), hint: m.settings_egress_cimd_hint() },
@@ -70,12 +73,9 @@
 </script>
 
 <div class="space-y-6">
-  <div class="p-4 rounded-lg bg-(--info-bg) border border-(--info-border) text-(--info-text) text-sm">
-    <p class="font-semibold mb-1">{m.settings_egress_title()}</p>
-    <p>
-      <RichText text={m.settings_egress_intro()} />
-    </p>
-  </div>
+  <Callout severity="info" title={m.settings_egress_title()}>
+    <RichText text={m.settings_egress_intro()} />
+  </Callout>
 
   <StoredForm {loading} error={loadError} onretry={load}>
     <div class="grid gap-4 md:grid-cols-2">
@@ -83,15 +83,15 @@
         <div class="card p-4">
           <label for={`egress-${s.id}`} class="block text-sm font-semibold text-(--text-primary)">{s.label}</label>
           <p class="text-xs text-(--text-secondary) mt-0.5 mb-2">{s.hint}</p>
-          <textarea
+          <TextArea
             id={`egress-${s.id}`}
             data-surface={s.id}
             bind:value={draft.value[s.id]}
-            rows="4"
+            mono
+            rows={4}
             spellcheck="false"
             placeholder={m.settings_egress_none()}
-            class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-xs font-mono focus:outline-hidden focus:border-(--accent) transition-colors resize-y"
-          ></textarea>
+          />
         </div>
       {/each}
     </div>

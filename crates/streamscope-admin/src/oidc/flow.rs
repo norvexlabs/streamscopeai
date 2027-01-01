@@ -17,6 +17,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::tenant::TenantId;
+
 use super::OidcError;
 
 /// How long a started login may take to come back. Long enough for a password
@@ -66,7 +68,7 @@ impl FlowState {
         state: String,
         code_verifier: String,
         nonce: String,
-        tenant_id: Uuid,
+        tenant_id: TenantId,
         tenant_slug: String,
         issuer: String,
         plane: Plane,
@@ -79,7 +81,7 @@ impl FlowState {
             state,
             code_verifier,
             nonce,
-            tenant_id,
+            tenant_id: tenant_id.as_uuid(),
             tenant_slug,
             issuer,
             plane,
@@ -146,7 +148,7 @@ mod tests {
             "state-abc".into(),
             "verifier-xyz".into(),
             "nonce-123".into(),
-            Uuid::nil(),
+            TenantId::from_credential(Uuid::nil()),
             "acme".into(),
             "https://idp.example.test".into(),
             Plane::Portal,

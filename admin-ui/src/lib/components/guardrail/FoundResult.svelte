@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { m } from '#lib/paraglide/messages.js';
   /** One text or tool call in which a detector found something, and the way to it. */
   import { page } from '$app/state';
   import { requestHref } from '#lib/deeplinks.js';
@@ -21,7 +22,7 @@
       {[result.detector, what, [checkLabel(result.place), result.tool].filter(Boolean).join(': '), result.score === null ? null : scoreText(result.answer, result.score, result.flag_from)].filter(Boolean).join(' · ')}
     </span>
     <span class="mt-0.5 block truncate text-xs text-(--text-secondary)">
-      {[result.session_title, result.user_email, result.workspace, result.times > 1 ? `${result.times} texts` : null].filter(Boolean).join(' · ')}
+      {[result.session_title, result.user_email, result.workspace, result.times > 1 ? m.detector_found_texts({ count: result.times }) : null].filter(Boolean).join(' · ')}
     </span>
   </span>
   <span class="shrink-0 pt-0.5 text-xs text-(--text-secondary)">{formatTimeAgo(result.timestamp)}</span>

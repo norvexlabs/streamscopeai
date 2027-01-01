@@ -1,6 +1,7 @@
 use super::*;
 use std::time::Duration;
 
+const TENANT: TenantId = TenantId::from_config(Uuid::nil());
 const HOUR: Duration = Duration::from_secs(1800);
 
 fn h(names: &[&str]) -> Vec<LinkHash> {
@@ -10,6 +11,18 @@ fn h(names: &[&str]) -> Vec<LinkHash> {
 /// The thread a history named by `names` opens: its first message.
 fn root(names: &[&str]) -> Option<LinkHash> {
     names.first().map(|n| LinkHash::of(n))
+}
+
+fn a_user() -> UserId {
+    UserId::new(Uuid::new_v4())
+}
+
+fn a_tenant() -> TenantId {
+    TenantId::from_config(Uuid::new_v4())
+}
+
+fn a_credential() -> Option<CredentialId> {
+    Some(CredentialId::new(Uuid::new_v4()))
 }
 
 fn baseline() -> SessionInfo {
@@ -27,7 +40,7 @@ fn history(turn: &Turn) -> Vec<LinkHash> {
     parts.into_iter().rev().flatten().copied().collect()
 }
 
-fn listed(d: &SessionDetector, user: Uuid, key: Uuid) -> Vec<Vec<LinkHash>> {
+fn listed(d: &SessionDetector, user: UserId, key: Option<CredentialId>) -> Vec<Vec<LinkHash>> {
     d.recent_turns.get(&(user, key)).map(|t| t.iter().map(|t| history(t)).collect()).unwrap_or_default()
 }
 
@@ -53,7 +66,7 @@ fn weight(own: usize) -> usize {
 #[test]
 fn session_detector_new_session_for_first_turn() {
     let detector = SessionDetector::new(20, HOUR);
-    let info = detector.detect(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), &h(&["hash1"]), root(&["hash1"]), None);
+    let info = detector.detect(a_user(), a_credential(), a_tenant(), &h(&["hash1"]), root(&["hash1"]), None);
     assert!(info.is_baseline);
     assert_eq!(info.turn_number, 0);
     assert!(info.parent_request_id.is_none());
@@ -62,7 +75,7 @@ fn session_detector_new_session_for_first_turn() {
 #[test]
 fn session_detector_continues_session_on_prefix_match() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id, req1) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id, req1) = (a_user(), a_credential(), a_tenant(), Uuid::new_v4());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), None);
     detector.record(user_id, key_id, req1, &info1, &h(&["hash1"]), None);
     let info2 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1", "hash2", "hash3"]), root(&["hash1", "hash2", "hash3"]), None);
@@ -75,7 +88,7 @@ fn session_detector_continues_session_on_prefix_match() {
 #[test]
 fn session_detector_new_session_when_no_prefix_match() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), None);
     detector.record(user_id, key_id, Uuid::new_v4(), &info1, &h(&["hash1"]), None);
     let info2 = detector.detect(user_id, key_id, tenant_id, &h(&["hash_x"]), root(&["hash_x"]), None);
@@ -88,7 +101,7 @@ fn session_detector_new_session_when_no_prefix_match() {
 #[test]
 fn session_detector_evicts_old_entries() {
     let detector = SessionDetector::new(2, HOUR);
-    let (user_id, key_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id) = (a_user(), a_credential());
     for i in 0..3 {
         detector.record(user_id, key_id, Uuid::new_v4(), &baseline(), &h(&[&format!("hash_{i}")]), None);
     }
@@ -98,7 +111,7 @@ fn session_detector_evicts_old_entries() {
 #[test]
 fn a_client_session_id_and_an_opening_name_one_thread() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), Some("my-session-abc"));
     let info2 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), Some("my-session-abc"));
     assert_eq!(info1.session_id, info2.session_id);
@@ -118,17 +131,17 @@ fn a_constant_client_session_id_never_merges_two_conversations() {
     // A client sending one id for everything it does: each conversation is a
     // session of its own, each continued by its own turns.
     let detector = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut sessions = Vec::new();
     for conversation in ["a", "b"] {
         let first = h(&[conversation]);
-        let info = detector.detect(user, key, Uuid::nil(), &first, root(&[conversation]), Some("constant"));
+        let info = detector.detect(user, key, TENANT, &first, root(&[conversation]), Some("constant"));
         detector.record(user, key, Uuid::new_v4(), &info, &first, Some("constant"));
         sessions.push(info.session_id);
     }
     assert_ne!(sessions[0], sessions[1]);
     for (i, conversation) in ["a", "b"].into_iter().enumerate() {
-        let next = detector.detect(user, key, Uuid::nil(), &h(&[conversation, "reply"]), root(&[conversation]), Some("constant"));
+        let next = detector.detect(user, key, TENANT, &h(&[conversation, "reply"]), root(&[conversation]), Some("constant"));
         assert_eq!((next.session_id, next.turn_number, next.is_baseline), (sessions[i], 1, false));
     }
 }
@@ -136,7 +149,7 @@ fn a_constant_client_session_id_never_merges_two_conversations() {
 #[test]
 fn under_one_client_session_id_a_new_opening_is_a_session_of_its_own_and_a_rewind_is_not() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let csid = "conv-42";
     let (req1, req2) = (Uuid::new_v4(), Uuid::new_v4());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1", "hash2"]), root(&["hash1", "hash2"]), Some(csid));
@@ -163,7 +176,7 @@ fn under_one_client_session_id_a_new_opening_is_a_session_of_its_own_and_a_rewin
 #[test]
 fn a_request_continues_only_turns_of_its_own_client_session_id() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), Some("sess-1"));
     detector.record(user_id, key_id, Uuid::new_v4(), &info1, &h(&["hash1"]), Some("sess-1"));
     let next = h(&["hash1", "hash2"]);
@@ -182,18 +195,18 @@ fn the_longest_history_a_request_extends_is_the_turn_it_continues() {
     // A fork continues the turn it was forked from; the conversation's next
     // turn continues its own latest, not the fork point.
     let detector = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut requests = Vec::new();
     for names in [&["u1"][..], &["u1", "a1", "u2"], &["u1", "a1", "u2", "a2", "u3"]] {
         let hashes = h(names);
-        let info = detector.detect(user, key, Uuid::nil(), &hashes, root(names), Some("cs"));
+        let info = detector.detect(user, key, TENANT, &hashes, root(names), Some("cs"));
         let request = Uuid::new_v4();
         detector.record(user, key, request, &info, &hashes, Some("cs"));
         requests.push((request, info.session_id));
     }
-    let fork = detector.detect(user, key, Uuid::nil(), &h(&["u1", "a1", "u2", "fork"]), root(&["u1"]), Some("cs"));
+    let fork = detector.detect(user, key, TENANT, &h(&["u1", "a1", "u2", "fork"]), root(&["u1"]), Some("cs"));
     assert_eq!((fork.parent_request_id, fork.session_id), (Some(requests[1].0), requests[1].1));
-    let next = detector.detect(user, key, Uuid::nil(), &h(&["u1", "a1", "u2", "a2", "u3", "a3", "u4"]), root(&["u1"]), Some("cs"));
+    let next = detector.detect(user, key, TENANT, &h(&["u1", "a1", "u2", "a2", "u3", "a3", "u4"]), root(&["u1"]), Some("cs"));
     assert_eq!(next.parent_request_id, Some(requests[2].0));
 }
 
@@ -203,7 +216,7 @@ fn a_request_with_no_thread_joins_the_latest_turn_under_its_client_session_id() 
     // gateway's MCP sampling loopback: the conversation its client session id
     // is having — its latest turn — else the session that id names.
     let detector = SessionDetector::new(20, HOUR);
-    let (user, key, tenant) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user, key, tenant) = (a_user(), a_credential(), a_tenant());
     let alone = detector.detect(user, key, tenant, &h(&["a", "b"]), None, Some("cs"));
     assert_eq!((alone.session_id, alone.parent_request_id, alone.is_baseline), (session_id_from_client("cs", tenant, user), None, true));
     let first = detector.detect(user, key, tenant, &h(&["a"]), root(&["a"]), Some("cs"));
@@ -224,7 +237,7 @@ fn a_request_with_no_thread_joins_the_latest_turn_under_its_client_session_id() 
 #[test]
 fn session_detector_ttl_expires_entries() {
     let detector = SessionDetector::new(20, Duration::from_millis(50));
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let info1 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), None);
     detector.record(user_id, key_id, Uuid::new_v4(), &info1, &h(&["hash1"]), None);
     let info2 = detector.detect(user_id, key_id, tenant_id, &h(&["hash1", "hash2"]), root(&["hash1", "hash2"]), None);
@@ -237,7 +250,7 @@ fn session_detector_ttl_expires_entries() {
 #[test]
 fn session_detector_ttl_pruned_on_record() {
     let detector = SessionDetector::new(20, Duration::from_millis(50));
-    let (user_id, key_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id) = (a_user(), a_credential());
     for i in 0..3 {
         detector.record(user_id, key_id, Uuid::new_v4(), &baseline(), &h(&[&format!("h{i}")]), None);
     }
@@ -252,7 +265,7 @@ fn session_detector_ttl_pruned_on_record() {
 #[test]
 fn session_detector_empty_hashes_no_false_prefix_match() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let empty_info = baseline();
     // Empty hashes and no client session id: nothing is recorded.
     detector.record(user_id, key_id, Uuid::new_v4(), &empty_info, &[], None);
@@ -265,7 +278,7 @@ fn session_detector_empty_hashes_no_false_prefix_match() {
 #[test]
 fn a_media_request_is_a_turn_of_the_session_its_client_session_id_names() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id, tenant_id) = (a_user(), a_credential(), a_tenant());
     let csid = "media-session-1";
     // A media request under a client session id: no history.
     let media = detector.detect(user_id, key_id, tenant_id, &[], None, Some(csid));
@@ -288,7 +301,7 @@ fn a_media_request_is_a_turn_of_the_session_its_client_session_id_names() {
 #[test]
 fn an_empty_history_is_never_recorded() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_id) = (a_user(), a_credential());
     for csid in [None, Some("cs")] {
         detector.record(user_id, key_id, Uuid::new_v4(), &baseline(), &[], csid);
     }
@@ -299,7 +312,7 @@ fn an_empty_history_is_never_recorded() {
 #[test]
 fn session_detector_different_users_independent() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_a, user_b, key_id, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_a, user_b, key_id, tenant_id) = (a_user(), a_user(), a_credential(), a_tenant());
     let info_a = detector.detect(user_a, key_id, tenant_id, &h(&["hash1"]), root(&["hash1"]), None);
     detector.record(user_a, key_id, Uuid::new_v4(), &info_a, &h(&["hash1"]), None);
     let info_b = detector.detect(user_b, key_id, tenant_id, &h(&["hash1", "hash2"]), root(&["hash1", "hash2"]), None);
@@ -310,7 +323,7 @@ fn session_detector_different_users_independent() {
 #[test]
 fn session_detector_different_keys_independent() {
     let detector = SessionDetector::new(20, HOUR);
-    let (user_id, key_a, key_b, tenant_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user_id, key_a, key_b, tenant_id) = (a_user(), a_credential(), a_credential(), a_tenant());
     let info_a = detector.detect(user_id, key_a, tenant_id, &h(&["hash1"]), root(&["hash1"]), None);
     detector.record(user_id, key_a, Uuid::new_v4(), &info_a, &h(&["hash1"]), None);
     let info_b = detector.detect(user_id, key_b, tenant_id, &h(&["hash1", "hash2"]), root(&["hash1", "hash2"]), None);
@@ -325,12 +338,12 @@ fn a_session_holds_each_hash_once() {
     // Fifty turns of one conversation, three messages a turn: the turns share
     // one chain, so it holds 150 hashes, not the 3 825 a copy per turn holds.
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut history: Vec<String> = Vec::new();
     for turn in 0..50 {
         history.extend((0..3).map(|m| format!("{turn}-{m}")));
         let hashes = h(&history.iter().map(String::as_str).collect::<Vec<_>>());
-        let info = detector.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), None);
+        let info = detector.detect(user, key, TENANT, &hashes, hashes.first().copied(), None);
         assert_eq!(info.turn_number, turn);
         detector.record(user, key, Uuid::new_v4(), &info, &hashes, None);
     }
@@ -348,11 +361,11 @@ fn a_turn_shares_the_longest_history_it_begins_with_even_when_it_continues_nothi
     // A turn continuing another client session id's history continues
     // nothing; the memory link is still the longest recorded prefix.
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let conv = h(&["s", "u1", "a1", "u2"]);
-    let first = detector.detect(user, key, Uuid::nil(), &conv[..2], root(&["s"]), Some("cs"));
+    let first = detector.detect(user, key, TENANT, &conv[..2], root(&["s"]), Some("cs"));
     detector.record(user, key, Uuid::new_v4(), &first, &conv[..2], Some("cs"));
-    let next = detector.detect(user, key, Uuid::nil(), &conv, root(&["s"]), Some("other"));
+    let next = detector.detect(user, key, TENANT, &conv, root(&["s"]), Some("other"));
     assert!(next.is_baseline, "another client session id");
     detector.record(user, key, Uuid::new_v4(), &next, &conv, Some("other"));
     assert_eq!(detector.held_bytes(), weight(2) + weight(2) + "cs".len() + "other".len() + 2 * COUNTER_BYTES);
@@ -362,13 +375,13 @@ fn a_turn_shares_the_longest_history_it_begins_with_even_when_it_continues_nothi
 #[test]
 fn every_turn_dropped_leaves_nothing_held() {
     let detector = SessionDetector::new(50, HOUR);
-    let user = Uuid::new_v4();
-    for key in [Uuid::new_v4(), Uuid::new_v4()] {
+    let user = a_user();
+    for key in [a_credential(), a_credential()] {
         let mut history = Vec::new();
         for turn in 0..20 {
             history.push(format!("{turn}"));
             let hashes = h(&history.iter().map(String::as_str).collect::<Vec<_>>());
-            let info = detector.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), Some("cs"));
+            let info = detector.detect(user, key, TENANT, &hashes, hashes.first().copied(), Some("cs"));
             detector.record(user, key, Uuid::new_v4(), &info, &hashes, Some("cs"));
         }
     }
@@ -383,12 +396,12 @@ fn every_turn_dropped_leaves_nothing_held() {
 #[test]
 fn a_deep_chain_drops_without_recursion() {
     let detector = SessionDetector::new(1, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut hashes = Vec::new();
     let mut parent = None;
     for i in 0..200_000u32 {
         hashes.push(LinkHash::of(&i.to_string()));
-        parent = Some(Arc::new(Turn::new(Uuid::new_v4(), Uuid::nil(), 0, None, Instant::now(), Box::new([hashes[i as usize]]), parent, &detector.held)));
+        parent = Some(Arc::new(Turn::new(TurnIds { request_id: Uuid::new_v4(), session_id: Uuid::nil() }, 0, None, Instant::now(), Box::new([hashes[i as usize]]), parent, &detector.held)));
     }
     detector.recent_turns.insert((user, key), vec![parent.take().unwrap()]);
     assert!(detector.held_bytes() >= 200_000 * weight(1));
@@ -412,7 +425,7 @@ proptest::proptest! {
         const KEPT: usize = 5;
         const IDS: [Option<&str>; 3] = [None, Some("a"), Some("b")];
         let detector = SessionDetector::new(KEPT, HOUR);
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user, key) = (a_user(), a_credential());
         let mut flat: Vec<(Uuid, Vec<LinkHash>, Option<&str>)> = Vec::new();
         for (from, add, vocabulary, id) in steps {
             let csid = IDS[id];
@@ -430,7 +443,7 @@ proptest::proptest! {
                     .max_by_key(|(_, held, _)| held.len())
                     .map(|(request, _, _)| *request)
             };
-            let info = detector.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), csid);
+            let info = detector.detect(user, key, TENANT, &hashes, hashes.first().copied(), csid);
             proptest::prop_assert_eq!(info.parent_request_id, expected);
             if hashes.is_empty() {
                 continue;
@@ -454,8 +467,8 @@ fn at_the_cap_nothing_goes_and_one_turn_past_it_a_pass_runs() {
     // Ten single-hash turns of ten users: exactly at the cap, all stay.
     let cap = 10 * weight(1);
     let detector = SessionDetector::with_capacity(50, HOUR, cap);
-    let key = Uuid::new_v4();
-    let users: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+    let key = a_credential();
+    let users: Vec<UserId> = (0..10).map(|_| a_user()).collect();
     for (i, &u) in users.iter().enumerate() {
         std::thread::sleep(Duration::from_millis(1));
         detector.record(u, key, Uuid::new_v4(), &baseline(), &h(&[&format!("{i}")]), None);
@@ -480,7 +493,7 @@ fn the_cap_evicts_a_whole_user_and_returns() {
     // from the map — and returns (a guard held across a call on the map
     // would park the thread).
     let detector = std::sync::Arc::new(SessionDetector::with_capacity(1, HOUR, 2 * weight(1)));
-    let (first, middle, second, key_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (first, middle, second, key_id) = (a_user(), a_user(), a_user(), a_credential());
     for (i, user_id) in [first, middle, second].into_iter().enumerate() {
         std::thread::sleep(Duration::from_millis(2));
         let d = detector.clone();
@@ -497,7 +510,7 @@ fn the_cap_evicts_a_whole_user_and_returns() {
 fn a_detector_under_its_cap_evicts_and_counts_nobody() {
     let detector = SessionDetector::with_capacity(1, HOUR, 10 * weight(1));
     for i in 0..3 {
-        detector.record(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), &baseline(), &h(&[&format!("hash_{i}")]), None);
+        detector.record(a_user(), a_credential(), Uuid::new_v4(), &baseline(), &h(&[&format!("hash_{i}")]), None);
     }
     assert_eq!(detector.users(), 3);
     assert_eq!(detector.evicted_users(), 0);
@@ -507,10 +520,10 @@ fn a_detector_under_its_cap_evicts_and_counts_nobody() {
 /// then the user's next turn of the same conversation: `(first, next)`.
 fn next_turn_after_eviction(client_session_id: Option<&str>) -> (SessionInfo, SessionInfo) {
     let detector = SessionDetector::with_capacity(1, HOUR, 2 * weight(1));
-    let (user, key, tenant) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user, key, tenant) = (a_user(), a_credential(), a_tenant());
     let first = detector.detect(user, key, tenant, &h(&["m1"]), root(&["m1"]), client_session_id);
     detector.record(user, key, Uuid::new_v4(), &first, &h(&["m1"]), client_session_id);
-    for (i, other) in [Uuid::new_v4(), Uuid::new_v4()].into_iter().enumerate() {
+    for (i, other) in [a_user(), a_user()].into_iter().enumerate() {
         std::thread::sleep(Duration::from_millis(2));
         detector.record(other, key, Uuid::new_v4(), &baseline(), &h(&[&format!("other_{i}")]), None);
     }
@@ -543,7 +556,7 @@ fn a_pass_forgets_whole_conversations_least_recently_active_first() {
     // One user's long conversation and another's short one, past the cap:
     // dropping the long conversation's older turns alone would free nothing
     // (its newest turn holds the chain); its list goes whole.
-    let (user, other, key) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user, other, key) = (a_user(), a_user(), a_credential());
     // Ten turns and the conversation's counter.
     let cap = 10 * weight(4) + COUNTER_BYTES;
     let detector = SessionDetector::with_capacity(50, HOUR, cap);
@@ -551,7 +564,7 @@ fn a_pass_forgets_whole_conversations_least_recently_active_first() {
     for turn in 0..10 {
         history.extend([format!("{turn}a"), format!("{turn}b"), format!("{turn}c"), format!("{turn}d")]);
         let hashes = h(&history.iter().map(String::as_str).collect::<Vec<_>>());
-        let info = detector.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), None);
+        let info = detector.detect(user, key, TENANT, &hashes, hashes.first().copied(), None);
         detector.record(user, key, Uuid::new_v4(), &info, &hashes, None);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -568,8 +581,8 @@ fn a_snapshot_being_written_does_not_hold_the_ceiling_off() {
     // it forgets, and the snapshot writes only what is still alive.
     let cap = 10 * weight(1);
     let detector = SessionDetector::with_capacity(50, HOUR, cap);
-    let key = Uuid::new_v4();
-    let users: Vec<Uuid> = (0..11).map(|_| Uuid::new_v4()).collect();
+    let key = a_credential();
+    let users: Vec<UserId> = (0..11).map(|_| a_user()).collect();
     for (i, &u) in users[..10].iter().enumerate() {
         std::thread::sleep(Duration::from_millis(1));
         detector.record(u, key, Uuid::new_v4(), &baseline(), &h(&[&format!("{i}")]), None);
@@ -593,24 +606,24 @@ fn a_request_nothing_can_continue_leaves_no_counter() {
     // session takes no counter (the media call is never recorded, so a
     // counter would be held for the TTL with nothing to name it).
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     for _ in 0..3 {
-        assert_eq!(detector.detect(user, key, Uuid::nil(), &[], None, None).turn_number, 0);
+        assert_eq!(detector.detect(user, key, TENANT, &[], None, None).turn_number, 0);
     }
-    let first = detector.detect(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), None);
+    let first = detector.detect(user, key, TENANT, &h(&["a"]), root(&["a"]), None);
     assert!(detector.next_turn.is_empty());
     // The control: its continuation and a client session id each take one.
     detector.record(user, key, Uuid::new_v4(), &first, &h(&["a"]), None);
-    assert_eq!(detector.detect(user, key, Uuid::nil(), &h(&["a", "b"]), root(&["a", "b"]), None).turn_number, 1);
-    detector.detect(user, key, Uuid::nil(), &[], None, Some("cs"));
+    assert_eq!(detector.detect(user, key, TENANT, &h(&["a", "b"]), root(&["a", "b"]), None).turn_number, 1);
+    detector.detect(user, key, TENANT, &[], None, Some("cs"));
     assert_eq!(detector.next_turn.len(), 2);
 }
 
 #[test]
 fn under_the_cap_every_user_keeps_its_entries() {
     let detector = SessionDetector::with_capacity(2, HOUR, 4 * weight(1));
-    let key_id = Uuid::new_v4();
-    for user_id in [Uuid::new_v4(), Uuid::new_v4()] {
+    let key_id = a_credential();
+    for user_id in [a_user(), a_user()] {
         for i in 0..2 {
             detector.record(user_id, key_id, Uuid::new_v4(), &baseline(), &h(&[&format!("hash_{i}")]), None);
         }
@@ -622,9 +635,9 @@ fn under_the_cap_every_user_keeps_its_entries() {
 #[test]
 fn no_cap_keeps_everything() {
     let detector = SessionDetector::with_capacity(50, HOUR, 0);
-    let key = Uuid::new_v4();
+    let key = a_credential();
     for _ in 0..200 {
-        detector.record(Uuid::new_v4(), key, Uuid::new_v4(), &baseline(), &h(&["a", "b"]), None);
+        detector.record(a_user(), key, Uuid::new_v4(), &baseline(), &h(&["a", "b"]), None);
     }
     assert_eq!(detector.entries(), 200);
 }
@@ -658,13 +671,13 @@ fn a_request_repeated_whole_never_grows_a_chain() {
     // A probe or an eval sending one request again and again: each repeat
     // shares the repeated turn's parent, so evicted repeats free their weight.
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
-    let first = detector.detect(user, key, Uuid::nil(), &h(&["s", "u"]), root(&["s", "u"]), None);
+    let (user, key) = (a_user(), a_credential());
+    let first = detector.detect(user, key, TENANT, &h(&["s", "u"]), root(&["s", "u"]), None);
     detector.record(user, key, Uuid::new_v4(), &first, &h(&["s", "u"]), None);
-    let longer = detector.detect(user, key, Uuid::nil(), &h(&["s", "u", "a", "v"]), root(&["s", "u", "a", "v"]), None);
+    let longer = detector.detect(user, key, TENANT, &h(&["s", "u", "a", "v"]), root(&["s", "u", "a", "v"]), None);
     detector.record(user, key, Uuid::new_v4(), &longer, &h(&["s", "u", "a", "v"]), None);
     for _ in 0..200 {
-        let again = detector.detect(user, key, Uuid::nil(), &h(&["s", "u", "a", "v"]), root(&["s", "u", "a", "v"]), None);
+        let again = detector.detect(user, key, TENANT, &h(&["s", "u", "a", "v"]), root(&["s", "u", "a", "v"]), None);
         detector.record(user, key, Uuid::new_v4(), &again, &h(&["s", "u", "a", "v"]), None);
     }
     // No chain deeper than the one turn the repeats extend: 50 listed turns
@@ -681,11 +694,11 @@ fn a_request_repeated_whole_never_grows_a_chain() {
 fn two_turns_continuing_one_turn_get_two_numbers() {
     // A fork, or two requests of one session served together: arrival order.
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
-    let first = detector.detect(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), None);
+    let (user, key) = (a_user(), a_credential());
+    let first = detector.detect(user, key, TENANT, &h(&["a"]), root(&["a"]), None);
     detector.record(user, key, Uuid::new_v4(), &first, &h(&["a"]), None);
-    let left = detector.detect(user, key, Uuid::nil(), &h(&["a", "b"]), root(&["a", "b"]), None);
-    let right = detector.detect(user, key, Uuid::nil(), &h(&["a", "c"]), root(&["a", "c"]), None);
+    let left = detector.detect(user, key, TENANT, &h(&["a", "b"]), root(&["a", "b"]), None);
+    let right = detector.detect(user, key, TENANT, &h(&["a", "c"]), root(&["a", "c"]), None);
     assert_eq!((left.session_id, right.session_id), (first.session_id, first.session_id));
     assert_eq!((left.turn_number, right.turn_number), (1, 2));
     assert_eq!(left.parent_request_id, right.parent_request_id);
@@ -694,23 +707,23 @@ fn two_turns_continuing_one_turn_get_two_numbers() {
 #[test]
 fn a_session_counter_outlives_its_turns_until_the_ttl() {
     let detector = SessionDetector::new(1, Duration::from_millis(50));
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut history = vec!["r".to_string()];
     for turn in 0..3 {
         let names: Vec<&str> = history.iter().map(String::as_str).collect();
-        let info = detector.detect(user, key, Uuid::nil(), &h(&names), root(&names), Some("cs"));
+        let info = detector.detect(user, key, TENANT, &h(&names), root(&names), Some("cs"));
         assert_eq!(info.turn_number, turn);
         detector.record(user, key, Uuid::new_v4(), &info, &h(&names), Some("cs"));
         history.push(format!("{turn}"));
     }
     // Its turns are gone; its counter is not: the thread rewound goes on.
     detector.recent_turns.clear();
-    assert_eq!(detector.detect(user, key, Uuid::nil(), &h(&["r", "x"]), root(&["r"]), Some("cs")).turn_number, 3);
+    assert_eq!(detector.detect(user, key, TENANT, &h(&["r", "x"]), root(&["r"]), Some("cs")).turn_number, 3);
     std::thread::sleep(Duration::from_millis(60));
     detector.prune_expired_users();
     assert!(detector.next_turn.is_empty(), "an idle session's counter goes with the TTL");
     assert_eq!(detector.held_bytes(), 0, "and its weight with it");
-    assert_eq!(detector.detect(user, key, Uuid::nil(), &h(&["r", "x"]), root(&["r"]), Some("cs")).turn_number, 0);
+    assert_eq!(detector.detect(user, key, TENANT, &h(&["r", "x"]), root(&["r"]), Some("cs")).turn_number, 0);
 }
 
 #[test]
@@ -719,23 +732,23 @@ fn the_session_counters_keep_to_a_tenth_of_the_ceiling() {
     // each: past their share, the least recently used go.
     let share = 20;
     let detector = SessionDetector::with_capacity(50, HOUR, share * 10 * COUNTER_BYTES);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
-    let first = detector.detect(user, key, Uuid::nil(), &[], None, Some("first"));
+    let (user, key) = (a_user(), a_credential());
+    let first = detector.detect(user, key, TENANT, &[], None, Some("first"));
     for i in 0..share - 1 {
         // Each a moment after the one before: the pass orders them by use.
         std::thread::sleep(Duration::from_millis(1));
-        detector.detect(user, key, Uuid::nil(), &[], None, Some(&format!("id-{i}")));
+        detector.detect(user, key, TENANT, &[], None, Some(&format!("id-{i}")));
     }
     std::thread::sleep(Duration::from_millis(1));
     // At the share, nothing goes.
     assert_eq!(detector.next_turn.len(), share);
     assert_eq!(detector.held_bytes(), share * COUNTER_BYTES);
-    detector.detect(user, key, Uuid::nil(), &[], None, Some("one-more"));
+    detector.detect(user, key, TENANT, &[], None, Some("one-more"));
     // One past it, the oldest go, down to nine tenths of it; the newest stays.
     assert_eq!(detector.next_turn.len(), share - share / 10);
     assert_eq!(detector.held_bytes(), (share - share / 10) * COUNTER_BYTES);
     assert!(!detector.next_turn.contains_key(&first.session_id));
-    assert!(detector.next_turn.contains_key(&session_id_from_client("one-more", Uuid::nil(), user)));
+    assert!(detector.next_turn.contains_key(&session_id_from_client("one-more", TENANT, user)));
     // Counters used at one instant (a restore stamps them alike): exactly the
     // excess goes, not every one of them.
     let alike = SessionDetector::with_capacity(50, HOUR, share * 10 * COUNTER_BYTES);
@@ -745,7 +758,7 @@ fn the_session_counters_keep_to_a_tenth_of_the_ceiling() {
     }
     alike.held.fetch_add(share * COUNTER_BYTES, Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(1));
-    let newest = alike.detect(user, key, Uuid::nil(), &[], None, Some("newest"));
+    let newest = alike.detect(user, key, TENANT, &[], None, Some("newest"));
     assert_eq!(alike.next_turn.len(), share - share / 10);
     assert!(alike.next_turn.contains_key(&newest.session_id));
 }
@@ -753,14 +766,14 @@ fn the_session_counters_keep_to_a_tenth_of_the_ceiling() {
 // --- Re-sends ---------------------------------------------------------------
 
 /// The request key of a test request whose body is its messages.
-fn key_of(user: Uuid, key: Uuid, names: &[&str], csid: Option<&str>) -> [u8; 32] {
+fn key_of(user: UserId, key: Option<CredentialId>, names: &[&str], csid: Option<&str>) -> [u8; 32] {
     request_key(user, key, csid, "chat_completions", "m", false, names.join("|").as_bytes())
 }
 
 /// Detect and record one request, as the proxy does for every turn, and
 /// keep it served until the returned guard drops.
-fn arrive(d: &SessionDetector, user: Uuid, key: Uuid, names: &[&str], csid: Option<&str>) -> (SessionInfo, ServingGuard) {
-    let served = d.detect_serving(user, key, Uuid::nil(), &h(names), root(names), csid, key_of(user, key, names, csid));
+fn arrive(d: &SessionDetector, user: UserId, key: Option<CredentialId>, names: &[&str], csid: Option<&str>) -> (SessionInfo, ServingGuard) {
+    let served = d.detect_serving(user, key, TENANT, &h(names), root(names), csid, key_of(user, key, names, csid));
     d.record(user, key, Uuid::new_v4(), &served.0, &h(names), csid);
     served
 }
@@ -768,7 +781,7 @@ fn arrive(d: &SessionDetector, user: Uuid, key: Uuid, names: &[&str], csid: Opti
 #[test]
 fn a_resent_first_turn_is_the_same_turn_and_the_next_turn_joins_it() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let (first, held) = arrive(&d, user, key, &["a"], None);
     let (again, resent) = arrive(&d, user, key, &["a"], None);
     assert_eq!((again.session_id, again.turn_number, again.is_baseline), (first.session_id, 0, true));
@@ -782,7 +795,7 @@ fn a_resent_first_turn_is_the_same_turn_and_the_next_turn_joins_it() {
 #[test]
 fn a_resent_later_turn_keeps_its_number_and_parent() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     drop(arrive(&d, user, key, &["a"], None));
     let (second, _held) = arrive(&d, user, key, &["a", "b", "c"], None);
     let (again, _resent) = arrive(&d, user, key, &["a", "b", "c"], None);
@@ -796,7 +809,7 @@ fn a_resent_later_turn_keeps_its_number_and_parent() {
 #[test]
 fn a_resend_under_a_client_session_id_is_not_the_next_turn() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     drop(arrive(&d, user, key, &["a"], Some("cs")));
     let (second, _held) = arrive(&d, user, key, &["a", "b", "c"], Some("cs"));
     let (again, _resent) = arrive(&d, user, key, &["a", "b", "c"], Some("cs"));
@@ -812,21 +825,21 @@ fn equal_session_hashes_of_a_different_request_are_not_a_resend() {
     // `system` or another model: the session hashes match, the request
     // does not.
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     drop(arrive(&d, user, key, &["a"], Some("cs")));
     let (second, _held) = arrive(&d, user, key, &["a", "b", "c"], Some("cs"));
     let other = request_key(user, key, Some("cs"), "responses", "m", false, b"previous_response_id=2");
-    let (next, _g) = d.detect_serving(user, key, Uuid::nil(), &h(&["a", "b", "c"]), root(&["a", "b", "c"]), Some("cs"), other);
+    let (next, _g) = d.detect_serving(user, key, TENANT, &h(&["a", "b", "c"]), root(&["a", "b", "c"]), Some("cs"), other);
     assert_eq!((next.session_id, next.turn_number), (second.session_id, 2));
 }
 
 #[test]
 fn the_same_body_from_another_user_or_key_is_not_a_resend() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let (first, _held) = arrive(&d, user, key, &["a"], None);
-    assert_ne!(arrive(&d, user, Uuid::new_v4(), &["a"], None).0.session_id, first.session_id);
-    assert_ne!(arrive(&d, Uuid::new_v4(), key, &["a"], None).0.session_id, first.session_id);
+    assert_ne!(arrive(&d, user, a_credential(), &["a"], None).0.session_id, first.session_id);
+    assert_ne!(arrive(&d, a_user(), key, &["a"], None).0.session_id, first.session_id);
 }
 
 #[test]
@@ -835,7 +848,7 @@ fn the_same_request_once_the_original_is_over_is_asked_again() {
     // a copy refused or failed: once nothing serves the original, the same
     // request is the conversation asking again.
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let (first, held) = arrive(&d, user, key, &["a"], None);
     // The control: while it is served, the same request is a re-send.
     let (again, resent) = arrive(&d, user, key, &["a"], None);
@@ -858,7 +871,7 @@ fn copies_arriving_together_take_one_turn_number() {
     // conversation's next turn follows the one they share.
     for _ in 0..20 {
         let d = std::sync::Arc::new(SessionDetector::new(20, HOUR));
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user, key) = (a_user(), a_credential());
         drop(arrive(&d, user, key, &["a"], Some("cs")));
         let start = std::sync::Arc::new(std::sync::Barrier::new(8));
         let copies: Vec<_> = (0..8)
@@ -866,7 +879,7 @@ fn copies_arriving_together_take_one_turn_number() {
                 let (d, start) = (d.clone(), start.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    d.detect_serving(user, key, Uuid::nil(), &h(&["a", "b"]), root(&["a", "b"]), Some("cs"), key_of(user, key, &["a", "b"], Some("cs")))
+                    d.detect_serving(user, key, TENANT, &h(&["a", "b"]), root(&["a", "b"]), Some("cs"), key_of(user, key, &["a", "b"], Some("cs")))
                 })
             })
             .collect();
@@ -883,14 +896,14 @@ fn copies_arriving_together_get_one_turn() {
     // must win, or two simultaneous first turns open two sessions.
     for _ in 0..50 {
         let d = std::sync::Arc::new(SessionDetector::new(20, HOUR));
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user, key) = (a_user(), a_credential());
         let start = std::sync::Arc::new(std::sync::Barrier::new(8));
         let copies: Vec<_> = (0..8)
             .map(|_| {
                 let (d, start) = (d.clone(), start.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    d.detect_serving(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), None, key_of(user, key, &["a"], None))
+                    d.detect_serving(user, key, TENANT, &h(&["a"]), root(&["a"]), None, key_of(user, key, &["a"], None))
                 })
             })
             .collect();
@@ -911,13 +924,13 @@ fn snapshot(d: &SessionDetector) -> Vec<u8> {
 #[test]
 fn a_snapshot_restores_every_turn_once_and_matching_goes_on() {
     let d = SessionDetector::new(3, HOUR);
-    let (user, other, key) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user, other, key) = (a_user(), a_user(), a_credential());
     let mut names: Vec<String> = Vec::new();
     let mut last = None;
     for turn in 0..6 {
         names.push(format!("m{turn}"));
         let hashes = h(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        let info = d.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), Some("cs"));
+        let info = d.detect(user, key, TENANT, &hashes, hashes.first().copied(), Some("cs"));
         let request = Uuid::new_v4();
         d.record(user, key, request, &info, &hashes, Some("cs"));
         last = Some((info, request));
@@ -942,14 +955,32 @@ fn a_snapshot_restores_every_turn_once_and_matching_goes_on() {
     // The conversation goes on where it was, numbered after its last turn.
     let (last_info, last_request) = last.unwrap();
     names.push("m6".into());
-    let next = restored.detect(user, key, Uuid::nil(), &h(&names.iter().map(String::as_str).collect::<Vec<_>>()), names.first().map(|n| LinkHash::of(n)), Some("cs"));
+    let next = restored.detect(user, key, TENANT, &h(&names.iter().map(String::as_str).collect::<Vec<_>>()), names.first().map(|n| LinkHash::of(n)), Some("cs"));
     assert_eq!((next.session_id, next.parent_request_id, next.turn_number, next.is_baseline), (last_info.session_id, Some(last_request), 6, false));
+}
+
+/// The ids are written bare, a missing credential as the nil UUID, and read back
+/// as they were.
+#[test]
+fn a_snapshot_names_a_user_and_its_credential_by_their_uuids() {
+    let user = a_user();
+    for (credential, written) in [(a_credential(), None), (None, Some(Uuid::nil()))] {
+        let written = written.or(credential.map(CredentialId::uuid)).unwrap();
+        let d = SessionDetector::new(3, HOUR);
+        d.record(user, credential, Uuid::new_v4(), &baseline(), &h(&["a"]), None);
+        let text = String::from_utf8(snapshot(&d)).unwrap();
+        let line = format!("{{\"user\":{{\"user_id\":\"{user}\",\"key_id\":\"{written}\",\"turns\":[0]}}}}");
+        assert_eq!(text.lines().last(), Some(line.as_str()));
+        let restored = SessionDetector::new(3, HOUR);
+        restored.import_from(text.as_bytes()).expect("restore");
+        assert_eq!(listed(&restored, user, credential), vec![h(&["a"])]);
+    }
 }
 
 #[test]
 fn a_snapshot_that_does_not_read_restores_nothing() {
     let d = SessionDetector::new(3, HOUR);
-    d.record(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), &baseline(), &h(&["a"]), None);
+    d.record(a_user(), a_credential(), Uuid::new_v4(), &baseline(), &h(&["a"]), None);
     let written = String::from_utf8(snapshot(&d)).unwrap();
     // The control: the file as written restores.
     assert!(SessionDetector::new(3, HOUR).import_from(written.as_bytes()).is_ok());
@@ -971,8 +1002,8 @@ fn a_restore_past_the_cap_forgets_whole_users() {
     // Restored turns share one stamp: past the cap, users go whole until the
     // weight is under nine tenths of it.
     let source = SessionDetector::new(50, HOUR);
-    let key_id = Uuid::new_v4();
-    let users: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let key_id = a_credential();
+    let users: Vec<UserId> = (0..3).map(|_| a_user()).collect();
     for &u in &users {
         for i in 0..4 {
             let info = SessionInfo { turn_number: i, ..baseline() };
@@ -994,12 +1025,12 @@ fn a_user_holding_most_of_the_ceiling_is_forgotten_before_the_others() {
     // every other user (each pass would otherwise forget them all to keep it).
     let cap = 10 * weight(1);
     let detector = SessionDetector::with_capacity(50, HOUR, cap);
-    let key = Uuid::new_v4();
-    let others: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let key = a_credential();
+    let others: Vec<UserId> = (0..3).map(|_| a_user()).collect();
     for (i, &u) in others.iter().enumerate() {
         detector.record(u, key, Uuid::new_v4(), &baseline(), &h(&[&format!("{i}")]), None);
     }
-    let heavy = Uuid::new_v4();
+    let heavy = a_user();
     let names: Vec<String> = (0..cap / 32 + 1).map(|i| format!("m{i}")).collect();
     detector.record(heavy, key, Uuid::new_v4(), &baseline(), &h(&names.iter().map(String::as_str).collect::<Vec<_>>()), None);
     assert!(listed(&detector, heavy, key).is_empty());
@@ -1009,12 +1040,12 @@ fn a_user_holding_most_of_the_ceiling_is_forgotten_before_the_others() {
     // The control: past the ceiling, a recording user under half of it goes
     // last — the least recently active other goes.
     let detector = SessionDetector::with_capacity(50, HOUR, cap);
-    let others: Vec<Uuid> = (0..9).map(|_| Uuid::new_v4()).collect();
+    let others: Vec<UserId> = (0..9).map(|_| a_user()).collect();
     for (i, &u) in others.iter().enumerate() {
         std::thread::sleep(Duration::from_millis(1));
         detector.record(u, key, Uuid::new_v4(), &baseline(), &h(&[&format!("{i}")]), None);
     }
-    let light = Uuid::new_v4();
+    let light = a_user();
     detector.record(light, key, Uuid::new_v4(), &baseline(), &h(&["l1", "l2"]), None);
     assert_eq!(listed(&detector, light, key), vec![h(&["l1", "l2"])]);
     assert!(listed(&detector, others[0], key).is_empty());
@@ -1024,8 +1055,8 @@ fn a_user_holding_most_of_the_ceiling_is_forgotten_before_the_others() {
 #[test]
 fn a_restore_keeps_the_most_recent_users_their_age_and_the_ceiling() {
     let source = SessionDetector::new(50, HOUR);
-    let key = Uuid::new_v4();
-    let users: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let key = a_credential();
+    let users: Vec<UserId> = (0..3).map(|_| a_user()).collect();
     // Each user one turn of 40 messages: heavy enough beside the counters.
     let turn = |i: usize| h(&(0..40).map(|m| format!("{i}-{m}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
     for (i, &u) in users.iter().enumerate() {
@@ -1058,7 +1089,7 @@ fn a_restore_keeps_the_most_recent_users_their_age_and_the_ceiling() {
 #[test]
 fn a_turn_past_its_ttl_while_the_gateway_was_down_is_not_restored() {
     let source = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     source.record(user, key, Uuid::new_v4(), &baseline(), &h(&["a"]), None);
     let written = String::from_utf8(snapshot(&source)).unwrap();
     // The control: restored as written.
@@ -1078,14 +1109,14 @@ fn a_history_cut_under_its_client_session_id_stays_in_its_session() {
     // A sliding window: once full, each request drops the oldest exchange, so
     // none extends the one before; each is a baseline of the same session.
     let detector = SessionDetector::new(50, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let mut history: Vec<String> = Vec::new();
     let mut session = None;
     for step in 0..8 {
         history.push(format!("ask {step}"));
         let window: Vec<&str> = history.iter().rev().take(4).rev().map(String::as_str).collect();
         let hashes = h(&window);
-        let info = detector.detect(user, key, Uuid::nil(), &hashes, root(&window), Some("window"));
+        let info = detector.detect(user, key, TENANT, &hashes, root(&window), Some("window"));
         assert_eq!(*session.get_or_insert(info.session_id), info.session_id, "step {step}");
         detector.record(user, key, Uuid::new_v4(), &info, &hashes, Some("window"));
         history.push(format!("answer {step}"));
@@ -1093,37 +1124,37 @@ fn a_history_cut_under_its_client_session_id_stays_in_its_session() {
     // Under another client session id, or with only its opening in common
     // (a new conversation opening with a message seen before): another session.
     let cut = h(&["ask 6", "answer 6"]);
-    assert_ne!(detector.detect(user, key, Uuid::nil(), &cut, root(&["ask 6"]), Some("other")).session_id, session.unwrap());
+    assert_ne!(detector.detect(user, key, TENANT, &cut, root(&["ask 6"]), Some("other")).session_id, session.unwrap());
     let lone = h(&["ask 6", "something new"]);
-    assert_ne!(detector.detect(user, key, Uuid::nil(), &lone, root(&["ask 6"]), Some("window")).session_id, session.unwrap());
-    assert_ne!(detector.detect(user, key, Uuid::nil(), &h(&["ask 6"]), root(&["ask 6"]), Some("window")).session_id, session.unwrap());
+    assert_ne!(detector.detect(user, key, TENANT, &lone, root(&["ask 6"]), Some("window")).session_id, session.unwrap());
+    assert_ne!(detector.detect(user, key, TENANT, &h(&["ask 6"]), root(&["ask 6"]), Some("window")).session_id, session.unwrap());
 }
 
 #[test]
 fn a_cut_history_is_found_across_the_parts_a_chain_shares() {
     // The two messages straddle a turn and its parent: still side by side.
     let detector = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let first = h(&["a", "b"]);
-    let one = detector.detect(user, key, Uuid::nil(), &first, root(&["a"]), Some("s"));
+    let one = detector.detect(user, key, TENANT, &first, root(&["a"]), Some("s"));
     detector.record(user, key, Uuid::new_v4(), &one, &first, Some("s"));
     let second = h(&["a", "b", "c", "d"]);
-    let two = detector.detect(user, key, Uuid::nil(), &second, root(&["a"]), Some("s"));
+    let two = detector.detect(user, key, TENANT, &second, root(&["a"]), Some("s"));
     detector.record(user, key, Uuid::new_v4(), &two, &second, Some("s"));
-    let cut = detector.detect(user, key, Uuid::nil(), &h(&["b", "c", "e"]), root(&["b"]), Some("s"));
+    let cut = detector.detect(user, key, TENANT, &h(&["b", "c", "e"]), root(&["b"]), Some("s"));
     assert_eq!((cut.session_id, cut.is_baseline, cut.parent_request_id), (one.session_id, true, None));
 }
 
 /// The session named for a request refused before it was served.
-fn refuse(d: &SessionDetector, user: Uuid, key: Uuid, names: &[&str], csid: Option<&str>) -> Uuid {
-    d.conversation_of_refused(user, key, Uuid::nil(), &h(names), root(names), csid, key_of(user, key, names, csid))
+fn refuse(d: &SessionDetector, user: UserId, key: Option<CredentialId>, names: &[&str], csid: Option<&str>) -> Uuid {
+    d.conversation_of_refused(user, key, TENANT, &h(names), root(names), csid, key_of(user, key, names, csid))
 }
 
 #[test]
 fn a_refused_first_turn_and_its_retry_are_one_session_and_turn_zero() {
     for csid in [None, Some("cs")] {
         let d = SessionDetector::new(20, HOUR);
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user, key) = (a_user(), a_credential());
         let refused = refuse(&d, user, key, &["a"], csid);
         assert_eq!(refuse(&d, user, key, &["a"], csid), refused, "each attempt names the same session");
         let (served, held) = arrive(&d, user, key, &["a"], csid);
@@ -1141,8 +1172,8 @@ fn a_refused_first_turn_and_its_retry_are_one_session_and_turn_zero() {
 fn a_refused_later_turn_leaves_its_number_and_parent_to_the_retry() {
     for csid in [None, Some("cs")] {
         let d = SessionDetector::new(20, HOUR);
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
-        let first = d.detect(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), csid);
+        let (user, key) = (a_user(), a_credential());
+        let first = d.detect(user, key, TENANT, &h(&["a"]), root(&["a"]), csid);
         let first_request = Uuid::new_v4();
         d.record(user, key, first_request, &first, &h(&["a"]), csid);
         for _ in 0..3 {
@@ -1157,7 +1188,7 @@ fn a_refused_later_turn_leaves_its_number_and_parent_to_the_retry() {
 #[test]
 fn a_refused_copy_of_a_request_being_served_names_its_session() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let (serving, _held) = arrive(&d, user, key, &["a"], None);
     assert_eq!(refuse(&d, user, key, &["a"], None), serving.session_id);
 }
@@ -1165,11 +1196,11 @@ fn a_refused_copy_of_a_request_being_served_names_its_session() {
 #[test]
 fn a_remembered_refusal_opens_one_session_for_its_own_request_only() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let refused = refuse(&d, user, key, &["a"], None);
     // Another key's same body, and another user's, are other requests.
-    assert_ne!(arrive(&d, user, Uuid::new_v4(), &["a"], None).0.session_id, refused);
-    assert_ne!(arrive(&d, Uuid::new_v4(), key, &["a"], None).0.session_id, refused);
+    assert_ne!(arrive(&d, user, a_credential(), &["a"], None).0.session_id, refused);
+    assert_ne!(arrive(&d, a_user(), key, &["a"], None).0.session_id, refused);
     let (retry, held) = arrive(&d, user, key, &["a"], None);
     assert_eq!(retry.session_id, refused);
     drop(held);
@@ -1180,9 +1211,9 @@ fn a_remembered_refusal_opens_one_session_for_its_own_request_only() {
 #[test]
 fn a_request_that_failed_after_its_detection_hands_its_session_to_its_retry() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let request = key_of(user, key, &["a"], None);
-    let (failed, held) = d.detect_serving(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), None, request);
+    let (failed, held) = d.detect_serving(user, key, TENANT, &h(&["a"]), root(&["a"]), None, request);
     assert!(failed.opens_unnamed(None) && !failed.opens_unnamed(Some("cs")));
     d.not_served(request, failed.session_id);
     drop(held);
@@ -1193,7 +1224,7 @@ fn a_request_that_failed_after_its_detection_hands_its_session_to_its_retry() {
 #[test]
 fn a_request_that_got_no_answer_hands_its_session_on_by_its_guard() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let (failed, held) = arrive(&d, user, key, &["a"], None);
     // It was recorded as a turn, as a request that was sent is.
     d.record(user, key, Uuid::new_v4(), &failed, &h(&["a"]), None);
@@ -1214,7 +1245,7 @@ fn a_request_that_got_no_answer_hands_its_session_on_by_its_guard() {
 #[test]
 fn a_request_served_by_another_copy_is_not_remembered() {
     let d = SessionDetector::new(20, HOUR);
-    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, key) = (a_user(), a_credential());
     let request = key_of(user, key, &["a"], None);
     let (first, first_held) = arrive(&d, user, key, &["a"], None);
     let (copy, copy_held) = arrive(&d, user, key, &["a"], None);

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::tenant::{IngestConn, Scoped};
+use crate::db::tenant::{IngestConn, Scoped, TenantId};
 
 /// Store system prompts (`{tenant_id, hash, prompt, content_size}` elements,
 /// any tenants, in key order); a prompt already stored is left as it is, and
@@ -35,7 +35,7 @@ pub(crate) async fn insert_prompts_jsonb(conn: &mut IngestConn, payload: &serde_
 /// trip. A hash the tenant holds no prompt for is absent from the map.
 pub(crate) async fn get_many(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     hashes: &[String],
 ) -> sqlx::Result<HashMap<String, String>> {
     if hashes.is_empty() {
@@ -44,7 +44,7 @@ pub(crate) async fn get_many(
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT hash, prompt FROM system_prompts WHERE tenant_id = $1 AND hash = ANY($2::text[])",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(hashes)
     .fetch_all(&mut *conn)
     .await?;

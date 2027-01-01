@@ -20,11 +20,13 @@ use streamscope_client_templates::skill::{self, SkillError, SkillFact, SkillFile
 use streamscope_client_templates::trust::{is_skill_hash, skill_hash};
 use streamscope_mcp_auth::ssrf::Egress;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::AdminState;
-use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn};
+use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 
 /// The largest repository archive read: the largest official one is 40 MB.
@@ -277,7 +279,7 @@ async fn load_skill(conn: &mut Scoped, id: Uuid) -> Result<LibrarySkill, ApiErro
 #[utoipa::path(
     get,
     operation_id = "list_skills",
-    path = "/api/v1/admin/skills",
+    path = "/skills",
     tag = "Skills",
     params(SkillsQuery),
     responses(
@@ -310,7 +312,7 @@ pub async fn list(mut db: TenantConn, Query(q): Query<SkillsQuery>) -> Result<Js
 #[utoipa::path(
     get,
     operation_id = "get_skill",
-    path = "/api/v1/admin/skills/{id}",
+    path = "/skills/{id}",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The skill")),
     responses(
@@ -378,7 +380,7 @@ fn changes(old: &SkillFiles, new: &SkillFiles) -> Vec<SkillFileChange> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/skill-versions/{id}",
+    path = "/skill-versions/{id}",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The version"), SkillReviewQuery),
     responses(
@@ -429,7 +431,7 @@ async fn load_version(conn: &mut Scoped, id: Uuid) -> Result<SkillVersion, ApiEr
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/skill-versions/{id}/file",
+    path = "/skill-versions/{id}/file",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The version"), SkillFileQuery),
     responses(
@@ -567,7 +569,7 @@ async fn fetch(folder: &GithubFolder) -> Result<(Checked, String), ApiError> {
             ApiError::bad_request(format!("the repository is over {} MB: send the skill's folder as a ZIP", REPOSITORY_MAX_BYTES / (1024 * 1024)))
                 .code(ApiErrorCode::SkillInvalid)
         }
-        e => unreachable(e.to_string()),
+        e @ streamscope_core::http_body::CappedReadError::Transport(_) => unreachable(e.to_string()),
     })?;
     let path = folder.folder.clone();
     let (checked, commit) = reading(move || {
@@ -617,7 +619,7 @@ pub(super) struct Source {
 /// Returns the skill's id and the version's.
 pub(super) async fn store(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     checked: &Checked,
     source: Option<&Source>,
     requested: bool,
@@ -630,7 +632,7 @@ pub(super) async fn store(
         "INSERT INTO skill_library (tenant_id, name, description, publisher, licence, source) VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (tenant_id, name, source) WHERE NOT suppressed DO UPDATE SET updated_at = now() RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&checked.header.name)
     .bind(text(&checked.header.description, 1024))
     .bind(source.map_or("", |s| s.publisher.as_str()))
@@ -652,7 +654,7 @@ pub(super) async fn store(
            requested = skill_versions.requested AND EXCLUDED.requested \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(skill_id)
     .bind(&checked.hash)
     .bind(&checked.archive)
@@ -669,7 +671,7 @@ pub(super) async fn store(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/skills/actions/import",
+    path = "/skills/actions/import",
     tag = "Skills",
     request_body = ImportSkillRequest,
     responses(
@@ -699,7 +701,7 @@ pub async fn import(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/skills/actions/upload",
+    path = "/skills/actions/upload",
     tag = "Skills",
     request_body(content = Vec<u8>, content_type = "application/zip", description = "The skill's folder as a ZIP, under 2 MB"),
     responses(
@@ -729,7 +731,7 @@ async fn bring_in(
     source: Option<&Source>,
 ) -> Result<(StatusCode, Json<AddedSkill>), ApiError> {
     let what = "failed to store the skill";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let (id, version_id) = store(&mut tx, tenant_id, checked, source, false).await?;
     let skill = load_skill(&mut tx, id).await?;
@@ -740,7 +742,7 @@ async fn bring_in(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/skill-versions/{id}/actions/fetch",
+    path = "/skill-versions/{id}/actions/fetch",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The version")),
     responses(
@@ -785,7 +787,7 @@ pub async fn fetch_version(
 #[utoipa::path(
     delete,
     operation_id = "delete_skill",
-    path = "/api/v1/admin/skills/{id}",
+    path = "/skills/{id}",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The skill")),
     responses(
@@ -837,7 +839,7 @@ pub async fn delete(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Act
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/skill-blocks",
+    path = "/skill-blocks",
     tag = "Skills",
     params(PageQuery),
     responses(
@@ -861,7 +863,7 @@ pub async fn list_blocks(mut db: TenantConn, Query(q): Query<PageQuery>) -> Resu
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/skill-blocks",
+    path = "/skill-blocks",
     tag = "Skills",
     request_body = CreateSkillBlock,
     responses(
@@ -914,7 +916,7 @@ pub(super) fn block_reason(reason: &str) -> Result<&str, ApiError> {
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/skill-blocks/{id}",
+    path = "/skill-blocks/{id}",
     tag = "Skills",
     params(("id" = Uuid, Path, description = "The block")),
     responses(
@@ -935,6 +937,20 @@ pub async fn delete_block(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Js
         return Err(ApiError::not_found("block not found", ApiErrorCode::SkillNotFound));
     }
     Ok(Json(ActionResponse::ok()))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list))
+        .routes(routes!(import))
+        .routes(routes!(upload))
+        .routes(routes!(get_one, delete))
+        .routes(routes!(review))
+        .routes(routes!(file))
+        .routes(routes!(fetch_version))
+        .routes(routes!(list_blocks, create_block))
+        .routes(routes!(delete_block))
 }
 
 #[cfg(test)]

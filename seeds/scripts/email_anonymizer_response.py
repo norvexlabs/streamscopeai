@@ -1,9 +1,8 @@
 # name = "email_anonymizer_response"
-# description = "Tutorial: anonymizes email addresses in LLM response text. Replaces any email (e.g. john@company.com) with anonymous@anonymous.org before the client receives it. Disabled by default — enable to activate."
+# description = "Tutorial: anonymizes email addresses in LLM response text. Replaces any email (e.g. john@company.com) with anonymous@anonymous.org before the client receives it."
 # phase = "response"
 # scope = "text"
 # priority = 100
-# enabled = false
 # app_filter = "!streamscope-agent"
 # trigger_regex = "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
 # match_mode = "span"

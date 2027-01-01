@@ -3,7 +3,6 @@
 # phase = "response"
 # scope = "tool"
 # priority = 100
-# enabled = false
 
 import json
 

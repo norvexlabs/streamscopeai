@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { askOutcomeLabel } from '#lib/askOutcome.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatDuration, formatBytes, formatNumber, formatDateTime } from '#lib/formatters.js';
@@ -9,7 +9,7 @@
 
   let slug = $derived(page.params.slug ?? '');
   import Badge from '#lib/components/Badge.svelte';
-  import { detailBadges, guardrailsOfCall } from '#lib/badges.js';
+  import { detailBadges } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
@@ -22,10 +22,16 @@
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import { adminApi } from '#lib/api-client.js';
   import { portalApi } from '#lib/portal-client.js';
-  import { fetchAllPages } from '#lib/api-helpers.js';
-  import { isProgram, programWindow, type ProgramCall } from '#lib/programCalls.js';
-  import { RULE_ACTIONS, riskLabel } from '#lib/toolRuleWords.js';
+  import { extractError } from '#lib/api-helpers.js';
+  import type { ProgramCall } from '#lib/programCalls.js';
+  import { RULE_ACTIONS } from '#lib/toolRuleWords.js';
   import { m } from '#lib/paraglide/messages.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import RiskChip from '#lib/components/events/RiskChip.svelte';
+  import type { IconName, Tone } from '#lib/icons.js';
 
   type McpAuditLogEntry = components['schemas']['McpAuditLogEntry'];
   type McpTransformDiff = components['schemas']['McpTransformDiff'];
@@ -56,88 +62,46 @@
   // chain unions. `policy_classification` etc. surface as named branches.
   let diff = $derived<McpTransformDiff | null>(row.transform_diff ?? null);
 
-  // The McpCallEvent component already knows how to render `tools/call` /
-  // `prompts/get` / `resources/read` payloads via ToolCallEvent /
-  // ToolResultEvent — feed it the same shape the session view uses.
-  const eventOf = (row: McpAuditLogEntry) => ({
-    type: 'mcp_call' as const,
-    request_id: row.request_id,
-    timestamp: row.timestamp,
-    turn: 0,
-    method: row.method,
-    tool_id: row.tool_id ?? null,
-    prompt_id: row.prompt_id ?? null,
-    resource_uri: row.resource_uri ?? null,
-    program_request_id: row.program_request_id ?? null,
-    virtual_server_slug: row.virtual_server_slug ?? null,
-    upstream_server_name: row.upstream_server_name ?? null,
-    status_code: row.status_code ?? null,
-    error_code: row.error_code ?? null,
-    error_message: row.error_message ?? null,
-    latency_ms: row.latency_total_ms ?? null,
-    transform_diff: row.transform_diff ?? null,
-    params: row.params,
-    result: row.result,
-  });
-  let callEvent = $derived(eventOf(row));
-
   // The portal workspace being viewed rides every read and link.
   const viewedWorkspace = portalWorkspace();
 
-  // The calls a program made, oldest first: rows of their own in the list, and
-  // read here because the list's page may not hold them.
-  let programCalls = $state<ProgramCall[]>([]);
-  let programCallsFailed = $state(false);
-  $effect(() => {
-    let cancelled = false;
-    programCalls = [];
-    programCallsFailed = false;
-    if (!isProgram(row)) return;
-    const query = { kind: 'mcp' as const, program_request_id: row.request_id, ...programWindow(row) };
-    void (async () => {
-      try {
-        const rows = await fetchAllPages((offset, limit) =>
-          selfScoped
-            ? portalApi.GET('/api/v1/portal/audit', { params: { query: { ...query, ...workspaceQuery(viewedWorkspace()), offset, limit } } })
-            : adminApi.GET('/api/v1/admin/audit', { params: { query: { ...query, offset, limit } } }),
-          100,
-        );
-        if (cancelled) return;
-        programCalls = rows
-          .flatMap((r) => (r.kind === 'mcp' ? [{ ...eventOf(r), guardrails: guardrailsOfCall(r.transform_diff?.guardrail_steps, r.badges, r.tool_id ?? '') }] : []))
-          .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-      } catch {
-        if (!cancelled) programCallsFailed = true;
-      }
-    })();
-    return () => { cancelled = true; };
-  });
-
-  function riskClasses(risk: string): string {
-    switch (risk) {
-      case 'danger':
-        return 'bg-(--error-bg) border-(--error)/30 text-(--error)';
-      case 'caution':
-        return 'bg-(--warning-bg) border-(--warning-border) text-(--warning)';
-      case 'safe':
-        return 'bg-(--success-bg) border-(--success-border) text-(--tag-teal-text)';
-      default:
-        return 'bg-(--bg-elevated) border-(--border) text-(--text-secondary)';
+  // The call as a session shows it, then the calls its program made, oldest
+  // first: the events of its trace, built where a session's are.
+  let events = $state.raw<ProgramCall[]>([]);
+  const callEvent = $derived(events[0]);
+  /** Why the content could not be read. */
+  let unread = $state('');
+  // Only the latest read is kept: the answer for a row that is gone is dropped.
+  let gen = 0;
+  async function loadCall(requestId: string) {
+    const mine = ++gen;
+    events = [];
+    unread = '';
+    try {
+      const { data, error } = selfScoped
+        ? await portalApi.GET('/api/v1/portal/audit/{request_id}', { params: { path: { request_id: requestId }, query: workspaceQuery(viewedWorkspace()) } })
+        : await adminApi.GET('/api/v1/admin/traces/{request_id}', { params: { path: { request_id: requestId }, query: { format: 'parsed_raw' } } });
+      if (mine !== gen) return;
+      const calls = (data?.events ?? []).filter((e): e is ProgramCall => e.type === 'mcp_call');
+      // What was found in the call itself is said at the head of this page.
+      events = calls.map((e, i) => (i === 0 ? { ...e, guardrails: [] } : e));
+      if (calls.length === 0) unread = extractError(error, m.common_load_failed());
+    } catch (e: unknown) {
+      if (mine === gen) unread = extractError(e, m.common_load_failed());
     }
   }
+  $effect(() => {
+    const id = row.request_id;
+    untrack(() => void loadCall(id));
+    return () => { gen++; };
+  });
 
-  function actionClasses(action: string): string {
-    switch (action) {
-      case 'block':
-        return 'bg-(--error-bg) border-(--error)/30 text-(--error)';
-      case 'ask':
-      case 'replace':
-        return 'bg-(--warning-bg) border-(--warning-border) text-(--warning)';
-      case 'classify':
-        return 'bg-(--tag-indigo-bg) text-(--tag-indigo-text) border-current/30';
-      default:
-        return 'bg-(--bg-elevated) border-(--border) text-(--text-secondary)';
-    }
+  /** What a rule did, as a state. An observing policy's block was not applied:
+   *  never the red of a refusal. */
+  function actionState(action: string, notApplied: boolean): { tone: Tone; icon: IconName } {
+    if (action === 'block' && !notApplied) return { tone: 'error', icon: 'blocked' };
+    if (notApplied || action === 'block' || action === 'ask' || action === 'replace') return { tone: 'warning', icon: 'errorCircle' };
+    return { tone: 'neutral', icon: 'info' };
   }
 
   function listChangedLabel(kind: string): string {
@@ -272,35 +236,34 @@
   <!-- ─── Transform Summary (typed McpTransformDiff) ──────────────── -->
   {#if diff}
     {#if diff.policy_classification}
+      {const did = $derived(actionState(diff.policy_classification.action, !!diff.policy_classification.not_applied))}
       <div class="rounded-lg border border-(--border) bg-(--bg-primary)/60 p-3 space-y-2">
         <div class="flex items-center gap-2 flex-wrap">
-          <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_policy()}</span>
-          <span class="px-2 py-0.5 rounded-sm text-[10px] font-medium border {riskClasses(diff.policy_classification.risk)}">
-            {riskLabel(diff.policy_classification.risk)}
-          </span>
-          <!-- An observing policy's block was not applied: never the red of a refusal. -->
-          <span class="px-2 py-0.5 rounded-sm text-[10px] font-medium border {actionClasses(diff.policy_classification.not_applied ? 'replace' : diff.policy_classification.action)}">
-            {RULE_ACTIONS[diff.policy_classification.action as keyof typeof RULE_ACTIONS] ?? diff.policy_classification.action}
-          </span>
+          <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_policy()}</span>
+          <RiskChip risk={diff.policy_classification.risk} />
+          <StatusChip
+            label={RULE_ACTIONS[diff.policy_classification.action as keyof typeof RULE_ACTIONS] ?? diff.policy_classification.action}
+            icon={did.icon}
+            tone={did.tone} />
           {#if diff.policy_classification.asked}
             <span class="text-[11px] text-(--text-primary)">{askOutcomeLabel(diff.policy_classification.asked)}</span>
           {:else if diff.policy_classification.not_applied}
-            <span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>
+            <TagBadge color="amber">{m.conv_not_applied()}</TagBadge>
           {/if}
           {#if diff.policy_classification.tool_id}
-            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-primary)">
+            <TagBadge class="font-mono">
               {diff.policy_classification.tool_id}
-            </code>
+            </TagBadge>
           {/if}
           {#if diff.policy_classification.rule_id}
-            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_rule_id()}>
+            <TagBadge class="font-mono" title={m.audit_detail_rule_id()}>
               {diff.policy_classification.rule_id}
-            </code>
+            </TagBadge>
           {/if}
           {#if diff.policy_classification.profile_id}
-            <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_profile_id()}>
+            <TagBadge class="font-mono" title={m.audit_detail_profile_id()}>
               {m.audit_detail_profile({ id: diff.policy_classification.profile_id })}
-            </code>
+            </TagBadge>
           {/if}
         </div>
         {#if diff.policy_classification.title}
@@ -313,10 +276,10 @@
           <div class="text-xs text-(--text-secondary)">{m.browse_detail_rewritten_by({ rule: diff.policy_classification.rewritten_by })}</div>
         {/if}
         {#if diff.policy_classification.would_rewrite}
-          <div class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.browse_detail_would_rewrite()}</div>
+          <div class="text-xs font-semibold text-(--warning)">{m.browse_detail_would_rewrite()}</div>
           <pre class="text-[11px] font-mono text-(--text-secondary) whitespace-pre-wrap break-all max-h-48 overflow-y-auto">{JSON.stringify(diff.policy_classification.would_rewrite, null, 2)}</pre>
         {:else if diff.policy_classification.would_rewrite_omitted_bytes}
-          <div class="text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(diff.policy_classification.would_rewrite_omitted_bytes) })}</div>
+          <div class="text-xs text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(diff.policy_classification.would_rewrite_omitted_bytes) })}</div>
         {/if}
       </div>
     {/if}
@@ -329,57 +292,57 @@
 
     {#if diff.mcp_stream}
       <div class="flex flex-wrap items-center gap-3 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_stream()}</span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_sampling_requests_hint()}>
+        <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_stream()}</span>
+        <TagBadge class="font-mono" title={m.mcp_stream_sampling_requests_hint()}>
           sampling: {diff.mcp_stream.sampling_requests}
-        </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_elicitation_requests_hint()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.mcp_stream_elicitation_requests_hint()}>
           elicitation: {diff.mcp_stream.elicitation_requests}
-        </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_log_hint()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.mcp_stream_log_hint()}>
           <!-- i18n-ok: the notification's own name -->
           log: {diff.mcp_stream.log_notifications}
-        </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_list_changed_hint()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.mcp_stream_list_changed_hint()}>
           list_changed: {diff.mcp_stream.list_changed_notifications}
-        </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_elicitation_complete_hint()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.mcp_stream_elicitation_complete_hint()}>
           elicit_complete: {diff.mcp_stream.elicitation_complete_notifications}
-        </span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono" title={m.mcp_stream_bytes_hint()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.mcp_stream_bytes_hint()}>
           {m.mcp_stream_bytes({ size: formatBytes(diff.mcp_stream.stream_bytes) })}
-        </span>
+        </TagBadge>
       </div>
     {/if}
 
     {#if diff.mcp_server_initiated}
       <div class="flex items-center gap-2 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_server_initiated()}</span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono">
+        <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_server_initiated()}</span>
+        <TagBadge class="font-mono">
           {diff.mcp_server_initiated.method}
-        </span>
-        <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-secondary)" title={m.audit_detail_rpc_id()}>
+        </TagBadge>
+        <TagBadge class="font-mono" title={m.audit_detail_rpc_id()}>
           id: {JSON.stringify(diff.mcp_server_initiated.rpc_id)}
-        </code>
+        </TagBadge>
       </div>
     {/if}
 
     {#if diff.mcp_list_changed}
       <div class="flex items-center gap-2 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_list_changed()}</span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary) font-mono">
+        <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_list_changed()}</span>
+        <TagBadge class="font-mono">
           {listChangedLabel(diff.mcp_list_changed.kind)}
-        </span>
+        </TagBadge>
       </div>
     {/if}
 
     {#if diff.mcp_elicitation_complete}
       <div class="flex items-center gap-2 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_elicitation_complete()}</span>
+        <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_elicitation_complete()}</span>
         {#if diff.mcp_elicitation_complete.elicitation_id}
-          <code class="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-(--bg-secondary) text-(--text-primary)">
+          <TagBadge class="font-mono">
             {diff.mcp_elicitation_complete.elicitation_id}
-          </code>
+          </TagBadge>
         {:else}
           <span class="text-(--text-secondary) italic">{m.browse_detail_no_id()}</span>
         {/if}
@@ -388,24 +351,27 @@
 
     {#if diff.transport === 'sse'}
       <div class="flex items-center gap-2 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_detail_transport()}</span>
-        <span class="px-2 py-0.5 rounded-sm bg-(--bg-elevated) text-(--text-secondary) border border-(--border) font-mono">
+        <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_detail_transport()}</span>
+        <TagBadge class="font-mono">
           <!-- i18n-ok: the transport's own name -->
           legacy SSE GET
-        </span>
+        </TagBadge>
       </div>
     {/if}
   {/if}
 
   <!-- ─── JSON-RPC payload viewer ──────────────────────────────────── -->
   <div class="pt-3 border-t border-(--border)">
-    <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
+    <p class="text-xs font-semibold text-(--text-secondary) mb-2">
       {m.browse_detail_jsonrpc_payload()}
     </p>
     {@render found?.()}
-    <McpCallEvent event={callEvent} calls={programCalls} />
-    {#if programCallsFailed}
-      <p class="text-xs text-(--error) mt-2">{m.event_program_load_failed()}</p>
+    {#if callEvent}
+      <McpCallEvent event={callEvent} calls={events.slice(1)} />
+    {:else if unread}
+      <ReadFailure title={m.audit_detail_content_err_load()} error={unread} onretry={() => void loadCall(row.request_id)} />
+    {:else}
+      <Skeleton variant="row" />
     {/if}
   </div>
 </div>

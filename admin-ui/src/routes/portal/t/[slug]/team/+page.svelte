@@ -18,12 +18,18 @@
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
-  import { formatTokens, formatCost, formatSpend } from '#lib/formatters.js';
+  import { formatCount, formatTokens, formatCost, formatSpend } from '#lib/formatters.js';
   import { portalScope } from '#lib/scope.svelte.js';
   import Icon from '#lib/components/Icon.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Modal from '#lib/components/Modal.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import { ask } from '#lib/ask.svelte.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import KeyStatusChip from '#lib/components/KeyStatusChip.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import CreateKeyForm from '#lib/components/CreateKeyForm.svelte';
   import KeyBudgetModal from '#lib/components/KeyBudgetModal.svelte';
   import WorkspaceAutomationPanel from '#lib/components/WorkspaceAutomationPanel.svelte';
@@ -36,13 +42,13 @@
   import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
   import LimitRequestsCard from '#lib/components/portal/LimitRequestsCard.svelte';
   import MemberExceptionModal from '#lib/components/limits/MemberExceptionModal.svelte';
-  import { decodeLimit, effectiveCap, exceptionDirections } from '#lib/limits.js';
-  import { formatAmount } from '#lib/formatters.js';
+  import { LIMIT_METRICS, capsOf, type LimitCaps, type LimitSet } from '#lib/limits.js';
+  import MemberExceptionList from '#lib/components/limits/MemberExceptionList.svelte';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
 
   type LimitsOverview = components['schemas']['WorkspaceLimitsOverview'];
-  type MemberException = components['schemas']['UserRateLimitOverride'];
+  type MemberException = components['schemas']['MemberException'];
   type LimitStack = components['schemas']['EffectiveLimitStack'];
 
   const activeWsId = $derived(portalScope.activeWorkspace);
@@ -52,10 +58,11 @@
   // BYOK pass-through downstreams a minted vk- key can bind to, scoped to the
   // workspace the key is pinned to (validated backend-side against it).
   async function loadByokProviders(workspaceId: string): Promise<{ id: string; name: string }[]> {
-    const { data } = await portalApi.GET('/api/v1/portal/auth/me', {
+    const { data, error } = await portalApi.GET('/api/v1/portal/auth/me', {
       params: { query: { workspace_id: workspaceId } },
     });
-    return (data?.downstream_providers ?? [])
+    if (error) throw new Error(extractError(error));
+    return data.downstream_providers
       .filter((p) => p.byok)
       .map((p) => ({ id: p.id, name: p.name }));
   }
@@ -69,18 +76,18 @@
   let selectedMemberId = $state<string | null>(null);
   let memberKeys = $state<PortalKey[]>([]);
   let keysLoading = $state(false);
+  let keysFailed = $state('');
 
   let showMint = $state(false);
-  let revokeKeyId = $state<string | null>(null);
   let budgetKey = $state<PortalKey | null>(null);
 
   async function saveMemberKeyBudget(budget: KeyBudget | null) {
     if (!budgetKey || !activeWsId || !selectedMemberId) return;
-    const { error: err } = await portalApi.PUT(
-      '/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/budget',
+    const { error: err } = await portalApi.PATCH(
+      '/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}',
       {
         params: { path: { id: activeWsId, uid: selectedMemberId, key_id: budgetKey.id } },
-        body: { budget: budget ?? undefined },
+        body: { budget },
       },
     );
     if (err) throw new Error(extractError(err, msg.portal_team_err_budget()));
@@ -99,21 +106,21 @@
   // overwrite their exception. Adding/editing waits for a complete list.
   let exceptionsComplete = $state(false);
   // A failed load says so (with Retry) — never "no exceptions".
-  let exceptionsFailed = $state(false);
+  let exceptionsFailed = $state('');
   // A limits read that failed with nothing loaded yet shows a Retry, not an
   // absent card.
-  let limitsFailed = $state(false);
+  let limitsFailed = $state('');
   // The exception actions need the WHOLE roster (manager check, emails,
   // picker) as well as the whole exception list.
-  let rosterFailed = $state(false);
+  let rosterFailed = $state('');
   const canEditExceptions = $derived(exceptionsComplete && !rosterFailed);
   let memberStack = $state<LimitStack | null>(null);
+  let stackFailed = $state('');
   const exceptionForm = useDirtyForm();
   let exceptionOpen = $state(false);
   let exceptionUserId = $state<string | null>(null);
   let savingException = $state(false);
   let exceptionError = $state<string | null>(null);
-  let removeExceptionFor = $state<string | null>(null);
 
   // Only the latest load may land, and a workspace switch clears what the
   // previous workspace showed at once: its exception rows under the new
@@ -131,7 +138,6 @@
       // Nothing opened for the previous workspace survives into this one.
       exceptionOpen = false;
       exceptionUserId = null;
-      removeExceptionFor = null;
       exceptionForm.markClean();
     }
     if (!ws || !isManager) return;
@@ -149,14 +155,14 @@
     if (gen !== limitsGen) return;
     // A failed re-read keeps what this workspace already showed.
     if (!l.error) limits = l.data ?? null;
-    limitsFailed = !!l.error && limits == null;
+    limitsFailed = l.error && limits == null ? extractError(l.error) : '';
     // A workspace switch cleared the rows above, so rows kept here are this
     // workspace's; the failure still says so and disables editing.
     if (e.items != null) exceptions = e.items;
     exceptionsComplete = e.items != null;
-    exceptionsFailed = e.items == null;
-    if (l.error) toast.error(msg.portal_team_err_limits(), { body: extractError(l.error) });
-    else if (e.err) toast.error(msg.portal_team_err_limits(), { body: e.err instanceof Error ? e.err.message : String(e.err) });
+    exceptionsFailed = e.items == null ? extractError(e.err) : '';
+    // Limits still shown from an earlier read: said beside them.
+    if (l.error && limits) toast.error(msg.portal_team_err_limits(), { body: extractError(l.error) });
   }
 
   let stackGen = 0;
@@ -172,32 +178,20 @@
     if (gen !== stackGen) return;
     // A failed silent re-read keeps the stack shown.
     if (data || !silent) memberStack = data ?? null;
-    if (err) toast.error(msg.portal_team_err_member_limits(), { body: extractError(err) });
+    stackFailed = err && !memberStack ? extractError(err) : '';
   }
 
-  const poolCaps = $derived({
-    rpm: effectiveCap(decodeLimit(limits?.pool.requests_per_minute, 'pool_rate'), null),
-    rpmMcp: effectiveCap(decodeLimit(limits?.pool.requests_per_minute_mcp, 'pool_rate'), null),
-    rpmA2a: effectiveCap(decodeLimit(limits?.pool.requests_per_minute_a2a, 'pool_rate'), null),
-    tpm: effectiveCap(decodeLimit(limits?.pool.tokens_per_minute, 'pool_rate'), null),
-    daily: effectiveCap(decodeLimit(limits?.pool.daily_budget, 'pool_budget'), limits?.tenant_default_daily_budget),
-    monthly: effectiveCap(decodeLimit(limits?.pool.monthly_budget, 'pool_budget'), limits?.tenant_default_monthly_budget),
-  });
+  const poolCaps = $derived(limits && capsOf(limits.pool, {
+    daily_budget: limits.tenant_default_daily_budget,
+    monthly_budget: limits.tenant_default_monthly_budget,
+  }));
+  const defaultCaps = $derived(limits && capsOf(limits.member_defaults));
 
-  // The default member limit, decoded like the pool: a stored 0 is "no
-  // default", never a cap of zero.
-  const defaultCaps = $derived({
-    rpm: effectiveCap(decodeLimit(limits?.member_defaults.requests_per_minute, 'member_default'), null),
-    rpmMcp: effectiveCap(decodeLimit(limits?.member_defaults.requests_per_minute_mcp, 'member_default'), null),
-    rpmA2a: effectiveCap(decodeLimit(limits?.member_defaults.requests_per_minute_a2a, 'member_default'), null),
-    tpm: effectiveCap(decodeLimit(limits?.member_defaults.tokens_per_minute, 'member_default'), null),
-    daily: effectiveCap(decodeLimit(limits?.member_defaults.daily_budget, 'member_default'), null),
-    monthly: effectiveCap(decodeLimit(limits?.member_defaults.monthly_budget, 'member_default'), null),
-  });
-
-  const money = (n: number) => formatAmount(n, accountingCurrency());
-  const capText = (v: number | null) => (v == null ? msg.limits_state_unlimited() : v.toLocaleString());
-  const moneyCap = (v: number | null) => (v == null ? msg.limits_state_unlimited() : money(v));
+  /** Why this manager cannot change one member's exception. */
+  function exceptionLock(userId: string): string | null {
+    if (userId === selfId) return msg.portal_team_self_exception();
+    return isManagerMember(userId) ? msg.portal_team_manager_exception() : null;
+  }
 
   function openException(userId: string | null) {
     exceptionUserId = userId;
@@ -205,7 +199,7 @@
     exceptionOpen = true;
   }
 
-  async function saveException(userId: string, body: components['schemas']['PutRateLimitOverrideRequest']) {
+  async function saveException(userId: string, body: LimitSet) {
     if (!activeWsId) return;
     savingException = true;
     const { error: err } = await portalApi.PUT('/api/v1/portal/workspaces/{id}/members/{uid}/limits', {
@@ -223,12 +217,18 @@
     if (selectedMemberId) await loadMemberStack(selectedMemberId);
   }
 
-  async function confirmRemoveException() {
-    const userId = removeExceptionFor;
-    removeExceptionFor = null;
-    if (!userId || !activeWsId) return;
+  async function removeException(userId: string) {
+    const ws = activeWsId;
+    if (!(await ask({
+      title: msg.limits_confirm_remove_title(),
+      message: msg.limits_confirm_remove_body({ email: memberEmail(userId) }),
+      confirmLabel: msg.limits_remove(),
+      destructive: true,
+    }))) return;
+    // The question was about the workspace shown when it was asked.
+    if (!ws || ws !== activeWsId) return;
     const { error: err } = await portalApi.DELETE('/api/v1/portal/workspaces/{id}/members/{uid}/limits', {
-      params: { path: { id: activeWsId, uid: userId } },
+      params: { path: { id: ws, uid: userId } },
     });
     if (err) toast.error(msg.portal_team_err_remove_exception(), { body: extractError(err) });
     else {
@@ -286,13 +286,10 @@
     // A failed silent re-read keeps the roster shown (and the open member);
     // the failure is still said, and still disables the exception actions.
     if (rosterRes.data || !silent) members = rosterRes.data?.items ?? [];
-    rosterFailed = rosterRes.error != null;
-    if (rosterRes.error) {
-      toast.error(msg.portal_team_err_roster(), {
-        body: rosterRes.error instanceof Error ? rosterRes.error.message : String(rosterRes.error),
-      });
-    }
-    // If the expanded member left the roster (e.g. its automation account was
+    rosterFailed = rosterRes.error != null ? extractError(rosterRes.error) : '';
+    // With the roster still shown, the failure is said beside it.
+    if (rosterFailed && members.length > 0) toast.error(msg.portal_team_err_roster(), { body: rosterFailed });
+    // If the expanded member left the roster (e.g. its service account was
     // revoked), drop the selection so a later re-add doesn't render stale keys.
     if (selectedMemberId && !members.some((m) => m.user_id === selectedMemberId)) {
       selectedMemberId = null;
@@ -318,9 +315,14 @@
       keysLoading = true;
       memberKeys = [];
     }
-    const { data } = await portalApi.GET(
-      '/api/v1/portal/workspaces/{id}/members/{uid}/keys',
-      { params: { path: { id: activeWsId, uid: memberId }, query: { limit: 200 } } }
+    const ws = activeWsId;
+    const read = await fetchAllPages<PortalKey>((offset, limit) =>
+      portalApi.GET('/api/v1/portal/workspaces/{id}/members/{uid}/keys', {
+        params: { path: { id: ws, uid: memberId }, query: { offset, limit } },
+      }),
+    ).then(
+      (items) => ({ items, failure: '' }),
+      (err: unknown) => ({ items: null, failure: extractError(err) }),
     );
     if (gen !== memberKeysGen) return;
     if (selectedMemberId !== memberId) {
@@ -328,7 +330,8 @@
       return;
     }
     // A failed refresh keeps the keys shown.
-    if (data || !silent) memberKeys = data?.items ?? [];
+    if (read.items || !silent) memberKeys = read.items ?? [];
+    keysFailed = read.items || silent ? '' : read.failure;
     keysLoading = false;
   }
 
@@ -349,7 +352,7 @@
     workspace_id: string;
     forward_auth: boolean;
     expires_at?: string;
-    budget?: { daily_budget?: number | null; monthly_budget?: number | null; budget_mode: string };
+    budget?: KeyBudget;
     downstream_provider_id?: string;
   }): Promise<{ id: string; key: string; name: string | null; proxy_base_url?: string | null }> {
     if (!activeWsId || !selectedMemberId) throw new Error(msg.portal_team_err_no_member());
@@ -371,24 +374,26 @@
     return { id: data.id, key: data.key, name: data.name ?? null, proxy_base_url: data.proxy_base_url };
   }
 
-  async function confirmRevoke() {
-    const keyId = revokeKeyId;
+  async function revokeKey(keyId: string) {
     const memberId = selectedMemberId;
-    revokeKeyId = null;
-    if (!keyId || !memberId || !activeWsId) return;
+    const ws = activeWsId;
+    if (!(await ask({
+      title: msg.portal_team_confirm_revoke_title(),
+      message: msg.portal_team_confirm_revoke_body(),
+      confirmLabel: msg.portal_team_revoke(),
+      destructive: true,
+    }))) return;
+    // The question was about the member and the workspace shown when it was asked.
+    if (!memberId || memberId !== selectedMemberId || !ws || ws !== activeWsId) return;
     const { error: err } = await portalApi.POST(
       '/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/actions/revoke',
-      { params: { path: { id: activeWsId, uid: memberId, key_id: keyId } } }
+      { params: { path: { id: ws, uid: memberId, key_id: keyId } } }
     );
     if (err) {
       toast.error(msg.portal_team_err_revoke(), { body: extractError(err) });
     } else {
       await Promise.all([loadMemberKeys(memberId), loadManagerData(true)]);
     }
-  }
-
-  function keyLive(k: PortalKey): boolean {
-    return !k.revoked_at && (!k.expires_at || new Date(k.expires_at) > new Date());
   }
 
   // A new workspace or role starts over: nothing selected, the spinner.
@@ -426,6 +431,15 @@
   });
 </script>
 
+{#snippet caps(of: LimitCaps)}
+  <ul class="flex flex-wrap gap-x-4 gap-y-1">
+    {#each LIMIT_METRICS as { field, short, format } (field)}
+      {const cap = $derived(of[field])}
+      <li class="text-(--text-secondary)">{short()} <span class="tabular-nums text-(--text-primary)">{cap == null ? msg.limits_state_unlimited() : format(cap, accountingCurrency())}</span></li>
+    {/each}
+  </ul>
+{/snippet}
+
 <div class="space-y-1 mb-6">
   <h1 class="text-xl font-bold text-(--text-primary)">{msg.portal_team_title()}</h1>
   <p class="text-sm text-(--text-secondary)">
@@ -442,10 +456,12 @@
   </p>
 </div>
 
+{#snippet roleTag(role: string)}
+  <TagBadge>{role === 'manager' ? msg.portal_team_role_manager() : msg.portal_team_role_member()}</TagBadge>
+{/snippet}
+
 {#if loading}
-  <div class="flex items-center justify-center py-20">
-    <div class="w-6 h-6 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-  </div>
+  <Skeleton variant="row" count={4} />
 {:else if !activeMembership}
   <EmptyState
     title={msg.portal_team_empty_title()}
@@ -455,159 +471,113 @@
   </EmptyState>
 {:else if !isManager}
   <!-- Member view: read-only roster of the user's own memberships. -->
-  <div class="card">
-    <div class="px-6 py-4 border-b border-(--border)">
-      <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_my_workspaces()}</h2>
-    </div>
-    <table class="w-full text-sm">
-      <thead>
-        <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-          <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_workspace()}</th>
-          <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_role()}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each portalScope.workspaces as ws (ws.id)}
-          <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
-            <td class="px-6 py-3 text-(--text-primary)">
-              <span class="inline-flex items-center gap-2">
-                <Icon name="building" size="sm" tone="neutral" />
-                {ws.name}
-              </span>
-            </td>
-            <td class="px-6 py-3 text-right">
-              <span class="px-2 py-0.5 text-[10px] font-medium rounded-full {ws.role === 'manager' ? 'text-(--warning) bg-(--warning-bg)' : 'text-(--text-secondary) bg-(--bg-primary) border border-(--border)'}">{ws.role === 'manager' ? msg.portal_team_role_manager() : msg.portal_team_role_member()}</span>
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  </div>
+  <section class="space-y-3">
+    <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_my_workspaces()}</h2>
+    <ListCard empty={portalScope.workspaces.length === 0} emptyTitle={msg.portal_team_empty_title()}>
+      {#each portalScope.workspaces as ws (ws.id)}
+        <ListRow name={ws.name}>
+          {#snippet badges()}{@render roleTag(ws.role)}{/snippet}
+        </ListRow>
+      {/each}
+    </ListCard>
+  </section>
 {:else}
   <!-- Manager view: roster + per-member usage, expand to manage keys. -->
-  <div class="card">
-    <div class="flex items-center justify-between px-6 py-4 border-b border-(--border) gap-3">
+  <section class="space-y-3">
+    <div class="flex items-center justify-between gap-3">
       <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_members()}</h2>
       {#if members.length > 8}
-        <input
-          type="text"
-          bind:value={search}
-          placeholder={msg.portal_team_search_placeholder()}
-          aria-label={msg.portal_team_search_placeholder()}
-          class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) placeholder:text-(--text-secondary) focus:outline-hidden focus:border-(--accent) w-56"
-        />
+        <div class="w-56">
+          <TextInput bind:value={search} placeholder={msg.portal_team_search_placeholder()} aria-label={msg.portal_team_search_placeholder()} />
+        </div>
       {/if}
     </div>
 
-    {#if filteredMembers.length === 0}
-      <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
-        {members.length === 0 ? msg.portal_team_no_members() : msg.portal_team_no_search_match()}
-      </div>
-    {:else}
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_member()}</th>
-            <th class="px-6 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_role()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_requests()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_tokens()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_cost()}</th>
-            <th class="px-6 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_col_keys()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider"></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each filteredMembers as m (m.user_id)}
-            {const usage = $derived(usageByUser[m.user_id])}
-            <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
-              <td class="px-6 py-3 text-(--text-primary)">
-                {m.display_name || m.email}
-                {#if m.display_name}<span class="text-(--text-secondary) text-xs ml-1">{m.email}</span>{/if}
-              </td>
-              <td class="px-6 py-3 text-center">
-                <span class="px-2 py-0.5 text-[10px] font-medium rounded-full {m.role === 'manager' ? 'text-(--warning) bg-(--warning-bg)' : 'text-(--text-secondary) bg-(--bg-primary) border border-(--border)'}">{m.role === 'manager' ? msg.portal_team_role_manager() : msg.portal_team_role_member()}</span>
-              </td>
-              <td class="px-6 py-3 text-right text-(--text-secondary)">{usage?.requests ?? 0}</td>
-              <td class="px-6 py-3 text-right text-(--text-secondary)">{formatTokens(usage?.tokens)}</td>
-              <td class="px-6 py-3 text-right text-(--text-secondary)">{usage ? formatSpend(usage.spend) : formatCost(0, accountingCurrency())}</td>
-              <td class="px-6 py-3 text-center text-(--text-secondary)">{m.active_keys}</td>
-              <td class="px-6 py-3 text-right">
-                <button
-                  onclick={() => toggleMember(m.user_id)}
-                  aria-expanded={selectedMemberId === m.user_id}
-                  class="text-xs text-(--accent) hover:underline"
-                >{selectedMemberId === m.user_id ? msg.portal_team_hide_keys() : msg.portal_team_manage_keys()}</button>
-              </td>
-            </tr>
-            {#if selectedMemberId === m.user_id}
-              <tr class="bg-(--bg-primary)/30">
-                <td colspan="7" class="px-6 py-4">
-                  <div class="flex items-center justify-between mb-3">
-                    <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_keys_in({ ws: activeMembership.name })}</span>
-                    {#if m.is_service_account}
-                      <span class="text-xs text-(--text-secondary)">{msg.portal_team_service_account_keys()}</span>
-                    {:else if !activeMembership.personal_keys}
-                      <span class="text-xs text-(--text-secondary)">{msg.portal_team_no_personal_keys()}</span>
-                    {:else}
-                      <button
-                        onclick={() => showMint = true}
-                        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
-                      >{msg.portal_team_mint_for_button({ email: m.email })}</button>
-                    {/if}
-                  </div>
-                  {#if keysLoading}
-                    <div class="p-4"><Skeleton variant="text" count={2} /></div>
-                  {:else if memberKeys.length === 0}
-                    <div class="py-4 text-center text-xs text-(--text-secondary)">{msg.portal_team_no_keys_yet()}</div>
-                  {:else}
-                    <div class="space-y-1.5">
-                      {#each memberKeys as key (key.id)}
-                        <div class="flex items-center justify-between px-3 py-2 rounded-lg bg-(--bg-card) border border-(--border)">
-                          <span class="flex items-center gap-3">
-                            <span class="text-sm text-(--text-primary)">{key.name || '--'}</span>
-                            <span class="font-mono text-xs text-(--text-secondary)">{key.key_prefix}…</span>
-                            {#if key.forward_auth}<span class="px-1.5 py-0.5 text-[10px] rounded-full bg-(--warning-bg) text-(--warning)">BYOK</span>{/if}
-                            {#if budgetSummary(key.daily_budget, key.monthly_budget)}<span class="text-[10px] text-(--text-secondary) tabular-nums">{budgetSummary(key.daily_budget, key.monthly_budget)}{#if key.budget_mode === 'alert_only'} <span class="text-(--warning)">{msg.portal_team_alert_only()}</span>{/if}</span>{/if}
-                          </span>
-                          <span class="flex items-center gap-3">
-                            {#if keyLive(key)}
-                              <span class="px-2 py-0.5 text-[10px] rounded-full text-(--success) bg-(--success-bg)">{msg.portal_team_status_active()}</span>
-                              <button onclick={() => budgetKey = key} class="text-xs text-(--text-secondary) hover:text-(--text-primary) hover:underline">{msg.portal_team_budget()}</button>
-                              <button onclick={() => revokeKeyId = key.id} class="text-xs text-(--error) hover:underline">{msg.portal_team_revoke()}</button>
-                            {:else}
-                              <span class="px-2 py-0.5 text-[10px] rounded-full text-(--error) bg-(--error-bg)">{key.revoked_at ? msg.portal_team_status_revoked() : msg.portal_team_status_expired()}</span>
-                            {/if}
-                          </span>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-                  {#if memberStack}
-                    <div class="mt-4 pt-4 border-t border-(--border)">
-                      <span class="block mb-2 text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_view_limits()}</span>
-                      <EffectiveLimitStack stack={memberStack} />
-                    </div>
-                  {/if}
-                </td>
-              </tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
-    {/if}
-  </div>
+    <ListCard
+      error={members.length === 0 ? rosterFailed : ''}
+      errorTitle={msg.portal_team_err_roster()}
+      onretry={() => void loadManagerData()}
+      empty={filteredMembers.length === 0}
+      emptyTitle={members.length === 0 ? msg.portal_team_no_members() : msg.portal_team_no_search_match()}
+      label={msg.portal_team_members()}
+    >
+      {#each filteredMembers as m (m.user_id)}
+        {const usage = $derived(usageByUser[m.user_id])}
+        <ListRow
+          testid="team-member"
+          name={m.email}
+          description={m.display_name}
+          expanded={selectedMemberId === m.user_id}
+          ontoggle={() => toggleMember(m.user_id)}
+        >
+          {#snippet badges()}{@render roleTag(m.role)}{/snippet}
+          {#snippet figures()}
+            <span><span class="text-(--text-tertiary)">{msg.portal_team_col_requests()}</span> {formatCount(usage?.requests ?? 0)}</span>
+            <span><span class="text-(--text-tertiary)">{msg.portal_team_col_tokens()}</span> {formatTokens(usage?.tokens)}</span>
+            <span><span class="text-(--text-tertiary)">{msg.portal_team_col_cost()}</span> {usage ? formatSpend(usage.spend) : formatCost(0, accountingCurrency())}</span>
+            <span><span class="text-(--text-tertiary)">{msg.portal_team_col_keys()}</span> {m.active_keys}</span>
+          {/snippet}
+          {#snippet details()}
+            <div class="space-y-3">
+              <div class="flex items-center justify-between gap-3">
+                <h3 class="text-sm font-medium text-(--text-primary)">{msg.portal_team_keys_in({ ws: activeMembership.name })}</h3>
+                {#if m.is_service_account}
+                  <span class="text-xs text-(--text-secondary)">{msg.portal_team_service_account_keys()}</span>
+                {:else if !activeMembership.personal_keys}
+                  <span class="text-xs text-(--text-secondary)">{msg.portal_team_no_personal_keys()}</span>
+                {:else}
+                  <button type="button" onclick={() => (showMint = true)} class="btn-secondary">{msg.portal_team_mint_for_button({ email: m.email })}</button>
+                {/if}
+              </div>
+              <ListCard
+                loading={keysLoading}
+                error={keysFailed}
+                errorTitle={msg.portal_team_err_keys()}
+                onretry={() => void loadMemberKeys(m.user_id)}
+                empty={memberKeys.length === 0}
+                emptyTitle={msg.portal_team_no_keys_yet()}
+              >
+                {#each memberKeys as key (key.id)}
+                  {const live = $derived(key.status === 'active' || key.status === 'expiring')}
+                  {const budget = $derived(budgetSummary(key.daily_budget, key.monthly_budget))}
+                  {const name = $derived(key.name || key.key_prefix)}
+                  <ListRow testid="member-key" {name} code={`${key.key_prefix}…`} off={!live}>
+                    {#snippet badges()}
+                      {#if key.forward_auth}<TagBadge color="amber">BYOK</TagBadge>{/if}
+                      <KeyStatusChip status={key.status} />
+                    {/snippet}
+                    {#snippet figures()}
+                      {#if budget}<span>{budget}{#if key.budget_mode === 'alert_only'}{' '}{msg.portal_team_alert_only()}{/if}</span>{/if}
+                    {/snippet}
+                    {#snippet actions()}
+                      <RowMenu
+                        {name}
+                        actions={[
+                          live && { label: msg.portal_team_budget(), run: () => (budgetKey = key) },
+                          live && { label: msg.portal_team_revoke(), run: () => void revokeKey(key.id), danger: true },
+                        ]}
+                      />
+                    {/snippet}
+                  </ListRow>
+                {/each}
+              </ListCard>
+              {#if stackFailed}
+                <ReadFailure title={msg.portal_team_err_member_limits()} error={stackFailed} onretry={() => void loadMemberStack(m.user_id)} />
+              {:else if memberStack}
+                <h3 class="text-sm font-medium text-(--text-primary)">{msg.portal_team_view_limits()}</h3>
+                <EffectiveLimitStack stack={memberStack} />
+              {/if}
+            </div>
+          {/snippet}
+        </ListRow>
+      {/each}
+    </ListCard>
+  </section>
 
-  {#if limits && activeWsId}
+  {#if poolCaps && activeWsId}
     <LimitRequestsCard
       workspaceId={activeWsId}
-      pool={{
-        requests_per_minute: poolCaps.rpm,
-        requests_per_minute_mcp: poolCaps.rpmMcp,
-        requests_per_minute_a2a: poolCaps.rpmA2a,
-        tokens_per_minute: poolCaps.tpm,
-        daily_budget: poolCaps.daily,
-        monthly_budget: poolCaps.monthly,
-      }}
+      pool={poolCaps}
       onapproved={() => {
         void loadLimits();
         if (selectedMemberId) void loadMemberStack(selectedMemberId, true);
@@ -615,8 +585,7 @@
     />
   {/if}
 
-  {#if limits}
-    {const l = $derived(limits)}
+  {#if poolCaps && defaultCaps}
     <div class="card mt-6" data-testid="team-limits">
       <div class="px-6 py-4 border-b border-(--border) space-y-1">
         <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_limits()}</h2>
@@ -624,52 +593,31 @@
       </div>
       <div class="px-6 py-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
         <div class="space-y-1">
-          <div class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_pool()} <span class="normal-case font-normal">· {msg.portal_team_set_by_admin()}</span></div>
-          <div class="text-(--text-primary)">{msg.limits_rpm_short()} {capText(poolCaps.rpm)} · {msg.limits_rpm_mcp_short()} {capText(poolCaps.rpmMcp)} · {msg.limits_rpm_a2a_short()} {capText(poolCaps.rpmA2a)} · {msg.limits_tpm_short()} {capText(poolCaps.tpm)}</div>
-          <div class="text-(--text-primary)">{msg.limits_daily_short()} {moneyCap(poolCaps.daily)} · {msg.limits_monthly_short()} {moneyCap(poolCaps.monthly)}</div>
+          <div class="text-sm font-medium text-(--text-primary)">{msg.portal_team_pool()} <span class="font-normal text-(--text-secondary)">· {msg.portal_team_set_by_admin()}</span></div>
+          {@render caps(poolCaps)}
         </div>
         <div class="space-y-1">
-          <div class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_member_default()} <span class="normal-case font-normal">· {msg.portal_team_set_by_admin()}</span></div>
-          <div class="text-(--text-primary)">{msg.limits_rpm_short()} {capText(defaultCaps.rpm)} · {msg.limits_rpm_mcp_short()} {capText(defaultCaps.rpmMcp)} · {msg.limits_rpm_a2a_short()} {capText(defaultCaps.rpmA2a)} · {msg.limits_tpm_short()} {capText(defaultCaps.tpm)}</div>
-          <div class="text-(--text-primary)">{msg.limits_daily_short()} {moneyCap(defaultCaps.daily)} · {msg.limits_monthly_short()} {moneyCap(defaultCaps.monthly)}</div>
+          <div class="text-sm font-medium text-(--text-primary)">{msg.portal_team_member_default()} <span class="font-normal text-(--text-secondary)">· {msg.portal_team_set_by_admin()}</span></div>
+          {@render caps(defaultCaps)}
         </div>
       </div>
       <div class="px-6 py-4 border-t border-(--border) space-y-3">
         <div class="flex items-center justify-between">
-          <h3 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_exceptions()}</h3>
-          <button onclick={() => openException(null)} disabled={!canEditExceptions} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50">{msg.portal_team_add_exception()}</button>
+          <h3 class="text-sm font-medium text-(--text-primary)">{msg.portal_team_exceptions()}</h3>
+          <button onclick={() => openException(null)} disabled={!canEditExceptions} class="btn-secondary">{msg.portal_team_add_exception()}</button>
         </div>
-        {#if exceptionsFailed}
-          <p class="text-sm text-(--text-secondary)">
-            {msg.portal_team_err_limits()}
-            <button onclick={loadLimits} class="text-(--accent) hover:underline">{msg.portal_team_retry()}</button>
-          </p>
-        {:else if exceptions.length === 0}
-          <p class="text-sm text-(--text-secondary)">{msg.portal_team_no_exceptions()}</p>
-        {:else}
-          <div class="space-y-1.5">
-            {#each exceptions as ex (ex.user_id)}
-              {const dir = $derived(exceptionDirections(ex, l.member_defaults))}
-              <div class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg border border-(--border)">
-                <span class="flex items-center gap-2 min-w-0">
-                  <span class="text-sm text-(--text-primary) truncate">{memberEmail(ex.user_id)}</span>
-                  {#if dir.raised}<TagBadge color="teal">▲ {msg.limits_raised()}</TagBadge>{/if}
-                  {#if dir.lowered}<TagBadge color="amber">▼ {msg.limits_lowered()}</TagBadge>{/if}
-                </span>
-                {#if ex.user_id === selfId}
-                  <span class="text-xs text-(--text-secondary)">{msg.portal_team_self_exception()}</span>
-                {:else if isManagerMember(ex.user_id)}
-                  <span class="text-xs text-(--text-secondary)">{msg.portal_team_manager_exception()}</span>
-                {:else}
-                  <span class="flex items-center gap-3 shrink-0">
-                    <button onclick={() => openException(ex.user_id)} disabled={!canEditExceptions} class="text-xs text-(--accent) hover:underline disabled:opacity-50">{msg.portal_team_edit()}</button>
-                    <button onclick={() => (removeExceptionFor = ex.user_id)} disabled={!canEditExceptions} class="text-xs text-(--error) hover:underline disabled:opacity-50">{msg.limits_remove()}</button>
-                  </span>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        {/if}
+        <MemberExceptionList
+          {exceptions}
+          defaults={defaultCaps}
+          currency={accountingCurrency()}
+          emailOf={memberEmail}
+          error={exceptionsFailed}
+          onretry={() => void loadLimits()}
+          lockedFor={exceptionLock}
+          disabled={!canEditExceptions}
+          onedit={openException}
+          onremove={(userId) => void removeException(userId)}
+        />
       </div>
     </div>
 
@@ -679,7 +627,7 @@
       members={members.filter((x) => x.user_id !== selfId && x.role !== 'manager')}
       userId={exceptionUserId}
       {exceptions}
-      defaults={l.member_defaults}
+      defaults={defaultCaps}
       pool={poolCaps}
       currency={accountingCurrency()}
       saving={savingException}
@@ -691,20 +639,8 @@
       onsave={saveException}
     />
 
-    <ConfirmDialog
-      open={removeExceptionFor !== null}
-      title={msg.limits_confirm_remove_title()}
-      message={removeExceptionFor ? msg.limits_confirm_remove_body({ email: memberEmail(removeExceptionFor) }) : ''}
-      confirmLabel={msg.limits_remove()}
-      destructive
-      onconfirm={confirmRemoveException}
-      oncancel={() => (removeExceptionFor = null)}
-    />
   {:else if isManager && limitsFailed}
-    <div class="card mt-6 px-6 py-4 text-sm text-(--text-secondary)">
-      {msg.portal_team_err_limits()}
-      <button onclick={loadLimits} class="text-(--accent) hover:underline">{msg.portal_team_retry()}</button>
-    </div>
+    <div class="mt-6"><ReadFailure title={msg.portal_team_err_limits()} error={limitsFailed} onretry={() => void loadLimits()} /></div>
   {/if}
 
   {#if activeWsId}
@@ -740,15 +676,5 @@
     monthlySpent={budgetKey?.monthly_spent}
     onSave={saveMemberKeyBudget}
     onClose={() => { budgetKey = null; }}
-  />
-
-  <ConfirmDialog
-    open={revokeKeyId !== null}
-    title={msg.portal_team_confirm_revoke_title()}
-    message={msg.portal_team_confirm_revoke_body()}
-    confirmLabel={msg.portal_team_revoke()}
-    destructive
-    onconfirm={confirmRevoke}
-    oncancel={() => revokeKeyId = null}
   />
 {/if}

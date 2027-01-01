@@ -88,7 +88,8 @@
         <option value="block">{m.destinations_as_block()}</option>
       </SelectInput>
       <button
-        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
+        type="button"
+        class="btn-secondary"
         disabled={disabled || !pickId}
         onclick={add}
       >{m.destinations_attach()}</button>

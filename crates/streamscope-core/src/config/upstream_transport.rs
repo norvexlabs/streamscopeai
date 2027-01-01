@@ -318,12 +318,15 @@ impl UpstreamTransport {
     ///
     /// [`ApiVersion::as_str`]: crate::api::sse::ApiVersion::as_str
     pub fn allows_format(&self, upstream_api_format: &str) -> bool {
+        use crate::api::sse::ApiVersion::{ChatCompletions, GoogleGemini, Responses};
+        use super::model_map::UpstreamFormat::{self, Protocol};
+        let format = UpstreamFormat::parse(upstream_api_format);
         match self {
             Self::Default => true,
             // Azure Foundry serves every model it hosts — DeepSeek and Grok
             // included — through the OpenAI v1 syntax.
             Self::AzureOpenAi | Self::AzureOpenAiEntra => {
-                matches!(upstream_api_format, "chat_completions" | "responses")
+                matches!(format, Protocol(ChatCompletions | Responses))
             }
             // Bedrock's `bedrock-runtime` host serves Chat Completions and
             // Responses on `/openai/v1`. Its Anthropic Messages surface lives on
@@ -331,13 +334,13 @@ impl UpstreamTransport {
             // at all, so it is reached with the default transport rather than
             // this one; and Converse/InvokeModel are body dialects of their own,
             // which a carrier may not translate.
-            Self::AwsBedrock => matches!(upstream_api_format, "chat_completions" | "responses"),
+            Self::AwsBedrock => matches!(format, Protocol(ChatCompletions | Responses)),
             // Vertex serves Gemini natively and an OpenAI-compatible Chat
             // Completions surface. Claude on Vertex needs `anthropic_version` in
             // the body and `model` taken out of it — a protocol concern, not a
             // carrier one — so it is not offered here.
-            Self::GoogleVertex => matches!(upstream_api_format, "chat_completions" | "google_gemini"),
-            Self::ChatgptCodex => upstream_api_format == CHATGPT_CODEX.protocol,
+            Self::GoogleVertex => matches!(format, Protocol(ChatCompletions | GoogleGemini)),
+            Self::ChatgptCodex => format == UpstreamFormat::parse(CHATGPT_CODEX.protocol),
         }
     }
 

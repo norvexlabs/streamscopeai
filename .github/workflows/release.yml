@@ -91,11 +91,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -150,11 +150,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -214,11 +214,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -278,11 +278,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -342,11 +342,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -406,11 +406,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -470,11 +470,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -534,11 +534,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -598,11 +598,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -662,11 +662,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -774,11 +774,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -844,11 +844,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -914,11 +914,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -984,11 +984,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -1054,11 +1054,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -1125,11 +1125,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -1267,11 +1267,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -1364,11 +1364,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - env:
@@ -1398,11 +1398,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The files the project's own workflow made, each taken for the SHA-256 its output names.
@@ -1476,11 +1476,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - env:

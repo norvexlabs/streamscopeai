@@ -1,6 +1,7 @@
 import { untrack } from 'svelte';
 import { page } from '$app/state';
 import { adminApi } from '#lib/api-client.js';
+import { extractError, fetchAllPages } from '#lib/api-helpers.js';
 import { isWorkspaceId } from './filter-values';
 
 /**
@@ -487,6 +488,10 @@ export type ProfileListKind = 'tools' | 'guardrail' | 'transform' | 'expert' | '
 
 const PROFILE_LIST_KINDS: readonly ProfileListKind[] = ['tools', 'guardrail', 'transform', 'expert', 'client_access', 'export', 'skills_mcp'];
 
+function perKind<T>(make: () => T): Record<ProfileListKind, T> {
+    return Object.fromEntries(PROFILE_LIST_KINDS.map((kind) => [kind, make()])) as Record<ProfileListKind, T>;
+}
+
 /** A read of one profile list: its order among that kind's reads, and the
  *  tenant it asked for. */
 type ProfileRead = { kind: ProfileListKind; n: number; tenant: string };
@@ -509,6 +514,8 @@ class ProfileLists {
         export: new TenantHeld<ProfileLite[]>([]),
         skills_mcp: new TenantHeld<ProfileLite[]>([]),
     };
+    readonly #errors = perKind(() => new TenantHeld(''));
+    readonly #loaded = perKind(() => new TenantHeld(false));
     readonly #reads: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0, skills_mcp: 0 };
     readonly #landed: Record<ProfileListKind, number> = { tools: 0, guardrail: 0, transform: 0, expert: 0, client_access: 0, export: 0, skills_mcp: 0 };
 
@@ -520,6 +527,11 @@ class ProfileLists {
     get skillsMcp(): ProfileLite[] { return this.#lists.skills_mcp.value; }
     get sessionExport(): ProfileLite[] { return this.#lists.export.value; }
 
+    /** Why the latest read failed; empty once one lands. */
+    error(kind: ProfileListKind): string { return this.#errors[kind].value; }
+    /** Whether the list was read: an empty one then means there is none. */
+    loaded(kind: ProfileListKind): boolean { return this.#loaded[kind].value; }
+
     begin(kind: ProfileListKind): ProfileRead {
         return { kind, n: ++this.#reads[kind], tenant: tenantSlug() };
     }
@@ -528,6 +540,8 @@ class ProfileLists {
         if (read.n <= this.#landed[read.kind] || read.tenant !== tenantSlug()) return;
         this.#landed[read.kind] = read.n;
         this.#lists[read.kind].value = list;
+        this.#errors[read.kind].value = '';
+        this.#loaded[read.kind].value = true;
     }
 
     /** Read every kind. */
@@ -538,10 +552,12 @@ class ProfileLists {
     /** Read one kind. */
     async load(kind: ProfileListKind): Promise<void> {
         const read = this.begin(kind);
-        const { data } = await adminApi
-            .GET('/api/v1/admin/profiles', { params: { query: { kind, limit: 200 } } })
-            .catch(() => ({ data: undefined }));
-        if (data) this.land(read, data.items.map(profileLite));
+        try {
+            const items = await fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind, limit, offset } } }));
+            this.land(read, items.map(profileLite));
+        } catch (e: unknown) {
+            if (read.n > this.#landed[kind] && read.tenant === tenantSlug()) this.#errors[kind].value = extractError(e);
+        }
     }
 }
 

@@ -27,12 +27,12 @@
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { untrack } from 'svelte';
-  import Modal from '#lib/components/Modal.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import { tick, untrack } from 'svelte';
   import Icon from '#lib/components/Icon.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
   import ProfileApprovalChecklist from '#lib/components/skills/ProfileApprovalChecklist.svelte';
   import { displayName } from '#lib/mcp/serverJson.js';
   import {
@@ -72,6 +72,7 @@
   let launch = $state<LaunchForm>(emptyLaunchForm());
   let selectedProfiles = $state<Set<string>>(new Set());
   let formError = $state('');
+  let top = $state<HTMLElement | null>(null);
   let slugTaken = $state(false);
   /** Set by a save attempt: a variable row without a name then says so. */
   let namelessShown = $state(false);
@@ -220,7 +221,7 @@
     }
     // Adopting may leave the name empty: the server names it after the entry.
     if (!adopt && typedName === '') {
-      formError = m.skills_server_name_required();
+      formError = m.form_name_required();
       return;
     }
     const problem = launchProblem(built);
@@ -290,296 +291,256 @@
     dirty.markClean();
     onsaved();
   }
+
+  async function submit() {
+    await save();
+    if (!formError) return;
+    // The form is longer than the window: its error is at the top.
+    await tick();
+    top?.scrollIntoView({ block: 'center' });
+  }
 </script>
 
-{#if open}
-  <Modal {open} {title} {onclose} onCloseRequest={dirty.confirmDiscard} maxWidth="max-w-2xl">
-    <div class="space-y-3 text-sm" data-testid="local-server-form">
-      <p class="text-xs text-(--text-secondary)">
-        {m.skills_server_intro()}
+{#snippet optional()}<span class="font-normal">{m.common_optional_suffix()}</span>{/snippet}
+
+<FormModal
+  {open}
+  {title}
+  form={dirty}
+  {saving}
+  error={formError}
+  saveLabel={adopt ? m.common_add() : editing ? m.common_save() : m.common_create()}
+  {onclose}
+  onsave={submit}
+>
+  <div class="space-y-4 text-sm" data-testid="local-server-form">
+    <p bind:this={top} class="text-xs text-(--text-secondary)">
+      {m.skills_server_intro()}
+    </p>
+
+    {#if adopt}
+      <p class="text-xs text-(--text-secondary)" data-testid="local-server-package">
+        {m.skills_server_package()}
+        <code class="font-mono text-(--text-primary)">{adopt.pkg.identifier}{adopt.pkg.version ? `@${adopt.pkg.version}` : ''}</code>
+        ({adopt.pkg.registry_type}, {adopt.pkg.transport}).
       </p>
+      <FormError severity="info" message={adopt.pkg.underived_message} data-testid="local-server-underived" />
+    {/if}
 
-      {#if adopt}
-        <p class="text-xs text-(--text-secondary)" data-testid="local-server-package">
-          {m.skills_server_package()}
-          <code class="font-mono text-(--text-primary)">{adopt.pkg.identifier}{adopt.pkg.version ? `@${adopt.pkg.version}` : ''}</code>
-          ({adopt.pkg.registry_type}, {adopt.pkg.transport}).
-        </p>
-        {#if adopt.pkg.underived_message}
-          <div
-            class="rounded-lg border border-(--info-border) bg-(--info-bg) px-3 py-2 text-xs text-(--info-text)"
-            data-testid="local-server-underived"
-          >
-            {adopt.pkg.underived_message}
-          </div>
-        {/if}
-      {/if}
-
-      <div class="grid grid-cols-2 gap-3">
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">
-            Slug
-            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>{/if}
-          </span>
-          {#if edited}
-            <!-- Raw input, not <TextInput>: a muted, read-only mirror of the
-                 slug — TextInput hardcodes the primary text color. -->
-            <input
-              data-testid="local-server-slug"
-              readonly
-              value={edited.slug}
-              class="w-full px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-secondary) cursor-not-allowed"
-            />
-          {:else}
-            <TextInput
-              mono
-              bind:value={slug}
-              spellcheck="false"
-              maxlength={31}
-              placeholder={adopt ? m.skills_server_slug_derived() : 'github' /* i18n-ok: an example slug */}
-              aria-invalid={slugTaken}
-              data-testid="local-server-slug" />
-          {/if}
-          {#if slugTaken}
-            <span class="mt-1 block text-xs text-(--error-text)" data-testid="local-server-slug-taken">
-              {m.skills_server_slug_taken()}
-            </span>
-          {/if}
-        </label>
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">
-            {m.common_name()}
-            {#if adopt}<span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>{/if}
-          </span>
-          <TextInput
-            bind:value={name}
-            maxlength={100}
-            placeholder={adopt ? m.skills_server_name_derived() : ''}
-            data-testid="local-server-name" />
-        </label>
-      </div>
-      <p class="text-xs text-(--text-secondary)">
-        <RichText text={m.skills_server_slug_help({ prefix: `mcp__${slug.trim() || 'slug'}__…` })} />
+    <div class="grid grid-cols-2 gap-3">
+      <FormField label="Slug" for="local-server-slug" hint={adopt ? optional : undefined} error={slugTaken ? m.skills_server_slug_taken() : null}>
         {#if edited}
-          <span data-testid="local-server-slug-locked">
-            {m.skills_server_slug_locked()}
-          </span>
+          <!-- Raw input, not <TextInput>: a muted, read-only mirror of the
+               slug — TextInput hardcodes the primary text color. -->
+          <input
+            id="local-server-slug"
+            data-testid="local-server-slug"
+            readonly
+            value={edited.slug}
+            class="w-full px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-secondary) cursor-not-allowed"
+          />
         {:else}
-          {m.skills_server_slug_rule()}
+          <TextInput
+            id="local-server-slug"
+            mono
+            bind:value={slug}
+            spellcheck="false"
+            maxlength={31}
+            placeholder={adopt ? m.skills_server_slug_derived() : 'github' /* i18n-ok: an example slug */}
+            data-testid="local-server-slug" />
         {/if}
-      </p>
-
-      {#if !adopt}
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">{m.common_description()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span></span>
-          <TextInput bind:value={description} />
-        </label>
+      </FormField>
+      <FormField label={m.common_name()} for="local-server-name" hint={adopt ? optional : undefined}>
+        <TextInput
+          id="local-server-name"
+          bind:value={name}
+          maxlength={100}
+          placeholder={adopt ? m.skills_server_name_derived() : ''}
+          data-testid="local-server-name" />
+      </FormField>
+    </div>
+    <p class="text-xs text-(--text-secondary)">
+      <RichText text={m.skills_server_slug_help({ prefix: `mcp__${slug.trim() || 'slug'}__…` })} />
+      {#if edited}
+        <span data-testid="local-server-slug-locked">
+          {m.skills_server_slug_locked()}
+        </span>
+      {:else}
+        {m.skills_server_slug_rule()}
       {/if}
+    </p>
 
-      <div class="space-y-3 rounded-lg border border-(--border) p-3">
-        <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.skills_server_command_line()}</div>
-        <div class="space-y-1">
-          <label class="block">
-            <span class="text-sm font-medium text-(--text-primary)">
-              {m.skills_server_paste()} <span class="text-xs text-(--text-secondary) font-normal">{m.common_optional_suffix()}</span>
-            </span>
-            <span class="mt-1 flex items-center gap-2">
-              <TextInput
-                mono
-                bind:value={pasted}
-                spellcheck="false"
-                placeholder={"REGION=eu npx -y @example/server --root '/my files'" /* i18n-ok: an example command */}
-                aria-invalid={pasteError !== ''}
-                data-testid="local-server-paste" />
-              <button
-                type="button"
-                class="shrink-0 rounded-lg border border-(--border) px-3 py-1.5 text-xs font-medium text-(--accent) hover:bg-(--bg-primary)"
-                onclick={applyPasted}
-                data-testid="local-server-paste-apply">{m.skills_server_apply()}</button>
-            </span>
-          </label>
-          {#if pasteError}
-            <FormError message={pasteError} data-testid="local-server-paste-error" />
-          {:else if pasteNote}
-            <p class="text-xs text-(--text-secondary)" data-testid="local-server-paste-note">{pasteNote}</p>
-          {/if}
-          <p class="text-xs text-(--text-secondary)">
-            <RichText text={m.skills_server_paste_help()} />
-          </p>
-        </div>
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">{m.skills_server_command()}</span>
-          <TextInput mono bind:value={launch.command} spellcheck="false" placeholder={'npx' /* i18n-ok: a command */} data-testid="local-server-command" />
-          <span class="mt-1 block text-xs text-(--text-secondary)">
-            <RichText text={m.skills_server_command_help()} />
-          </span>
-        </label>
+    {#if !adopt}
+      <FormField label={m.common_description()} for="local-server-description" hint={optional}>
+        <TextInput id="local-server-description" bind:value={description} />
+      </FormField>
+    {/if}
 
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-sm font-medium text-(--text-primary)">
-              {m.skills_server_args()} <span class="text-xs text-(--text-secondary) font-normal">{m.skills_server_args_note({ max: MAX_ARGS })}</span>
-            </span>
+    <div class="space-y-3 rounded-lg border border-(--border) p-3">
+      <h3 class="text-sm font-medium text-(--text-primary)">{m.skills_server_command_line()}</h3>
+      <div class="space-y-1">
+        <FormField label={m.skills_server_paste()} for="local-server-paste" hint={optional}>
+          <div class="flex items-center gap-2">
+            <TextInput
+              id="local-server-paste"
+              mono
+              bind:value={pasted}
+              spellcheck="false"
+              placeholder={"REGION=eu npx -y @example/server --root '/my files'" /* i18n-ok: an example command */}
+              aria-invalid={pasteError !== ''}
+              data-testid="local-server-paste" />
             <button
               type="button"
-              class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
-              disabled={launch.args.length >= MAX_ARGS}
-              onclick={addArg}
-              data-testid="local-server-add-arg">{m.skills_server_add_arg()}</button>
+              class="btn-secondary shrink-0"
+              onclick={applyPasted}
+              data-testid="local-server-paste-apply">{m.skills_server_apply()}</button>
           </div>
-          {#each launch.args as _, i (i)}
-            <div class="flex items-center gap-2" data-testid="local-server-arg">
-              <TextInput mono bind:value={launch.args[i]} spellcheck="false" aria-label={m.skills_server_arg_label({ number: i + 1 })} />
+        </FormField>
+        {#if pasteError}
+          <FormError message={pasteError} data-testid="local-server-paste-error" />
+        {:else if pasteNote}
+          <p class="text-xs text-(--text-secondary)" data-testid="local-server-paste-note">{pasteNote}</p>
+        {/if}
+        <p class="text-xs text-(--text-secondary)">
+          <RichText text={m.skills_server_paste_help()} />
+        </p>
+      </div>
+      <FormField label={m.skills_server_command()} for="local-server-command">
+        <TextInput id="local-server-command" mono bind:value={launch.command} spellcheck="false" placeholder={'npx' /* i18n-ok: a command */} data-testid="local-server-command" />
+        {#snippet help()}<RichText text={m.skills_server_command_help()} />{/snippet}
+      </FormField>
+
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-medium text-(--text-secondary)">
+            {m.skills_server_args()} <span class="font-normal">{m.skills_server_args_note({ max: MAX_ARGS })}</span>
+          </span>
+          <button
+            type="button"
+            class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
+            disabled={launch.args.length >= MAX_ARGS}
+            onclick={addArg}
+            data-testid="local-server-add-arg">{m.skills_server_add_arg()}</button>
+        </div>
+        {#each launch.args as _, i (i)}
+          <div class="flex items-center gap-2" data-testid="local-server-arg">
+            <TextInput mono bind:value={launch.args[i]} spellcheck="false" aria-label={m.skills_server_arg_label({ number: i + 1 })} />
+            <button
+              type="button"
+              class="shrink-0 rounded-sm p-1 hover:bg-(--error-bg)"
+              aria-label={m.skills_server_remove_arg_label({ number: i + 1 })}
+              title={m.skills_server_remove_arg()}
+              onclick={() => removeArg(i)}><Icon name="trash" size="sm" /></button>
+          </div>
+        {/each}
+        <p class="text-xs text-(--text-secondary)">
+          <RichText text={m.skills_server_args_help({ braces: '${VAR}', env: '{env:X}' })} />
+        </p>
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-medium text-(--text-secondary)">
+            {m.skills_server_env()} <span class="font-normal">{m.skills_server_env_note({ max: MAX_ENV })}</span>
+          </span>
+          <button
+            type="button"
+            class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
+            disabled={launch.env.length >= MAX_ENV}
+            onclick={addEnv}
+            data-testid="local-server-add-env">{m.skills_server_add_env()}</button>
+        </div>
+        {#each launch.env as row, i (i)}
+          {const locked = $derived(row.locked)}
+          {const secret = $derived(row.secret)}
+          {const nameless = $derived(namelessShown && row.name.trim() === '')}
+          <div class="space-y-1 rounded-lg border border-(--border) p-2" data-testid="local-server-env">
+            <div class="flex items-center gap-2">
+              <div class="w-2/5 shrink-0">
+                <TextInput
+                  mono
+                  bind:value={launch.env[i].name}
+                  spellcheck="false"
+                  placeholder={m.skills_server_env_name()}
+                  disabled={locked}
+                  aria-invalid={nameless}
+                  aria-label={m.skills_server_env_name_label({ number: i + 1 })} />
+              </div>
+              {#if secret}
+                <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-(--text-secondary)" data-testid="local-server-env-secret-note">
+                  <Icon name="lock" size="xs" />
+                  {m.skills_server_env_secret_note()}
+                </span>
+              {:else if row.developerFilled}
+                <span class="min-w-0 flex-1 text-xs text-(--text-secondary)">
+                  {m.skills_server_env_developer_note()}
+                </span>
+              {:else}
+                <TextInput
+                  mono
+                  bind:value={launch.env[i].value}
+                  spellcheck="false"
+                  placeholder={m.skills_server_env_value()}
+                  aria-label={m.skills_server_env_value_label({ number: i + 1 })} />
+              {/if}
               <button
                 type="button"
                 class="shrink-0 rounded-sm p-1 hover:bg-(--error-bg)"
-                aria-label={m.skills_server_remove_arg_label({ number: i + 1 })}
-                title={m.skills_server_remove_arg()}
-                onclick={() => removeArg(i)}><Icon name="trash" size="sm" /></button>
+                aria-label={m.skills_server_remove_env_label({ number: i + 1 })}
+                title={m.skills_server_remove_env()}
+                onclick={() => removeEnv(i)}><Icon name="trash" size="sm" /></button>
             </div>
-          {/each}
-          <p class="text-xs text-(--text-secondary)">
-            <RichText text={m.skills_server_args_help({ braces: '${VAR}', env: '{env:X}' })} />
-          </p>
-        </div>
-
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-sm font-medium text-(--text-primary)">
-              {m.skills_server_env()} <span class="text-xs text-(--text-secondary) font-normal">{m.skills_server_env_note({ max: MAX_ENV })}</span>
-            </span>
-            <button
-              type="button"
-              class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) disabled:opacity-50"
-              disabled={launch.env.length >= MAX_ENV}
-              onclick={addEnv}
-              data-testid="local-server-add-env">{m.skills_server_add_env()}</button>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-(--text-secondary)">
+              <label class="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  class="accent-(--accent)"
+                  checked={secret || row.developerFilled}
+                  disabled={secret}
+                  onchange={(e) => setDeveloperFilled(i, e.currentTarget.checked)}
+                  data-testid="local-server-env-developer" />
+                {m.skills_server_env_developer()}
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  class="accent-(--accent)"
+                  checked={secret}
+                  disabled={locked}
+                  onchange={(e) => setSecret(i, e.currentTarget.checked)}
+                  data-testid="local-server-env-secret" />
+                {m.skills_server_env_secret()}
+              </label>
+            </div>
+            {#if locked}
+              <p class="text-xs text-(--text-secondary)" data-testid="local-server-env-locked">
+                {m.skills_server_env_locked()}
+              </p>
+            {/if}
+            {#if nameless}
+              <p class="text-xs text-(--error-text)" data-testid="local-server-env-nameless">
+                {m.skills_server_env_nameless()}
+              </p>
+            {/if}
           </div>
-          {#each launch.env as row, i (i)}
-            {const locked = $derived(row.locked)}
-            {const secret = $derived(row.secret)}
-            {const nameless = $derived(namelessShown && row.name.trim() === '')}
-            <div class="space-y-1 rounded-lg border border-(--border) p-2" data-testid="local-server-env">
-              <div class="flex items-center gap-2">
-                <div class="w-2/5 shrink-0">
-                  <TextInput
-                    mono
-                    bind:value={launch.env[i].name}
-                    spellcheck="false"
-                    placeholder={m.skills_server_env_name()}
-                    disabled={locked}
-                    aria-invalid={nameless}
-                    aria-label={m.skills_server_env_name_label({ number: i + 1 })} />
-                </div>
-                {#if secret}
-                  <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-(--text-secondary)" data-testid="local-server-env-secret-note">
-                    <Icon name="lock" size="xs" />
-                    {m.skills_server_env_secret_note()}
-                  </span>
-                {:else if row.developerFilled}
-                  <span class="min-w-0 flex-1 text-xs text-(--text-secondary)">
-                    {m.skills_server_env_developer_note()}
-                  </span>
-                {:else}
-                  <TextInput
-                    mono
-                    bind:value={launch.env[i].value}
-                    spellcheck="false"
-                    placeholder={m.skills_server_env_value()}
-                    aria-label={m.skills_server_env_value_label({ number: i + 1 })} />
-                {/if}
-                <button
-                  type="button"
-                  class="shrink-0 rounded-sm p-1 hover:bg-(--error-bg)"
-                  aria-label={m.skills_server_remove_env_label({ number: i + 1 })}
-                  title={m.skills_server_remove_env()}
-                  onclick={() => removeEnv(i)}><Icon name="trash" size="sm" /></button>
-              </div>
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-(--text-secondary)">
-                <label class="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    class="accent-(--accent)"
-                    checked={secret || row.developerFilled}
-                    disabled={secret}
-                    onchange={(e) => setDeveloperFilled(i, e.currentTarget.checked)}
-                    data-testid="local-server-env-developer" />
-                  {m.skills_server_env_developer()}
-                </label>
-                <label class="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    class="accent-(--accent)"
-                    checked={secret}
-                    disabled={locked}
-                    onchange={(e) => setSecret(i, e.currentTarget.checked)}
-                    data-testid="local-server-env-secret" />
-                  {m.skills_server_env_secret()}
-                </label>
-              </div>
-              {#if locked}
-                <p class="text-xs text-(--text-secondary)" data-testid="local-server-env-locked">
-                  {m.skills_server_env_locked()}
-                </p>
-              {/if}
-              {#if nameless}
-                <p class="text-xs text-(--error-text)" data-testid="local-server-env-nameless">
-                  {m.skills_server_env_nameless()}
-                </p>
-              {/if}
-            </div>
-          {/each}
-          <p class="text-xs text-(--text-secondary)">
-            {m.skills_server_no_secret()}
-          </p>
-          <p class="text-xs text-(--text-secondary)" data-testid="local-server-secret-hint">
-            {m.skills_server_secret_hint()}
-          </p>
-        </div>
+        {/each}
+        <p class="text-xs text-(--text-secondary)">
+          {m.skills_server_no_secret()}
+        </p>
+        <p class="text-xs text-(--text-secondary)" data-testid="local-server-secret-hint">
+          {m.skills_server_secret_hint()}
+        </p>
       </div>
-
-      {#if adopt || !editing}
-        <ProfileApprovalChecklist bind:selected={selectedProfiles} />
-      {/if}
-      {#if !adopt}
-        <label class="flex items-center gap-2 text-sm text-(--text-primary)">
-          <input type="checkbox" bind:checked={enabled} class="accent-(--accent)" data-testid="local-server-enabled" />
-          {m.common_enabled()}
-        </label>
-      {/if}
-
-      <FormError message={formError} />
     </div>
 
-    {#snippet footer()}
-      <button
-        type="button"
-        class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--text-secondary) hover:bg-(--bg-primary)"
-        disabled={saving}
-        onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}
-      >
-        {m.common_cancel()}
-      </button>
-      <button
-        type="button"
-        data-testid="local-server-save"
-        class="btn-primary px-3"
-        disabled={saving}
-        onclick={save}
-      >
-        {adopt ? (saving ? m.skills_server_adding() : m.skills_server_add()) : editing ? m.common_save_changes() : m.skills_server_create()}
-      </button>
-    {/snippet}
-  </Modal>
-{/if}
-
-<ConfirmDialog
-  open={dirty.confirmOpen}
-  title={m.common_discard_title()}
-  message={m.common_discard_body()}
-  confirmLabel={m.common_discard()}
-  cancelLabel={m.common_keep_editing()}
-  destructive
-  onconfirm={dirty.acceptDiscard}
-  oncancel={dirty.rejectDiscard}
-/>
+    {#if adopt || !editing}
+      <ProfileApprovalChecklist bind:selected={selectedProfiles} />
+    {/if}
+    {#if !adopt}
+      <label class="flex items-center gap-2 text-sm text-(--text-primary)">
+        <input type="checkbox" bind:checked={enabled} class="accent-(--accent)" data-testid="local-server-enabled" />
+        {m.common_enabled()}
+      </label>
+    {/if}
+  </div>
+</FormModal>

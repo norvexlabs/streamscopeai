@@ -33,7 +33,7 @@
     saving?: boolean;
     /** Optional error to render above the body in a red banner. */
     error?: string | null;
-    /** Save button label (e.g. "Create rule", "Save changes"). */
+    /** "Create", "Add" or "Save", or the action by its own name ("Block"). */
     saveLabel: string;
     /** Extra disable condition beyond `saving` (e.g. validation failures). */
     saveDisabled?: boolean;
@@ -83,7 +83,7 @@
       <button
         type="button"
         onclick={cancel}
-        class="px-4 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors"
+        class="btn-secondary"
       >{readOnly ? m.dialog_close() : m.form_cancel()}</button>
       {#if !readOnly}
       <!-- Not `disabled` while it saves: that takes the focus out of the dialog,
@@ -94,7 +94,7 @@
         disabled={saveDisabled}
         aria-disabled={saving}
         title={saveDisabled ? saveDisabledHint : ''}
-        class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) disabled:opacity-50 aria-disabled:opacity-50 transition-colors"
+        class="btn-primary aria-disabled:opacity-50"
       >
         {saving ? m.form_saving() : saveLabel}
       </button>

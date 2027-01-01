@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streamscope_core::decision::Answers;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ApiError, ApiErrorResponse, OffsetPage, WorkspaceIds};
@@ -295,7 +297,7 @@ pub struct SessionAnswersQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/session-answers",
+    path = "/",
     tag = "Experts",
     params(SessionAnswersQuery),
     responses(
@@ -383,7 +385,7 @@ pub struct WordingSummary {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/session-answers/summary",
+    path = "/summary",
     tag = "Experts",
     params(SessionAnswersSummaryQuery),
     responses(
@@ -426,13 +428,93 @@ pub async fn summarize_session_answers(
     Ok(Json(SessionAnswersSummary { wordings }))
 }
 
-/// Mounted at `/session-answers`.
-pub fn session_answers_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::get;
+/// What the experts that ask a question found over a period, one line for each.
+#[derive(Serialize, ToSchema)]
+pub struct ExpertAnswersSummary {
+    pub experts: Vec<ExpertAnswers>,
+}
 
-    axum::Router::new()
-        .route("/", get(list_session_answers))
-        .route("/summary", get(summarize_session_answers))
+/// The sessions one expert read, by result.
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
+pub struct ExpertAnswers {
+    pub id: Uuid,
+    pub name: String,
+    /// No profile runs it: it reads no session.
+    #[sqlx(skip)]
+    pub nowhere: bool,
+    /// Read, in whole or in part.
+    pub checked: i64,
+    pub flagged: i64,
+    /// Not read, or waiting to be.
+    pub not_checked: i64,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ExpertAnswersQuery {
+    pub days: Option<i32>,
+    pub start: Option<DateTime<Utc>>,
+    pub end: Option<DateTime<Utc>>,
+    /// Comma-separated workspace ids; absent, every workspace.
+    #[param(value_type = Option<String>)]
+    pub workspace_ids: Option<WorkspaceIds>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/by-expert",
+    tag = "Experts",
+    params(ExpertAnswersQuery),
+    responses(
+        (status = 200, description = "How many sessions each expert that asks a question read, and what it found", body = ExpertAnswersSummary),
+        (status = 400, description = "The time range is not valid", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn summarize_answers_by_expert(
+    mut db: TenantConn,
+    Query(params): Query<ExpertAnswersQuery>,
+) -> Result<Json<ExpertAnswersSummary>, ApiError> {
+    let tenant_id = db.tenant_id();
+    let (start, end) = super::TimeWindow { days: params.days, start: params.start, end: params.end }.resolve(30)?;
+    let mut experts: Vec<ExpertAnswers> = sqlx::query_as(
+        "SELECT e.id, e.axis AS name, \
+                COALESCE(n.checked, 0) AS checked, COALESCE(n.flagged, 0) AS flagged, COALESCE(n.not_checked, 0) AS not_checked \
+           FROM agent_experts e \
+           JOIN expert_questions q ON q.tenant_id = e.tenant_id AND q.expert_id = e.id \
+           LEFT JOIN (SELECT a.expert_id, \
+                             COUNT(*) FILTER (WHERE a.status IN ('flagged', 'clean', 'partly_read')) AS checked, \
+                             COUNT(*) FILTER (WHERE a.status = 'flagged') AS flagged, \
+                             COUNT(*) FILTER (WHERE a.status NOT IN ('flagged', 'clean', 'partly_read')) AS not_checked \
+                        FROM session_answers a \
+                        JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id \
+                       WHERE a.tenant_id = $1 AND s.updated_at >= $2 AND s.updated_at < $3 \
+                         AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4)) \
+                       GROUP BY a.expert_id) n ON n.expert_id = e.id \
+          WHERE e.tenant_id = $1 ORDER BY e.axis, e.id",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(start)
+    .bind(end)
+    .bind(super::parse_workspace_ids(&params.workspace_ids))
+    .fetch_all(db.conn())
+    .await
+    .map_err(failed("failed to count the answers"))?;
+    let running = super::transforms::running_experts(db.conn(), tenant_id).await?;
+    for expert in &mut experts {
+        expert.nowhere = !running.contains(&expert.id);
+    }
+    Ok(Json(ExpertAnswersSummary { experts }))
+}
+
+/// Mounted at `/session-answers`.
+pub fn session_answers_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_session_answers))
+        .routes(routes!(summarize_session_answers))
+        .routes(routes!(summarize_answers_by_expert))
 }
 
 #[cfg(test)]

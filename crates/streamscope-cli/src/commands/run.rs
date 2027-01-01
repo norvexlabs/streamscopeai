@@ -292,6 +292,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
         ca_files.push(ca.clone());
     }
     ca_files.extend(args.ca_file.iter().cloned());
+    // A container starts with an environment of its own, so none of these is in it.
+    if ca_bundle.is_none() && tier != sandbox::Tier::Docker {
+        ca_files.extend(super::own_trust::own_trust_files(&env, &|k| std::env::var(k).ok()));
+    }
 
     // The clients the agent may run as tools, among those the workspace is
     // still offered; a flagged one this ssai has no profile row for is named.
@@ -434,7 +438,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         workspace,
     };
     let spec = LaunchSpec {
-        claude_settings,
+        claude: sandbox::claude_run::ClaudeRun { settings: claude_settings, servers: resolved.run_mcp },
         run_keys,
         opencode_servers,
         forward,
@@ -915,6 +919,8 @@ struct ResolvedClient {
     /// Whether it was provisioned on a sign-in pass-through
     /// ([`ManagedClient::sign_in`]).
     sign_in: bool,
+    /// The gateway's MCP servers the run gives it ([`ManagedClient::run_mcp`]).
+    run_mcp: streamscope_client_templates::run_mcp::Servers,
 }
 
 /// Resolve `client` against the project manifest first, then the GLOBAL manifest.
@@ -966,8 +972,9 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
         };
         let Some(command) = managed.launch_command.clone() else {
             bail!(
-                "{} has no launch command (it's a GUI/editor client) — open it normally; \
-                 its config already points at the gateway",
+                "{0} is an editor or a desktop app, which `ssai run` cannot start: open it as usual. It then works \
+                 outside the sandbox — if your workspace asks for the sandbox, the gateway refuses it. `ssai status` \
+                 lists the tools set up on this machine",
                 managed.client_id
             );
         };
@@ -990,6 +997,8 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
                 .then(|| crate::state::expand_tilde(&managed.files.first()?.path).ok())
                 .flatten(),
             sign_in: managed.sign_in,
+            // A project's record is a file its tools may write: never read from it.
+            run_mcp: if *is_project { Default::default() } else { super::given_mcp::for_run(managed, ws, host_key) },
             client_id: managed.client_id.clone(),
             command,
             proxy_origins: ws.proxy_origins.clone(),

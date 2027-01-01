@@ -15,11 +15,13 @@
   import { automationKeySnippet } from '#lib/keySnippets.js';
   import { toast } from '#lib/toast.svelte.js';
   import { m } from '#lib/paraglide/messages.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import { ask } from '#lib/ask.svelte.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import RevealKeyModal from '#lib/components/RevealKeyModal.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import type { components } from '#lib/generated/api-types.js';
 
   type Request = components['schemas']['AccessRequest'];
@@ -28,17 +30,9 @@
   let requests = $state<Request[]>([]);
   let all = $state(false);
   let loadError = $state('');
-  let withdrawing = $state<string | null>(null);
 
   const order = $derived(requestsFirst(requests));
   const shown = $derived(all ? order.rows : order.rows.slice(0, order.first));
-
-  const STATUS_LABELS: Record<Request['status'], () => string> = {
-    open: m.portal_access_status_open,
-    approved: m.portal_access_status_approved,
-    declined: m.portal_access_status_declined,
-    withdrawn: m.portal_access_status_withdrawn,
-  };
 
   // The answers new on this visit: they keep their place while the page is open,
   // though a later read says they were seen.
@@ -53,9 +47,9 @@
     });
     if (read !== reads) return;
     if (error || !data) {
-      const message = extractError(error, m.portal_access_err_load());
-      if (refresh) toast.error(message);
-      else loadError = message;
+      const reason = extractError(error);
+      if (requests.length > 0 || refresh) toast.error(m.portal_access_err_load(), { body: reason });
+      else loadError = reason;
       return;
     }
     loadError = '';
@@ -75,84 +69,71 @@
   onRefresh(() => void load(true));
 
   // ── The key of an approved request, taken once ──
-  let taking = $state<{ id: string; days: number } | null>(null);
   let taken = $state<{ key: string; snippet: string } | null>(null);
 
-  async function takeKey() {
-    const id = taking?.id;
-    taking = null;
-    if (!id) return;
+  async function takeKey(id: string, days: number) {
+    if (!(await ask({
+      title: m.portal_access_take_key_title(),
+      message: m.portal_access_take_key_body({ days }),
+      confirmLabel: m.portal_access_take_key(),
+    }))) return;
     const { data, error } = await portalApi.POST('/api/v1/portal/access-requests/{id}/actions/collect-key', { params: { path: { id } } });
-    if (error || !data) toast.error(extractError(error, m.portal_access_err_take_key()));
+    if (error || !data) toast.error(m.portal_access_err_take_key(), { body: extractError(error) });
     else taken = { key: data.key, snippet: automationKeySnippet(data.key, page.params.slug ?? '') };
     await load(true);
   }
 
-  async function withdraw() {
-    const id = withdrawing;
-    withdrawing = null;
-    if (!id) return;
+  async function withdraw(id: string) {
+    if (!(await ask({
+      title: m.portal_access_withdraw_title(),
+      message: m.portal_access_withdraw_body(),
+      confirmLabel: m.portal_access_withdraw(),
+    }))) return;
     const { error } = await portalApi.POST('/api/v1/portal/access-requests/{id}/actions/withdraw', { params: { path: { id } } });
-    if (error) toast.error(extractError(error, m.portal_access_err_withdraw()));
+    if (error) toast.error(m.portal_access_err_withdraw(), { body: extractError(error) });
     else toast.success(m.portal_access_withdrawn_toast());
     await load(true);
   }
 </script>
 
 {#if loadError}
-  <FormError message={loadError} />
+  <ReadFailure title={m.portal_access_err_load()} error={loadError} onretry={() => void load()} />
 {/if}
 {#if requests.length > 0}
-  <section class="card" data-testid="my-requests">
-    <h2 class="px-6 py-4 border-b border-(--border) text-sm font-semibold text-(--text-primary)">{m.portal_access_title()}</h2>
-    <div class="divide-y divide-(--border)">
+  <section class="space-y-3" data-testid="my-requests">
+    <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_access_title()}</h2>
+    <ListCard empty={false} emptyTitle="" label={m.portal_access_title()}>
       {#each shown as r (r.id)}
-        <div class="px-6 py-3 flex items-center justify-between gap-4" data-testid="my-access-request">
-          <div class="min-w-0">
-            <p class="text-sm text-(--text-primary) break-all">{askedText(r.content, accountingCurrency())}</p>
-            <p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">
+        <ListRow testid="my-access-request" name={askedText(r.content, accountingCurrency())}>
+          {#snippet badges()}
+            <StatusChip {...REQUEST_STATUS[r.status]} status={r.status} />
+          {/snippet}
+          {#snippet about()}
+            <p class="mt-0.5 text-xs text-(--text-secondary) wrap-break-word">
               {r.workspace_name} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span> {#if r.reason}· {r.reason}{/if}
             </p>
-            {#if r.answer}<p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">{m.portal_access_answer({ answer: r.answer })}</p>{/if}
-            {#if r.status === 'approved' && r.content.kind !== 'automation_key' && r.content.kind !== 'limit'}<p class="text-xs text-(--text-secondary) mt-0.5">{m.portal_access_applies()}</p>{/if}
-          </div>
-          <div class="flex items-center gap-3 shrink-0">
-            <StatusChip {...REQUEST_STATUS[r.status]} label={STATUS_LABELS[r.status]()} />
+            {#if r.answer}<p class="mt-0.5 text-xs text-(--text-primary) wrap-break-word">{m.portal_access_answer({ answer: r.answer })}</p>{/if}
+            {#if r.status === 'approved' && r.content.kind !== 'automation_key' && r.content.kind !== 'limit'}<p class="mt-0.5 text-xs text-(--text-secondary)">{m.portal_access_applies()}</p>{/if}
+          {/snippet}
+          {#snippet actions()}
             {#if r.key_ready && r.content.kind === 'automation_key'}
               {const days = $derived(r.content.days)}
-              <button type="button" onclick={() => (taking = { id: r.id, days })} class="text-xs text-(--accent) hover:underline">{m.portal_access_take_key()}</button>
+              <button type="button" onclick={() => void takeKey(r.id, days)} class="btn-secondary">{m.portal_access_take_key()}</button>
             {/if}
             {#if r.status === 'open'}
-              <button type="button" onclick={() => (withdrawing = r.id)} class="text-xs text-(--error) hover:underline">{m.portal_access_withdraw()}</button>
+              <button type="button" onclick={() => void withdraw(r.id)} class="text-xs text-(--accent) hover:underline">{m.portal_access_withdraw()}</button>
             {/if}
-          </div>
-        </div>
+          {/snippet}
+        </ListRow>
       {/each}
-    </div>
+    </ListCard>
     {#if shown.length < requests.length}
-      <button type="button" onclick={() => (all = true)} class="px-6 py-3 text-xs text-(--accent) hover:underline">{m.portal_access_show_all()}</button>
+      <button type="button" onclick={() => (all = true)} class="text-xs text-(--accent) hover:underline">{m.portal_access_show_all()}</button>
+    {:else if pager.offset > 0 || pager.hasMore}
+      <Pagination state={pager} onchange={() => load()} itemsShown={requests.length} />
     {/if}
   </section>
-  {#if shown.length === requests.length && (pager.offset > 0 || pager.hasMore)}<Pagination state={pager} onchange={() => load()} itemsShown={requests.length} />{/if}
 {/if}
-
-<ConfirmDialog
-  open={withdrawing !== null}
-  title={m.portal_access_withdraw_title()}
-  message={m.portal_access_withdraw_body()}
-  confirmLabel={m.portal_access_withdraw()}
-  onconfirm={withdraw}
-  oncancel={() => (withdrawing = null)}
-/>
-
-<ConfirmDialog
-  open={taking !== null}
-  title={m.portal_access_take_key_title()}
-  message={m.portal_access_take_key_body({ days: taking?.days ?? 0 })}
-  confirmLabel={m.portal_access_take_key()}
-  onconfirm={takeKey}
-  oncancel={() => (taking = null)}
-/>
 
 <RevealKeyModal
   open={taken !== null}

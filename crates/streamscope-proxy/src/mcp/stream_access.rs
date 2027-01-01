@@ -13,6 +13,7 @@
 
 use streamscope_core::auth::UserContext;
 use streamscope_core::config::{Registry, TenantConfig, TenantId, TenantRegistry};
+use streamscope_core::ids::{UserId, VirtualServerId, WorkspaceId};
 use uuid::Uuid;
 
 /// What the caller presented when the stream opened.
@@ -29,13 +30,13 @@ enum Holder {
 pub(super) struct StreamAccess {
     registry: TenantRegistry,
     tenant: TenantId,
-    virtual_server: Uuid,
-    user: Uuid,
+    virtual_server: VirtualServerId,
+    user: UserId,
     /// The user was in the list of active users, at the opening or since. An
     /// account the list never named has not left it.
     user_listed: bool,
     /// The workspace the stream was opened in.
-    workspace: Uuid,
+    workspace: WorkspaceId,
     /// `None` when the configuration the caller authenticated against names no
     /// key or app for it: only the server and the user are then followed.
     holder: Option<Holder>,
@@ -43,7 +44,7 @@ pub(super) struct StreamAccess {
 
 impl StreamAccess {
     /// `user` and `config` are the ones the request authenticated with.
-    pub(super) fn new(registry: TenantRegistry, user: &UserContext, config: &TenantConfig, virtual_server: Uuid) -> Self {
+    pub(super) fn new(registry: TenantRegistry, user: &UserContext, config: &TenantConfig, virtual_server: VirtualServerId) -> Self {
         let holder = user.key_id.and_then(|id| {
             if user.mcp_scope.is_some() {
                 return Some(Holder::Token(id));
@@ -55,11 +56,11 @@ impl StreamAccess {
         });
         Self {
             registry,
-            tenant: TenantId(user.tenant_id),
+            tenant: user.tenant(),
             virtual_server,
-            user: user.user_id,
-            workspace: user.workspace_id,
-            user_listed: is_listed(config, user.user_id) == Some(true),
+            user: user.user(),
+            workspace: user.workspace(),
+            user_listed: is_listed(config, user.user()) == Some(true),
             holder,
         }
     }
@@ -73,8 +74,8 @@ impl StreamAccess {
     fn holds_in(&mut self, registry: &Registry) -> bool {
         let Some(config) = registry.get(&self.tenant) else { return true };
         // A disabled server is not in the configuration.
-        let Some(server) = config.mcp.virtual_servers.get(&self.virtual_server) else { return false };
-        if server.belongs_to_another(self.workspace) || self.user_has_left(config) {
+        let Some(server) = config.mcp.virtual_servers.get(&self.virtual_server.uuid()) else { return false };
+        if server.belongs_to_another(self.workspace.uuid()) || self.user_has_left(config) {
             return false;
         }
         match &self.holder {
@@ -85,13 +86,13 @@ impl StreamAccess {
             Some(Holder::Key(digest)) => config
                 .keys
                 .get(digest)
-                .is_some_and(|key| key.user_id == self.user && key.allows_virtual_server(self.virtual_server)),
+                .is_some_and(|key| key.user() == self.user && key.allows_virtual_server(self.virtual_server.uuid())),
             Some(Holder::Token(jti)) => server.oauth_enabled && !config.mcp.revoked_jtis.contains(jti),
             Some(Holder::App(id)) => config
                 .apps
                 .as_ref()
                 .and_then(|apps| apps.apps.get(id))
-                .is_some_and(|app| app.context.allows_virtual_server(self.virtual_server)),
+                .is_some_and(|app| app.context.allows_virtual_server(self.virtual_server.uuid())),
         }
     }
 
@@ -104,8 +105,8 @@ impl StreamAccess {
 
 /// Whether the tenant's list of active users names `user`; `None` when the
 /// configuration carries no list.
-fn is_listed(config: &TenantConfig, user: Uuid) -> Option<bool> {
-    config.mcp.active_users.as_ref().map(|users| users.contains(&user))
+fn is_listed(config: &TenantConfig, user: UserId) -> Option<bool> {
+    config.mcp.active_users.as_ref().map(|users| users.contains(&user.uuid()))
 }
 
 #[cfg(test)]
@@ -182,10 +183,10 @@ mod tests {
     /// `change` is published.
     fn held_after(caller: &UserContext, change: Change) -> bool {
         let registry = new_tenant_registry();
-        let mut access = StreamAccess::new(registry.clone(), caller, &config(), SERVER);
+        let mut access = StreamAccess::new(registry.clone(), caller, &config(), VirtualServerId::new(SERVER));
         let mut after = config();
         change(&mut after);
-        publish(&registry, Registry::new(HashMap::from([(TenantId(TENANT), Arc::new(after))])));
+        publish(&registry, Registry::new(HashMap::from([(TenantId::from_config(TENANT), Arc::new(after))])));
         access.holds()
     }
 
@@ -239,7 +240,7 @@ mod tests {
 
         // The tenant is not in the registry: nothing is known, nothing ends.
         for caller in [&key, &token] {
-            assert!(StreamAccess::new(new_tenant_registry(), caller, &config(), SERVER).holds());
+            assert!(StreamAccess::new(new_tenant_registry(), caller, &config(), VirtualServerId::new(SERVER)).holds());
         }
     }
 
@@ -249,11 +250,11 @@ mod tests {
     fn a_person_the_list_never_named_has_not_left_it() {
         let registry = new_tenant_registry();
         let new_colleague = Uuid::from_u128(9);
-        let mut access = StreamAccess::new(registry.clone(), &token_of(new_colleague), &config(), SERVER);
+        let mut access = StreamAccess::new(registry.clone(), &token_of(new_colleague), &config(), VirtualServerId::new(SERVER));
         let mut serve = |active: &[Uuid]| {
             let mut now = config();
             now.mcp.active_users = Some(active.iter().copied().collect());
-            publish(&registry, Registry::new(HashMap::from([(TenantId(TENANT), Arc::new(now))])));
+            publish(&registry, Registry::new(HashMap::from([(TenantId::from_config(TENANT), Arc::new(now))])));
             access.holds()
         };
         assert!(serve(&[DANA]), "not in the list yet");

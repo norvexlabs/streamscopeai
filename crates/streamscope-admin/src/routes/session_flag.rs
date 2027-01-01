@@ -6,6 +6,8 @@ use axum::extract::{Path, Query};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use streamscope_core::audit::{AlertLevel, FindingLevel, Signal};
@@ -14,7 +16,7 @@ use streamscope_core::mcp::local_server::is_display_text;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::audit_store::findings::{self, Finding};
 use crate::audit_store::AuditScope;
-use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn};
+use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 
 /// The longest note, in characters.
@@ -75,7 +77,7 @@ fn settled_note(note: Option<&str>) -> Result<Option<String>, ApiError> {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/sessions/{session_id}",
+    path = "/sessions/{session_id}",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID")),
     request_body = UpdateSessionRequest,
@@ -100,7 +102,7 @@ pub async fn update_session(
         tracing::error!(%session_id, "update session: {e}");
         ApiError::internal("Failed to change the session")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
     let before = audited(&mut tx, tenant_id, session_id)
         .await
@@ -127,7 +129,7 @@ pub async fn update_session(
 /// A session's findings, one page: the worst first, then the latest.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}/findings",
+    path = "/sessions/{session_id}/findings",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), PageQuery),
     responses(
@@ -154,7 +156,7 @@ pub async fn list_session_findings(
 /// A request's findings, one page: the worst first.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/audit/{request_id}/findings",
+    path = "/audit/{request_id}/findings",
     tag = "Audit",
     params(("request_id" = Uuid, Path, description = "Request ID"), PageQuery),
     responses(
@@ -187,10 +189,10 @@ pub(super) fn paged(found: Vec<Finding>, page: &PageQuery) -> OffsetPage<Finding
 
 /// The flag as the audit log records a change of it: the flag alone, since a
 /// session's row holds its first message. `None`: no such session.
-async fn audited(conn: &mut Scoped, tenant_id: Uuid, session_id: Uuid) -> sqlx::Result<Option<serde_json::Value>> {
+async fn audited(conn: &mut Scoped, tenant_id: TenantId, session_id: Uuid) -> sqlx::Result<Option<serde_json::Value>> {
     let row: Option<(Option<i16>, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT flag, flag_note, flagged_by FROM sessions WHERE tenant_id = $1 AND session_id = $2 FOR UPDATE")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(session_id)
             .fetch_optional(&mut *conn)
             .await?;
@@ -200,7 +202,7 @@ async fn audited(conn: &mut Scoped, tenant_id: Uuid, session_id: Uuid) -> sqlx::
 /// Store or remove the flag.
 async fn store(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     session_id: Uuid,
     flag: Option<(FindingLevel, Option<&str>)>,
     by: &str,
@@ -211,7 +213,7 @@ async fn store(
                 flagged_at = CASE WHEN $3::smallint IS NOT NULL THEN now() END \
           WHERE tenant_id = $1 AND session_id = $2",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(session_id)
     .bind(flag.map(|(level, _)| stored(level)))
     .bind(flag.and_then(|(_, note)| note))
@@ -219,6 +221,13 @@ async fn store(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_session_findings))
+        .routes(routes!(list_request_findings))
 }
 
 #[cfg(test)]

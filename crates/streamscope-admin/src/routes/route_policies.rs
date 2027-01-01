@@ -9,6 +9,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
@@ -67,7 +69,7 @@ pub struct RoutePolicyListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/route-policies",
+    path = "/route-policies",
     tag = "Route Policies",
     params(RoutePolicyListQuery),
     responses(
@@ -149,7 +151,7 @@ pub async fn list_route_policies(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/route-policies",
+    path = "/route-policies",
     tag = "Route Policies",
     request_body = CreateRoutePolicy,
     responses(
@@ -219,7 +221,7 @@ pub async fn create_route_policy(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/route-policies/{id}",
+    path = "/route-policies/{id}",
     tag = "Route Policies",
     params(("id" = Uuid, Path, description = "Route policy ID")),
     request_body = UpdateRoutePolicy,
@@ -265,7 +267,7 @@ pub async fn update_route_policy(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/route-policies/{id}",
+    path = "/route-policies/{id}",
     tag = "Route Policies",
     params(("id" = Uuid, Path, description = "Route policy ID")),
     responses(
@@ -296,4 +298,11 @@ pub async fn delete_route_policy(
     }
 
     Ok(Json(ActionResponse::ok()))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_route_policies, create_route_policy))
+        .routes(routes!(update_route_policy, delete_route_policy))
 }

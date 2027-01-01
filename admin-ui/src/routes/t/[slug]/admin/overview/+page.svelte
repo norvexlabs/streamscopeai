@@ -3,6 +3,7 @@
   import type { GlobalEdgeStats, EdgeStatsSeries, GlobalUsageSummary, EdgeNode, AuditLogRow } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
+  import { fetchAllPages } from '#lib/api-helpers.js';
   import { goto } from '$app/navigation';
   import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { page } from '$app/state';
@@ -34,6 +35,8 @@
   import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
   import { foldSmallest, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
   import { seriesColor, seriesDash, trailingIncomplete } from '#lib/chartHelpers.js';
+  import NotificationsPanel from '#lib/components/dashboard/NotificationsPanel.svelte';
+  import type { NotificationItem } from '#lib/notifications.js';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
 
   // Latency percentile lines — severity colours, like the LLM latency card.
@@ -50,6 +53,8 @@
   let edgesLoaded = $state(false);
   let tenants = $state<GlobalUsageSummary['tenants']>([]);
   let events = $state<AuditLogRow[]>([]);
+  let notifications = $state<NotificationItem[]>([]);
+  let notificationsError = $state('');
   let platformDisk = $state<ApplianceDisk | null>(null);
   let platformPressure = $state<ApplianceDiskPressure | null>(null);
   let loading = $state(true);
@@ -215,11 +220,14 @@
     // traffic server-side (it's a per-tenant axis, not selectable here); the
     // per-tenant platform-events feed applies the header workspace lens, which
     // excludes the Agent workspace by default.
-    const [statsRes, edgeRes, tenantsRes, auditRes, attentionRes] = await Promise.all([
+    const [statsRes, edgeRes, tenantsRes, auditRes, attentionRes, notifyRes] = await Promise.all([
       adminApi.GET('/api/v1/admin/global/edge-stats', {
         params: { query: currentPeriodQuery() },
       }),
-      adminApi.GET('/api/v1/admin/edge-nodes', { params: { query: { limit: 100 } } }),
+      fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/edge-nodes', { params: { query: { offset, limit } } })).then(
+        (items) => ({ items, error: undefined }),
+        (error: unknown) => ({ items: [], error }),
+      ),
       adminApi.GET('/api/v1/admin/global/analytics/overview', {
         params: { query: { ...currentPeriodQuery() } },
       }),
@@ -227,6 +235,7 @@
         params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), kind: 'all', limit: 10 } },
       }),
       adminApi.GET('/api/v1/admin/analytics/cross/attention', { params: { query: { days: 1 } } }),
+      adminApi.GET('/api/v1/admin/notifications', { params: { query: { limit: 10 } } }),
     ]);
     const read = settled();
     if (!read) return;
@@ -234,13 +243,15 @@
     statsError = readFailure([statsRes, edgeRes], read.kept);
     // Live state, of no period: an edge list that could not be read is unknown,
     // never the last one.
-    edges = edgeRes.data?.items ?? [];
+    edges = edgeRes.items;
     edgesLoaded = !edgeRes.error;
     if (attentionRes.data) leftMakerKeys = attentionRes.data.keys_of_left_makers;
     tenants = read.settle(tenantsRes.data?.tenants, tenants, []);
     tenantsError = readFailure([tenantsRes], read.kept);
     events = read.settle(auditRes.data?.items, events, []);
     auditError = readFailure([auditRes], read.kept);
+    notifications = read.settle(notifyRes.data?.items, notifications, []);
+    notificationsError = readFailure([notifyRes], read.kept);
     // Appliance disk is pulled live from the host daemon — but ONLY on the VM
     // appliance. Elsewhere the route 404s; gating on the appliance flag keeps a
     // 404 off the page (it would surface as a browser console error) and the
@@ -550,6 +561,11 @@
       yFloor={memoryChart.limit ?? 0}
       references={memoryChart.limit == null ? [] : [{ value: memoryChart.limit, label: m.platform_memory_limit({ value: memoryChart.format(memoryChart.limit) }), color: 'var(--warning-mark)' }]}
     />
+  </div>
+
+  <!-- What the platform's administrators are told: they have no channel. -->
+  <div class="mb-4">
+    <NotificationsPanel {slug} items={notifications} {loading} error={notificationsError} emptyMessage={m.platform_notifications_none()} />
   </div>
 
   <!-- Tenant load + platform events — side by side -->

@@ -10,10 +10,9 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 use streamscope_core::decision::{Answers, ChoiceOption, ScoreLevel, Wording};
-use uuid::Uuid;
 
 use super::{ApiError, ApiErrorCode};
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 const MAX_MODEL: usize = 200;
 
@@ -124,7 +123,7 @@ pub(crate) struct Models {
 }
 
 impl Models {
-    pub(crate) async fn load(conn: &mut Scoped, tenant_id: Uuid, area: Area) -> Result<Self, ApiError> {
+    pub(crate) async fn load(conn: &mut Scoped, tenant_id: TenantId, area: Area) -> Result<Self, ApiError> {
         Ok(Self { default: default_model(conn, tenant_id, area).await?, usable: super::usable_decision_models(conn).await? })
     }
 
@@ -143,10 +142,10 @@ impl Models {
 }
 
 /// The default decision model of an area.
-pub(crate) async fn default_model(conn: &mut Scoped, tenant_id: Uuid, area: Area) -> Result<Option<String>, ApiError> {
+pub(crate) async fn default_model(conn: &mut Scoped, tenant_id: TenantId, area: Area) -> Result<Option<String>, ApiError> {
     let stored: Option<Option<String>> =
         sqlx::query_scalar("SELECT value ->> 'default_model' FROM system_settings WHERE tenant_id = $1 AND key = $2")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(area.key())
             .fetch_optional(&mut *conn)
             .await
@@ -158,7 +157,7 @@ pub(crate) async fn default_model(conn: &mut Scoped, tenant_id: Uuid, area: Area
 }
 
 /// Store it; `None`: there is none.
-pub(crate) async fn set_default_model(conn: &mut Scoped, tenant_id: Uuid, area: Area, model: Option<&str>) -> Result<(), ApiError> {
+pub(crate) async fn set_default_model(conn: &mut Scoped, tenant_id: TenantId, area: Area, model: Option<&str>) -> Result<(), ApiError> {
     let patch = json!({ "default_model": model });
     super::merge_settings_blob(conn, area.key(), tenant_id, &patch, &patch).await?;
     Ok(())

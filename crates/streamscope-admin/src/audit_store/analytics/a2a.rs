@@ -1,15 +1,19 @@
 //! The A2A gateway dashboard, over `a2a_audit` joined to its `gateway_audit`
 //! row.
 
+use std::collections::HashMap;
+
 use crate::audit_store::detector_results::DetectorResultIs;
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use crate::audit_store::failures::FINAL_CALL;
 use crate::audit_store::filters::{A2A_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
+use crate::routes::a2a::A2aAgentUsage;
 use crate::routes::audit::AuditKind;
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, exact_app, exact_method, exact_value};
-use crate::routes::{ApiError, parse_workspace_ids};
+use crate::routes::{ApiError, TimeWindow, parse_workspace_ids};
 use crate::routes::analytics::{
     A2aBreakdownItem, A2aDashboardPanel, A2aDashboardQuery, A2aDashboardSummary,
     DEFAULT_USAGE_DAYS,
@@ -240,6 +244,53 @@ pub(crate) async fn a2a_dashboard_panel(
     })
 }
 
+
+/// The calls each agent had over the last `days`, those of the Agent workspace
+/// left out. An agent with no call has no entry.
+pub(crate) async fn agents_usage(
+    conn: &mut Scoped,
+    agents: &[Uuid],
+    days: i32,
+) -> Result<HashMap<Uuid, A2aAgentUsage>, ApiError> {
+    if agents.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (start, end) = TimeWindow { days: Some(days), start: None, end: None }.resolve(DEFAULT_USAGE_DAYS)?;
+    let sql = format!(
+        "SELECT a2.agent_id, MIN(ag.slug) AS slug, COUNT(*)::BIGINT AS calls, \
+            COUNT(*) FILTER (WHERE {errors})::BIGINT AS errors, \
+            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
+            MAX(timestamp) AS last_used \
+         FROM {join} \
+         JOIN a2a_upstream_agents ag ON ag.id = a2.agent_id \
+         WHERE TRUE{window} AND a2.agent_id = ANY($3) \
+           AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.tenant_id = g.tenant_id \
+                             AND w.id = g.workspace_id AND w.role = 'agent') \
+         GROUP BY a2.agent_id",
+        join = crate::audit_store::filters::A2A_AUDIT_JOIN,
+        window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
+        errors = *FINAL_CALL,
+    );
+    type Row = (Uuid, String, i64, i64, Option<f64>, DateTime<Utc>);
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(start)
+        .bind(end)
+        .bind(agents)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("a2a agents usage: {e}");
+            ApiError::internal("failed to read the agents' calls")
+        })?;
+    let query = A2aDashboardQuery { days: Some(days), ..A2aDashboardQuery::default() };
+    Ok(rows
+        .into_iter()
+        .map(|(id, slug, calls, errors, p95_latency_ms, last_used)| {
+            let drill_down = a2a_row_drill("ag.slug", &slug, None, calls, a2a_drill(&query, start, end));
+            (id, A2aAgentUsage { calls, errors, p95_latency_ms, last_used: Some(last_used), drill_down })
+        })
+        .collect())
+}
 
 /// Tool policy refused the call — the same `tool_blocked` chip the LLM and MCP
 /// paths stamp.

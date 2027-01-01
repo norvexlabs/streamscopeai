@@ -5,6 +5,7 @@
 
 use std::sync::LazyLock;
 
+use streamscope_core::ids::UserId;
 use uuid::Uuid;
 
 use super::asking::ARGUMENTS_HASH;
@@ -292,7 +293,12 @@ impl RawJson {
         &self,
         request_id: Uuid,
     ) -> Option<sqlx::types::Json<streamscope_core::proxy::content::TransformDiff>> {
-        self.decode("transform_diff", request_id).map(sqlx::types::Json)
+        self.decode("transform_diff", request_id).map(|mut diff: streamscope_core::proxy::content::TransformDiff| {
+            for step in diff.guardrail_steps.iter_mut().chain(&mut diff.inbound_guardrail_steps).flatten() {
+                step.settle_level();
+            }
+            sqlx::types::Json(diff)
+        })
     }
 }
 
@@ -457,10 +463,126 @@ pub(crate) struct CallScope {
     pub(crate) workspaces: Option<Vec<Uuid>>,
 }
 
+/// The time in which the calls under a session's client session ids are the
+/// session's, from its first turn's start to its last one's end: half an hour
+/// more on each side (MCP set-up before the first prompt, a long tool call after
+/// the last answer). Any time for a session with no turn, which is its calls.
+pub(crate) fn under_way(
+    turns: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+) -> (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) {
+    const MARGIN: chrono::Duration = chrono::Duration::minutes(30);
+    match turns {
+        Some((started, ended)) => (started - MARGIN, ended + MARGIN),
+        None => (chrono::DateTime::UNIX_EPOCH, chrono::Utc::now() + chrono::Duration::days(1)),
+    }
+}
+
+/// What makes a call one of a session, for a list filtered on it: the client
+/// session ids its turns came under, and the time it was under way
+/// ([`under_way`]).
+#[derive(Debug, Clone)]
+pub(crate) struct SessionReach {
+    pub(crate) correlation: Vec<Uuid>,
+    pub(crate) since: chrono::DateTime<chrono::Utc>,
+    pub(crate) until: chrono::DateTime<chrono::Utc>,
+}
+
+/// The [`SessionReach`] of a session. It is of every turn, whoever reads: the
+/// list it narrows returns only the rows its own scope admits.
+pub(crate) async fn session_reach(conn: &mut Scoped, session_id: Uuid) -> sqlx::Result<SessionReach> {
+    type Reach = (Vec<Uuid>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>);
+    let (correlation, started, ended): Reach = sqlx::query_as(
+        "SELECT COALESCE(array_agg(DISTINCT g.session_id) FILTER (WHERE g.session_id IS NOT NULL), '{}'), \
+                min(t.timestamp - make_interval(secs => GREATEST(COALESCE(g.latency_total_ms, 0), 0) / 1000.0)), \
+                max(t.timestamp) \
+         FROM conversation_turns t \
+         LEFT JOIN gateway_audit g ON t.request_id = g.request_id AND t.timestamp = g.timestamp \
+         WHERE t.session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (since, until) = under_way(started.zip(ended));
+    Ok(SessionReach { correlation, since, until })
+}
+
 /// The view condition of a correlated read on `g`, its user bound at `$u` and
 /// its workspaces at `$w`.
 pub(crate) fn call_view_sql(u: u32, w: u32) -> String {
     format!(" AND {}", row_view_sql("g", u, w))
+}
+
+/// A model request that got no answer and is no turn, which names the
+/// conversation it was sent in.
+#[derive(sqlx::FromRow)]
+pub(crate) struct UnansweredRow {
+    pub(crate) request_id: Uuid,
+    pub(crate) timestamp: chrono::DateTime<chrono::Utc>,
+    pub(crate) error_category: String,
+    pub(crate) status_code: Option<i16>,
+    pub(crate) error_detail: Option<String>,
+    pub(crate) model_requested: String,
+}
+
+impl UnansweredRow {
+    /// Whether `other` failed the same way: for the same reason, in the same
+    /// words, on the same model.
+    pub(crate) fn says_the_same(&self, other: &Self) -> bool {
+        self.error_category == other.error_category
+            && self.status_code == other.status_code
+            && self.error_detail == other.error_detail
+            && self.model_requested == other.model_requested
+    }
+}
+
+/// The most requests without an answer that a conversation shows: the newest.
+pub(crate) const UNANSWERED_MAX: usize = 500;
+
+/// How far before a conversation's first turn and after its last one its
+/// requests without an answer are read: a budget that is used up refuses the
+/// same conversation for days. Partitions are weekly, so a further one is one
+/// more partition for every session opened.
+const UNANSWERED_REACH: chrono::Duration = chrono::Duration::days(7);
+
+/// The requests of a session that got no answer, oldest first, and whether older
+/// ones are left out ([`UNANSWERED_MAX`]). `started` and `ended` are those of its
+/// turns ([`UNANSWERED_REACH`]). They are those the reader's `view` admits, as
+/// [`turns`] admits a turn.
+///
+/// `llm_audit.conversation_id` has no index. The read walks the failures of the
+/// session's own `user` in the window by `gateway_audit`'s indexes, and probes
+/// the model row of each.
+pub(crate) async fn unanswered(
+    conn: &mut Scoped,
+    session_id: Uuid,
+    user: Option<UserId>,
+    (started, ended): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+    view: &TurnsView,
+) -> sqlx::Result<(Vec<UnansweredRow>, bool)> {
+    let mut rows: Vec<UnansweredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT g.request_id, g.timestamp, g.error_category, g.status_code, g.error_detail, a.model_requested \
+         FROM {join} \
+         WHERE a.conversation_id = $1 AND {failed} AND ($2::uuid IS NULL OR g.user_id = $2) {window} AND {view} \
+         ORDER BY g.timestamp DESC, g.request_id DESC LIMIT $8",
+        join = crate::audit_store::filters::AUDIT_LOG_JOIN,
+        failed = crate::audit_store::filters::FAILED,
+        window = crate::audit_store::filters::window_sql(crate::audit_store::filters::AUDIT_LOG_WINDOW, 3, 4),
+        view = turn_view_sql("g", 1, 5),
+    )))
+    .bind(session_id)
+    .bind(user.map(UserId::uuid))
+    .bind(started - UNANSWERED_REACH)
+    .bind(ended + UNANSWERED_REACH)
+    .bind(view.person)
+    .bind(view.user)
+    .bind(&view.workspaces)
+    .bind(i64::try_from(UNANSWERED_MAX + 1).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?;
+    let cut = rows.len() > UNANSWERED_MAX;
+    rows.truncate(UNANSWERED_MAX);
+    rows.reverse();
+    Ok((rows, cut))
 }
 
 /// The session's MCP gateway calls — those under the client session ids its
@@ -546,7 +668,19 @@ pub(crate) async fn a2a_calls(
 
 #[cfg(test)]
 mod tests {
-    use super::RawJson;
+    use super::{RawJson, under_way};
+
+    #[test]
+    fn a_session_is_under_way_half_an_hour_around_its_turns() {
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().expect("an instant");
+        assert_eq!(
+            under_way(Some((at("2026-01-01T10:00:00Z"), at("2026-01-01T11:00:00Z")))),
+            (at("2026-01-01T09:30:00Z"), at("2026-01-01T11:30:00Z"))
+        );
+        let (since, until) = under_way(None);
+        assert_eq!(since, chrono::DateTime::UNIX_EPOCH);
+        assert!(until > chrono::Utc::now());
+    }
 
     #[test]
     fn a_json_column_decodes_into_its_type_and_an_undecodable_one_reads_absent() {

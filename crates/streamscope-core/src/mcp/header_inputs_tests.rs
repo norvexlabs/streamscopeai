@@ -895,3 +895,48 @@ fn a_remote_without_fillers_round_trips_without_the_gateways_namespace() {
     assert!(remote.meta.as_ref().unwrap().inputs.is_empty());
     assert_eq!(serde_json::to_value(&remote).unwrap(), wire);
 }
+
+/// A user who filled a place to connect to would point the gateway at a host
+/// its egress check never saw.
+#[test]
+fn a_place_to_connect_to_is_the_administrators_unless_told_otherwise() {
+    let one = |name: &str, input: Input| {
+        let remote = Remote { url: "https://x.example/mcp".into(), headers: vec![header(name, input)], ..Remote::default() };
+        default_fillers(&declared_inputs(&remote).expect("declares"))[name]
+    };
+    let say = |s: &str| Some(s.to_string());
+    assert_eq!(one("X-Jira-Url", Input::default()), Filler::Admin);
+    assert_eq!(one("X-Instance", Input::default()), Filler::Admin);
+    assert_eq!(one("X-Target", Input { description: say("Server hostname"), ..Input::default() }), Filler::Admin);
+    assert_eq!(one("X-Target", Input { placeholder: say("HTTPS://jira.example.com"), ..Input::default() }), Filler::Admin);
+    assert_eq!(one("X-Target", Input { default: say("http://localhost"), ..Input::default() }), Filler::Admin);
+
+    assert_eq!(one("X-Target", Input::default()), Filler::User);
+    assert_eq!(one("X-Jira-Token", secret()), Filler::User);
+    assert_eq!(one("X-Token", Input { description: say("API token"), ..Input::default() }), Filler::User);
+}
+
+/// One header has one filler, so a template takes the administrator for all
+/// its variables when one of them is theirs; another header is not touched.
+#[test]
+fn a_header_gets_one_default_filler() {
+    let mut template = header("X-Auth", Input { value: Some("{who}@{key}".into()), ..Input::default() });
+    template.variables =
+        BTreeMap::from([("who".into(), Input { description: Some("Server hostname".into()), ..secret() }), ("key".into(), secret())]);
+    let remote = Remote {
+        url: "https://x.example/mcp".into(),
+        headers: vec![template, header("X-Token", secret())],
+        ..Remote::default()
+    };
+    let fillers = default_fillers(&declared_inputs(&remote).expect("declares"));
+    assert_eq!(
+        fillers,
+        BTreeMap::from([
+            ("X-Auth/who".into(), Filler::Admin),
+            ("X-Auth/key".into(), Filler::Admin),
+            ("X-Token".into(), Filler::User),
+        ])
+    );
+    let given: Vec<(&str, Filler)> = fillers.iter().map(|(k, f)| (k.as_str(), *f)).collect();
+    assert!(validate_fillers(&with_fillers(remote, &given), false).is_ok());
+}

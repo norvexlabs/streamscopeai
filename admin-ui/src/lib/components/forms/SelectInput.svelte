@@ -38,7 +38,7 @@
   // a select set in header chrome.
   import type { HTMLSelectAttributes } from 'svelte/elements';
   import type { Snippet } from 'svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { optionSpoken, sectionsOf, type SelectOption, type SelectRow } from '#lib/selectList.js';
@@ -53,6 +53,11 @@
     /** What the closed control shows in place of the chosen option's label,
      *  where there is no room for it. With `fluid={false}`. */
     brief?: string;
+    /** A choice stored at once, for a select that stands alone (`<ToggleSetting
+     *  save>` is the same for a yes or no). It reports its own failure and answers
+     *  whether the choice was stored; until then the select is locked, and a
+     *  refused choice goes back to what is stored. */
+    save?: (next: T) => Promise<boolean>;
     /** The <option> elements. */
     children: Snippet;
   }
@@ -63,6 +68,7 @@
     fluid = true,
     variant = 'field',
     brief,
+    save,
     children,
     onkeydown: callerKeydown,
     onblur: callerBlur,
@@ -70,6 +76,23 @@
   }: Props = $props();
 
   const uid = $props.id();
+  /** The choice being stored (`save`), shown until it is answered. */
+  let sent = $state<{ value: T } | null>(null);
+  async function choose(next: T): Promise<void> {
+    if (!save) {
+      value = next;
+      return;
+    }
+    const focused = document.activeElement === native;
+    sent = { value: next };
+    try {
+      if (await save(next)) value = next;
+    } finally {
+      sent = null;
+      // A select that is locked loses the focus: it goes back where the person left it.
+      if (focused) void tick().then(() => document.activeElement === document.body && native?.focus({ preventScroll: true }));
+    }
+  }
   let native = $state<HTMLSelectElement | null>(null);
   let control = $state<HTMLDivElement | null>(null);
   let list = $state<HTMLDivElement | null>(null);
@@ -129,6 +152,7 @@
   // without an event: re-read it once the binding has written the DOM.
   $effect(() => {
     void value;
+    void sent;
     queueMicrotask(read);
   });
 
@@ -431,9 +455,10 @@
   </div>
   <select
     bind:this={native}
-    bind:value
+    bind:value={() => (sent ? sent.value : value), (next) => void choose(next as T)}
     class="ss-native"
     {...rest}
+    disabled={rest.disabled || sent !== null}
     aria-label={wrapped && (open || spoken) ? name : rest['aria-label']}
     {onkeydown}
     onblur={(e) => {

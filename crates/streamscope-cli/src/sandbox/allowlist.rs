@@ -132,12 +132,38 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
         {
             ro.push(up.to_path_buf());
         }
+        if let Some(package) = npm_package_dir(&real)
+            && !too_broad(&package)
+        {
+            ro.push(package);
+        }
     }
 
     // ---- deny (carried for macOS; Landlock is allow-only, so on Linux
     // secrets are kept out by simply not allow-listing them) ----
 
     AllowList { rw: dedup(rw), ro: dedup(ro), deny }
+}
+
+/// The installed npm package that `program` is part of, however deep: a tool
+/// reads its own `package.json`, and what it needs is installed inside it.
+fn npm_package_dir(program: &Path) -> Option<PathBuf> {
+    let mut parts = program.components();
+    let mut dir = PathBuf::new();
+    loop {
+        let part = parts.next()?;
+        dir.push(part);
+        if part.as_os_str() == "node_modules" {
+            break;
+        }
+    }
+    let name = parts.next()?;
+    dir.push(name);
+    if name.as_os_str().to_string_lossy().starts_with('@') {
+        dir.push(parts.next()?);
+    }
+    // The program is inside the package, never the package itself.
+    parts.next().map(|_| dir)
 }
 
 /// The runtime command behind an agent (for the toolchain overlay). Cheap
@@ -295,4 +321,22 @@ pub(super) fn own_trees(scratch_root: Option<&Path>) -> Vec<PathBuf> {
     own.extend(crate::state::config_dir().ok());
     own.retain(|p| p.is_absolute());
     own
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_reads_its_whole_npm_package_and_no_other() {
+        let of = |p: &str| npm_package_dir(Path::new(p));
+        let lib = "/home/u/.npm-global/lib/node_modules";
+        assert_eq!(of(&format!("{lib}/@scope/tool/dist/bundle/cli.js")), Some(format!("{lib}/@scope/tool").into()));
+        assert_eq!(of(&format!("{lib}/tool/bin/cli.js")), Some(format!("{lib}/tool").into()));
+        // A program of a dependency: the package that was installed.
+        assert_eq!(of(&format!("{lib}/tool/node_modules/dep/bin/x")), Some(format!("{lib}/tool").into()));
+        for none in ["/usr/local/bin/tool", "/home/u/.npm-global/lib/node_modules", "/x/node_modules/cli.js", "/x/node_modules/@scope/cli.js"] {
+            assert_eq!(of(none), None, "{none}");
+        }
+    }
 }

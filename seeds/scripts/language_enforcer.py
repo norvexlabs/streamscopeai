@@ -3,7 +3,6 @@
 # phase = "request"
 # scope = "system_prompt"
 # priority = 30
-# enabled = false
 # app_filter = "!streamscope-agent"
 
 def transform(ctx):

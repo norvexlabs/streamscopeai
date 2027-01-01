@@ -1,21 +1,25 @@
 <script lang="ts">
   // The portal Quickstart's reference for `ssai run`: its modes, what a run
-  // reaches, the container's upkeep and the other options. Static text — no
-  // workspace data. Examples name `<client>`, never a real client: one named
+  // reaches, the container's upkeep and the other options. Shows a mode
+  // only where the workspace allows it. Examples name `<client>`, never a real client: one named
   // here may be disabled for the reader.
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
+  import { runModes, type SandboxRules } from '#lib/quickstart.js';
+
+  let { rules }: { rules: SandboxRules | null } = $props();
+  const allowed = $derived(runModes(rules));
 
   type Row = { cmd?: string; text: string };
   type Section = { title: string; rows: Row[] };
 
-  const sections: Section[] = [
+  const sections = $derived<Section[]>([
     {
       title: m.portal_qs_run_help_modes(),
       rows: [
         { cmd: 'ssai run <client>', text: m.portal_qs_run_help_mode_default() },
-        { cmd: 'ssai run <client> --sandbox docker', text: m.portal_qs_run_help_mode_docker() },
-        { cmd: 'ssai run <client> --sandbox off', text: m.portal_qs_run_help_mode_off() },
+        ...(allowed.docker ? [{ cmd: 'ssai run <client> --sandbox docker', text: m.portal_qs_run_help_mode_docker() }] : []),
+        ...(allowed.off ? [{ cmd: 'ssai run <client> --sandbox off', text: m.portal_qs_run_help_mode_off() }] : []),
       ],
     },
     {
@@ -26,14 +30,14 @@
         { text: m.portal_qs_run_help_reach_blocked() },
       ],
     },
-    {
+    ...(allowed.docker ? [{
       title: m.portal_qs_run_help_container(),
       rows: [
         { cmd: 'ssai sandbox prepare <client>', text: m.portal_qs_run_help_prepare() },
         { cmd: 'ssai sandbox status', text: m.portal_qs_run_help_status() },
         { cmd: 'ssai sandbox prune --project', text: m.portal_qs_run_help_prune() },
       ],
-    },
+    }] : []),
     {
       title: m.portal_qs_run_help_other(),
       rows: [
@@ -43,7 +47,7 @@
         { cmd: 'ssai run <client> -- <arguments>', text: m.portal_qs_run_help_args() },
       ],
     },
-  ];
+  ]);
 </script>
 
 <details class="text-xs text-(--text-secondary)" data-testid="sandbox-run-help">

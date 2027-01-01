@@ -9,6 +9,8 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ApiError, ApiErrorResponse, OffsetPage, PageQuery};
@@ -40,7 +42,7 @@ pub struct NotificationItem {
 #[into_params(parameter_in = Query)]
 pub struct NotificationListQuery {
     /// Narrow to one workspace (the dashboard's workspace selector). Rows with
-    /// no workspace (e.g. session alerts) are excluded when this is set.
+    /// no workspace (what concerns the whole organisation) are excluded when this is set.
     pub workspace_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -48,7 +50,7 @@ pub struct NotificationListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/notifications",
+    path = "/notifications",
     tag = "Analytics",
     params(NotificationListQuery),
     responses(
@@ -94,4 +96,10 @@ pub async fn list_notifications(
     })?;
 
     Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_notifications))
 }

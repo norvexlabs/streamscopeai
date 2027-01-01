@@ -13,14 +13,17 @@ use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use streamscope_core::ids::ProfileId;
 use streamscope_core::mcp::local_server::{self as local, is_display_text, LocalLaunch};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::mcp::is_valid_slug;
 use super::{is_unique_violation, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use super::skills_mcp_profiles::{Approval, OfOneName};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 /// SELECT column list shared by every read and RETURNING.
 const LOCAL_SELECT_COLS: &str =
@@ -239,7 +242,7 @@ pub struct LocalServerProfileChoice {
 /// Approve the new server `server_id` in each of `profiles`.
 async fn approve_in_profiles(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server_id: Uuid,
     profiles: &[LocalServerProfileChoice],
 ) -> Result<(), ApiError> {
@@ -247,7 +250,7 @@ async fn approve_in_profiles(
     let ordered: std::collections::BTreeMap<Uuid, bool> = profiles.iter().map(|p| (p.id, p.installed)).collect();
     for (profile, installed) in ordered {
         let approval = Approval::LocalServer { server_id, installed: Some(installed) };
-        super::skills_mcp_profiles::approve_in(conn, tenant_id, profile, approval, OfOneName::Refuse).await?;
+        super::skills_mcp_profiles::approve_in(conn, tenant_id, ProfileId::new(profile), approval, OfOneName::Refuse).await?;
     }
     Ok(())
 }
@@ -255,7 +258,7 @@ async fn approve_in_profiles(
 /// Insert one local server.
 pub(crate) async fn insert_local_server(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     new: NewLocalServer<'_>,
 ) -> Result<McpLocalServer, ApiError> {
     let sql = format!(
@@ -263,7 +266,7 @@ pub(crate) async fn insert_local_server(
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {LOCAL_SELECT_COLS}"
     );
     sqlx::query_as::<_, LocalRow>(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(new.slug)
         .bind(new.name)
         .bind(new.description)
@@ -284,11 +287,21 @@ pub(crate) async fn insert_local_server(
         })
 }
 
+/// The page of a list, and the text its rows are named with.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LocalServersQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    /// Only those whose name or slug holds this text.
+    pub search: Option<String>,
+}
+
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/local-mcp-servers",
+    path = "/local-mcp-servers",
     tag = "Local MCP Servers",
-    params(PageQuery),
+    params(LocalServersQuery),
     responses(
         (status = 200, description = "Local MCP servers, by name", body = OffsetPage<McpLocalServer>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -298,15 +311,17 @@ pub(crate) async fn insert_local_server(
 )]
 pub async fn list_mcp_local_servers(
     mut db: TenantConn,
-    Query(page): Query<PageQuery>,
+    Query(query): Query<LocalServersQuery>,
 ) -> Result<Json<OffsetPage<McpLocalServer>>, ApiError> {
-    let (limit, offset) = page.resolve();
+    let (limit, offset) = PageQuery { limit: query.limit, offset: query.offset }.resolve();
     let sql = format!(
-        "SELECT {LOCAL_SELECT_COLS} FROM mcp_local_servers ORDER BY lower(name), id LIMIT $1 OFFSET $2"
+        "SELECT {LOCAL_SELECT_COLS} FROM mcp_local_servers \
+         WHERE $3::text IS NULL OR name ILIKE $3 OR slug ILIKE $3 ORDER BY lower(name), id LIMIT $1 OFFSET $2"
     );
     let rows = sqlx::query_as::<_, LocalRow>(sqlx::AssertSqlSafe(&*sql))
         .bind(limit + 1)
         .bind(offset)
+        .bind(crate::sql_pattern::search_pattern(query.search.as_deref()))
         .fetch_all(db.conn())
         .await
         .map_err(|e| {
@@ -320,7 +335,7 @@ pub async fn list_mcp_local_servers(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/local-mcp-servers/{id}",
+    path = "/local-mcp-servers/{id}",
     tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     responses(
@@ -459,7 +474,7 @@ async fn from_package(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/local-mcp-servers",
+    path = "/local-mcp-servers",
     tag = "Local MCP Servers",
     request_body = CreateMcpLocalServer,
     responses(
@@ -476,7 +491,7 @@ pub async fn create_mcp_local_server(
     mut db: TenantConn,
     Json(req): Json<CreateMcpLocalServer>,
 ) -> Result<(StatusCode, Json<McpLocalServer>), ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let new = match &req.from {
         Some(package) => from_package(db.conn(), package, &req).await?,
         None => typed(&req)?,
@@ -540,7 +555,7 @@ pub struct UpdateMcpLocalServer {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/local-mcp-servers/{id}",
+    path = "/local-mcp-servers/{id}",
     tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     request_body = UpdateMcpLocalServer,
@@ -626,7 +641,7 @@ pub async fn update_mcp_local_server(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/local-mcp-servers/{id}",
+    path = "/local-mcp-servers/{id}",
     tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "Local server ID")),
     responses(
@@ -654,6 +669,14 @@ pub async fn delete_mcp_local_server(
         return Err(ApiError::not_found("local server not found", ApiErrorCode::McpLocalServerNotFound));
     }
     Ok(Json(ActionResponse::ok()))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Local MCP servers — command lines a developer's machine starts.
+        .routes(routes!(list_mcp_local_servers, create_mcp_local_server))
+        .routes(routes!(get_mcp_local_server, update_mcp_local_server, delete_mcp_local_server))
 }
 
 #[cfg(test)]

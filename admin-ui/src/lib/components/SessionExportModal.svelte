@@ -111,7 +111,7 @@
     <div class="flex justify-end gap-2 pt-2">
       <button
         type="button"
-        class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--text-secondary) hover:bg-(--bg-primary) disabled:opacity-50"
+        class="btn-secondary"
         onclick={close}
         disabled={busy}
       >
@@ -119,7 +119,7 @@
       </button>
       <button
         type="button"
-        class="rounded-lg bg-(--accent) px-3 py-2 text-sm font-medium text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+        class="btn-primary"
         onclick={download}
         disabled={busy}
         data-testid="session-export-download"

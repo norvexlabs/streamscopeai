@@ -7,7 +7,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { isVendor, VENDORS } from '#lib/guardrail-vendors.js';
-  import { credentialIsSet, credentialNote, detectorBody, dropsCredential, formOf, formProblem, TYPES, type Detector } from '#lib/guardrailDetectors.js';
+  import { credentialIsSet, credentialNote, createBody, dropsCredential, formOf, formProblem, TYPES, updateBody, type Detector } from '#lib/guardrailDetectors.js';
   import type { AgentModels } from '#lib/expertModels.js';
   import { MAX_NAME } from '#lib/questions.js';
   import FormModal from '#lib/components/forms/FormModal.svelte';
@@ -47,20 +47,22 @@
   const credentialSet = $derived(credentialIsSet(own, stored));
 
   async function save() {
-    const body = detectorBody(draft, saved);
-    if (!body) return;
+    const update = saved && { id: saved.id, body: updateBody(draft, saved) };
+    const create = saved ? null : createBody(draft);
+    if (!update?.body && !create) return;
     saving = true;
     error = null;
-    const answer = saved
-      ? await adminApi.PATCH('/api/v1/admin/detectors/{id}', { params: { path: { id: saved.id } }, body })
-      : await adminApi.POST('/api/v1/admin/detectors', { body });
+    const answer = update?.body
+      ? await adminApi.PATCH('/api/v1/admin/detectors/{id}', { params: { path: { id: update.id } }, body: update.body })
+      : await adminApi.POST('/api/v1/admin/detectors', { body: create! });
     saving = false;
     if (answer.error) {
       error = extractError(answer.error);
       return;
     }
     form.markClean();
-    toast.success(saved && saved.used_by.length > 0 ? m.detector_saved() : m.detector_saved_unused());
+    // A first classifier is added to the Default profile as it is made.
+    toast.success(answer.data.used_by.length > 0 ? m.detector_saved() : m.detector_saved_unused());
     await onsaved();
   }
 </script>
@@ -71,7 +73,7 @@
   {form}
   {saving}
   {error}
-  saveLabel={saved ? m.common_save_changes() : m.detector_create()}
+  saveLabel={saved ? m.common_save() : m.common_create()}
   saveDisabled={problem !== null}
   saveDisabledHint={problem ?? ''}
   {onclose}

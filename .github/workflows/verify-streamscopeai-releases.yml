@@ -24,11 +24,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: stowage 0.76.1
+      - name: stowage 0.78.0
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.76.1/stowage-linux-amd64
-          echo "adb7af063d50a2dc7426edaa77426094866b8c4268b6a5a7018da897f7adf6e8  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bin/stowage" https://github.com/norvexlabs/stowage/releases/download/v0.78.0/stowage-linux-amd64
+          echo "7e604c4a66a0e861bb3787370c5bd185981d9bb00a4e0233df8ae4e54079a087  $RUNNER_TEMP/bin/stowage" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/bin/stowage"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: verify each release

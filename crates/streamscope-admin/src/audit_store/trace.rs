@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::scope::TurnsView;
 use super::timeline::{
-    A2A_CALL_COLUMNS, A2A_CALL_JOINS, A2aCallRowForSession, RawJson, WEB_CALL_COLUMNS,
+    A2A_CALL_COLUMNS, A2A_CALL_JOINS, A2aCallRowForSession, MCP_CALL_COLUMNS, MCP_CALL_JOINS, McpCallRowForSession, RawJson, WEB_CALL_COLUMNS,
     WebCallRowForSession, own_session_sql, row_view_sql,
 };
 use crate::db::tenant::Scoped;
@@ -241,15 +241,20 @@ pub(crate) struct AnswerRef {
     pub(crate) answer_sliced: bool,
 }
 
-/// The turn answering the call turn `(request_id, timestamp)` of `session_id`
-/// at `turn_number` — `None` when the session has none after it, or when the
+/// A call turn: its key, and its place in its session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTurn {
+    pub(crate) request_id: Uuid,
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) session_id: Uuid,
+    pub(crate) turn_number: i32,
+}
+
+/// The turn answering `call` — `None` when the session has none after it, or when the
 /// one that answered it is not a turn `view` admits.
 pub(crate) async fn answering_turn(
     conn: &mut Scoped,
-    request_id: Uuid,
-    timestamp: DateTime<Utc>,
-    session_id: Uuid,
-    turn_number: i32,
+    call: CallTurn,
     view: &TurnsView,
 ) -> sqlx::Result<Option<AnswerRef>> {
     let confined = (!view.is_everything()).then_some(AnswerView { session: 3, first: 5 });
@@ -266,10 +271,10 @@ pub(crate) async fn answering_turn(
             .unwrap_or_default(),
     );
     let mut query = sqlx::query_as::<_, AnswerRef>(sqlx::AssertSqlSafe(sql))
-        .bind(request_id)
-        .bind(timestamp)
-        .bind(session_id)
-        .bind(turn_number);
+        .bind(call.request_id)
+        .bind(call.timestamp)
+        .bind(call.session_id)
+        .bind(call.turn_number);
     if confined.is_some() {
         query = query.bind(view.person).bind(view.user).bind(&view.workspaces);
     }
@@ -295,17 +300,13 @@ pub(crate) struct NextTurn {
     pub(crate) model_used: Option<String>,
 }
 
-/// The turn answering the call turn `(request_id, timestamp)`
-/// ([`answering_turn`]) where `view` admits it, read by its key.
+/// The turn answering `call` ([`answering_turn`]) where `view` admits it, read by its key.
 pub(crate) async fn next_turn(
     conn: &mut Scoped,
-    request_id: Uuid,
-    timestamp: DateTime<Utc>,
-    session_id: Uuid,
-    turn_number: i32,
+    call: CallTurn,
     view: &TurnsView,
 ) -> sqlx::Result<Option<NextTurn>> {
-    let Some(answer) = answering_turn(&mut *conn, request_id, timestamp, session_id, turn_number, view).await? else {
+    let Some(answer) = answering_turn(&mut *conn, call, view).await? else {
         return Ok(None);
     };
     sqlx::query_as(
@@ -362,6 +363,18 @@ pub(crate) async fn error_envelope(
     )
     .bind(request_id)
     .bind(timestamp)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// The request's `mcp_audit` row, if it is an MCP gateway call.
+pub(crate) async fn mcp_call(conn: &mut Scoped, request_id: Uuid) -> sqlx::Result<Option<McpCallRowForSession>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        "SELECT {columns} FROM {join} {MCP_CALL_JOINS} WHERE g.request_id = $1 LIMIT 1",
+        columns = *MCP_CALL_COLUMNS,
+        join = crate::audit_store::filters::MCP_AUDIT_JOIN,
+    )))
+    .bind(request_id)
     .fetch_optional(&mut *conn)
     .await
 }

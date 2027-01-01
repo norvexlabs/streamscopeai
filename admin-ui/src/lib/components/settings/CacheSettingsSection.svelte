@@ -2,17 +2,21 @@
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import Callout from '#lib/components/Callout.svelte';
+  import EmptyState from '#lib/components/EmptyState.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
-  import Modal from '#lib/components/Modal.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import SaveRow from '#lib/components/forms/SaveRow.svelte';
   import StoredForm from '#lib/components/forms/StoredForm.svelte';
@@ -29,8 +33,10 @@
 
   // ── Tenant-wide backend settings ──
   const draft = useDraft({ enabled: true, maxEntryKb: 256, embeddingAlias: '', embeddingTimeoutMs: 3000 });
-  const sizeError = $derived(draft.changed('maxEntryKb') ? outOfRange(draft.value.maxEntryKb, { min: 1, max: 8192 }) : null);
-  const timeoutError = $derived(draft.changed('embeddingTimeoutMs') ? outOfRange(draft.value.embeddingTimeoutMs, { min: 50, max: 15_000 }) : null);
+  // What each number may be, as the server checks it.
+  let ranges = $state<components['schemas']['CacheSettingRanges'] | null>(null);
+  const sizeError = $derived(ranges && draft.changed('maxEntryKb') ? outOfRange(draft.value.maxEntryKb, ranges.max_entry_kb) : null);
+  const timeoutError = $derived(ranges && draft.changed('embeddingTimeoutMs') ? outOfRange(draft.value.embeddingTimeoutMs, ranges.embedding_timeout_ms) : null);
   let loading = $state(true);
   let loadError = $state('');
   let saving = $state(false);
@@ -83,20 +89,20 @@
   // ── Preset CRUD ──
   let presets = $state<CachePreset[]>([]);
   let presetsLoading = $state(true);
+  let presetsFailure = $state('');
   const presetForm = useDirtyForm();
   let showPresetForm = $state(false);
   let editingPresetId = $state<string | null>(null);
   let presetName = $state('');
-  let presetMode = $state('observe');
+  let presetMode = $state<CachePreset['mode']>('observe');
   let presetTtl = $state(3600);
   let presetThreshold = $state(0.9);
-  let presetScope = $state('workspace');
+  let presetScope = $state<CachePreset['share_scope']>('workspace');
   let presetError = $state('');
   let savingPreset = $state(false);
-  let deleteTarget = $state<CachePreset | null>(null);
-  let deleting = $state(false);
+  let flushing = $state(false);
 
-  const read = (s: components['schemas']['CacheSettings']) => ({
+  const read = (s: components['schemas']['CacheSettingsResponse']) => ({
     enabled: s.enabled ?? true,
     maxEntryKb: s.max_entry_kb ?? 256,
     embeddingAlias: s.embedding_alias ?? '',
@@ -108,6 +114,7 @@
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/cache');
     loadError = err ? extractError(err) : '';
     if (data) {
+      ranges = data.ranges;
       draft.seed(read(data));
       savedEmbeddingAlias = draft.value.embeddingAlias;
     }
@@ -151,11 +158,8 @@
   async function loadPresets() {
     presetsLoading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/cache-presets', {});
-    if (err) {
-      toast.error(m.settings_cache_presets_failed(), { body: extractError(err) });
-    } else {
-      presets = data?.items ?? [];
-    }
+    presetsFailure = err ? extractError(err) : '';
+    if (data) presets = data.items;
     presetsLoading = false;
   }
 
@@ -219,7 +223,7 @@
 
   async function savePreset() {
     if (!presetName.trim()) {
-      presetError = m.settings_name_required();
+      presetError = m.form_name_required();
       return;
     }
     savingPreset = true;
@@ -247,40 +251,43 @@
     await loadPresets();
   }
 
-  async function confirmDelete() {
-    if (!deleteTarget) return;
-    deleting = true;
+  async function deletePreset(p: CachePreset) {
+    const impact = p.route_count === 0
+      ? m.settings_cache_delete_unused()
+      : p.route_count === 1 ? m.settings_cache_delete_one() : m.settings_cache_delete_other({ count: p.route_count });
+    if (!(await ask({ title: m.settings_delete_named({ name: p.name }), message: impact, confirmLabel: m.common_delete(), destructive: true }))) return;
     const { error: err } = await adminApi.DELETE('/api/v1/admin/cache-presets/{id}', {
-      params: { path: { id: deleteTarget.id } },
+      params: { path: { id: p.id } },
     });
-    deleting = false;
     if (err) {
-      toast.error(extractError(err, m.settings_cache_preset_delete_failed()));
+      toast.error(m.settings_cache_preset_delete_failed(), { body: extractError(err) });
       return;
     }
-    deleteTarget = null;
     toast.success(m.settings_cache_preset_deleted());
     await loadPresets();
   }
 
   async function flushTenantCache() {
+    if (!(await ask({ title: m.settings_cache_flush_title(), message: m.settings_cache_flush_help(), confirmLabel: m.settings_cache_flush(), destructive: true }))) return;
+    flushing = true;
     const { error: err } = await adminApi.POST(
       '/api/v1/admin/maintenance/flush-response-cache',
       {},
     );
+    flushing = false;
     if (err) {
-      toast.error(extractError(err, m.settings_cache_flush_failed()));
+      toast.error(m.settings_cache_flush_failed(), { body: extractError(err) });
       return;
     }
     toast.success(m.settings_cache_flushed());
   }
 
-  const MODE_LABEL: Record<string, string> = {
+  const MODE_LABEL: Record<CachePreset['mode'], string> = {
     exact: m.settings_cache_mode_exact(),
     semantic: m.settings_cache_mode_semantic(),
     observe: m.common_observe(),
   };
-  const SCOPE_LABEL: Record<string, string> = {
+  const SCOPE_LABEL: Record<CachePreset['share_scope'], string> = {
     workspace: m.common_workspace(),
     user: m.common_user(),
     tenant: m.settings_cache_scope_tenant(),
@@ -314,45 +321,41 @@
 
   <!-- Presets -->
   <div class="card p-5 space-y-3">
-    <div class="flex items-center justify-between">
+    <div class="flex items-center justify-between gap-4">
       <div>
         <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_cache_presets()}</h3>
         <p class="text-xs text-(--text-secondary) mt-0.5">
           {m.settings_cache_presets_help()}
         </p>
       </div>
-      <button
-        onclick={openCreate}
-        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors"
-      >
-        {m.settings_cache_new()}
-      </button>
+      <button type="button" onclick={openCreate} class="btn-primary shrink-0">{m.settings_cache_new()}</button>
     </div>
 
-    {#if presetsLoading}
-      <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
+    {#if presetsFailure}
+      <ReadFailure title={m.settings_cache_presets_failed()} error={presetsFailure} onretry={() => void loadPresets()} />
+    {/if}
+    {#if presetsLoading && presets.length === 0}
+      <Skeleton variant="row" count={3} />
     {:else if presets.length === 0}
-      <p class="text-xs text-(--text-secondary) px-3 py-4 text-center">
-        {m.settings_cache_no_presets()}
-      </p>
+      {#if !presetsFailure}<EmptyState title={m.settings_cache_no_presets()} />{/if}
     {:else}
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border)">
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_name()}</th>
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_mode()}</th>
-              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">TTL</th>
-              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_cache_shared_with_col()}</th>
-              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_cache_aliases()}</th>
-              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_actions()}</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.common_name()}</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.common_mode()}</th>
+              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium">TTL</th>
+              <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.settings_cache_shared_with_col()}</th>
+              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium">{m.settings_cache_aliases()}</th>
+              <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium"><span class="sr-only">{m.common_actions()}</span></th>
             </tr>
           </thead>
           <tbody>
             {#each presets as p (p.id)}
               {const status = $derived(semanticStatus(p.mode))}
-              <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors">
-                <td class="px-3 py-2 font-medium text-(--text-primary)">{p.name}</td>
+              <tr class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) transition-colors">
+                <td class="px-3 py-2"><button type="button" onclick={() => openEdit(p)} class="text-left font-medium text-(--text-primary) hover:text-(--accent) hover:underline">{p.name}</button></td>
                 <td class="px-3 py-2">
                   <TagBadge color={p.mode === 'observe' ? 'blue' : 'teal'}>
                     {MODE_LABEL[p.mode] ?? p.mode}
@@ -374,8 +377,10 @@
                 </td>
                 <td class="px-3 py-2 text-right font-mono text-(--text-secondary)">{p.route_count}</td>
                 <td class="px-3 py-2 text-right whitespace-nowrap">
-                  <button onclick={() => openEdit(p)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
-                  <button onclick={() => (deleteTarget = p)} class="ml-3 text-xs text-(--error) hover:underline">{m.common_delete()}</button>
+                  <RowMenu name={p.name} actions={[
+                    { label: m.common_edit(), run: () => openEdit(p) },
+                    { label: m.common_delete(), run: () => void deletePreset(p), danger: true },
+                  ]} />
                 </td>
               </tr>
             {/each}
@@ -400,7 +405,7 @@
         help={m.settings_cache_max_help()}
         error={sizeError}
       >
-        <NumberInput id="cache-max-entry" bind:value={draft.value.maxEntryKb} min={1} max={8192} />
+        <NumberInput id="cache-max-entry" bind:value={draft.value.maxEntryKb} {...ranges?.max_entry_kb} />
       </FormField>
       <FormField
         label={m.settings_cache_alias()}
@@ -415,9 +420,10 @@
             placeholder={m.settings_cache_alias_example()}
           />
           <button
+            type="button"
             onclick={probeAlias}
             disabled={probing || !draft.value.embeddingAlias.trim()}
-            class="shrink-0 px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+            class="btn-secondary shrink-0"
           >
             {probing ? m.settings_checking() : m.settings_check()}
           </button>
@@ -468,19 +474,20 @@
         help={m.settings_cache_time_help()}
         error={timeoutError}
       >
-        <NumberInput id="cache-embedding-timeout" bind:value={draft.value.embeddingTimeoutMs} min={50} max={15000} step={50} />
+        <NumberInput id="cache-embedding-timeout" bind:value={draft.value.embeddingTimeoutMs} {...ranges?.embedding_timeout_ms} step={50} />
       </FormField>
-      <SaveRow {draft} {saving} onsave={saveSettings} problem={sizeError || timeoutError ? m.common_correct_marked() : null}>
-        <button
-          type="button"
-          onclick={flushTenantCache}
-          class="px-4 py-2 bg-(--bg-primary) border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
-        >
-          {m.settings_cache_flush()}
-        </button>
-      </SaveRow>
+      <SaveRow {draft} {saving} onsave={saveSettings} problem={sizeError || timeoutError ? m.common_correct_marked() : null} />
     </div>
   </StoredForm>
+
+  <!-- Stored answers: an action, not a setting, so outside the form. -->
+  <div class="card flex items-center justify-between gap-4 p-5">
+    <div>
+      <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_cache_stored()}</h3>
+      <p class="text-xs text-(--text-secondary) mt-0.5">{m.settings_cache_flush_help()}</p>
+    </div>
+    <button type="button" onclick={flushTenantCache} disabled={flushing} class="btn-secondary shrink-0">{m.settings_cache_flush()}</button>
+  </div>
 </section>
 
 <FormModal
@@ -489,7 +496,7 @@
   form={presetForm}
   saving={savingPreset}
   error={presetError}
-  saveLabel={m.settings_cache_save()}
+  saveLabel={editingPresetId ? m.common_save() : m.common_create()}
   onclose={closePreset}
   onsave={savePreset}
 >
@@ -541,34 +548,3 @@
     </Callout>
   {/if}
 </FormModal>
-
-<Modal
-  open={deleteTarget !== null}
-  title={m.settings_cache_delete_title()}
-  onclose={() => (deleteTarget = null)}
-  maxWidth="max-w-md"
->
-  {#if deleteTarget}
-    <p class="text-sm text-(--text-primary)">
-      {m.settings_delete_named({ name: deleteTarget.name })}
-    </p>
-    {#if deleteTarget.route_count > 0}
-      <p class="text-sm text-(--text-secondary) mt-2 mb-4">
-        {deleteTarget.route_count === 1 ? m.settings_cache_delete_one() : m.settings_cache_delete_other({ count: deleteTarget.route_count })}
-      </p>
-    {:else}
-      <p class="text-sm text-(--text-secondary) mt-2 mb-4">{m.settings_cache_delete_unused()}</p>
-    {/if}
-  {/if}
-  <div class="flex justify-end gap-3">
-    <button
-      onclick={() => (deleteTarget = null)}
-      class="px-4 py-2 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:bg-(--bg-elevated) hover:text-(--text-primary) transition-colors"
-    >{m.common_cancel()}</button>
-    <button
-      onclick={confirmDelete}
-      disabled={deleting}
-      class="px-4 py-2 text-sm rounded-lg bg-(--error) text-(--error-fg) hover:bg-(--error)/85 disabled:opacity-50"
-    >{deleting ? m.common_deleting() : m.common_delete()}</button>
-  </div>
-</Modal>

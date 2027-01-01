@@ -339,13 +339,18 @@ enum Refusal {
 }
 
 impl EgressPolicy {
-    /// A gateway origin's host is compared without IPv6 brackets or a
-    /// trailing dot on either side (a URL's host keeps the brackets, a
-    /// CONNECT authority's parse drops them).
-    fn is_gateway(&self, host: &str, port: u16) -> bool {
+    /// The gateway that `host:port` names, by its recorded host. Hosts are
+    /// compared without IPv6 brackets or a trailing dot on either side (a
+    /// URL's host keeps the brackets, a CONNECT authority's parse drops them).
+    /// The loopback names are one computer: a client may write `localhost` as
+    /// `127.0.0.1`. The recorded host is the one connected to, so another name
+    /// never reaches another server.
+    fn gateway_named(&self, host: &str, port: u16) -> Option<String> {
         let bare = |h: &str| h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
         let host = bare(host);
-        self.gateway.iter().any(|(h, p)| *p == port && bare(h) == host)
+        let local = |h: &str| super::LOOPBACK_NAMES.contains(&h);
+        let named = |same: &dyn Fn(&str) -> bool| self.gateway.iter().find(|(h, p)| *p == port && same(&bare(h))).map(|(h, _)| bare(h));
+        named(&|h| h == host).or_else(|| if local(&host) { named(&local) } else { None })
     }
 
     /// The decision for `host:port`, resolving a name with `resolve` only
@@ -355,8 +360,8 @@ impl EgressPolicy {
         F: FnOnce(String, u16) -> Fut,
         Fut: std::future::Future<Output = Vec<SocketAddr>>,
     {
-        if self.is_gateway(host, port) {
-            return Ok(Dial::Gateway(host.to_string(), port));
+        if let Some(gateway) = self.gateway_named(host, port) {
+            return Ok(Dial::Gateway(gateway, port));
         }
         let policy = &self.destinations;
         // Blocked when no allow could open any of the addresses: each is
@@ -738,10 +743,23 @@ mod tests {
     async fn the_gateway_is_always_allowed_even_when_a_block_names_it() {
         let p = policy(&[], &["gw.example", "10.0.0.0/8"]);
         assert_eq!(decide(&p, "gw.example", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
-        assert_eq!(decide(&p, "GW.example.", 443, &[]).await, Ok(Dial::Gateway("GW.example.".into(), 443)));
+        assert_eq!(decide(&p, "GW.example.", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
         assert_eq!(decide(&p, "gw.example", 8443, &["203.0.113.5"]).await, BLOCKED, "another port is not the gateway");
         let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default(), run_keys: None };
         assert_eq!(decide(&v6, "::1", 8443, &[]).await, Ok(Dial::Gateway("::1".into(), 8443)), "a bracketed gateway host");
+    }
+
+    /// Continue asks for `127.0.0.1` where its configuration says `localhost`.
+    #[tokio::test]
+    async fn a_gateway_on_this_computer_answers_to_each_loopback_name_and_is_the_one_connected_to() {
+        let at = |host: &str| EgressPolicy { gateway: vec![(host.into(), 8080)], destinations: Policy::default(), run_keys: None };
+        for name in ["localhost", "127.0.0.1", "::1", "LOCALHOST."] {
+            assert_eq!(decide(&at("localhost"), name, 8080, &[]).await, Ok(Dial::Gateway("localhost".into(), 8080)), "{name}");
+            assert_eq!(decide(&at("127.0.0.1"), name, 8080, &[]).await, Ok(Dial::Gateway("127.0.0.1".into(), 8080)), "{name}");
+            assert!(decide(&at("localhost"), name, 8081, &["127.0.0.1"]).await.is_err(), "{name}: another port is another server");
+            assert!(decide(&at("gw.example"), name, 8080, &["127.0.0.1"]).await.is_err(), "{name}: the gateway is not on this computer");
+        }
+        assert!(decide(&at("localhost"), "127.0.0.1.example.com", 8080, &["127.0.0.1"]).await.is_err());
     }
 
     #[tokio::test]

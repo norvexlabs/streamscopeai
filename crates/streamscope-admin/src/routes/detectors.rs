@@ -10,7 +10,7 @@
 //!
 //! INVARIANT: a question that a profile turned on has a model, its own or the
 //! guardrail's default. So a write that takes a question's model away, turns one
-//! on, or clears the default does its check under `guardrail::lock_profiles`,
+//! on, or clears the default does its check under `GuardrailLock`,
 //! taken before the detector's own row.
 
 use axum::extract::{Path, Query};
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use streamscope_core::crypto::get_encryption_key;
 use streamscope_core::decision::Answers;
-use streamscope_core::guardrail::checks::CheckKind;
+use streamscope_core::guardrail::checks::{CheckKind, Checkpoint};
 use streamscope_core::guardrail::detector::{protocol_named, DEFAULT_PROBLEM_FROM};
 use streamscope_core::guardrail::vendor_credential::{parse_input, seal};
 use streamscope_core::guardrail::{
@@ -28,11 +28,14 @@ use streamscope_core::guardrail::{
     StoredClassifier, StoredQuestion, VendorCredential, VendorSecret, PII_NAME,
 };
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::decision_questions::{default_model, refuse_unusable, Area, AskedRow, Models};
 use super::{stored_secret, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use super::guardrail::GuardrailLock;
+use crate::db::tenant::{Locked, Scoped, TenantConn, TenantId};
 use crate::middleware::audit_common::address_without_login;
 use crate::middleware::AuditDiffSink;
 
@@ -244,7 +247,6 @@ pub struct QuestionBody {
 #[derive(Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateDetectorRequest {
-    /// The export rules that name a question follow its new name.
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -412,7 +414,7 @@ fn in_use(message: impl Into<String>) -> ApiError {
 /// their credentials.
 pub(crate) async fn load_used(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> Result<(Vec<StoredClassifier>, Vec<StoredQuestion>), ApiError> {
     let rows: Vec<DetectorRow> = sqlx::query_as(concat!(
         "SELECT ",
@@ -421,7 +423,7 @@ pub(crate) async fn load_used(
              SELECT 1 FROM guardrail_checks c WHERE c.tenant_id = d.tenant_id AND c.detector_id = d.id) \
          ORDER BY d.id"
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("failed to load the detectors"))?;
@@ -443,6 +445,29 @@ pub(crate) async fn load_used(
     Ok((classifiers, questions))
 }
 
+/// What the first classifier of an organisation reads in the Default profile, from the
+/// moment it is added: the texts nobody in the organisation wrote. It only records:
+/// whether a finding withholds a text is the administrator's decision.
+const FIRST_READS: [Checkpoint; 3] = [Checkpoint::WebPages, Checkpoint::McpResults, Checkpoint::ClientToolResults];
+
+async fn start_reading(conn: &mut Scoped, tenant_id: TenantId, id: Uuid) -> Result<(), sqlx::Error> {
+    for at in FIRST_READS {
+        sqlx::query(
+            "INSERT INTO guardrail_checks (tenant_id, profile_id, checkpoint, kind, mode, spotlight) \
+             SELECT $1, id, $2, $3, $4, $5 FROM profiles WHERE tenant_id = $1 AND kind = 'guardrail' AND is_default",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(at.as_str())
+        .bind(CheckKind::Classifier(id).as_str())
+        .bind(CheckMode::Observe.as_str())
+        // The model is told that a page is a page, as when an administrator adds one.
+        .bind((at == Checkpoint::WebPages).then_some(true))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// A detector a check can name.
 #[derive(Debug, Clone)]
 pub(crate) struct Known {
@@ -454,10 +479,10 @@ pub(crate) struct Known {
 }
 
 /// Every detector of the tenant, by name.
-pub(crate) async fn load_known(conn: &mut Scoped, tenant_id: Uuid) -> Result<Vec<Known>, ApiError> {
+pub(crate) async fn load_known(conn: &mut Scoped, tenant_id: TenantId) -> Result<Vec<Known>, ApiError> {
     let rows: Vec<(Uuid, String, bool, bool)> =
         sqlx::query_as("SELECT id, name, kind = 'question', model IS NOT NULL FROM detectors WHERE tenant_id = $1 ORDER BY name, id")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_all(&mut *conn)
             .await
             .map_err(failed("failed to load the detectors"))?;
@@ -478,33 +503,35 @@ pub(crate) fn needs_a_model(name: &str) -> ApiError {
     .code(ApiErrorCode::SettingInvalid)
 }
 
-/// Refuse to leave no default decision model while a question that has none of
-/// its own is on somewhere: every text it reads would go unread, and be withheld
-/// where a profile says so. The caller holds `guardrail::lock_profiles`.
-pub(crate) async fn refuse_while_default_is_asked(conn: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
-    let names: Vec<String> = sqlx::query_scalar(
-        "SELECT d.name FROM detectors d WHERE d.tenant_id = $1 AND d.kind = 'question' AND d.model IS NULL AND EXISTS ( \
-             SELECT 1 FROM guardrail_checks c WHERE c.tenant_id = $1 AND c.detector_id = d.id AND c.mode <> 'off') \
-          ORDER BY d.name",
-    )
-    .bind(tenant_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(failed("failed to read what asks the default decision model"))?;
-    if names.is_empty() {
-        return Ok(());
+impl Locked<'_, GuardrailLock> {
+    /// Refuse to leave no default decision model while a question that has none of
+    /// its own is on somewhere: every text it reads would go unread, and be withheld
+    /// where a profile says so.
+    pub(crate) async fn refuse_while_default_is_asked(&mut self) -> Result<(), ApiError> {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT d.name FROM detectors d WHERE d.tenant_id = $1 AND d.kind = 'question' AND d.model IS NULL AND EXISTS ( \
+                 SELECT 1 FROM guardrail_checks c WHERE c.tenant_id = $1 AND c.detector_id = d.id AND c.mode <> 'off') \
+              ORDER BY d.name",
+        )
+        .bind(self.held().0.as_uuid())
+        .fetch_all(&mut **self)
+        .await
+        .map_err(failed("failed to read what asks the default decision model"))?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(in_use(format!(
+            "These questions ask the default decision model and a profile runs them: {}. Choose another default, or give each its own \
+             model first",
+            names.join(", ")
+        )))
     }
-    Err(in_use(format!(
-        "These questions ask the default decision model and a profile runs them: {}. Choose another default, or give each its own \
-         model first",
-        names.join(", ")
-    )))
 }
 
-async fn load(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<Stored, ApiError> {
+async fn load(conn: &mut Scoped, tenant_id: TenantId, id: Uuid) -> Result<Stored, ApiError> {
     let row: Option<DetectorRow> =
         sqlx::query_as(concat!("SELECT ", detector_columns!(), " FROM detectors WHERE tenant_id = $1 AND id = $2"))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(id)
             .fetch_optional(&mut *conn)
             .await
@@ -514,9 +541,9 @@ async fn load(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<Stored, Ap
 
 /// The same, held until the transaction ends: no other write of it, and no new
 /// check that names it, comes between.
-async fn load_held(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<Stored, ApiError> {
+async fn load_held(conn: &mut Scoped, tenant_id: TenantId, id: Uuid) -> Result<Stored, ApiError> {
     sqlx::query("SELECT 1 FROM detectors WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(id)
         .execute(&mut *conn)
         .await
@@ -526,7 +553,7 @@ async fn load_held(conn: &mut Scoped, tenant_id: Uuid, id: Uuid) -> Result<Store
 }
 
 /// The checks that name each of `ids`, in the order they are shown.
-async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<Vec<(Uuid, DetectorUse)>, ApiError> {
+async fn load_uses(conn: &mut Scoped, tenant_id: TenantId, ids: &[Uuid]) -> Result<Vec<(Uuid, DetectorUse)>, ApiError> {
     let rows: Vec<(Uuid, Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT c.detector_id, p.id, p.name, c.checkpoint, c.mode \
            FROM guardrail_checks c \
@@ -534,7 +561,7 @@ async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<V
           WHERE c.tenant_id = $1 AND c.detector_id = ANY($2) \
           ORDER BY p.is_default DESC, p.name, p.id, c.checkpoint",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(ids)
     .fetch_all(&mut *conn)
     .await
@@ -544,7 +571,7 @@ async fn load_uses(conn: &mut Scoped, tenant_id: Uuid, ids: &[Uuid]) -> Result<V
 }
 
 /// The detectors as responses, with their uses.
-async fn described(conn: &mut Scoped, tenant_id: Uuid, all: Vec<Stored>) -> Result<Vec<DetectorResponse>, ApiError> {
+async fn described(conn: &mut Scoped, tenant_id: TenantId, all: Vec<Stored>) -> Result<Vec<DetectorResponse>, ApiError> {
     let ids: Vec<Uuid> = all.iter().map(Stored::id).collect();
     let uses = load_uses(conn, tenant_id, &ids).await?;
     let models = Models::load(conn, tenant_id, Area::Guardrail).await?;
@@ -558,7 +585,7 @@ async fn described(conn: &mut Scoped, tenant_id: Uuid, all: Vec<Stored>) -> Resu
         .collect())
 }
 
-async fn described_one(conn: &mut Scoped, tenant_id: Uuid, one: Stored) -> Result<DetectorResponse, ApiError> {
+async fn described_one(conn: &mut Scoped, tenant_id: TenantId, one: Stored) -> Result<DetectorResponse, ApiError> {
     described(conn, tenant_id, vec![one]).await?.pop().ok_or_else(no_detector)
 }
 
@@ -873,7 +900,7 @@ fn audited(one: &Stored) -> Value {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/detectors",
+    path = "/",
     tag = "Detectors",
     params(PageQuery),
     responses(
@@ -887,14 +914,14 @@ pub async fn list_detectors(
     mut db: TenantConn,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<OffsetPage<DetectorResponse>>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let (limit, offset) = page.resolve();
     let rows: Vec<DetectorRow> = sqlx::query_as(concat!(
         "SELECT ",
         detector_columns!(),
         " FROM detectors WHERE tenant_id = $1 ORDER BY name, id LIMIT $2 OFFSET $3"
     ))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(limit + 1)
     .bind(offset)
     .fetch_all(db.conn())
@@ -906,7 +933,7 @@ pub async fn list_detectors(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/detectors/{id}",
+    path = "/{id}",
     tag = "Detectors",
     params(("id" = Uuid, Path, description = "Detector id")),
     responses(
@@ -917,7 +944,7 @@ pub async fn list_detectors(
     security(("bearer_auth" = []))
 )]
 pub async fn get_detector(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<DetectorResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let one = load(db.conn(), tenant_id, id).await?;
     Ok(Json(described_one(db.conn(), tenant_id, one).await?))
 }
@@ -934,7 +961,7 @@ fn write_error(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 }
 
 /// Store a new one, and return its id.
-async fn insert(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<Uuid, ApiError> {
+async fn insert(conn: &mut Scoped, tenant_id: TenantId, new: &Stored) -> Result<Uuid, ApiError> {
     let what = "failed to create the detector";
     let stored = match new {
         Stored::Classifier(c) => {
@@ -943,7 +970,7 @@ async fn insert(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<Uuid
                                         max_windows, max_windows_content, problem_from) \
                  VALUES ($1, 'classifier', $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&c.name)
             .bind(&c.protocol)
             .bind(&c.url)
@@ -961,7 +988,7 @@ async fn insert(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<Uuid
                 "INSERT INTO detectors (tenant_id, kind, name, type, instructions, criteria, model) \
                  VALUES ($1, 'question', $2, $3, $4, $5, $6) RETURNING id",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(name)
             .bind(&asked.kind)
             .bind(&asked.instructions)
@@ -975,7 +1002,7 @@ async fn insert(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<Uuid
 }
 
 /// Replace a row whole: the caller read it with [`load_held`].
-async fn replace(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<(), ApiError> {
+async fn replace(conn: &mut Scoped, tenant_id: TenantId, new: &Stored) -> Result<(), ApiError> {
     let written = match new {
         Stored::Classifier(c) => {
             sqlx::query(
@@ -983,7 +1010,7 @@ async fn replace(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<(),
                      timeout_ms = $8, max_windows = $9, max_windows_content = $10, problem_from = $11, revision = revision + 1, updated_at = now() \
                  WHERE tenant_id = $1 AND id = $2",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(c.id)
             .bind(&c.name)
             .bind(&c.protocol)
@@ -1003,7 +1030,7 @@ async fn replace(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<(),
                      revision = revision + 1, updated_at = now() \
                  WHERE tenant_id = $1 AND id = $2",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(id)
             .bind(name)
             .bind(&asked.kind)
@@ -1019,7 +1046,7 @@ async fn replace(conn: &mut Scoped, tenant_id: Uuid, new: &Stored) -> Result<(),
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/detectors",
+    path = "/",
     tag = "Detectors",
     request_body = CreateDetectorRequest,
     responses(
@@ -1037,15 +1064,20 @@ pub async fn create_detector(
     Json(body): Json<CreateDetectorRequest>,
 ) -> Result<(StatusCode, Json<DetectorResponse>), ApiError> {
     let what = "failed to create the detector";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let new = new_detector(body)?;
     if let Some(model) = new.asks_own() {
         refuse_unusable(db.conn(), model).await?;
     }
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
+    let classifies = new.kind() == DetectorKind::Classifier;
+    if classifies {
+        // Of two that arrive together, one is the first.
+        tx.lock(GuardrailLock(tenant_id)).await?;
+    }
     // Two that arrive together can pass the limit by one, and nothing depends on it.
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detectors WHERE tenant_id = $1 AND kind = $2")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(new.kind().as_str())
         .fetch_one(&mut *tx)
         .await
@@ -1054,6 +1086,9 @@ pub async fn create_detector(
         return Err(invalid(format!("an organisation has at most {MAX_OF_A_KIND} classifiers and {MAX_OF_A_KIND} questions")));
     }
     let id = insert(&mut tx, tenant_id, &new).await?;
+    if classifies && count == 0 {
+        start_reading(&mut tx, tenant_id, id).await.map_err(failed(what))?;
+    }
     let stored = load(&mut tx, tenant_id, id).await?;
     let after = audited(&stored);
     let response = described_one(&mut tx, tenant_id, stored).await?;
@@ -1064,7 +1099,7 @@ pub async fn create_detector(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/detectors/{id}",
+    path = "/{id}",
     tag = "Detectors",
     params(("id" = Uuid, Path, description = "Detector id")),
     request_body = UpdateDetectorRequest,
@@ -1085,10 +1120,10 @@ pub async fn update_detector(
     Json(body): Json<UpdateDetectorRequest>,
 ) -> Result<Json<DetectorResponse>, ApiError> {
     let what = "failed to update the detector";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     if body.question.is_some() {
-        super::guardrail::lock_profiles(&mut tx, tenant_id).await?;
+        tx.lock(GuardrailLock(tenant_id)).await?;
     }
     let before = load_held(&mut tx, tenant_id, id).await?;
     let after = patched(&before, body)?;
@@ -1107,9 +1142,6 @@ pub async fn update_detector(
         _ => {}
     }
     replace(&mut tx, tenant_id, &after).await?;
-    if after.kind() == DetectorKind::Question && before.name() != after.name() {
-        super::export::rename_in_rules(&mut tx, tenant_id, before.name(), after.name()).await?;
-    }
     let (was, is) = (audited(&before), audited(&after));
     let response = described_one(&mut tx, tenant_id, after).await?;
     tx.commit().await.map_err(failed(what))?;
@@ -1123,7 +1155,7 @@ fn named(uses: &[DetectorUse]) -> String {
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/detectors/{id}",
+    path = "/{id}",
     tag = "Detectors",
     params(("id" = Uuid, Path, description = "Detector id")),
     responses(
@@ -1140,7 +1172,7 @@ pub async fn delete_detector(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     let what = "failed to delete the detector";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     let before = load_held(&mut tx, tenant_id, id).await?;
     let uses: Vec<DetectorUse> = load_uses(&mut tx, tenant_id, &[id]).await?.into_iter().map(|(_, one)| one).collect();
@@ -1148,7 +1180,7 @@ pub async fn delete_detector(
         return Err(in_use(format!("The detector is used by: {}. Remove it there first", named(&uses))));
     }
     sqlx::query("DELETE FROM detectors WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -1165,7 +1197,7 @@ pub async fn delete_detector(
 /// like any other action.
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/detectors/{id}/actions/test",
+    path = "/{id}/actions/test",
     tag = "Detectors",
     params(("id" = Uuid, Path, description = "Detector id")),
     responses(
@@ -1178,7 +1210,7 @@ pub async fn delete_detector(
     security(("bearer_auth" = []))
 )]
 pub async fn test_detector(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<ClassifierProbe>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let Stored::Classifier(stored) = load(db.conn(), tenant_id, id).await? else {
         return Err(invalid("only a classifier is tested"));
     };
@@ -1192,13 +1224,11 @@ pub async fn test_detector(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<J
 }
 
 /// Mounted at `/detectors`.
-pub fn detectors_router() -> axum::Router<std::sync::Arc<crate::AdminState>> {
-    use axum::routing::{get, post};
-
-    axum::Router::new()
-        .route("/", get(list_detectors).post(create_detector))
-        .route("/{id}", get(get_detector).patch(update_detector).delete(delete_detector))
-        .route("/{id}/actions/test", post(test_detector))
+pub fn detectors_router() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_detectors, create_detector))
+        .routes(routes!(get_detector, update_detector, delete_detector))
+        .routes(routes!(test_detector))
 }
 
 /// Whether [`create_detector`] takes this body as it is.

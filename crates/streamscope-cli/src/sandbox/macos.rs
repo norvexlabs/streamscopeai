@@ -557,7 +557,7 @@ mod tests {
         LaunchSpec {
             run_keys: None,
             opencode_servers: None,
-            claude_settings: None,
+            claude: Default::default(),
             forward: Vec::new(),
             command: "claude".into(),
             args: vec![],

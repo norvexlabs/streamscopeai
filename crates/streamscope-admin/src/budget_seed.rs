@@ -59,12 +59,13 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use streamscope_core::auth::RateLimitConfig;
+use streamscope_core::ids::{KeyId, UserId, WorkspaceId};
 use streamscope_core::middleware::rate_limit::to_budget_units;
 use streamscope_core::usage::{UsageMetric, UsageScopeKind, UsageWindowKind};
 use uuid::Uuid;
 
 use crate::audit_store::usage::{BudgetSpendOf, BudgetWindows};
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// The daily and monthly caps of one scope (`0` = none).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -139,7 +140,7 @@ impl SpendSnapshot {
 
     /// The organisation's spend: the sum of the pool counters of the
     /// workspaces counting toward its ceiling, in the current windows.
-    async fn organisation(conn: &mut Scoped, tenant_id: Uuid) -> sqlx::Result<Self> {
+    async fn organisation(conn: &mut Scoped, tenant_id: TenantId) -> sqlx::Result<Self> {
         let windows = Self::windows(conn).await?;
         let (daily, monthly): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(c.total) FILTER (WHERE c.window_kind = $2 AND c.window_start = $3), 0)::bigint, \
@@ -149,7 +150,7 @@ impl SpendSnapshot {
               WHERE c.tenant_id = $1 AND c.scope_kind = $6 AND c.metric = $7 \
                 AND ((c.window_kind = $2 AND c.window_start = $3) OR (c.window_kind = $4 AND c.window_start = $5))",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(UsageWindowKind::Daily.as_str())
         .bind(windows.daily.0)
         .bind(UsageWindowKind::Monthly.as_str())
@@ -158,7 +159,7 @@ impl SpendSnapshot {
         .bind(UsageMetric::BudgetMicros.as_str())
         .fetch_one(&mut *conn)
         .await?;
-        Ok(Self { windows, spend: HashMap::from([(tenant_id, (daily, monthly))]) })
+        Ok(Self { windows, spend: HashMap::from([(tenant_id.as_uuid(), (daily, monthly))]) })
     }
 }
 
@@ -209,7 +210,7 @@ fn seed_rows(snapshot: &SpendSnapshot, seeds: &[Seed]) -> Vec<(&'static str, Uui
 
 async fn write_seeds(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     rows: &[(&'static str, Uuid, &'static str, DateTime<Utc>, i64)],
 ) -> sqlx::Result<()> {
     if rows.is_empty() {
@@ -229,7 +230,7 @@ async fn write_seeds(
          ON CONFLICT (tenant_id, scope_kind, scope_id, metric, window_kind, window_start) \
          DO UPDATE SET total = GREATEST(usage_counters.total, EXCLUDED.total), updated_at = now()",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(UsageMetric::BudgetMicros.as_str())
     .bind(&kinds)
     .bind(&ids)
@@ -278,8 +279,8 @@ macro_rules! best_effort {
 /// membership whose resolved daily or monthly budget went from none to a value
 /// between `before` and `after` (both from `limits::load_member_buckets`).
 fn member_seeds(
-    before: &HashMap<(Uuid, Uuid), RateLimitConfig>,
-    after: &HashMap<(Uuid, Uuid), RateLimitConfig>,
+    before: &HashMap<(WorkspaceId, UserId), RateLimitConfig>,
+    after: &HashMap<(WorkspaceId, UserId), RateLimitConfig>,
 ) -> Vec<Seed> {
     after
         .iter()
@@ -288,7 +289,7 @@ fn member_seeds(
             windows.any().then(|| Seed {
                 scope_kind: UsageScopeKind::User,
                 scope_id: streamscope_core::auth::member_limits::member_scope_id(ws, uid),
-                spend_id: uid,
+                spend_id: uid.uuid(),
                 windows,
             })
         })
@@ -318,14 +319,14 @@ pub(crate) fn could_cap_a_member(
 /// [`could_cap_a_member`] reads, under the member-limit lock.
 pub(crate) async fn read_member_default_budget(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    ws: Uuid,
+    tenant_id: TenantId,
+    ws: WorkspaceId,
 ) -> Option<(Option<f64>, Option<f64>)> {
     best_effort!(tx, tenant_id, "member default before", |sp| async move {
         let row: Option<(Option<f64>, Option<f64>)> = sqlx::query_as(
             "SELECT member_daily_budget, member_monthly_budget FROM workspace_rate_limits WHERE workspace_id = $1",
         )
-        .bind(ws)
+        .bind(ws.uuid())
         .fetch_optional(&mut *sp)
         .await?;
         Ok::<_, sqlx::Error>(row.unwrap_or_default())
@@ -338,10 +339,10 @@ pub(crate) async fn read_member_default_budget(
 /// nothing).
 pub(crate) async fn read_member_buckets(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    ws: Uuid,
-    user: Option<Uuid>,
-) -> Option<HashMap<(Uuid, Uuid), RateLimitConfig>> {
+    tenant_id: TenantId,
+    ws: WorkspaceId,
+    user: Option<UserId>,
+) -> Option<HashMap<(WorkspaceId, UserId), RateLimitConfig>> {
     best_effort!(tx, tenant_id, "member limits before", |sp| crate::limits::load_member_buckets(sp, Some(ws), user))
 }
 
@@ -350,10 +351,10 @@ pub(crate) async fn read_member_buckets(
 /// newly capped.
 pub(crate) async fn seed_members(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    ws: Uuid,
-    user: Option<Uuid>,
-    before: &HashMap<(Uuid, Uuid), RateLimitConfig>,
+    tenant_id: TenantId,
+    ws: WorkspaceId,
+    user: Option<UserId>,
+    before: &HashMap<(WorkspaceId, UserId), RateLimitConfig>,
 ) {
     best_effort!(tx, tenant_id, "member seed", |sp| async move {
         let after = crate::limits::load_member_buckets(&mut *sp, Some(ws), user).await?;
@@ -381,14 +382,14 @@ pub(crate) async fn lock_key_budget(tx: &mut Scoped, key_id: Uuid) -> sqlx::Resu
 
 /// Step 4 for a key's budget write: seed the key's counter for every window
 /// its new budget newly caps.
-pub(crate) async fn seed_key(tx: &mut Scoped, tenant_id: Uuid, key_id: Uuid, before: Caps, after: Caps) {
+pub(crate) async fn seed_key(tx: &mut Scoped, tenant_id: TenantId, key_id: KeyId, before: Caps, after: Caps) {
     let windows = before.newly_capped(after);
     if !windows.any() {
         return;
     }
     best_effort!(tx, tenant_id, "key seed", |sp| async move {
         let snapshot = SpendSnapshot::from_audit(&mut *sp, BudgetSpendOf::Key(key_id)).await?;
-        let seeds = [Seed { scope_kind: UsageScopeKind::Key, scope_id: key_id, spend_id: key_id, windows }];
+        let seeds = [Seed { scope_kind: UsageScopeKind::Key, scope_id: key_id.uuid(), spend_id: key_id.uuid(), windows }];
         write_seeds(sp, tenant_id, &seed_rows(&snapshot, &seeds)).await
     });
 }
@@ -398,17 +399,17 @@ pub(crate) async fn seed_key(tx: &mut Scoped, tenant_id: Uuid, key_id: Uuid, bef
 /// exist yet, so no row can be locked; the lock class is
 /// `crate::leader::LOCK_ORG_CEILING`, keyed by the tenant. It is part of the
 /// write — an error fails it.
-pub(crate) async fn lock_ceiling(tx: &mut Scoped, tenant_id: Uuid) -> sqlx::Result<()> {
+pub(crate) async fn lock_ceiling(tx: &mut Scoped, tenant_id: TenantId) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
         .bind(crate::leader::LOCK_ORG_CEILING)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *tx)
         .await?;
     Ok(())
 }
 
 /// Step 2 for a ceiling write: the ceiling as it stands, best-effort.
-pub(crate) async fn read_ceiling(tx: &mut Scoped, tenant_id: Uuid) -> Option<Caps> {
+pub(crate) async fn read_ceiling(tx: &mut Scoped, tenant_id: TenantId) -> Option<Caps> {
     best_effort!(tx, tenant_id, "ceiling before", |sp| async move {
         let s = crate::limits::load_tenant_budget_settings(sp).await?;
         Ok::<_, sqlx::Error>(Caps { daily: s.org_daily, monthly: s.org_monthly })
@@ -417,7 +418,7 @@ pub(crate) async fn read_ceiling(tx: &mut Scoped, tenant_id: Uuid) -> Option<Cap
 
 /// Step 4 for a ceiling write: seed the organisation's counter for every
 /// window the ceiling newly caps, from the pool counters.
-pub(crate) async fn seed_organisation(tx: &mut Scoped, tenant_id: Uuid, before: Caps) {
+pub(crate) async fn seed_organisation(tx: &mut Scoped, tenant_id: TenantId, before: Caps) {
     best_effort!(tx, tenant_id, "organisation seed", |sp| async move {
         let s = crate::limits::load_tenant_budget_settings(&mut *sp).await?;
         let windows = before.newly_capped(Caps { daily: s.org_daily, monthly: s.org_monthly });
@@ -425,7 +426,7 @@ pub(crate) async fn seed_organisation(tx: &mut Scoped, tenant_id: Uuid, before: 
             return Ok(());
         }
         let snapshot = SpendSnapshot::organisation(&mut *sp, tenant_id).await?;
-        let seeds = [Seed { scope_kind: UsageScopeKind::Tenant, scope_id: tenant_id, spend_id: tenant_id, windows }];
+        let seeds = [Seed { scope_kind: UsageScopeKind::Tenant, scope_id: tenant_id.as_uuid(), spend_id: tenant_id.as_uuid(), windows }];
         write_seeds(sp, tenant_id, &seed_rows(&snapshot, &seeds)).await
     });
 }
@@ -503,8 +504,8 @@ mod tests {
     /// none other; the counter is the membership's, the spend the user's.
     #[test]
     fn a_member_is_seeded_only_where_their_budget_appears() {
-        let ws = Uuid::from_u128(10);
-        let (new, rate_only, kept, lifted) = (Uuid::from_u128(11), Uuid::from_u128(12), Uuid::from_u128(13), Uuid::from_u128(14));
+        let ws = WorkspaceId::new(Uuid::from_u128(10));
+        let [new, rate_only, kept, lifted] = [11, 12, 13, 14].map(|n| UserId::new(Uuid::from_u128(n)));
         let before = HashMap::from([
             ((ws, rate_only), member(0.0, 0.0, 60)),
             ((ws, kept), member(5.0, 0.0, 0)),
@@ -522,8 +523,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (new, member_scope_id(ws, new), NewlyCapped { daily: false, monthly: true }),
-                (rate_only, member_scope_id(ws, rate_only), NewlyCapped { daily: true, monthly: false }),
+                (new.uuid(), member_scope_id(ws, new), NewlyCapped { daily: false, monthly: true }),
+                (rate_only.uuid(), member_scope_id(ws, rate_only), NewlyCapped { daily: true, monthly: false }),
             ]
         );
     }

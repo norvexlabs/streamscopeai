@@ -32,9 +32,10 @@
   <FormError {message} />
   {#if overridable}
     <button
+      type="button"
       onclick={onretry}
       disabled={busy}
-      class="self-start text-xs px-3 py-1.5 border border-(--error-border) rounded-md text-(--error-text) hover:bg-(--error)/10 transition-colors disabled:opacity-50"
+      class="btn-secondary self-start"
     >{retryLabel}</button>
   {/if}
 </div>

@@ -13,6 +13,8 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::portal::PortalDataScope;
@@ -243,11 +245,16 @@ impl ActivityEvent {
 }
 
 /// A session the events name.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(sqlx::FromRow, Debug, Serialize, ToSchema)]
 pub struct ActivitySession {
     pub session_id: Uuid,
     /// The beginning of its first message; none for a session of calls alone.
     pub first_user_prompt: Option<String>,
+    /// The nearest session above it that is among these too: one it works for, as a
+    /// sub-agent or as what a sub-agent went on in after a compaction.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<Uuid>,
     /// The most serious thing found in it, where the caller may see it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<streamscope_core::audit::Signal>)]
@@ -313,7 +320,7 @@ fn failed(e: sqlx::Error) -> ApiError {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/activity",
+    path = "/activity",
     tag = "Audit",
     params(ActivityQuery),
     responses(
@@ -357,6 +364,12 @@ pub async fn my_activity(
         .await
         .map_err(failed)?;
     Ok(Json(found.into()))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(activity))
 }
 
 #[cfg(test)]

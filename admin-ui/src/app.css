@@ -337,6 +337,33 @@
   &:disabled { opacity: 0.5; }
 }
 
+/* The button of a question that takes something away. */
+@utility btn-danger {
+  background-color: var(--error);
+  color: var(--error-fg);
+  border-radius: var(--radius-lg);
+  padding: --spacing(2) --spacing(4);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  font-weight: var(--font-weight-medium);
+  transition: opacity 0.15s;
+  &:hover { opacity: 0.85; }
+  &:disabled { opacity: 0.5; cursor: not-allowed; }
+}
+
+/* Every other button beside it: Cancel, Reset, Refresh. */
+@utility btn-secondary {
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: var(--radius-lg);
+  padding: --spacing(2) --spacing(4);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  transition: background-color 150ms;
+  &:hover:not(:disabled) { background-color: var(--bg-elevated); }
+  &:disabled { opacity: 0.5; }
+}
+
 /* The global rules sit in the utilities layer after Tailwind's own: a
    utility of higher specificity (`focus:outline-hidden`) still beats them, and
    they beat an equal one. */

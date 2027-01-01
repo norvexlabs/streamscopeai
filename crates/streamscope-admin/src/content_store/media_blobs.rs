@@ -4,7 +4,7 @@
 use streamscope_core::audit::BlobType;
 use streamscope_edge_api::ingest::BlobRef;
 
-use crate::db::tenant::{IngestConn, Scoped};
+use crate::db::tenant::{IngestConn, Scoped, TenantId};
 
 /// Insert media blobs (`{tenant_id, content_hash, blob_type, media_type,
 /// data_base64}` elements, any tenants, decoded by the database). A blob
@@ -40,9 +40,9 @@ pub(crate) async fn insert_blobs(conn: &mut IngestConn, payload: &serde_json::Va
 /// stamp is renewed first.
 pub(crate) async fn missing_blobs(
     conn: &mut IngestConn,
-    named: &[(uuid::Uuid, BlobRef)],
-) -> Result<Vec<(uuid::Uuid, BlobRef)>, sqlx::Error> {
-    let tenants: Vec<uuid::Uuid> = named.iter().map(|(t, _)| *t).collect();
+    named: &[(TenantId, BlobRef)],
+) -> Result<Vec<(TenantId, BlobRef)>, sqlx::Error> {
+    let tenants: Vec<uuid::Uuid> = named.iter().map(|(t, _)| t.as_uuid()).collect();
     let hashes: Vec<&str> = named.iter().map(|(_, b)| b.content_hash.as_str()).collect();
     let types: Vec<&str> = named.iter().map(|(_, b)| b.blob_type.as_str()).collect();
     // Renewed first, then read: the renewal locks every stale row — the only
@@ -76,7 +76,7 @@ pub(crate) async fn missing_blobs(
     .collect();
     Ok(named
         .iter()
-        .filter(|(t, b)| !held.contains(&(*t, b.content_hash.clone(), b.blob_type.as_str().to_string())))
+        .filter(|(t, b)| !held.contains(&(t.as_uuid(), b.content_hash.clone(), b.blob_type.as_str().to_string())))
         .cloned()
         .collect())
 }
@@ -85,14 +85,14 @@ pub(crate) async fn missing_blobs(
 /// `rows_affected()` is 1 when it does, 0 when it does not.
 pub(crate) async fn stamp_held(
     conn: &mut Scoped,
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     content_hash: &str,
     blob_type: BlobType,
 ) -> sqlx::Result<sqlx::postgres::PgQueryResult> {
     sqlx::query(
         "UPDATE audit_media_blobs SET last_referenced_at = now() WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
     )
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(content_hash)
     .bind(blob_type.as_str())
     .execute(&mut *conn)
@@ -104,7 +104,7 @@ pub(crate) async fn stamp_held(
 /// `rows_affected()` is then 0.
 pub(crate) async fn insert_uploaded(
     conn: &mut Scoped,
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     content_hash: &str,
     blob_type: BlobType,
     media_type: &str,
@@ -115,7 +115,7 @@ pub(crate) async fn insert_uploaded(
          SELECT $1, $2, $3, $4, $5, $6, now() WHERE EXISTS (SELECT 1 FROM tenants WHERE id = $1) \
          ON CONFLICT (tenant_id, content_hash, blob_type) DO UPDATE SET last_referenced_at = now()",
     )
-    .bind(tenant)
+    .bind(tenant.as_uuid())
     .bind(content_hash)
     .bind(blob_type.as_str())
     .bind(media_type)
@@ -129,7 +129,7 @@ pub(crate) async fn insert_uploaded(
 /// `None` when the tenant holds no such blob.
 pub(crate) async fn get(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     content_hash: &str,
     blob_type: BlobType,
 ) -> sqlx::Result<Option<(String, Vec<u8>)>> {
@@ -137,7 +137,7 @@ pub(crate) async fn get(
         "SELECT media_type, data FROM audit_media_blobs \
          WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(content_hash)
     .bind(blob_type.as_str())
     .fetch_optional(&mut *conn)
@@ -149,7 +149,7 @@ pub(crate) async fn get(
 /// `None` when the tenant holds no such blob.
 pub(crate) async fn meta(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     content_hash: &str,
     blob_type: BlobType,
 ) -> sqlx::Result<Option<(String, i64)>> {
@@ -157,7 +157,7 @@ pub(crate) async fn meta(
         "SELECT media_type, octet_length(data)::bigint FROM audit_media_blobs \
          WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(content_hash)
     .bind(blob_type.as_str())
     .fetch_optional(&mut *conn)
@@ -171,7 +171,7 @@ pub(crate) async fn meta(
 /// 1 GB, so every offset into one fits.
 pub(crate) async fn slice(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     content_hash: &str,
     blob_type: BlobType,
     start: i32,
@@ -181,7 +181,7 @@ pub(crate) async fn slice(
         "SELECT substring(data FROM $4 FOR $5) FROM audit_media_blobs \
          WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(content_hash)
     .bind(blob_type.as_str())
     .bind(start + 1)

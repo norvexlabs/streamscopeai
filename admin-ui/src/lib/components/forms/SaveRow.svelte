@@ -8,11 +8,13 @@
     draft: { readonly dirty: boolean; readonly blank: boolean; discard: () => void };
     saving: boolean;
     onsave: () => void;
+    /** What else goes with the edit: the refusal of its last save. */
+    ondiscard?: () => void;
     problem?: string | null;
     /** A note or a secondary action, after the buttons. */
     children?: Snippet;
   }
-  let { draft, saving, onsave, problem = null, children }: Props = $props();
+  let { draft, saving, onsave, ondiscard, problem = null, children }: Props = $props();
 
   const why = $derived(problem || (draft.blank ? m.form_numbers_missing() : null));
 </script>
@@ -22,7 +24,10 @@
   {#if draft.dirty}
     <button
       type="button"
-      onclick={() => draft.discard()}
+      onclick={() => {
+        draft.discard();
+        ondiscard?.();
+      }}
       disabled={saving}
       class="text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
     >{m.common_discard()}</button>

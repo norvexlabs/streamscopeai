@@ -34,10 +34,10 @@ use openidconnect::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use uuid::Uuid;
 
 use crate::authz::source_address::{Administration, Admitted, Caller};
 use crate::db::tenant::{TenantConn, TenantId};
+use streamscope_core::ids::UserId;
 use crate::oidc::flow::{self, FlowState, Plane};
 use crate::oidc::http::GuardedOidcHttpClient;
 use crate::oidc::identity::{oidc_email_assurance, VerifiedOidcIdentity};
@@ -120,6 +120,8 @@ pub struct CallbackResponse {
     pub tenant_slug: String,
     /// The session JWT for the resolved plane.
     pub token: String,
+    /// How long the session lasts, in seconds: the life of its cookie.
+    pub expires_in: i64,
     /// The provider's ID token, for use as `id_token_hint` at logout.
     pub id_token: String,
     /// Where to send the browser now.
@@ -284,7 +286,7 @@ pub async fn callback(
     let plane = match flow.plane {
         Plane::Portal => AdmittedPlane::Portal,
         Plane::Admin => AdmittedPlane::Admin(
-            state.address_policy.admit(Administration::of_tenant(flow.tenant_id), caller)?,
+            state.address_policy.admit(Administration::of_tenant(TenantId::from_credential(flow.tenant_id)), caller)?,
         ),
     };
     // A replica that cannot sign the session must refuse before the IdP's
@@ -427,7 +429,8 @@ async fn finish(
         claims.additional_claims().0.get(crate::oidc::identity::PRIMARY_SID_CLAIM),
     )?;
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_credential(flow.tenant_id))
+    let tenant_id = TenantId::from_credential(flow.tenant_id);
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("oidc callback TenantConn: {e}");
@@ -445,7 +448,7 @@ async fn finish(
                 .map(|n| n.to_string());
             let user = crate::oidc::identity::provision_portal_user(
                 &mut db,
-                flow.tenant_id,
+                tenant_id,
                 &email,
                 display_name.as_deref(),
                 &all_claims,
@@ -461,9 +464,9 @@ async fn finish(
             )
             .await?;
             let token = crate::routes::portal_auth::generate_portal_jwt(
-                &user.id,
+                UserId::new(user.id),
                 &user.email,
-                flow.tenant_id,
+                tenant_id,
                 signed_in_at,
             )?;
             tracing::info!(email = %user.email, tenant = %flow.tenant_slug, "oidc login: portal");
@@ -471,6 +474,7 @@ async fn finish(
                 plane: "portal".to_string(),
                 tenant_slug: flow.tenant_slug.clone(),
                 token,
+                expires_in: super::admin_auth::session_seconds(),
                 id_token,
                 redirect_to: flow
                     .return_to
@@ -492,17 +496,18 @@ async fn finish(
             };
             let account = crate::oidc::identity::provision_admin(
                 &mut db,
-                flow.tenant_id,
+                tenant_id,
                 &flow.tenant_slug,
                 &identity.console(),
             )
             .await?;
-            let token = crate::routes::admin_auth::generate_session_jwt(admitted, &account, flow.tenant_id, signed_in_at)?;
+            let token = crate::routes::admin_auth::generate_session_jwt(admitted, &account, tenant_id, signed_in_at)?;
             tracing::info!(email = %account.email, tenant = %flow.tenant_slug, "oidc login: console");
             Ok(Json(CallbackResponse {
                 plane: "admin".to_string(),
                 tenant_slug: flow.tenant_slug.clone(),
                 token,
+                expires_in: super::admin_auth::session_seconds(),
                 id_token,
                 redirect_to: format!("/t/{}/", flow.tenant_slug),
                 email: account.email,
@@ -633,7 +638,7 @@ fn unverified_issuer(jwt: &str) -> Option<String> {
 
 /// A tenant's identity-provider settings, with the client secret decrypted.
 struct TenantOidc {
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     issuer: String,
     client_id: String,
     client_secret: Option<String>,
@@ -660,7 +665,7 @@ async fn load_tenant_oidc(state: &Arc<AdminState>, slug: &str) -> Result<TenantO
         return Err(ApiError::forbidden("tenant suspended").code(ApiErrorCode::TenantInactive));
     }
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("load_tenant_oidc TenantConn: {e}");
@@ -686,7 +691,7 @@ async fn load_tenant_oidc(state: &Arc<AdminState>, slug: &str) -> Result<TenantO
                 oidc_response_mode \
          FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {

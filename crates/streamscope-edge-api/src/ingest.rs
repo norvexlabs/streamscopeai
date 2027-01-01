@@ -19,6 +19,7 @@ use streamscope_core::audit::mcp::McpAuditRecord;
 use streamscope_core::api::domain_request::DomainContentBlock;
 pub use streamscope_core::audit::BlobRef;
 use streamscope_core::audit::{AuditRecord, BlobType};
+use streamscope_core::config::TenantId;
 use streamscope_core::config::mcp::McpUserCredential;
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
 use streamscope_core::proxy::health::{EndpointModelMissing, EndpointState, HealthTransitionEvent};
@@ -50,7 +51,7 @@ pub const CONTENT_MAX_BYTES: usize = INGEST_REQUEST_MAX_BYTES / 2;
 
 /// Where a blob goes up raw, relative to admin-api's base URL: `PUT` with the
 /// edge token, the bytes as the body and the media type as `Content-Type`.
-pub fn blob_path(tenant: uuid::Uuid, blob: &BlobRef) -> String {
+pub fn blob_path(tenant: TenantId, blob: &BlobRef) -> String {
     format!("/api/v2/edge/blobs/{tenant}/{}/{}", blob.blob_type.as_str(), blob.content_hash)
 }
 

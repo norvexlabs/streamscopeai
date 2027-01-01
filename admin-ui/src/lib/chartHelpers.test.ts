@@ -8,6 +8,7 @@ import {
   fewTicks,
   formatBucketTick,
   formatBucketTooltip,
+  formatTimeTick,
   niceMax,
   niceStep,
   niceTicks,
@@ -212,5 +213,15 @@ describe('the look of a line', () => {
   });
   it('is not the same for any two of twenty lines', () => {
     expect(new Set(Array.from({ length: 20 }, (_, i) => look(i))).size).toBe(20);
+  });
+});
+
+describe('formatTimeTick', () => {
+  const at = (h: number, min = 0, s = 0, ms = 0) => formatTimeTick(new Date(2026, 11, 31, h, min, s, ms));
+  it('tells the evening from the morning', () => {
+    expect([at(8, 30), at(20, 30), at(0, 15), at(12)]).toEqual(['08:30', '20:30', '00:15', '12:00']);
+  });
+  it('is as precise as the tick, and the date where a day starts', () => {
+    expect([at(20, 31, 30), at(20, 31, 30, 500), at(0)]).toEqual(['20:31:30', '.500', 'Dec 31']);
   });
 });

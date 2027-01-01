@@ -9,7 +9,9 @@
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
-  import { tagClasses } from '#lib/components/TagBadge.svelte';
+  import TagBadge, { tagClasses } from '#lib/components/TagBadge.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import { linkageTag, linkEvidenceLabel, linkedSessionLabel } from '#lib/colormaps/linkage.js';
   import { setSelfScoped, portalWorkspace, sessionHref } from '#lib/selfScoped.js';
   import { requestHref } from '#lib/deeplinks.js';
@@ -34,6 +36,7 @@
   import { isNestedCall, programCalls } from '#lib/programCalls.js';
   import ToolResultEvent from '#lib/components/events/ToolResultEvent.svelte';
   import ToolsChangedEvent from '#lib/components/events/ToolsChangedEvent.svelte';
+  import UnansweredRequestEvent from '#lib/components/events/UnansweredRequestEvent.svelte';
   import FrameworkReminderEvent from '#lib/components/events/FrameworkReminderEvent.svelte';
   import DecisionCall from '#lib/components/audit/DecisionCall.svelte';
   import MediaEvent from '#lib/components/events/MediaEvent.svelte';
@@ -75,9 +78,11 @@
     selfScoped?: boolean;
     /** Open the diff side-sheet (admin only). Omitted in the portal → no diff buttons. */
     ondiff?: (d: DiffDetail) => void;
-    /** Web-children cache keyed by orchestrating request_id (admin only). */
-    webSearches?: Record<string, WebAuditLogEntry[] | null | undefined>;
-    /** Lazy-load web children (admin only); absent → no web-calls affordance. */
+    /** Web-children cache keyed by orchestrating request_id: `null` while they are
+     *  read, `failed` with the reason when they could not be. */
+    webSearches?: Record<string, WebAuditLogEntry[] | { failed: string } | null | undefined>;
+    /** Lazy-load web children, or read again those that failed; absent → no
+     *  web-calls affordance. */
     onLoadWeb?: (requestId: string) => void;
     /** The request open beside the conversation: its row is marked. */
     currentRequest?: string;
@@ -249,7 +254,7 @@
   <a href={sessionHref(slug, page.url.pathname, child.session_id, viewedWorkspace())} class="mt-2 flex items-center gap-3 px-4 py-3 rounded-lg border border-(--accent) bg-(--accent)/5 hover:bg-(--accent)/10 transition-colors">
     <div class="flex-1 min-w-0">
       <p class="text-sm text-(--text-primary) line-clamp-1">{child.first_user_prompt || (child.link ? linkedSessionLabel(child.link.kind) : '--')}</p>
-      <div class="flex items-center gap-2 mt-0.5 text-[10px] text-(--text-secondary)">
+      <div class="flex items-center gap-2 mt-0.5 text-xs text-(--text-secondary)">
         {#if child.app_id}<span>{child.app_id}</span><span>&middot;</span>{/if}
         <span>{child.turn_count === 1 ? m.conv_turn({ count: child.turn_count }) : m.conv_turns({ count: child.turn_count })}</span>
         <span>&middot;</span>
@@ -257,10 +262,7 @@
         {#if child.link}
           <span>&middot;</span>
           <span>{linkedSessionLabel(child.link.kind)}</span>
-          <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-full border border-current/30
-            {tagClasses(linkageTag(child.link.evidence))}">
-            {linkEvidenceLabel(child.link.evidence)}
-          </span>
+          <TagBadge color={linkageTag(child.link.evidence)}>{linkEvidenceLabel(child.link.evidence)}</TagBadge>
         {/if}
       </div>
     </div>
@@ -299,9 +301,9 @@
                 aria-expanded={!!expandedBlocks[`compact-${idx}`]}
                 class="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-(--warning)/8 transition-colors"
               >
-                <span class="inline-block text-[10px] transition-transform {expandedBlocks[`compact-${idx}`] ? 'rotate-90' : ''} text-(--warning)">&#9654;</span>
-                <span class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.conv_compaction_summary()}</span>
-                <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.summary.length) })}</span>
+                <span class="inline-block text-xs transition-transform {expandedBlocks[`compact-${idx}`] ? 'rotate-90' : ''} text-(--warning)">&#9654;</span>
+                <span class="text-xs font-semibold text-(--warning)">{m.conv_compaction_summary()}</span>
+                <span class="text-xs text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.summary.length) })}</span>
               </button>
               {#if expandedBlocks[`compact-${idx}`]}
                 <div class="px-3 pb-2 text-sm text-(--text-primary)">
@@ -345,7 +347,7 @@
             <!-- Main line: Turn N · model_requested → [icon] server / model_used · finish_reason -->
             <div class="flex items-center gap-3">
               <div class="flex-1 border-t border-(--border)"></div>
-              <span class="text-[10px] text-(--text-secondary) font-mono flex items-center gap-2">
+              <span class="text-xs text-(--text-secondary) font-mono flex items-center gap-2">
                 {m.conv_turn_n({ n: (event.turn ?? 0) + 1 })}
                 {#if meta}
                   {#if meta.model_requested || meta.model_used}
@@ -390,7 +392,7 @@
             {#if meta?.error_category && meta.error_detail}
               <p
                 data-testid="turn-error-detail"
-                class="mx-auto mt-0.5 max-w-3xl truncate text-center text-[10px] font-mono"
+                class="mx-auto mt-0.5 max-w-3xl truncate text-center text-xs font-mono"
                 style="color: {errorCategoryColor(meta.error_category)}"
                 title={refusalText(meta.error_detail)}
               >{refusalText(meta.error_detail)}</p>
@@ -398,8 +400,8 @@
             <!-- Sub line: stats + labels + transforms -->
             {#if meta}
               <div class="flex items-center justify-center gap-2 mt-0.5">
-                <span class="text-[10px] text-(--text-secondary) font-mono flex items-center gap-2">
-                  {formatTokens(meta.tokens_in)}&rarr;{formatTokens(meta.tokens_out)}{#if meta.cache_read_tokens || meta.cache_creation_tokens || meta.reasoning_tokens} ({#if meta.cache_read_tokens}{formatTokens(meta.cache_read_tokens)}$${/if}{#if meta.cache_creation_tokens}{#if meta.cache_read_tokens}{' '}{/if}{formatTokens(meta.cache_creation_tokens)}+$${/if}{#if meta.reasoning_tokens}{#if meta.cache_read_tokens || meta.cache_creation_tokens}{' '}{/if}{formatTokens(meta.reasoning_tokens)}R{/if}){/if}
+                <span class="text-xs text-(--text-secondary) font-mono flex items-center gap-2">
+                  {formatTokens(meta.tokens_in)}&rarr;{formatTokens(meta.tokens_out)}{#if meta.cache_read_tokens || meta.cache_creation_tokens || meta.reasoning_tokens}{' '}({#if meta.cache_read_tokens}{formatTokens(meta.cache_read_tokens)}$${/if}{#if meta.cache_creation_tokens}{#if meta.cache_read_tokens}{' '}{/if}{formatTokens(meta.cache_creation_tokens)}+$${/if}{#if meta.reasoning_tokens}{#if meta.cache_read_tokens || meta.cache_creation_tokens}{' '}{/if}{formatTokens(meta.reasoning_tokens)}R{/if}){/if}
                   <span>&middot;</span>
                   <span>{formatDuration(meta.latency_ms)}</span>
                   {#if meta.ttft_ms > 0}
@@ -426,7 +428,7 @@
                   <button
                     onclick={() => toggleBlock(`diff-${turnNum}`)}
                     aria-expanded={!!expandedBlocks[`diff-${turnNum}`]}
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expandedBlocks[`diff-${turnNum}`] ? 'bg-(--success) text-(--success-fg)' : 'bg-(--success-bg) text-(--success-text) hover:bg-(--bg-elevated)'}"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {expandedBlocks[`diff-${turnNum}`] ? 'bg-(--success) text-(--success-fg)' : 'bg-(--success-bg) text-(--success-text) hover:bg-(--bg-elevated)'}"
                     title={m.conv_transform_summary()}
                   >
                     {#if txSummary.requestTransforms > 0 || txSummary.responseTransforms > 0}
@@ -447,10 +449,10 @@
                 {#if dropped.length > 0}
                   <span
                     data-testid="telemetry-dropped-chip"
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium bg-(--bg-elevated) text-(--text-secondary) border border-(--border)"
+                    class="inline-flex"
                     title={m.conv_stripped_protocol_hop({ detail: formatTelemetryDropped(meta.transform_diff) })}
                   >
-                    {m.conv_telemetry()}&times;{dropped.length}
+                    <TagBadge>{m.conv_telemetry()}&times;{dropped.length}</TagBadge>
                   </span>
                 {/if}
                 {/if}
@@ -465,14 +467,14 @@
                 {const ws = $derived(webSearches[meta.request_id])}
                   <button
                     onclick={() => {
+                      if (!expanded && meta.request_id) onLoadWeb(meta.request_id);
                       toggleBlock(wsKey);
-                      if (meta.request_id) onLoadWeb?.(meta.request_id);
                     }}
                     aria-expanded={expanded}
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expanded ? 'bg-(--warning) text-(--warning-fg)' : 'bg-(--warning-bg) text-(--warning) hover:bg-(--warning-bg)'}"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {tagClasses('amber')} {expanded ? 'ring-1 ring-current' : 'hover:ring-1 hover:ring-current/40'}"
                     title={m.conv_web_searches_dispatched()}
                   >
-                    <span>&#128269;</span>
+                    <Icon name="search" size="xs" color="currentColor" />
                     <span>
                       {m.conv_web_calls()}{#if Array.isArray(ws)}&nbsp;({ws.length}){:else if ws === null}&nbsp;…{/if}
                     </span>
@@ -481,7 +483,7 @@
               </div>
             {:else if timeGap}
               <div class="flex items-center justify-center mt-0.5">
-                <span class="text-[10px] text-(--text-secondary) font-mono">{formatTimeGap(timeGap)}</span>
+                <span class="text-xs text-(--text-secondary) font-mono">{formatTimeGap(timeGap)}</span>
               </div>
             {/if}
             {#if hasRaw}
@@ -489,7 +491,7 @@
                 <button
                   onclick={() => { showJsonTurns = { ...showJsonTurns, [turnNum]: !showJsonTurns[turnNum] }; }}
                   aria-expanded={!!showJsonTurns[turnNum]}
-                  class="px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {showJsonTurns[turnNum] ? 'bg-(--accent) text-(--accent-fg)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
+                  class="px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {showJsonTurns[turnNum] ? 'bg-(--bg-elevated) text-(--text-primary)' : 'text-(--text-secondary) hover:text-(--text-primary)'}"
                   title={m.conv_toggle_raw_json()}
                 >
                   JSON
@@ -518,10 +520,12 @@
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3 space-y-2">
               {#if ws === undefined || ws === null}
                 <Skeleton variant="text" count={2} />
+              {:else if !Array.isArray(ws)}
+                <ReadFailure title={m.conv_web_calls_err_load()} error={ws.failed} onretry={() => { if (meta.request_id) onLoadWeb(meta.request_id); }} />
               {:else if ws.length === 0}
                 <div class="text-xs text-(--text-secondary)">{m.conv_no_web_calls()}</div>
               {:else}
-                <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
+                <span class="block text-xs font-semibold text-(--text-secondary)">
                   {m.conv_web_searches_count({ count: ws.length })}
                 </span>
                 {#each ws as row (row.request_id)}
@@ -535,7 +539,7 @@
           {#if expandedBlocks[`diff-${turnNum}`] && meta?.transform_diff}
             {const td = $derived(meta.transform_diff)}
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3 space-y-2">
-              <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_transforms_applied()}</span>
+              <span class="block text-xs font-semibold text-(--text-secondary)">{m.conv_transforms_applied()}</span>
               <!-- Request-side transform programs (typed outcome) -->
               {#if td.transform_programs?.length}
                 <div class="space-y-1">
@@ -563,14 +567,14 @@
                    before it could be called". -->
               {#if td.blocked_tools?.length}
                 <div class="pt-1 border-t border-(--border)">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_tools_removed_request()}</span>
+                  <span class="text-xs font-semibold text-(--text-secondary)">{m.conv_tools_removed_request()}</span>
                   {#each td.blocked_tools as bt}
                     <div class="flex items-center gap-2 text-xs mt-1">
                       <span class="text-(--error) font-semibold">−</span>
                       <span class="font-mono text-(--text-primary)">{bt.name}</span>
-                      {#if bt.not_applied}<span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>{/if}
+                      {#if bt.not_applied}<TagBadge color="amber">{m.conv_not_applied()}</TagBadge>{/if}
                       {#if bt.rule_id}
-                        <span class="inline-flex items-center px-1 py-0 rounded-sm text-[9px] font-mono text-(--error) bg-(--error-bg) border border-(--error)/30">{bt.rule_id}</span>
+                        <TagBadge class="font-mono">{bt.rule_id}</TagBadge>
                       {/if}
                       {#if bt.title}
                         <span class="text-(--text-secondary)">{bt.title}</span>
@@ -584,7 +588,7 @@
               <!-- Response-side transform programs -->
               {#if td.response_transform_programs?.length}
                 <div class="pt-1 border-t border-(--border)">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_response_transforms()}</span>
+                  <span class="text-xs font-semibold text-(--text-secondary)">{m.conv_response_transforms()}</span>
                   {#each td.response_transform_programs as prog}
                     {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs mt-1">
@@ -601,14 +605,14 @@
               {/if}
               {#if td.response_blocked_tools?.length}
                 <div class="pt-1 border-t border-(--border)">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_tool_calls_blocked_response()}</span>
+                  <span class="text-xs font-semibold text-(--text-secondary)">{m.conv_tool_calls_blocked_response()}</span>
                   {#each td.response_blocked_tools as bt}
                     <div class="flex items-center gap-2 text-xs mt-1">
                       <span class="text-(--error) font-semibold">!</span>
                       <span class="font-mono text-(--text-primary)">{bt.name}</span>
-                      {#if bt.not_applied}<span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>{/if}
+                      {#if bt.not_applied}<TagBadge color="amber">{m.conv_not_applied()}</TagBadge>{/if}
                       {#if bt.rule_id}
-                        <span class="inline-flex items-center px-1 py-0 rounded-sm text-[9px] font-mono text-(--error) bg-(--error-bg) border border-(--error)/30">{bt.rule_id}</span>
+                        <TagBadge class="font-mono">{bt.rule_id}</TagBadge>
                       {/if}
                       {#if bt.title}
                         <span class="text-(--text-secondary)">{bt.title}</span>
@@ -622,12 +626,12 @@
               <!-- Step diffs (expandable) -->
               {#if td.step_diffs?.length}
                 <details class="pt-1 border-t border-(--border)">
-                  <summary class="text-[10px] font-semibold uppercase tracking-wider text-(--accent) cursor-pointer select-none hover:text-(--accent-hover)">
+                  <summary class="text-xs font-semibold text-(--accent) cursor-pointer select-none hover:text-(--accent-hover)">
                     {m.conv_step_diffs_count({ count: td.step_diffs.length })}
                   </summary>
                   {#each td.step_diffs as sd}
                     <div class="mt-1.5">
-                      <span class="text-[10px] font-semibold text-(--accent)">{sd.name}</span>
+                      <span class="text-xs font-semibold text-(--accent)">{sd.name}</span>
                       <pre class="mt-1 text-[11px] font-mono leading-relaxed whitespace-pre-wrap overflow-x-auto p-2 rounded-sm bg-(--bg-primary) border border-(--border)">{#each sd.diff.split('\n') as line}{#if line.startsWith('+')}<span class="text-(--success)">{line}</span>{:else if line.startsWith('-')}<span class="text-(--error)">{line}</span>{:else if line.startsWith('@@')}<span class="text-(--accent)">{line}</span>{:else}<span class="text-(--text-secondary)">{line}</span>{/if}
 {/each}</pre>
                     </div>
@@ -664,11 +668,11 @@
               aria-expanded={!!expandedBlocks[`sys-${idx}`]}
               class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--tag-violet-bg) transition-colors"
             >
-              <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sys-${idx}`] ? 'rotate-90' : ''}" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">&#9654;</span>
-              <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">{m.conv_system_prompt()}</span>
-              <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(displayContent.length) })}</span>
+              <span class="inline-block text-xs transition-transform {expandedBlocks[`sys-${idx}`] ? 'rotate-90' : ''}" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">&#9654;</span>
+              <span class="text-xs font-semibold" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">{m.conv_system_prompt()}</span>
+              <span class="text-xs text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(displayContent.length) })}</span>
               {#if isModified}
-                <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{m.conv_modified()}</span>
+                <TagBadge color="teal">{m.conv_modified()}</TagBadge>
               {/if}
             </button>
             {#if expandedBlocks[`sys-${idx}`]}
@@ -682,9 +686,9 @@
                   {/if}
                   <!-- Injection blocks from proxy (no frontend diffing) -->
                   {#each sysBlocks as block}
-                    <div class="mt-3 border-l-2 border-(--success) pl-3 bg-(--success-bg) rounded-r-lg py-2">
-                      <span class="text-[10px] font-semibold uppercase tracking-wider text-(--success)">{block.transform}</span>
-                      <span class="text-[9px] text-(--text-secondary) ml-2">{block.action}</span>
+                    <div class="mt-3 border-l-2 border-(--success) pl-3 bg-(--tag-teal-bg) rounded-r-lg py-2">
+                      <span class="text-xs font-semibold text-(--success)">{block.transform}</span>
+                      <span class="text-xs text-(--text-secondary) ml-2">{block.action}</span>
                       <pre class="mt-1 whitespace-pre-wrap font-mono text-xs text-(--tag-teal-text)">{block.content}</pre>
                     </div>
                   {/each}
@@ -692,7 +696,7 @@
                   {#if injectedPrompt && ondiff}
                     <button
                       onclick={() => ondiff?.({ title: m.conv_system_prompt(), original: event.content ?? '', effective: injectedPrompt, transform: sysBlocks[0]?.transform, phase: 'request', scope: 'system_prompt' })}
-                      class="mt-2 text-[10px] text-(--accent) hover:underline"
+                      class="mt-2 text-xs text-(--accent) hover:underline"
                     >{m.conv_show_diff()} ↔</button>
                   {/if}
                 {:else}
@@ -737,11 +741,9 @@
                   <div class="px-4 py-3">
                     <div class="flex items-center gap-2 {!event.is_new || gs.length > 0 ? 'mb-1' : ''}">
                       {#if !event.is_new}
-                        <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium inline-block">{m.conv_prior()}</span>
+                        <TagBadge>{m.conv_prior()}</TagBadge>
                       {/if}
-                      {#each gs as g}
-                        <GuardrailPill guardrail={g} />
-                      {/each}
+                      <GuardrailPill guardrails={gs} />
                     </div>
                     <div class="text-sm text-(--text-primary)">
                       {#if renderMode === 'rendered'}
@@ -763,12 +765,9 @@
               <div class="flex justify-end {!event.is_new ? 'opacity-40' : event.is_from_history ? 'opacity-70' : ''}">
                 <div class="max-w-[85%] rounded-2xl rounded-br-md px-4 py-3 bg-(--tag-teal-bg)">
                   {#if !event.is_new}
-                    <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium mb-1 inline-block">{m.conv_prior()}</span>
+                    <TagBadge class="mb-1">{m.conv_prior()}</TagBadge>
                   {:else if event.is_from_history}
-                    <span
-                      class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--warning-bg) text-(--warning) border border-(--warning-border) font-medium mb-1 inline-block"
-                      title={m.conv_client_history_tooltip()}
-                    >{m.conv_client_history()}</span>
+                    <TagBadge color="amber" class="mb-1" title={m.conv_client_history_tooltip()}>{m.conv_client_history()}</TagBadge>
                   {/if}
 
                   <!-- Thinking block (collapsed by default) -->
@@ -779,9 +778,9 @@
                         aria-expanded={!!expandedBlocks[`think-${idx}`]}
                         class="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-(--bg-elevated) transition-colors"
                       >
-                        <span class="inline-block text-[10px] transition-transform {expandedBlocks[`think-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
-                        <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{m.conv_thinking()}</span>
-                        <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.thinking.length) })}</span>
+                        <span class="inline-block text-xs transition-transform {expandedBlocks[`think-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
+                        <span class="text-xs font-semibold" style="color: var(--tag-violet-text)">{m.conv_thinking()}</span>
+                        <span class="text-xs text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.thinking.length) })}</span>
                       </button>
                       {#if expandedBlocks[`think-${idx}`]}
                         <div class="px-3 pb-2">
@@ -813,11 +812,11 @@
                   aria-expanded={!!expandedBlocks[`sysmsg-${idx}`]}
                   class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
                 >
-                  <span class="inline-block text-[10px] transition-transform {expandedBlocks[`sysmsg-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
-                  <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{m.conv_system_message()}</span>
-                  <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.content?.length ?? 0) })}</span>
+                  <span class="inline-block text-xs transition-transform {expandedBlocks[`sysmsg-${idx}`] ? 'rotate-90' : ''}" style="color: var(--tag-violet-text)">&#9654;</span>
+                  <span class="text-xs font-semibold" style="color: var(--tag-violet-text)">{m.conv_system_message()}</span>
+                  <span class="text-xs text-(--text-secondary)">{m.conv_n_chars({ count: formatNumber(event.content?.length ?? 0) })}</span>
                   {#if !event.is_new}
-                    <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium">{m.conv_prior()}</span>
+                    <TagBadge>{m.conv_prior()}</TagBadge>
                   {/if}
                 </button>
                 {#if expandedBlocks[`sysmsg-${idx}`]}
@@ -831,7 +830,7 @@
             {:else}
               <div class="flex justify-start {!event.is_new ? 'opacity-40' : ''}">
                 <div class="max-w-[85%] rounded-xl px-4 py-3 bg-(--bg-secondary) border border-(--border)">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1 block">{event.role}</span>
+                  <span class="text-xs font-semibold text-(--text-secondary) mb-1 block">{event.role}</span>
                   <div class="text-sm text-(--text-primary)">
                     {#if renderMode === 'rendered'}
                       {@html renderMarkdown(event.content ?? '')}
@@ -852,7 +851,7 @@
           <!-- Child sessions spawned by THIS exact call — anchored precisely,
                not just at the turn boundary. -->
           {#if spawned.length > 0}
-            <div class="flex items-center gap-1.5 pl-1 text-[10px] font-semibold uppercase tracking-wider text-(--accent)">
+            <div class="flex items-center gap-1.5 pl-1 text-xs font-semibold text-(--accent)">
               <Icon name="gitBranch" size="xs" />
               <span>{m.conv_spawned_here()}</span>
             </div>
@@ -872,6 +871,12 @@
           {const ids = $derived([event.request_id, ...(calls ?? []).map((c) => c.request_id)])}
           <div class={markOf(...ids)} data-requests={ids.join(' ')}>
             <McpCallEvent {event} {calls} />
+          </div>
+
+        <!-- A request that got no answer: no turn, shown where it happened. -->
+        {:else if event.type === 'unanswered_request'}
+          <div class={markOf(...event.request_ids)} data-requests={event.request_ids.join(' ')}>
+            <UnansweredRequestEvent {event} />
           </div>
 
         <!-- A2A gateway call — one agent invoking another, interleaved by the
@@ -895,7 +900,7 @@
             style={gs.length > 0 ? `border-color: var(--${guardrailsTone(gs)})` : 'border-color: var(--chart-4)'}
           >
           <div class="flex items-center gap-2 text-xs text-(--text-secondary) pl-3 py-1">
-            <span class="px-1.5 py-0.5 rounded-sm text-[10px] uppercase tracking-wider bg-(--tag-amber-bg) text-(--tag-amber-text) font-medium">{m.conv_web()}</span>
+            <TagBadge color="amber">{m.conv_web()}</TagBadge>
             <span class="font-mono">{event.operation}</span>
             <span class="text-(--text-tertiary)">·</span>
             <span class="text-(--text-tertiary)">{event.surface}</span>
@@ -911,21 +916,18 @@
               <span class="text-(--text-tertiary)">·</span>
               <span class="font-mono">{withUnit(event.latency_ms, 'ms')}</span>
             {/if}
-            {#each gs as g}
-              <GuardrailPill guardrail={g} />
-            {/each}
+            <GuardrailPill guardrails={gs} />
             {#if event.error_category}
-              <span class="ml-1 px-1.5 py-0.5 rounded-sm text-[10px] border border-(--error) bg-(--error)/10 text-(--error)" title={event.error_detail || ''}>
-                {formatErrorCategory(event.error_category)}
-              </span>
+              <StatusChip tone="error" icon="errorCircle" label={formatErrorCategory(event.error_category)} title={event.error_detail || undefined} />
             {/if}
-            <a
-              href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, requestHref(event.request_id))}
-              class="ml-auto pr-2 text-(--accent) hover:underline"
-              onclick={(e) => e.stopPropagation()}
-            >
-              {m.conv_details()} →
-            </a>
+            {#if !selfScoped}
+              <a
+                href={scopeHref(slug, page.url.pathname, requestHref(event.request_id))}
+                class="ml-auto pr-2 text-(--accent) hover:underline"
+              >
+                {m.conv_details()} →
+              </a>
+            {/if}
           </div>
           {#each gs as g}
             <GuardrailBanner guardrail={g} />
@@ -939,7 +941,7 @@
           {:else}
             <div class="flex {event.role === 'assistant' ? 'justify-end' : 'justify-start'} {!event.is_new ? 'opacity-40' : ''}">
               <div class="card max-w-[85%] overflow-hidden">
-                <div class="px-3 py-2 flex items-center gap-2 text-[10px] uppercase tracking-wider text-(--text-secondary) border-b border-(--border)">
+                <div class="px-3 py-2 flex items-center gap-2 text-xs text-(--text-secondary) border-b border-(--border)">
                   {#if event.content_type === 'image'}
                     <span>{m.conv_media_image()}</span>
                   {:else if event.content_type === 'document'}
@@ -959,7 +961,7 @@
                     <span>{formatBytes(event.size_bytes)}</span>
                   {/if}
                   {#if !event.is_new}
-                    <span class="px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) font-medium">{m.conv_prior()}</span>
+                    <TagBadge>{m.conv_prior()}</TagBadge>
                   {/if}
                 </div>
                 <div class="p-3">
@@ -987,15 +989,15 @@
             <div class="max-w-[85%] rounded-2xl rounded-bl-md px-4 py-3 bg-(--tag-blue-bg)">
               <div class="flex items-center gap-2 mb-1">
                 {#if mcat === 'embedding'}
-                  <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.conv_media_embedding()}</span>
+                  <TagBadge color="blue">{m.conv_media_embedding()}</TagBadge>
                 {:else if mcat === 'audio'}
-                  <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.conv_media_audio()}</span>
+                  <TagBadge color="teal">{m.conv_media_audio()}</TagBadge>
                 {:else if mcat === 'image'}
-                  <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">{m.conv_media_image()}</span>
+                  <TagBadge color="violet">{m.conv_media_image()}</TagBadge>
                 {:else if mcat === 'video'}
-                  <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-indigo-bg) text-(--tag-indigo-text)">{m.conv_media_video()}</span>
+                  <TagBadge color="indigo">{m.conv_media_video()}</TagBadge>
                 {:else}
-                  <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--bg-secondary) text-(--text-secondary)">{mcat}</span>
+                  <TagBadge>{mcat}</TagBadge>
                 {/if}
                 <span class="text-xs font-medium text-(--text-secondary)">{mtitle}</span>
               </div>
@@ -1053,7 +1055,7 @@
               {/if}
               <!-- Metadata footer -->
               {#if event.metadata}
-                <div class="mt-2 pt-2 border-t border-(--border) flex items-center gap-3 text-[10px] text-(--text-secondary)">
+                <div class="mt-2 pt-2 border-t border-(--border) flex items-center gap-3 text-xs text-(--text-secondary)">
                   {#if event.metadata.model_used}
                     <span class="font-mono">{event.metadata.model_used}</span>
                   {/if}

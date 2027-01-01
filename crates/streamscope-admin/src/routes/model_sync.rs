@@ -477,7 +477,7 @@ async fn record_unanswered(conn: &mut Scoped, answers: &[EndpointAnswer]) -> Res
 /// endpoint no longer is — and such an endpoint, like one added meanwhile, is
 /// [`Discovery::Changed`]. A disabled endpoint is not asked and keeps what it
 /// serves.
-async fn revalidate_answers(
+pub(crate) async fn revalidate_answers(
     tx: &mut Scoped,
     server_id: Uuid,
     answers: Vec<EndpointAnswer>,
@@ -515,7 +515,7 @@ struct MemberRow {
 /// plan is exactly the single-URL reconcile.
 pub(crate) async fn apply_sync(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server: &SyncServer,
     answers: &[EndpointAnswer],
     mode: SyncMode,
@@ -754,7 +754,7 @@ pub(crate) async fn apply_sync(
                          discovered_parent = COALESCE(EXCLUDED.discovered_parent, upstream_model_endpoints.discovered_parent), \
                          last_listed_at = COALESCE(EXCLUDED.last_listed_at, upstream_model_endpoints.last_listed_at)",
                 )
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(model_id)
                 .bind(e.id)
                 .bind(server_id)
@@ -1008,7 +1008,7 @@ pub(crate) async fn run_sync(
     }
     let mut tx = db.conn().begin().await.map_err(SyncError::Db)?;
     let answers = revalidate_answers(&mut tx, server_id, answers).await?;
-    let outcome = apply_sync(&mut tx, tenant.as_uuid(), &server, &answers, mode).await?;
+    let outcome = apply_sync(&mut tx, tenant, &server, &answers, mode).await?;
     sqlx::query(
         "UPDATE upstream_servers SET last_auto_sync_at = NOW(), last_auto_sync_status = $2 WHERE id = $1",
     )
@@ -1182,10 +1182,10 @@ pub(crate) async fn record_sync_failure(
 /// stays NULL resolves to the standard default at the proxy.
 async fn insert_discovered(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server_id: Uuid,
     d: &DiscoveredModel,
-) -> Result<(), SyncError> {
+) -> Result<Option<Uuid>, SyncError> {
     // Store only what the provider advertised; NULL columns inherit live from the
     // catalog at read time (never baked in here). catalog_model_id is left NULL so
     // the row resolves via the canonical name auto-match — an explicit link is only
@@ -1221,7 +1221,7 @@ async fn insert_discovered(
     )
     .bind(server_id)
     .bind(&d.id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(d.context_window.map(|v| v as i32))
     .bind(d.max_output_tokens.map(|v| v as i32))
     .bind(d.supports_vision)
@@ -1249,7 +1249,26 @@ async fn insert_discovered(
             .await
             .map_err(SyncError::Db)?;
     }
-    Ok(())
+    Ok(new_id)
+}
+
+/// Add a model a reviewer accepted, with what the provider says of it. Nothing
+/// is pinned: the values are the provider's, so later syncs refresh them.
+pub(crate) async fn import_discovered(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    server_id: Uuid,
+    d: &DiscoveredModel,
+) -> Result<(), SyncError> {
+    let Some(model_id) = insert_discovered(conn, tenant_id, server_id, d).await? else {
+        return Ok(());
+    };
+    if d.decision_model == Some(true) {
+        mark_decision_model(conn, model_id).await?;
+    }
+    super::upstream_endpoints::assume_on_listed_endpoints(conn, tenant_id, streamscope_core::ids::ServerId::new(server_id), model_id)
+        .await
+        .map_err(SyncError::Db)
 }
 
 /// Give a model its own protocol, the decision models' one, when it has none. A

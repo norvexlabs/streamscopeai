@@ -174,6 +174,7 @@ impl SessionExportHeader {
             format: _,
             events,
             raw_turns: _,
+            unanswered_left_out: _,
             gaps: _,
             finding,
             finding_request_id: _,
@@ -917,6 +918,17 @@ impl Redactor {
                 self.guardrails(guardrails);
                 self.badges(badges);
             }
+            // No export reads one. Its message is content, as on an audit row.
+            ConversationEvent::UnansweredRequest {
+                request_ids: _,
+                timestamp: _,
+                until: _,
+                error_category: _,
+                status_code: _,
+                error_detail,
+                model_requested: _,
+                turn: _,
+            } => self.opt_text(error_detail),
         }
     }
 }

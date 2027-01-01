@@ -64,7 +64,7 @@ fn a_workspace_gets_the_rules_of_its_profile() {
 fn the_rules_that_still_apply_decide_the_level() {
     let t = tenant();
     let asked = [id(20), id(21)];
-    let at = |w: u128, d: u128, asked: &[Uuid], manual| t.level(id(w), id(d), asked, manual).map(|(l, _)| l);
+    let at = |w: u128, d: u128, asked: &[Uuid], manual| t.level(WorkspaceId::new(id(w)), id(d), asked, manual).map(|(l, _)| l);
     assert_eq!(at(101, PHOENIX, &asked, false), Some(ExportLevel::Full), "the highest of the two");
     assert_eq!(at(101, PHOENIX, &asked[..1], false), Some(ExportLevel::Metadata), "only what asked for it counts");
     assert_eq!(at(100, PHOENIX, &asked, false), Some(ExportLevel::Metadata), "the other rule is not this workspace's");
@@ -74,32 +74,37 @@ fn the_rules_that_still_apply_decide_the_level() {
     assert_eq!(at(102, SOC, &[], true), Some(ExportLevel::Redacted));
     assert_eq!(at(102, SOC, &[id(22)], false), None);
     assert_eq!(at(101, PHOENIX, &[], true), None);
-    assert_eq!(t.level(id(101), id(PHOENIX), &asked, false).map(|(_, why)| why), Some(vec!["sample".into(), "tool_blocked".into()]));
+    assert_eq!(t.level(WorkspaceId::new(id(101)), id(PHOENIX), &asked, false).map(|(_, why)| why), Some(vec!["sample".into(), "tool_blocked".into()]));
 }
 
 #[test]
 fn a_linked_session_travels_only_where_its_own_workspace_sends() {
     let t = tenant();
-    assert_eq!(t.linked_level(id(100), id(PHOENIX), ExportLevel::Full), Some(ExportLevel::Metadata), "its own level is lower");
-    assert_eq!(t.linked_level(id(101), id(PHOENIX), ExportLevel::Redacted), Some(ExportLevel::Redacted), "never over the parent's");
+    assert_eq!(t.linked_level(WorkspaceId::new(id(100)), id(PHOENIX), ExportLevel::Full), Some(ExportLevel::Metadata), "its own level is lower");
+    assert_eq!(t.linked_level(WorkspaceId::new(id(101)), id(PHOENIX), ExportLevel::Redacted), Some(ExportLevel::Redacted), "never over the parent's");
     for (workspace, destination) in [(102, PHOENIX), (103, PHOENIX), (104, SOC)] {
-        assert_eq!(t.linked_level(id(workspace), id(destination), ExportLevel::Full), None, "{workspace}");
+        assert_eq!(t.linked_level(WorkspaceId::new(id(workspace)), id(destination), ExportLevel::Full), None, "{workspace}");
     }
 }
 
 #[test]
 fn an_alert_matches_by_level_and_expert() {
     use AlertLevel::{Info, Major, Minor};
-    let minor = ExportTrigger::Alert { min_level: Minor, experts: vec![] };
-    assert_eq!([Info, Minor, Major].map(|l| minor.on_alert(Some("quality"), l)), [false, true, true]);
-    let quality = ExportTrigger::Alert { min_level: Info, experts: vec!["quality".into()] };
-    assert!(quality.on_alert(Some("quality"), Info) && !quality.on_alert(Some("security"), Major));
+    const QUALITY: Uuid = Uuid::from_u128(1);
+    const SECURITY: Uuid = Uuid::from_u128(2);
+    let minor = ExportTrigger::Alert { min_level: Minor, raisers: vec![] };
+    assert_eq!([Info, Minor, Major].map(|l| minor.on_alert(Some(QUALITY), l)), [false, true, true]);
+    let quality = ExportTrigger::Alert { min_level: Info, raisers: vec![ExportRaiser { kind: RaiserKind::Expert, id: QUALITY, name: "quality".into() }] };
+    assert!(quality.on_alert(Some(QUALITY), Info) && !quality.on_alert(Some(SECURITY), Major));
     // An administrator's own alert is of no expert.
     assert!(minor.on_alert(None, Major) && !quality.on_alert(None, Major));
     // What an expert found while a request passed is one of its alerts.
-    let live = |axis: &str, level| Finding::Expert { axis: axis.into(), signal: Signal { level, blocked: true } };
-    assert!(quality.on_finding(&live("quality", FindingLevel::Minor)) && !quality.on_finding(&live("security", FindingLevel::Major)));
-    assert!(!ExportTrigger::ToolBlocked {}.on_alert(Some("quality"), Major));
+    let live = |id, level| Finding::Question { id, name: "any".into(), signal: Signal { level, blocked: true } };
+    assert!(quality.on_finding(&live(QUALITY, FindingLevel::Minor)) && !quality.on_finding(&live(SECURITY, FindingLevel::Major)));
+    assert!(!ExportTrigger::ToolBlocked {}.on_alert(Some(QUALITY), Major));
+    // The same raiser under another name is the same choice.
+    let renamed = ExportTrigger::Alert { min_level: Info, raisers: vec![ExportRaiser { kind: RaiserKind::Expert, id: QUALITY, name: "other".into() }] };
+    assert_eq!(quality, renamed);
 }
 
 #[test]
@@ -147,7 +152,7 @@ fn every_rule_about_one_detection_has_them_read() {
     let since = |trigger: ExportTrigger| {
         TenantRules { rules: vec![rule(1, DEFAULT, SOC, trigger, ExportLevel::Metadata)], ..tenant() }.looking_since().is_some()
     };
-    assert!(since(ExportTrigger::Alert { min_level: AlertLevel::Minor, experts: Vec::new() }));
+    assert!(since(ExportTrigger::Alert { min_level: AlertLevel::Minor, raisers: Vec::new() }));
     assert!(since(ExportTrigger::ToolBlocked {}));
     assert!(since(ExportTrigger::Guardrail { categories: Vec::new(), blocked_only: false }));
     assert!(!since(ExportTrigger::Manual {}));

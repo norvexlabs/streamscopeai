@@ -171,11 +171,11 @@ const ALERT_COLUMNS: &str = "CASE WHEN av.alerts_shown THEN s.alert_level END AS
      CASE WHEN av.alerts_shown THEN s.alert_note END AS alert_note";
 
 /// The relation kinds that link one session to another; `issue` groups.
-const LINK_KINDS: &str = "('linkage', 'continuation')";
+pub(crate) const LINK_KINDS: &str = "('linkage', 'continuation')";
 /// The role of the session a link starts from, in each kind.
-const UPWARD_ROLES: &str = "('child', 'successor')";
+pub(crate) const UPWARD_ROLES: &str = "('child', 'successor')";
 /// The role of the session the linked member `cm` is linked to.
-const OTHER_ROLE: &str = "(CASE cm.role WHEN 'child' THEN 'parent' ELSE 'predecessor' END)";
+pub(crate) const OTHER_ROLE: &str = "(CASE cm.role WHEN 'child' THEN 'parent' ELSE 'predecessor' END)";
 /// Which of a session's links a one-row read names, should two writers have
 /// raced past each other's guard: a child link first, then the oldest.
 const UPWARD_ORDER: &str = "(cm.role <> 'child'), r.created_at, r.id";

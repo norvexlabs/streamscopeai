@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::RequestMeta;
 use crate::api::sse::ApiVersion;
-use crate::config::TenantConfig;
+use crate::config::{TenantConfig, TenantId};
 
 /// The request-phase snapshot held between the two analyze calls of one
 /// exchange. Everything [`crate::pipeline::response_pipeline::finalize_replayed_exchange`]
@@ -128,7 +128,7 @@ impl InlineExchangeStore {
     /// its request half; the TTL only reaps entries whose response never comes
     /// (via `drain_expired` on the next stash). `None` ⇒ unknown/foreign id ⇒ the
     /// caller writes a response-only row.
-    pub fn take(&self, request_id: &Uuid, tenant_id: Uuid) -> Option<PendingExchange> {
+    pub fn take(&self, request_id: &Uuid, tenant_id: TenantId) -> Option<PendingExchange> {
         self.entries
             .remove_if(request_id, |_, pe| pe.meta.tenant_id == tenant_id)
             .map(|(_, v)| v)

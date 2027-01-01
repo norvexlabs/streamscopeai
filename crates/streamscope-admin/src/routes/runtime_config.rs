@@ -229,7 +229,7 @@ async fn build_response(pool: &Db) -> Result<RuntimeConfigResponse, ApiError> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/runtime-config",
+    path = "/runtime-config",
     tag = "Settings",
     responses(
         (status = 200, description = "Runtime config catalog + per-edge state", body = RuntimeConfigResponse),
@@ -247,7 +247,7 @@ pub async fn get_runtime_config(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/global/runtime-config",
+    path = "/runtime-config",
     tag = "Settings",
     request_body = UpdateRuntimeConfigRequest,
     responses(

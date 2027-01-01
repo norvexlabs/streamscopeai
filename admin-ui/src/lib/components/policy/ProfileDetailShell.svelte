@@ -1,18 +1,19 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { extractError } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
-  import Callout from '#lib/components/Callout.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import ProfileKindBadge from './ProfileKindBadge.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { untrack, type Snippet } from 'svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { profileLists, type ProfileListKind } from '#lib/scope.svelte.js';
   import { PROFILE_KINDS } from '#lib/profileKinds.js';
-  import { firstNames, profileUsage } from '#lib/profileUsage.js';
+  import { firstNames } from '#lib/profileUsage.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
 
   type Profile = components['schemas']['Profile'];
@@ -22,7 +23,7 @@
     /** Which profile family this drill-down belongs to. */
     kind: ProfileKind;
     /** Editor body — receives the resolved profile context. */
-    children: Snippet<[{ id: string; isDefault: boolean; standalone: boolean; name: string }]>;
+    children: Snippet<[{ id: string; isDefault: boolean; standalone: boolean; inheritsFrom: string | null; name: string }]>;
   }
 
   let { kind, children }: Props = $props();
@@ -48,14 +49,17 @@
 
   async function resolveRouteId() {
     const visit = resolved.show(routeId);
+    loadError = '';
     if (routeId !== 'shared') {
       resolved.land(visit, routeId);
       return;
     }
-    const { data } = await adminApi.GET('/api/v1/admin/profiles', {
-      params: { query: { kind, offset: 0, limit: 200 } },
-    });
-    resolved.land(visit, data?.items?.find((p) => p.is_default)?.id ?? '');
+    // The Default is the first of the list.
+    const { data, error } = await adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind, limit: 1 } } });
+    const first = data?.items[0];
+    if (!resolved.land(visit, first?.is_default ? first.id : '') || first?.is_default) return;
+    loadError = extractError(error, m.profile_open_failed());
+    loading = false;
   }
 
   // The route alone re-runs it: the resolution writes the state it reads.
@@ -95,24 +99,8 @@
     if (id) load();
   });
 
-  /** The workspaces an edit here reaches; `null` until read, or when the read
-   *  failed: then nothing is said rather than "no workspace". */
-  let usedBy = $state<string[] | null>(null);
-  let usageGen = 0;
-  async function loadUsage(p: Profile) {
-    const gen = ++usageGen;
-    usedBy = null;
-    try {
-      const workspaces = await fetchAllPages((offset, limit) =>
-        adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }));
-      if (gen === usageGen) usedBy = profileUsage(kind, [p], workspaces).get(p.id) ?? [];
-    } catch {
-      // The line is left out.
-    }
-  }
-  $effect(() => {
-    if (profile && info.standaloneOnly) void loadUsage(profile);
-  });
+  /** The workspaces an edit here reaches. */
+  const usedBy = $derived(profile?.used_by.map((w) => w.name) ?? []);
 
   const name = $derived(profile?.name ?? '');
   const isDefault = $derived(profile?.is_default ?? false);
@@ -152,26 +140,18 @@
 {#if loading}
   <Skeleton variant="card" />
 {:else if loadError}
-  <Callout severity="error" title={loadError} />
+  <ReadFailure title={m.profile_open_failed()} error={loadError} onretry={() => (id ? load() : resolveRouteId())} />
 {:else if profile}
   <div class="mb-6 flex items-center justify-between gap-3">
     <div class="flex items-center gap-3">
       <h1 class="text-xl font-semibold text-(--text-primary)">{name}</h1>
-      {#if isDefault}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">{m.common_default()}</span>
-      {:else if info.standaloneOnly}
-        <!-- Every profile of the kind is an independent copy: no mode to tell apart. -->
-      {:else if standalone}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_standalone()}</span>
-      {:else}
-        <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_layered()}</span>
-      {/if}
+      <ProfileKindBadge {isDefault} {standalone} standaloneOnly={info.standaloneOnly} />
     </div>
     {#if canReset}
       <button
         onclick={() => (confirmReset = true)}
         disabled={resetting}
-        class="px-3 py-1.5 text-xs rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:border-(--accent) disabled:opacity-50"
+        class="btn-secondary shrink-0"
       >{resetting ? m.profile_resetting() : m.profile_reset_seed()}</button>
     {/if}
   </div>
@@ -180,11 +160,11 @@
       {isDefault
         ? m.profile_reach_default()
         : m.profile_reach_assigned()}
-      {#if usedBy}<span class="block mt-1" data-testid="profile-reach" title={usedBy.join(', ')}>{usedBy.length === 0
+      <span class="block mt-1" data-testid="profile-reach" title={usedBy.join(', ')}>{usedBy.length === 0
         ? m.profile_reach_none()
         : usedBy.length === 1
           ? m.profile_reach_one({ name: usedBy[0] })
-          : m.profile_reach_other({ count: usedBy.length, names: firstNames(usedBy) })}</span>{/if}
+          : m.profile_reach_other({ count: usedBy.length, names: firstNames(usedBy) })}</span>
     </p>
   {:else if isDefault}
     <p class="text-sm text-(--text-secondary) mb-4">{m.profile_about_default()}</p>
@@ -195,20 +175,14 @@
   {/if}
 
   {#key bodyNonce}
-    {@render children({ id, isDefault, standalone, name })}
+    {@render children({ id, isDefault, standalone, inheritsFrom: profile.inherits_from ?? null, name })}
   {/key}
 {/if}
 
 <ConfirmDialog
   open={confirmReset}
   title={m.profile_reset_seed()}
-  message={kind === 'skills_mcp'
-    ? m.profile_reset_skills()
-    : info.standaloneOnly
-    ? m.profile_reset_clients()
-    : isDefault
-    ? (kind === 'guardrail' ? m.profile_reset_default_locks() : m.profile_reset_default())
-    : m.profile_reset_copy()}
+  message={info.resetAsk(isDefault)}
   confirmLabel={m.common_reset()}
   destructive
   onconfirm={doReset}

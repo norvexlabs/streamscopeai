@@ -132,39 +132,6 @@ export function foundTexts(g: Pick<GuardrailInfo, 'found_at'>, shown: string): s
   return [...new Set(at.spans.map((s) => chars.slice(s.start, s.end).join('')))];
 }
 
-/** An MCP call's guardrail findings, as a session's timeline carries them: the
- *  row's own `steps`, then those its badges alone tell. */
-export function guardrailsOfCall(
-  steps: readonly GuardrailInfo[] | null | undefined,
-  badges: readonly AuditBadge[] | null | undefined,
-  target: string,
-): GuardrailInfo[] {
-  const own = steps ?? [];
-  // A step says more than the badge of the same finding, which is left out.
-  const told = (b: AuditBadge) =>
-    (b.code === 'guardrail' && b.categories.length > 0 && b.categories.every((c) => own.some((s) => s.category === c))) ||
-    (b.code === 'guardrail_error' && own.some((s) => s.error === b.reason));
-  return [...own, ...guardrailsOfBadges((badges ?? []).filter((b) => !told(b)), target)];
-}
-
-/** The guardrail findings an audit row's badges state, in the shape a session's
- *  timeline carries them. */
-function guardrailsOfBadges(badges: readonly AuditBadge[], target: string): GuardrailInfo[] {
-  return badges.flatMap((b): GuardrailInfo[] => {
-    // Personal information is looked for in a call's arguments alone.
-    const of = isPersonalInformation(b)
-      ? { name: 'guardrail:pii', phase: 'request' as const, target, tool_use_id: '' }
-      : { name: 'guardrail:classifier', phase: 'response' as const, target, tool_use_id: '' };
-    if (b.code === 'guardrail') {
-      return [{ ...of, category: b.categories[0], confidence: b.max_confidence, outcome: b.action === 'block' ? 'blocked' : 'flagged' }];
-    }
-    if (b.code === 'guardrail_error') {
-      return [{ ...of, error: b.reason, outcome: b.withheld ? 'blocked' : 'error' }];
-    }
-    return [];
-  });
-}
-
 /** The finding is about what a tool of the request says of itself, not about a
  *  message: the step is anchored by `tool:` and names the tool in `target`. */
 export function isToolDescription(g: Pick<GuardrailInfo, 'tool_use_id'>): boolean {

@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
-use super::key_lifecycle::{DeletionResponse, DryRunQuery};
-use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
-use crate::db::tenant::{Scoped, TenantConn};
+use super::key_lifecycle::DryRunQuery;
+use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use streamscope_core::config::model_map::ModelKind;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
@@ -34,13 +36,23 @@ pub struct CreateProviderRequest {
     pub name: String,
     pub description: Option<String>,
     pub icon: Option<String>,
-    /// **Create-only** — ignored on update. The link to an upstream server is a
-    /// structural relationship set when the provider is created (a mirror's
-    /// source, or a BYOK pass-through target); `update_provider` deliberately
-    /// leaves it untouched so a name/description/icon edit can never re-point or
-    /// unlink it. This body type is shared by the PUT route, where the field is
-    /// accepted but silently unused.
+    /// The upstream server a mirror or a pass-through belongs to. Set once: an
+    /// update does not take it, so no edit can point a provider at another
+    /// server.
     pub upstream_server_id: Option<Uuid>,
+}
+
+/// A change of a provider: absent leaves a field as stored, `null` clears it.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProviderRequest {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<String>)]
+    pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
+    #[schema(value_type = Option<String>)]
+    pub icon: Option<Option<String>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -193,6 +205,13 @@ pub struct CreateRouteRequest {
     /// `RouteDefaultTagConflict` so the caller can confirm first.
     #[serde(default)]
     pub reassign_default_tags: Option<bool>,
+    /// The priority classes this target may serve; absent or `[]` = every class.
+    #[serde(default)]
+    pub qos_class_ids: Vec<Uuid>,
+    /// The client model slots this route fills, each taken off the provider's
+    /// route that held it.
+    #[serde(default)]
+    pub client_slots: Vec<ClientSlot>,
 }
 
 /// A client model slot besides the default: `fast` for a client's
@@ -632,7 +651,7 @@ async fn refuse_sign_in_route(conn: &mut Scoped, provider_id: Uuid, model_id: Uu
 
 async fn verify_cache_preset(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     cache_preset_id: Option<Uuid>,
 ) -> Result<(), ApiError> {
     let Some(cid) = cache_preset_id else {
@@ -642,7 +661,7 @@ async fn verify_cache_preset(
         "SELECT EXISTS(SELECT 1 FROM cache_presets WHERE id = $1 AND tenant_id = $2)",
     )
     .bind(cid)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(conn)
     .await
     .map_err(|e| {
@@ -660,7 +679,7 @@ async fn verify_cache_preset(
 /// `PresetNotFound` otherwise. `None` preset_id (= model default) always passes.
 async fn verify_preset_for_model(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     model_id: Uuid,
     preset_id: Option<Uuid>,
 ) -> Result<(), ApiError> {
@@ -670,7 +689,7 @@ async fn verify_preset_for_model(
     )
     .bind(pid)
     .bind(model_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(conn)
     .await
     .map_err(|e| {
@@ -690,7 +709,7 @@ async fn verify_preset_for_model(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/downstream-providers",
+    path = "/downstream-providers",
     tag = "Downstream Providers",
     params(PageQuery),
     responses(
@@ -751,7 +770,7 @@ pub async fn list_providers(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/downstream-providers",
+    path = "/downstream-providers",
     tag = "Downstream Providers",
     request_body = CreateProviderRequest,
     responses(
@@ -766,6 +785,7 @@ pub async fn create_provider(
     mut db: TenantConn,
     Json(req): Json<CreateProviderRequest>,
 ) -> Result<(StatusCode, Json<ProviderResponse>), ApiError> {
+    let name = super::given_name(&req.name)?;
     let row = sqlx::query_as::<_, ProviderRow>(
         r#"INSERT INTO downstream_providers (tenant_id, name, description, icon, upstream_server_id)
            VALUES ($1, $2, $3, $4, $5)
@@ -773,7 +793,7 @@ pub async fn create_provider(
                      COALESCE((SELECT s.enabled FROM upstream_servers s WHERE s.id = upstream_server_id), true) AS enabled"#,
     )
     .bind(db.tenant_uuid())
-    .bind(&req.name)
+    .bind(name)
     .bind(&req.description)
     .bind(&req.icon)
     .bind(req.upstream_server_id)
@@ -798,7 +818,7 @@ pub async fn create_provider(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/downstream-providers/{id}",
+    path = "/downstream-providers/{id}",
     tag = "Downstream Providers",
     params(("id" = Uuid, Path, description = "Provider ID")),
     responses(
@@ -858,11 +878,11 @@ pub async fn get_provider(
 }
 
 #[utoipa::path(
-    put,
-    path = "/api/v1/admin/downstream-providers/{id}",
+    patch,
+    path = "/downstream-providers/{id}",
     tag = "Downstream Providers",
     params(("id" = Uuid, Path, description = "Provider ID")),
-    request_body = CreateProviderRequest,
+    request_body = UpdateProviderRequest,
     responses(
         (status = 200, description = "Updated provider", body = ProviderResponse),
         (status = 404, description = "Provider not found", body = ApiErrorResponse),
@@ -874,8 +894,9 @@ pub async fn get_provider(
 pub async fn update_provider(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
-    Json(req): Json<CreateProviderRequest>,
+    Json(req): Json<UpdateProviderRequest>,
 ) -> Result<Json<ProviderResponse>, ApiError> {
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
     // Built-in BYOK pass-throughs are seed-managed and undeletable; renaming one
     // would break the `(tenant_id, name)` seed upsert key, so the next startup
     // sync would create a fresh copy beside it (the delete-guard's resurrection
@@ -899,20 +920,13 @@ pub async fn update_provider(
         ));
     }
 
-    // `upstream_server_id` is a STRUCTURAL link set at creation (a mirror's source
-    // server, or a BYOK downstream's keyless upstream) — NOT an editable provider
-    // field. It is deliberately left untouched here: overwriting it from the request
-    // would (a) null a mirror/BYOK link on a name-only edit (the UI omits the field),
-    // and (b) let a BYOK downstream be re-pointed onto a managed server, which the
-    // next server edit would then treat as BYOK and silently wipe its stored
-    // credential. To change a provider's upstream, delete and recreate it.
     let row = sqlx::query_as::<_, ProviderRow>(
         r#"WITH updated AS (
                UPDATE downstream_providers SET
-                   name = $2,
-                   description = $3,
-                   icon = $4
-               WHERE id = $1 AND tenant_id = $5
+                   name = COALESCE($2, name),
+                   description = CASE WHEN $3 THEN $4 ELSE description END,
+                   icon = CASE WHEN $5 THEN $6 ELSE icon END
+               WHERE id = $1 AND tenant_id = $7
                RETURNING *
            )
            SELECT u.id, u.tenant_id, u.name, u.description, u.icon, u.upstream_server_id, u.byok, u.is_builtin, u.created_at,
@@ -922,9 +936,11 @@ pub async fn update_provider(
            FROM updated u"#,
     )
     .bind(id)
-    .bind(&req.name)
-    .bind(&req.description)
-    .bind(&req.icon)
+    .bind(name)
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
+    .bind(req.icon.is_some())
+    .bind(req.icon.flatten())
     .bind(db.tenant_uuid())
     .fetch_optional(db.conn())
     .await
@@ -948,11 +964,11 @@ pub async fn update_provider(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/downstream-providers/{id}",
+    path = "/downstream-providers/{id}",
     tag = "Downstream Providers",
     params(("id" = Uuid, Path, description = "Provider ID"), DryRunQuery),
     responses(
-        (status = 200, description = "Provider deleted (or dry-run impact)", body = DeletionResponse),
+        (status = 200, description = "Provider deleted (or the deletion previewed); impact reports the keys revoked and the workspaces that lose it", body = ActionResponse),
         (status = 404, description = "Provider not found", body = ApiErrorResponse),
         (status = 409, description = "A built-in pass-through (`builtin_provider_protected`)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -964,7 +980,15 @@ pub async fn delete_provider(
     crate::middleware::DryRun(dry_run): crate::middleware::DryRun,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
-) -> Result<Json<DeletionResponse>, ApiError> {
+) -> Result<Json<ActionResponse>, ApiError> {
+    let answer = |keys: i64, workspaces: i64, overrides: Option<i64>| {
+        Json(ActionResponse::ok().with_impact(ActionImpact {
+            keys_revoked: Some(u64::try_from(keys).unwrap_or(0)),
+            workspaces_ungranted: Some(workspaces),
+            overrides_removed: overrides,
+            ..ActionImpact::default()
+        }))
+    };
     // Built-in BYOK pass-through downstreams are seed-managed and controlled by
     // turning their server on/off and by workspace grants, not deletion —
     // deleting one would let the next startup sync re-create it. Refuse (its
@@ -995,7 +1019,7 @@ pub async fn delete_provider(
     // rolled back. No provider lock is taken before it: it locks the server
     // first, then the provider.
     if let (true, Some(server_id)) = (byok, server_id) {
-        let tenant = db.tenant_uuid();
+        let tenant = db.tenant_id();
         let mut tx = db.conn().begin().await.map_err(|e| {
             tracing::error!("delete pass-through begin: {e}");
             ApiError::internal("Failed to delete downstream provider")
@@ -1019,12 +1043,7 @@ pub async fn delete_provider(
             tracing::error!("delete pass-through end: {e}");
             ApiError::internal("Failed to delete downstream provider")
         })?;
-        return Ok(Json(DeletionResponse {
-            dry_run,
-            affected_keys: done.keys_revoked,
-            affected_users: done.workspaces_ungranted,
-            affected_oauth_sessions: 0,
-        }));
+        return Ok(answer(done.keys_revoked, done.workspaces_ungranted, Some(done.overrides_removed)));
     }
 
     // The provider leaves every workspace allowlist (FK cascade on
@@ -1036,19 +1055,17 @@ pub async fn delete_provider(
     .bind(id)
     .fetch_one(db.conn())
     .await
-    .unwrap_or(0);
+    .map_err(|e| {
+        tracing::error!("count workspaces of downstream provider: {e}");
+        ApiError::internal("Failed to delete downstream provider")
+    })?;
 
     if dry_run {
         let bound = super::key_lifecycle::count_keys_bound_to(db.conn(), id).await.map_err(|e| {
             tracing::error!("count keys bound to downstream provider: {e}");
             ApiError::internal("Failed to delete downstream provider")
         })?;
-        return Ok(Json(DeletionResponse {
-            dry_run: true,
-            affected_keys: bound,
-            affected_users: affected_workspaces,
-            affected_oauth_sessions: 0,
-        }));
+        return Ok(answer(bound, affected_workspaces, None));
     }
 
     let tenant = db.tenant_uuid();
@@ -1077,12 +1094,7 @@ pub async fn delete_provider(
         ApiError::internal("Failed to delete downstream provider")
     })?;
 
-    Ok(Json(DeletionResponse {
-        dry_run: false,
-        affected_keys: revoked,
-        affected_users: affected_workspaces,
-        affected_oauth_sessions: 0,
-    }))
+    Ok(answer(revoked, affected_workspaces, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,7 +1103,7 @@ pub async fn delete_provider(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/downstream-providers/{id}/routes",
+    path = "/downstream-providers/{id}/routes",
     tag = "Routes",
     params(("id" = Uuid, Path, description = "Provider ID"), PageQuery),
     responses(
@@ -1150,8 +1162,55 @@ pub async fn list_routes(
 }
 
 #[utoipa::path(
+    get,
+    path = "/downstream-routes",
+    tag = "Routes",
+    params(PageQuery),
+    responses(
+        (status = 200, description = "The routes of every provider, a provider's together", body = TotalPage<RouteListItem>),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_all_routes(
+    mut db: TenantConn,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<TotalPage<RouteListItem>>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("list all routes: {e}");
+        ApiError::internal("Failed to list routes")
+    };
+    let tenant_id = db.tenant_uuid();
+    let (limit, offset) = page.resolve();
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM downstream_routes WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .fetch_one(db.conn())
+        .await
+        .map_err(failed)?;
+    let rows = sqlx::query_as::<_, RouteRow>(sqlx::AssertSqlSafe(&*format!(
+        "{} WHERE r.tenant_id = $1 \
+         ORDER BY r.provider_id, r.alias, r.priority DESC, r.weight DESC, r.id LIMIT $2 OFFSET $3",
+        ROUTE_SELECT.as_str()
+    )))
+    .bind(tenant_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(db.conn())
+    .await
+    .map_err(failed)?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    let mut rows = rows.into_iter().peekable();
+    while let Some(provider_id) = rows.peek().map(|r| r.provider_id) {
+        let of_provider: Vec<RouteRow> = std::iter::from_fn(|| rows.next_if(|r| r.provider_id == provider_id)).collect();
+        items.extend(route_list_items(&mut db, provider_id, of_provider).await?);
+    }
+    Ok(Json(TotalPage::new(items, limit, offset, total)))
+}
+
+#[utoipa::path(
     post,
-    path = "/api/v1/admin/downstream-providers/{id}/routes",
+    path = "/downstream-providers/{id}/routes",
     tag = "Routes",
     params(("id" = Uuid, Path, description = "Provider ID")),
     request_body = CreateRouteRequest,
@@ -1167,6 +1226,7 @@ pub async fn list_routes(
 pub async fn create_route(
     mut db: TenantConn,
     Path(provider_id): Path<Uuid>,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(req): Json<CreateRouteRequest>,
 ) -> Result<(StatusCode, Json<RouteResponse>), ApiError> {
     // Verify provider exists and belongs to tenant.
@@ -1184,43 +1244,67 @@ pub async fn create_route(
         return Err(ApiError::not_found("Downstream provider not found", ApiErrorCode::DownstreamNotFound));
     }
 
-    // Verify model exists.
-    let model_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM upstream_models WHERE id = $1)",
-    )
-    .bind(req.model_id)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("create route check model: {e}");
-        ApiError::internal("Failed to verify model")
-    })?;
-
-    if !model_exists {
-        return Err(ApiError::bad_request("Invalid model ID").code(ApiErrorCode::ModelNotFound));
-    }
-    refuse_sign_in_route(db.conn(), provider_id, req.model_id).await?;
-
-    let tenant_id = db.tenant_uuid();
-    // The bound preset must belong to the route's model.
-    verify_preset_for_model(db.conn(), tenant_id, req.model_id, req.preset_id).await?;
-    verify_cache_preset(db.conn(), tenant_id, req.cache_preset_id).await?;
-
-    let priority = req.priority.unwrap_or(0);
-    let weight = req.weight.unwrap_or(1).max(1);
-
-    let tags = req.tags.clone().unwrap_or_default();
-    let default_for_tags = req.default_for_tags.clone().unwrap_or_default();
-    validate_default_for_tags(&tags, &default_for_tags)?;
-
-    let reassign = req.reassign_default_tags.unwrap_or(false);
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("create route begin tx: {e}");
         ApiError::internal("Failed to create downstream route")
     })?;
+    let made = insert_route(&mut tx, tenant_id, provider_id, &req).await?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("create route commit: {e}");
+        ApiError::internal("Failed to create downstream route")
+    })?;
+    let route = RouteResponse::from(fetch_route_by_id(db.conn(), made.id).await.map_err(|e| {
+        tracing::error!("fetch created downstream route: {e}");
+        ApiError::internal("Failed to fetch created downstream route")
+    })?);
+    if !made.created {
+        return Ok((StatusCode::OK, Json(route)));
+    }
+    if !(req.client_slots.is_empty() && req.qos_class_ids.is_empty()) {
+        record_slot_moved(&audit_sink, None, &route, &made.moved);
+    }
+    Ok((StatusCode::CREATED, Json(route)))
+}
 
-    // Try insert; on conflict (same provider/alias/model/preset) it's a no-op.
-    let inserted_id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+/// A route a create asked for.
+struct InsertedRoute {
+    id: Uuid,
+    /// False when the provider already had this route (same alias, model and
+    /// preset): nothing was written.
+    created: bool,
+    /// The client slots it took from other routes.
+    moved: Vec<SlotMoved>,
+}
+
+/// Write one route with everything it was asked to carry, in the caller's
+/// transaction: a refusal leaves nothing behind.
+async fn insert_route(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    provider_id: Uuid,
+    req: &CreateRouteRequest,
+) -> Result<InsertedRoute, ApiError> {
+    let model_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upstream_models WHERE id = $1)")
+        .bind(req.model_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("create route check model: {e}");
+            ApiError::internal("Failed to verify model")
+        })?;
+    if !model_exists {
+        return Err(ApiError::bad_request("Invalid model ID").code(ApiErrorCode::ModelNotFound));
+    }
+    refuse_sign_in_route(conn, provider_id, req.model_id).await?;
+    verify_preset_for_model(conn, tenant_id, req.model_id, req.preset_id).await?;
+    verify_cache_preset(conn, tenant_id, req.cache_preset_id).await?;
+
+    let tags = req.tags.as_deref().unwrap_or_default();
+    let default_for_tags = req.default_for_tags.as_deref().unwrap_or_default();
+    validate_default_for_tags(tags, default_for_tags)?;
+
+    let inserted: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
         r#"INSERT INTO downstream_routes
                (provider_id, alias, model_id, preset_id, cache_preset_id, priority, weight,
                 client_context_window, tenant_id, tags, default_for_tags)
@@ -1232,77 +1316,106 @@ pub async fn create_route(
     .bind(&req.alias)
     .bind(req.model_id)
     .bind(req.preset_id)
-    .bind(priority)
-    .bind(weight)
+    .bind(req.priority.unwrap_or(0))
+    .bind(req.weight.unwrap_or(1).max(1))
     .bind(req.client_context_window)
-    .bind(tenant_id)
-    .bind(&tags)
-    .bind(&default_for_tags)
+    .bind(tenant_id.as_uuid())
+    .bind(tags)
+    .bind(default_for_tags)
     .bind(req.cache_preset_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| {
         tracing::error!("create downstream route: {e}");
         ApiError::internal("Failed to create downstream route")
     })?;
 
-    if let Some(id) = inserted_id {
-        // A new route was created — only now enforce default-tag exclusivity
-        // against its siblings (clear or reject), atomically with the insert.
-        reassign_or_reject_default_tags(
-            &mut tx,
-            tenant_id,
-            provider_id,
-            Some(id),
-            &default_for_tags,
-            reassign,
+    let Some(id) = inserted else {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM downstream_routes WHERE tenant_id = $1 AND provider_id = $2 AND alias = $3 \
+               AND model_id = $4 AND preset_id IS NOT DISTINCT FROM $5",
         )
-        .await?;
-        tx.commit().await.map_err(|e| {
-            tracing::error!("create route commit: {e}");
-            ApiError::internal("Failed to create downstream route")
-        })?;
-        let row = fetch_route_by_id(db.conn(), id).await.map_err(|e| {
-            tracing::error!("fetch created downstream route: {e}");
-            ApiError::internal("Failed to fetch created downstream route")
-        })?;
-        Ok((StatusCode::CREATED, Json(row.into())))
-    } else {
-        // Route already exists (same provider/alias/model/preset) — no side effects.
-        tx.commit().await.map_err(|e| {
-            tracing::error!("create route commit: {e}");
-            ApiError::internal("Failed to create downstream route")
-        })?;
-        let existing = sqlx::query_as::<_, RouteRow>(
-            sqlx::AssertSqlSafe(&*format!(
-                "{} WHERE r.provider_id = $1 AND r.alias = $2 AND r.model_id = $3 \
-                 AND COALESCE(r.preset_id, '00000000-0000-0000-0000-000000000000'::uuid) \
-                   = COALESCE($4::uuid, '00000000-0000-0000-0000-000000000000'::uuid)",
-                ROUTE_SELECT.as_str()
-            )),
-        )
+        .bind(tenant_id.as_uuid())
         .bind(provider_id)
         .bind(&req.alias)
         .bind(req.model_id)
         .bind(req.preset_id)
-        .fetch_one(db.conn())
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| {
             tracing::error!("fetch existing downstream route: {e}");
             ApiError::internal("Failed to fetch existing downstream route")
         })?;
-        Ok((StatusCode::OK, Json(existing.into())))
+        return Ok(InsertedRoute { id, created: false, moved: Vec::new() });
+    };
+    reassign_or_reject_default_tags(
+        conn,
+        tenant_id,
+        provider_id,
+        Some(id),
+        default_for_tags,
+        req.reassign_default_tags.unwrap_or(false),
+    )
+    .await?;
+    let moved = if req.client_slots.is_empty() {
+        Vec::new()
+    } else {
+        set_client_slots(conn, tenant_id, provider_id, id, &req.client_slots).await?
+    };
+    set_qos_classes(conn, tenant_id, id, &req.qos_class_ids).await?;
+    Ok(InsertedRoute { id, created: true, moved })
+}
+
+/// Make `class_ids` exactly the priority classes route `route_id` accepts, in
+/// the caller's transaction. An empty list is the open state: every class.
+async fn set_qos_classes(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    route_id: Uuid,
+    class_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("set route qos classes: {e}");
+        ApiError::internal("Failed to set the priority classes of the route")
+    };
+    sqlx::query("DELETE FROM route_qos_classes WHERE route_id = $1")
+        .bind(route_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+    // The same id twice is a caller's list, not a missing class.
+    let mut unique = class_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    // The tenant predicate is the isolation check: a foreign key is enforced
+    // above RLS, so the FK alone would accept another tenant's class id.
+    let set = sqlx::query(
+        "INSERT INTO route_qos_classes (route_id, qos_class_id, tenant_id) \
+         SELECT $1, q.id, q.tenant_id FROM qos_classes q \
+         WHERE q.id = ANY($2) AND q.tenant_id = $3 AND NOT q.suppressed",
+    )
+    .bind(route_id)
+    .bind(&unique)
+    .bind(tenant_id.as_uuid())
+    .execute(&mut *conn)
+    .await
+    .map_err(failed)?
+    .rows_affected();
+    if set != unique.len() as u64 {
+        return Err(ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound));
     }
+    Ok(())
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/downstream-providers/{id}/routes/actions/batch-create",
+    path = "/downstream-providers/{id}/routes/actions/batch-create",
     tag = "Routes",
     params(("id" = Uuid, Path, description = "Provider ID")),
     request_body = BatchCreateRoutesRequest,
     responses(
-        (status = 201, description = "Routes created", body = BatchCreateRoutesResponse),
+        (status = 201, description = "The routes that were new. One the provider already had is left out", body = BatchCreateRoutesResponse),
+        (status = 400, description = "A route was refused; none was created", body = ApiErrorResponse),
         (status = 404, description = "Provider not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -1329,73 +1442,24 @@ pub async fn batch_create_routes(
         return Err(ApiError::not_found("Downstream provider not found", ApiErrorCode::DownstreamNotFound));
     }
 
-    let tenant_id = db.tenant_uuid();
-    // Checked for every route before any is written, so a refusal leaves the
-    // provider as it was.
-    for route_req in &req.routes {
-        refuse_sign_in_route(db.conn(), provider_id, route_req.model_id).await?;
+    let tenant_id = db.tenant_id();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("batch create routes: {e}");
+        ApiError::internal("Failed to create the routes")
+    };
+    // One transaction: a refused route leaves the provider as it was.
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let mut created = Vec::new();
+    for route in &req.routes {
+        let made = insert_route(&mut tx, tenant_id, provider_id, route).await?;
+        if made.created {
+            created.push(made.id);
+        }
     }
-    let mut results = Vec::new();
-    for route_req in &req.routes {
-        // Verify model exists.
-        let model_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM upstream_models WHERE id = $1)",
-        )
-        .bind(route_req.model_id)
-        .fetch_one(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("batch create route check model: {e}");
-            ApiError::internal("Failed to verify model")
-        })?;
-
-        if !model_exists {
-            continue; // Skip routes with invalid model
-        }
-
-        // The bound preset must belong to the route's model.
-        verify_preset_for_model(db.conn(), tenant_id, route_req.model_id, route_req.preset_id).await?;
-        verify_cache_preset(db.conn(), tenant_id, route_req.cache_preset_id).await?;
-
-        let priority = route_req.priority.unwrap_or(0);
-        let weight = route_req.weight.unwrap_or(1).max(1);
-
-        let tags = route_req.tags.clone().unwrap_or_default();
-        let default_for_tags = route_req.default_for_tags.clone().unwrap_or_default();
-        validate_default_for_tags(&tags, &default_for_tags)?;
-        let inserted_id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
-            r#"INSERT INTO downstream_routes
-                   (provider_id, alias, model_id, preset_id, cache_preset_id, priority, weight,
-                    client_context_window, tenant_id, tags, default_for_tags)
-               VALUES ($1, $2, $3, $4, $11, $5, $6, $7, $8, $9, $10)
-               ON CONFLICT {ROUTE_CONFLICT} DO NOTHING
-               RETURNING id"#
-        )))
-        .bind(provider_id)
-        .bind(&route_req.alias)
-        .bind(route_req.model_id)
-        .bind(route_req.preset_id)
-        .bind(priority)
-        .bind(weight)
-        .bind(route_req.client_context_window)
-        .bind(tenant_id)
-        .bind(&tags)
-        .bind(&default_for_tags)
-        .bind(route_req.cache_preset_id)
-        .fetch_optional(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("batch create route: {e}");
-            ApiError::internal("Failed to create batch route")
-        })?;
-
-        if let Some(id) = inserted_id {
-            let row = fetch_route_by_id(db.conn(), id).await.map_err(|e| {
-                tracing::error!("fetch batch-created route: {e}");
-                ApiError::internal("Failed to fetch created route")
-            })?;
-            results.push(row.into());
-        }
+    tx.commit().await.map_err(failed)?;
+    let mut results = Vec::with_capacity(created.len());
+    for id in created {
+        results.push(fetch_route_by_id(db.conn(), id).await.map_err(failed)?.into());
     }
 
     let requested = req.routes.len();
@@ -1413,7 +1477,7 @@ pub async fn batch_create_routes(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/downstream-providers/{id}/routes/{route_id}",
+    path = "/downstream-providers/{id}/routes/{route_id}",
     tag = "Routes",
     params(
         ("id" = Uuid, Path, description = "Provider ID"),
@@ -1485,7 +1549,7 @@ pub async fn update_route(
         validate_default_for_tags(effective_tags, effective_defaults)?;
     }
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // Resolve the effective (post-update) model + preset and validate the binding.
     // A preset must belong to the route's model — checked against the model the
@@ -1631,47 +1695,8 @@ pub async fn update_route(
         None => Vec::new(),
     };
 
-    // Which priority classes this target accepts — a replace, in the same
-    // transaction as the row, so a target is never left accepting a set nobody
-    // asked for. An empty list is the open state, not a closed one.
     if let Some(class_ids) = &req.qos_class_ids {
-        sqlx::query("DELETE FROM route_qos_classes WHERE route_id = $1")
-            .bind(updated_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("clear route qos classes: {e}");
-                ApiError::internal("Failed to update downstream route")
-            })?;
-        // The same id twice is a caller's list, not a missing class: without
-        // this the second insert does nothing and reads as "not found".
-        let mut unique: Vec<Uuid> = class_ids.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        for class_id in &unique {
-            // The tenant predicate is the isolation check: a foreign key is
-            // enforced above RLS, so the FK alone would accept another tenant's
-            // class id.
-            let inserted = sqlx::query(
-                "INSERT INTO route_qos_classes (route_id, qos_class_id, tenant_id) \
-                 SELECT $1, q.id, q.tenant_id FROM qos_classes q \
-                 WHERE q.id = $2 AND q.tenant_id = $3 AND NOT q.suppressed \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(updated_id)
-            .bind(class_id)
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("set route qos class: {e}");
-                ApiError::internal("Failed to update downstream route")
-            })?
-            .rows_affected();
-            if inserted == 0 {
-                return Err(ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound));
-            }
-        }
+        set_qos_classes(&mut tx, tenant_id, updated_id, class_ids).await?;
     }
 
     tx.commit().await.map_err(|e| {
@@ -1692,7 +1717,7 @@ pub async fn update_route(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/downstream-providers/{id}/routes/{route_id}",
+    path = "/downstream-providers/{id}/routes/{route_id}",
     tag = "Routes",
     params(
         ("id" = Uuid, Path, description = "Provider ID"),
@@ -1741,7 +1766,7 @@ pub async fn delete_route(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/downstream-providers/{id}/routes/{route_id}/actions/flush-cache",
+    path = "/downstream-providers/{id}/routes/{route_id}/actions/flush-cache",
     tag = "Downstream",
     params(
         ("id" = Uuid, Path, description = "Downstream provider ID"),
@@ -1792,7 +1817,7 @@ pub async fn flush_route_cache(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/maintenance/flush-response-cache",
+    path = "/maintenance/flush-response-cache",
     tag = "Settings",
     responses(
         (status = 200, description = "Flush dispatched", body = ActionResponse),
@@ -1884,7 +1909,7 @@ struct SlotMoved {
 /// model (`slot_route`).
 async fn set_client_slots(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     provider_id: Uuid,
     route_id: Uuid,
     slots: &[ClientSlot],
@@ -1894,7 +1919,7 @@ async fn set_client_slots(
         ApiError::internal("Failed to set the route's client slots")
     };
     sqlx::query("SELECT 1 FROM downstream_providers WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(provider_id)
         .execute(&mut *conn)
         .await
@@ -1906,7 +1931,7 @@ async fn set_client_slots(
     sqlx::query(
         "DELETE FROM route_client_slots WHERE tenant_id = $1 AND route_id = $2 AND NOT (slot = ANY($3))",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(route_id)
     .bind(&wanted)
     .execute(&mut *conn)
@@ -1919,7 +1944,7 @@ async fn set_client_slots(
              JOIN downstream_routes r ON r.tenant_id = cs.tenant_id AND r.id = cs.route_id \
              WHERE cs.tenant_id = $1 AND cs.provider_id = $2 AND cs.slot = $3 AND cs.route_id <> $4",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(provider_id)
         .bind(slot.as_str())
         .bind(route_id)
@@ -1930,7 +1955,7 @@ async fn set_client_slots(
             "INSERT INTO route_client_slots (tenant_id, provider_id, slot, route_id) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (tenant_id, provider_id, slot) DO UPDATE SET route_id = EXCLUDED.route_id",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(provider_id)
         .bind(slot.as_str())
         .bind(route_id)
@@ -1980,7 +2005,7 @@ fn record_slot_moved(
 /// selectable route, just no longer the default).
 async fn reassign_or_reject_default_tags(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     provider_id: Uuid,
     exclude_id: Option<Uuid>,
     wanted: &[String],
@@ -1995,7 +2020,7 @@ async fn reassign_or_reject_default_tags(
            AND ($4::uuid IS NULL OR id <> $4)",
     )
     .bind(provider_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(wanted)
     .bind(exclude_id)
     .fetch_all(&mut *conn)
@@ -2035,7 +2060,7 @@ async fn reassign_or_reject_default_tags(
            AND ($4::uuid IS NULL OR id <> $4)",
     )
     .bind(provider_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(wanted)
     .bind(exclude_id)
     .execute(&mut *conn)
@@ -2061,7 +2086,7 @@ pub async fn mirror_sync_downstream(
     conn: &mut Scoped,
     server_id: Uuid,
     server_name: &str,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> Result<MirrorSyncResult, super::model_sync::SyncError> {
     use super::model_sync::SyncError;
 
@@ -2085,7 +2110,7 @@ pub async fn mirror_sync_downstream(
         "SELECT id FROM downstream_providers WHERE upstream_server_id = $1 AND tenant_id = $2",
     )
     .bind(server_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(SyncError::Db)?
@@ -2109,7 +2134,7 @@ pub async fn mirror_sync_downstream(
             if sqlx::query_scalar::<_, Uuid>(
                 "SELECT id FROM downstream_providers WHERE tenant_id = $1 AND name = $2",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(server_name)
             .fetch_optional(&mut *conn)
             .await
@@ -2124,7 +2149,7 @@ pub async fn mirror_sync_downstream(
                    VALUES ($1, $2, $3, (SELECT provider FROM upstream_servers WHERE id = $4), $4)
                    RETURNING id"#,
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(server_name)
             .bind(format!("Mirror of upstream server {server_name}"))
             .bind(server_id)
@@ -2182,7 +2207,7 @@ pub async fn mirror_sync_downstream(
             .bind(&alias)
             .bind(model_id)
             .bind(bound_preset)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .execute(&mut *conn)
             .await
             .map_err(SyncError::Db)?;
@@ -2315,7 +2340,7 @@ struct CollisionRow {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/downstream-routes/collisions",
+    path = "/downstream-routes/collisions",
     tag = "Downstream",
     responses(
         (status = 200, description = "Alias collisions", body = RouteCollisionsResponse),
@@ -2380,6 +2405,20 @@ pub async fn list_route_collisions(
     }
 
     Ok(Json(RouteCollisionsResponse { collisions }))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(flush_tenant_cache))
+        .routes(routes!(create_provider, list_providers))
+        .routes(routes!(get_provider, update_provider, delete_provider))
+        .routes(routes!(list_routes, create_route))
+        .routes(routes!(batch_create_routes))
+        .routes(routes!(update_route, delete_route))
+        .routes(routes!(flush_route_cache))
+        .routes(routes!(list_all_routes))
+        .routes(routes!(list_route_collisions))
 }
 
 #[cfg(test)]

@@ -78,6 +78,7 @@ pub(crate) async fn put_blob_handler(
         Ok(node) => node,
         Err(refused) => return refused,
     };
+    let tenant = TenantId::from_edge(tenant);
     let Ok(blob_type) = blob_type.parse::<BlobType>() else {
         return ApiError::bad_request("Unknown blob type").into_response();
     };
@@ -112,7 +113,7 @@ pub(crate) async fn put_blob_handler(
     // would answer the edge 502 for a body cut off, and the edge would send
     // it again forever. The connection is let go before the body is read.
     let held = async {
-        let mut db = TenantConn::acquire(&state.db, TenantId::from_edge(tenant)).await?;
+        let mut db = TenantConn::acquire(&state.db, tenant).await?;
         media_blobs::stamp_held(db.conn(), tenant, &content_hash, blob_type).await
     }
     .await;
@@ -153,7 +154,7 @@ pub(crate) async fn put_blob_handler(
         Ok(Err(_)) => return ApiError::internal("The blob body did not arrive whole").into_response(),
         Err(_) => return ApiError::internal("The blob body did not arrive in time").into_response(),
     };
-    let mut db = match TenantConn::acquire(&state.db, TenantId::from_edge(tenant)).await {
+    let mut db = match TenantConn::acquire(&state.db, tenant).await {
         Ok(db) => db,
         Err(e) => return internal(e),
     };

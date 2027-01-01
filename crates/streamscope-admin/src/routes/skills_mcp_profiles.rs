@@ -18,14 +18,18 @@ use streamscope_client_templates::trust::{
     ApprovedServer, ApprovedSkill, BlockedServer, BlockedSkill, LocalMcpTrust, SkillTrust, TrustMode, TrustedEnv,
     TrustedLaunch,
 };
+use streamscope_core::ids::ProfileId;
 use streamscope_core::mcp::local_server::LocalLaunch;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::client_access_profiles::resolve_skills_mcp_profile;
 use super::portal_manager::MemberOf;
+use super::profiles::FromTo;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 
 /// A blocked command line: the program, then its arguments.
@@ -64,7 +68,7 @@ pub(crate) async fn effective_trust(conn: &mut Scoped, member: MemberOf) -> Resu
            JOIN skill_versions v ON v.id = m.version_id \
           WHERE m.profile_id = $1 ORDER BY l.name, v.hash",
     )
-    .bind(profile)
+    .bind(profile.map(ProfileId::uuid))
     .fetch_all(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -79,7 +83,7 @@ pub(crate) async fn effective_trust(conn: &mut Scoped, member: MemberOf) -> Resu
            JOIN mcp_local_servers s ON s.id = m.server_id AND s.enabled \
           WHERE m.profile_id = $1 ORDER BY s.slug",
     )
-    .bind(profile)
+    .bind(profile.map(ProfileId::uuid))
     .fetch_all(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -214,7 +218,7 @@ pub async fn approved_files(
           WHERE m.profile_id = $1 \
             AND NOT EXISTS (SELECT 1 FROM skill_blocks b WHERE lower(b.name) = lower(l.name) OR b.hash = v.hash)",
     )
-    .bind(profile)
+    .bind(profile.map(ProfileId::uuid))
     .bind(&q.hash)
     .fetch_optional(db.conn())
     .await
@@ -328,10 +332,10 @@ pub struct UpdateSkillsMcpContent {
     pub revision: Option<String>,
 }
 
-async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
+async fn modes(conn: &mut Scoped, profile: Option<ProfileId>, what: &'static str) -> Result<(TrustMode, TrustMode), ApiError> {
     let stored: Option<(String, String)> =
         sqlx::query_as("SELECT skills_mode, local_mcp_mode FROM skills_mcp_settings WHERE profile_id = $1")
-            .bind(profile)
+            .bind(profile.map(ProfileId::uuid))
             .fetch_optional(&mut *conn)
             .await
             .map_err(failed(what))?;
@@ -348,16 +352,16 @@ async fn modes(conn: &mut Scoped, profile: Option<Uuid>, what: &'static str) -> 
 }
 
 /// Refuse an id that is not a profile of this kind.
-async fn ensure_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
+async fn ensure_profile(conn: &mut Scoped, id: ProfileId) -> Result<(), ApiError> {
     let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = $1 AND kind = 'skills_mcp')")
-        .bind(id)
+        .bind(id.uuid())
         .fetch_one(&mut *conn)
         .await
         .map_err(failed("failed to load the profile"))?;
     if found { Ok(()) } else { Err(ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound)) }
 }
 
-async fn load_content(conn: &mut Scoped, profile: Uuid) -> Result<SkillsMcpContent, ApiError> {
+async fn load_content(conn: &mut Scoped, profile: ProfileId) -> Result<SkillsMcpContent, ApiError> {
     let what = "failed to load what the profile approves";
     let (skills_mode, local_mcp_mode) = modes(conn, Some(profile), what).await?;
     let skills: Vec<ProfileSkill> = sqlx::query_as(
@@ -369,7 +373,7 @@ async fn load_content(conn: &mut Scoped, profile: Uuid) -> Result<SkillsMcpConte
            JOIN skill_versions v ON v.id = m.version_id \
           WHERE m.profile_id = $1 ORDER BY l.name, m.skill_id",
     )
-    .bind(profile)
+    .bind(profile.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -377,7 +381,7 @@ async fn load_content(conn: &mut Scoped, profile: Uuid) -> Result<SkillsMcpConte
         "SELECT s.id, s.slug, s.name, s.launch, m.installed, s.enabled FROM skills_mcp_servers m \
            JOIN mcp_local_servers s ON s.id = m.server_id WHERE m.profile_id = $1 ORDER BY s.slug",
     )
-    .bind(profile)
+    .bind(profile.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed(what))?;
@@ -401,7 +405,7 @@ async fn load_content(conn: &mut Scoped, profile: Uuid) -> Result<SkillsMcpConte
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles/{id}/skills-mcp",
+    path = "/profiles/{id}/skills-mcp",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Skills & local MCP profile id")),
     responses(
@@ -412,13 +416,14 @@ async fn load_content(conn: &mut Scoped, profile: Uuid) -> Result<SkillsMcpConte
     security(("bearer_auth" = []))
 )]
 pub async fn get_content(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<SkillsMcpProfile>, ApiError> {
+    let id = ProfileId::new(id);
     ensure_profile(db.conn(), id).await?;
     Ok(Json(load_content(db.conn(), id).await?.into()))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/profiles/{id}/skills-mcp",
+    path = "/profiles/{id}/skills-mcp",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Skills & local MCP profile id")),
     request_body = UpdateSkillsMcpContent,
@@ -439,8 +444,9 @@ pub async fn update_content(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateSkillsMcpContent>,
 ) -> Result<Json<SkillsMcpProfile>, ApiError> {
+    let id = ProfileId::new(id);
     let what = "failed to save the profile";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
     lock_profile(&mut tx, id).await?;
     ensure_profile(&mut tx, id).await?;
@@ -498,7 +504,7 @@ pub(super) enum OfOneName {
 #[utoipa::path(
     post,
     operation_id = "approve_in_skills_mcp_profile",
-    path = "/api/v1/admin/profiles/{id}/skills-mcp/actions/approve",
+    path = "/profiles/{id}/skills-mcp/actions/approve",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Skills & local MCP profile id")),
     request_body = Approval,
@@ -520,9 +526,9 @@ pub async fn approve(
     Json(approval): Json<Approval>,
 ) -> Result<Json<SkillsMcpProfile>, ApiError> {
     let what = "failed to save the approval";
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
-    let (before, after) = approve_in(&mut tx, tenant_id, id, approval, OfOneName::Refuse).await?;
+    let (before, after) = approve_in(&mut tx, tenant_id, ProfileId::new(id), approval, OfOneName::Refuse).await?;
     tx.commit().await.map_err(failed(what))?;
     audit_sink.record(Some(&before), Some(&after));
     Ok(Json(after.into()))
@@ -531,8 +537,8 @@ pub async fn approve(
 /// [`approve`] inside the caller's transaction: the content before and after.
 pub(super) async fn approve_in(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile: Uuid,
+    tenant_id: TenantId,
+    profile: ProfileId,
     approval: Approval,
     of_one_name: OfOneName,
 ) -> Result<(SkillsMcpContent, SkillsMcpContent), ApiError> {
@@ -581,8 +587,8 @@ pub(super) async fn approve_in(
 /// Write both modes. The caller holds [`lock_profile`].
 async fn write_modes(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile: Uuid,
+    tenant_id: TenantId,
+    profile: ProfileId,
     skills: TrustMode,
     local_mcp: TrustMode,
 ) -> Result<(), ApiError> {
@@ -591,8 +597,8 @@ async fn write_modes(
          ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
            skills_mode = EXCLUDED.skills_mode, local_mcp_mode = EXCLUDED.local_mcp_mode, updated_at = now()",
     )
-    .bind(tenant_id)
-    .bind(profile)
+    .bind(tenant_id.as_uuid())
+    .bind(profile.uuid())
     .bind(skills.as_str())
     .bind(local_mcp.as_str())
     .execute(&mut *conn)
@@ -604,16 +610,16 @@ async fn write_modes(
 /// Take the profile's row before reading what a write replaces: two writes of
 /// one profile go one after the other, so each one's audited "before" is what
 /// the other left.
-async fn lock_profile(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
+async fn lock_profile(conn: &mut Scoped, id: ProfileId) -> Result<(), ApiError> {
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(id)
+        .bind(id.uuid())
         .execute(&mut *conn)
         .await
         .map(drop)
         .map_err(failed("failed to save the profile"))
 }
 
-async fn write_skills(conn: &mut Scoped, tenant_id: Uuid, profile: Uuid, choices: &[SkillChoice]) -> Result<(), ApiError> {
+async fn write_skills(conn: &mut Scoped, tenant_id: TenantId, profile: ProfileId, choices: &[SkillChoice]) -> Result<(), ApiError> {
     let what = "failed to save the approved skills";
     let ids: Vec<Uuid> = choices.iter().map(|c| c.version_id).collect();
     // Share-locked, so a skill removed meanwhile is seen here or waits.
@@ -649,7 +655,7 @@ async fn write_skills(conn: &mut Scoped, tenant_id: Uuid, profile: Uuid, choices
         }
     }
     sqlx::query("DELETE FROM skills_mcp_skills WHERE profile_id = $1")
-        .bind(profile)
+        .bind(profile.uuid())
         .execute(&mut *conn)
         .await
         .map_err(failed(what))?;
@@ -659,8 +665,8 @@ async fn write_skills(conn: &mut Scoped, tenant_id: Uuid, profile: Uuid, choices
          SELECT $1, $2, v.skill_id, v.id, c.installed FROM unnest($3::uuid[], $4::boolean[]) AS c(id, installed) \
            JOIN skill_versions v ON v.tenant_id = $1 AND v.id = c.id",
     )
-    .bind(tenant_id)
-    .bind(profile)
+    .bind(tenant_id.as_uuid())
+    .bind(profile.uuid())
     .bind(&ids)
     .bind(&installed)
     .execute(&mut *conn)
@@ -671,8 +677,8 @@ async fn write_skills(conn: &mut Scoped, tenant_id: Uuid, profile: Uuid, choices
 
 async fn write_servers(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile: Uuid,
+    tenant_id: TenantId,
+    profile: ProfileId,
     choices: &[LocalServerChoice],
 ) -> Result<(), ApiError> {
     let what = "failed to save the approved local MCP servers";
@@ -687,7 +693,7 @@ async fn write_servers(
             .code(ApiErrorCode::McpLocalServerInvalid));
     }
     sqlx::query("DELETE FROM skills_mcp_servers WHERE profile_id = $1")
-        .bind(profile)
+        .bind(profile.uuid())
         .execute(&mut *conn)
         .await
         .map_err(failed(what))?;
@@ -696,8 +702,8 @@ async fn write_servers(
         "INSERT INTO skills_mcp_servers (tenant_id, profile_id, server_id, installed) \
          SELECT $1, $2, c.id, c.installed FROM unnest($3::uuid[], $4::boolean[]) AS c(id, installed)",
     )
-    .bind(tenant_id)
-    .bind(profile)
+    .bind(tenant_id.as_uuid())
+    .bind(profile.uuid())
     .bind(&ids)
     .bind(&installed)
     .execute(&mut *conn)
@@ -768,7 +774,7 @@ fn readable_block(server: &BlockedServer) -> Result<(), &'static str> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/local-mcp-blocks",
+    path = "/local-mcp-blocks",
     tag = "Local MCP Servers",
     params(PageQuery),
     responses(
@@ -796,7 +802,7 @@ pub async fn list_server_blocks(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/local-mcp-blocks",
+    path = "/local-mcp-blocks",
     tag = "Local MCP Servers",
     request_body = CreateLocalServerBlock,
     responses(
@@ -841,7 +847,7 @@ pub async fn create_server_block(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/local-mcp-blocks/{id}",
+    path = "/local-mcp-blocks/{id}",
     tag = "Local MCP Servers",
     params(("id" = Uuid, Path, description = "The block")),
     responses(
@@ -879,36 +885,44 @@ pub(super) async fn approved_counts(conn: &mut Scoped) -> Result<HashMap<Uuid, i
     Ok(rows.into_iter().collect())
 }
 
-pub(super) async fn approved_count(conn: &mut Scoped, profile: Uuid) -> Result<i64, ApiError> {
+pub(super) async fn approved_count(conn: &mut Scoped, profile: ProfileId) -> Result<i64, ApiError> {
     sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM skills_mcp_skills WHERE profile_id = $1) \
               + (SELECT count(*) FROM skills_mcp_servers WHERE profile_id = $1)",
     )
-    .bind(profile)
+    .bind(profile.uuid())
     .fetch_one(&mut *conn)
     .await
     .map_err(failed("failed to count what the profile approves"))
 }
 
-/// What a reset leaves: nothing approved, and both modes Guided.
-pub(super) async fn remove_content(conn: &mut Scoped, profile: Uuid) -> Result<i64, ApiError> {
+/// What a reset leaves: nothing approved, and both modes Locked, as a new organisation's.
+pub(super) async fn remove_content(conn: &mut Scoped, profile: ProfileId) -> Result<i64, ApiError> {
     for sql in [
         "DELETE FROM skills_mcp_settings WHERE profile_id = $1",
         "DELETE FROM skills_mcp_skills WHERE profile_id = $1",
         "DELETE FROM skills_mcp_servers WHERE profile_id = $1",
     ] {
         sqlx::query(sql)
-            .bind(profile)
+            .bind(profile.uuid())
             .execute(&mut *conn)
             .await
             .map_err(failed("failed to reset the skills and local MCP profile"))?;
     }
+    sqlx::query(
+        "INSERT INTO skills_mcp_settings (tenant_id, profile_id, skills_mode, local_mcp_mode) \
+         SELECT tenant_id, id, 'locked', 'locked' FROM profiles WHERE id = $1",
+    )
+    .bind(profile.uuid())
+    .execute(&mut *conn)
+    .await
+    .map_err(failed("failed to reset the skills and local MCP profile"))?;
     Ok(0)
 }
 
-/// Copy the modes and the approvals of `from` to the new profile `to`. Returns
+/// Copy the modes and the approvals of `copy.from` to the new profile `copy.to`. Returns
 /// how many approvals it has.
-pub(super) async fn copy_content(conn: &mut Scoped, tenant_id: Uuid, from: Uuid, to: Uuid) -> Result<i64, ApiError> {
+pub(super) async fn copy_content(conn: &mut Scoped, tenant_id: TenantId, copy: FromTo) -> Result<i64, ApiError> {
     for sql in [
         "INSERT INTO skills_mcp_settings (tenant_id, profile_id, skills_mode, local_mcp_mode) \
          SELECT tenant_id, $3, skills_mode, local_mcp_mode FROM skills_mcp_settings \
@@ -921,14 +935,23 @@ pub(super) async fn copy_content(conn: &mut Scoped, tenant_id: Uuid, from: Uuid,
          WHERE tenant_id = $1 AND profile_id = $2",
     ] {
         sqlx::query(sql)
-            .bind(tenant_id)
-            .bind(from)
-            .bind(to)
+            .bind(tenant_id.as_uuid())
+            .bind(copy.from.uuid())
+            .bind(copy.to.uuid())
             .execute(&mut *conn)
             .await
             .map_err(write_failed("failed to copy the skills and local MCP profile"))?;
     }
-    approved_count(conn, to).await
+    approved_count(conn, copy.to).await
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_server_blocks, create_server_block))
+        .routes(routes!(delete_server_block))
+        .routes(routes!(get_content, update_content))
+        .routes(routes!(approve))
 }
 
 #[cfg(test)]

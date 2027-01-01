@@ -9,12 +9,14 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
@@ -26,6 +28,9 @@ use super::{
 };
 use crate::AdminState;
 use crate::db::tenant::TenantConn;
+use crate::limits::BudgetMode;
+use streamscope_core::middleware::rate_limit::to_budget_units;
+use crate::middleware::AuditDiffSink;
 
 /// An `api_keys` row that authenticates now: not revoked, not expired. Spliced
 /// unqualified into a query on `api_keys` (the portal's key counts, the
@@ -43,6 +48,39 @@ pub(crate) const KEY_EXPIRY_NOTICE: &str = "(revoked_at IS NULL AND expires_at I
       AND expires_at < NOW() + INTERVAL '7 days' \
       AND created_at < expires_at - INTERVAL '7 days')";
 
+/// Whether a key works, and whether it soon stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum KeyStatus {
+    Active,
+    /// Works, and ends within 7 days. A key made to last 7 days or less stays `active`.
+    Expiring,
+    Expired,
+    Revoked,
+}
+
+/// `alias`'s key is due for renewal: unrevoked, ended or ending within `days`,
+/// and not made to live 7 days or less. [`KEY_EXPIRY_NOTICE`] with the window
+/// as a parameter; a unit test holds the two together.
+pub(crate) fn key_due_sql(alias: &'static str, days: i32) -> String {
+    format!(
+        "({alias}.revoked_at IS NULL AND {alias}.expires_at IS NOT NULL \
+          AND {alias}.expires_at < NOW() + INTERVAL '{days} days' \
+          AND {alias}.created_at < {alias}.expires_at - INTERVAL '7 days')"
+    )
+}
+
+/// The [`KeyStatus`] of `alias`'s key (`api_keys` or `automation_keys`).
+pub(crate) fn key_status_sql(alias: &'static str) -> String {
+    format!(
+        "CASE WHEN {alias}.revoked_at IS NOT NULL THEN 'revoked' \
+              WHEN {alias}.expires_at <= NOW() THEN 'expired' \
+              WHEN {due} THEN 'expiring' ELSE 'active' END",
+        due = key_due_sql(alias, 7),
+    )
+}
+
 /// Optional per-key budget ceiling. Enforced as a third "stricter wins" bucket
 /// (workspace, per-user, key) keyed by the key id — budget only, no RPM/TPM.
 /// Settable by tenant admins and workspace managers; not self-service.
@@ -54,9 +92,25 @@ pub struct KeyBudget {
     /// Monthly budget in the tenant's accounting currency. `null` = no monthly cap.
     #[serde(default)]
     pub monthly_budget: Option<f64>,
-    /// `enforce` (block over-cap) | `alert_only` (notify but never block).
-    #[serde(default = "crate::routes::workspaces::default_budget_mode")]
-    pub budget_mode: String,
+    /// What the budget does when it is spent.
+    #[serde(default)]
+    pub budget_mode: BudgetMode,
+}
+
+impl KeyBudget {
+    /// The budget columns of a key: its daily and monthly caps and its mode. A
+    /// cap that is not above 0 is refused: the gateway reads it as no cap, so
+    /// the key would spend without a limit. `null` is the way to say no cap.
+    pub(crate) fn columns(budget: Option<&Self>) -> Result<(Option<f64>, Option<f64>, BudgetMode), ApiError> {
+        let Some(b) = budget else {
+            return Ok((None, None, BudgetMode::Enforce));
+        };
+        if [b.daily_budget, b.monthly_budget].into_iter().flatten().any(|v| !v.is_finite() || v <= 0.0 || to_budget_units(v) == 0) {
+            return Err(ApiError::bad_request("a key's budget must be above 0: leave it out for no budget")
+                .code(ApiErrorCode::ValidationFailed));
+        }
+        Ok((b.daily_budget, b.monthly_budget, b.budget_mode))
+    }
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -131,6 +185,10 @@ pub struct KeyListItem {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub status: KeyStatus,
+    /// Expired or expiring, and not made to last 7 days or less: what the
+    /// Dashboard's "Expiring keys" counts.
+    pub due_for_renewal: bool,
     /// Per-key daily budget in the tenant's accounting currency (`null` = no
     /// per-key daily cap; always `null` for automation keys, which carry no
     /// budget).
@@ -138,9 +196,8 @@ pub struct KeyListItem {
     /// Per-key monthly budget in the tenant's accounting currency (`null` = no
     /// per-key monthly cap).
     pub monthly_budget: Option<f64>,
-    /// `enforce` | `alert_only` — gateway keys only, meaningful when a budget is
-    /// set.
-    pub budget_mode: Option<String>,
+    /// Gateway keys only, meaningful when a budget is set.
+    pub budget_mode: Option<BudgetMode>,
     /// Current fleet-estimate spend, in the tenant's accounting currency,
     /// against this key's per-key budget in
     /// the active daily / monthly windows. Filled from `usage_counters`, not a
@@ -171,6 +228,19 @@ pub struct KeyListItem {
     pub maker_left: bool,
     /// The device whose CLI sign-in made the key, as that device named itself.
     pub cli_device_name: Option<String>,
+    /// The key's LLM traffic over the last `usage_days`. Only on a list that asked
+    /// for it.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<KeyTraffic>,
+}
+
+/// A listed key's LLM traffic over the days asked for.
+#[derive(Serialize, ToSchema)]
+pub struct KeyTraffic {
+    pub requests: i64,
+    /// `null` when the days straddle a change of the tenant's accounting currency.
+    pub spend: Option<super::SpendTotal>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -204,13 +274,15 @@ pub struct ListKeysQuery {
     /// `all` (default) | `gateway` (sk-/vk-) | `automation` (ak-, both control
     /// planes).
     pub plane: Option<String>,
+    /// Adds each key's `usage` over this many days, up to now.
+    pub usage_days: Option<i32>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/keys",
+    path = "/keys",
     tag = "API Keys",
     request_body = CreateKeyRequest,
     responses(
@@ -227,9 +299,7 @@ pub async fn create_key(
     mut db: TenantConn,
     Json(req): Json<CreateKeyRequest>,
 ) -> Result<(StatusCode, Json<CreateKeyResponse>), ApiError> {
-    if req.name.trim().is_empty() {
-        return Err(ApiError::bad_request("key name is required").code(ApiErrorCode::ValidationFailed));
-    }
+    let name = super::given_name(&req.name)?.to_string();
     // The SYSTEM tenant runs no workloads: no gateway keys there, ever (its only
     // key shape is the Operator ak-, minted via /service-accounts).
     if db.tenant_id() == crate::db::tenant::TenantId::SYSTEM {
@@ -279,7 +349,7 @@ pub async fn create_key(
     // binding when supplied. (LLM provisioning enforces a binding at render time.)
     let bound_downstream_id = if forward_auth { req.downstream_provider_id } else { None };
     if let Some(dp) = bound_downstream_id {
-        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, req.workspace_id)
+        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, streamscope_core::ids::WorkspaceId::new(req.workspace_id))
         .await
         .map_err(|e| {
             tracing::error!("create key validate byok downstream: {e}");
@@ -295,20 +365,13 @@ pub async fn create_key(
     let key_prefix = &plaintext_key[..plaintext_key.len().min(12)];
     let now = chrono::Utc::now();
 
-    let (daily_budget, monthly_budget, budget_mode) = match &req.budget {
-        Some(b) => (
-            b.daily_budget,
-            b.monthly_budget,
-            crate::routes::workspaces::norm_budget_mode(&b.budget_mode),
-        ),
-        None => (None, None, crate::routes::workspaces::default_budget_mode()),
-    };
+    let (daily_budget, monthly_budget, budget_mode) = KeyBudget::columns(req.budget.as_ref())?;
 
     // The console is the tenant admin's surface, so a class above the workspace
     // is allowed here and recorded as an elevation.
     let (qos_class_id, qos_class_elevated) = crate::routes::qos_classes::resolve_key_class(
         db.conn(),
-        req.workspace_id,
+        streamscope_core::ids::WorkspaceId::new(req.workspace_id),
         req.qos_class_id,
         crate::routes::qos_classes::ClassAuthority::TenantAdmin,
     )
@@ -331,7 +394,7 @@ pub async fn create_key(
     .bind(req.user_id)
     .bind(&key_hash)
     .bind(key_prefix)
-    .bind(&req.name)
+    .bind(&name)
     .bind(forward_auth)
     .bind(req.expires_at)
     .bind(now)
@@ -357,7 +420,7 @@ pub async fn create_key(
     // Every gateway key is exercised against the proxy origin — a standard key on
     // `/v1/...`, a BYOK key on `/fwd/{key}/v1/...`. Carry the configured public
     // URL so the reveal-card curl never falls back to the console origin.
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // The connection goes back first: the resolver takes its own, and a request that
     // held one while it waited for a second could stop the whole pool.
     drop(db);
@@ -373,7 +436,7 @@ pub async fn create_key(
         Json(CreateKeyResponse {
             id,
             key: plaintext_key,
-            name: Some(req.name),
+            name: Some(name),
             created_at: now,
             proxy_base_url,
         }),
@@ -405,6 +468,7 @@ fn gateway_select_base(agent_param: &'static str) -> String {
         u.email as owner_email, u.display_name as owner_display_name,
         u.is_active as owner_is_active,
         k.created_at, k.expires_at, k.revoked_at, k.last_used_at,
+        {status} as status, {due} as due_for_renewal,
         k.daily_budget, k.monthly_budget, k.budget_mode,
         k.qos_class_id, k.qos_class_elevated,
         {maker_kind} as minted_by,
@@ -415,6 +479,8 @@ fn gateway_select_base(agent_param: &'static str) -> String {
     JOIN users u ON u.id = k.user_id
     JOIN workspaces w ON w.id = k.workspace_id"#,
         owner_kind = owner_kind_sql(agent_param),
+        status = key_status_sql("k"),
+        due = key_due_sql("k", 7),
         maker_kind = crate::key_maker::GATEWAY_KEY_MAKER_KIND,
         maker_email = crate::key_maker::gateway_maker_email(),
         maker_left = crate::key_maker::gateway_maker_left(),
@@ -435,6 +501,7 @@ fn automation_select_base(agent_param: &'static str) -> String {
         u.email as owner_email, u.display_name as owner_display_name,
         u.is_active as owner_is_active,
         k.created_at, k.expires_at, k.revoked_at, k.last_used_at,
+        {status} as status, {due} as due_for_renewal,
         NULL::double precision as daily_budget,
         NULL::double precision as monthly_budget,
         NULL::text as budget_mode,
@@ -448,13 +515,15 @@ fn automation_select_base(agent_param: &'static str) -> String {
     JOIN users u ON u.id = k.service_account_id
     LEFT JOIN workspaces w ON w.id = k.workspace_id"#,
         owner_kind = owner_kind_sql(agent_param),
+        status = key_status_sql("k"),
+        due = key_due_sql("k", 7),
         maker_left = crate::key_maker::automation_maker_left(),
     )
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/keys",
+    path = "/keys",
     tag = "API Keys",
     params(ListKeysQuery),
     responses(
@@ -478,6 +547,10 @@ pub async fn list_keys(
         return Err(ApiError::bad_request("plane must be all, gateway, or automation")
             .code(ApiErrorCode::ValidationFailed));
     }
+    let usage_window = query
+        .usage_days
+        .map(|days| TimeWindow { days: Some(days), start: None, end: None }.resolve(days))
+        .transpose()?;
 
     // NULL-tolerant owner/workspace filters keep one bind layout for every plane
     // combination: $1 owner, $2 workspace, $3 agent email, $4 limit, $5 offset.
@@ -537,14 +610,31 @@ pub async fn list_keys(
 
     // Fill current per-key spend, in the tenant's accounting currency, so a
     // budgeted key shows spend-vs-cap.
-    let tenant = db.tenant_uuid();
-    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key")
-        .await
-        .unwrap_or_default();
+    let tenant = db.tenant_id();
+    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key").await?;
     for r in &mut rows {
         if let Some((daily, monthly)) = spend.get(&r.id) {
             r.daily_spent = *daily;
             r.monthly_spent = *monthly;
+        }
+    }
+
+    if let Some(window) = usage_window {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let used = crate::audit_store::usage::keys_usage(db.conn(), &ids, window).await.map_err(|e| {
+            tracing::error!("list keys usage: {e}");
+            ApiError::internal("failed to list keys")
+        })?;
+        let mut used: std::collections::HashMap<Uuid, _> = used.into_iter().map(|u| (u.key_id, u)).collect();
+        let fallback = super::pricing::accounting_currency(db.conn()).await;
+        for r in &mut rows {
+            r.usage = Some(match used.remove(&r.id) {
+                Some(u) => KeyTraffic {
+                    requests: u.requests,
+                    spend: super::spend_total(u.currency_count, u.currency, u.amount, fallback),
+                },
+                None => KeyTraffic { requests: 0, spend: super::spend_total(0, None, 0.0, fallback) },
+            });
         }
     }
 
@@ -553,7 +643,7 @@ pub async fn list_keys(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/keys/{id}",
+    path = "/keys/{id}",
     tag = "API Keys",
     params(("id" = Uuid, Path, description = "API key ID")),
     responses(
@@ -590,12 +680,13 @@ pub async fn get_key(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/keys/{id}",
+    path = "/keys/{id}",
     tag = "API Keys",
     params(("id" = Uuid, Path, description = "API key ID")),
     request_body = UpdateKeyRequest,
     responses(
         (status = 200, description = "Key updated", body = KeyListItem),
+        (status = 400, description = "A budget that is not above 0", body = ApiErrorResponse),
         (status = 404, description = "Key not found", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -611,14 +702,8 @@ pub async fn update_key(
     // replaced as a group only when `req.budget` is present (null caps clear it),
     // so a rename-only PATCH never clobbers an existing budget.
     let budget_provided = req.budget.is_some();
-    let (daily_budget, monthly_budget, budget_mode) = match &req.budget {
-        Some(b) => (
-            b.daily_budget,
-            b.monthly_budget,
-            crate::routes::workspaces::norm_budget_mode(&b.budget_mode),
-        ),
-        None => (None, None, crate::routes::workspaces::default_budget_mode()),
-    };
+    let name = req.name.as_ref().and_then(|n| n.as_deref()).map(super::given_name).transpose()?;
+    let (daily_budget, monthly_budget, budget_mode) = KeyBudget::columns(req.budget.as_ref())?;
     // The gateway finds a built-in account's key by its name: renamed, a rotation
     // would miss it and leave the old value working.
     if req.name.is_some() {
@@ -659,7 +744,7 @@ pub async fn update_key(
             };
             crate::routes::qos_classes::resolve_key_class(
                 db.conn(),
-                workspace_id,
+                streamscope_core::ids::WorkspaceId::new(workspace_id),
                 requested,
                 crate::routes::qos_classes::ClassAuthority::TenantAdmin,
             )
@@ -677,7 +762,7 @@ pub async fn update_key(
     // (crate::budget_seed). Only a write setting a cap can: it locks the key
     // row and reads its budget as it stands, so two such writes take turns.
     let could_cap = budget_provided && crate::budget_seed::sets_a_cap(daily_budget, monthly_budget);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
     let before = if could_cap {
         crate::budget_seed::lock_key_budget(&mut tx, id).await.map_err(failed("lock"))?
@@ -696,7 +781,7 @@ pub async fn update_key(
         WHERE id = $1"#,
     )
     .bind(id)
-    .bind(req.name.as_ref().and_then(|n| n.as_deref()))
+    .bind(name)
     .bind(req.expires_at.is_some()) // flag: was expires_at provided?
     .bind(req.expires_at.flatten())
     .bind(budget_provided)
@@ -731,7 +816,7 @@ pub async fn update_key(
     }
     if let Some(before) = before {
         let after = crate::budget_seed::Caps::of(daily_budget, monthly_budget);
-        crate::budget_seed::seed_key(&mut tx, tenant_id, id, before, after).await;
+        crate::budget_seed::seed_key(&mut tx, tenant_id, streamscope_core::ids::KeyId::new(id), before, after).await;
     }
     tx.commit().await.map_err(failed("commit"))?;
 
@@ -785,7 +870,7 @@ pub struct KeyUsageSummary {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/keys/{id}/usage",
+    path = "/keys/{id}/usage",
     tag = "API Keys",
     params(
         ("id" = Uuid, Path, description = "API key ID"),
@@ -827,7 +912,7 @@ pub async fn get_key_usage(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/keys/{id}/actions/revoke",
+    path = "/keys/{id}/actions/revoke",
     tag = "API Keys",
     responses(
         (status = 200, description = "Key revoked (row retained with revoked_at for audit linkage)", body = ActionResponse),
@@ -839,12 +924,13 @@ pub async fn get_key_usage(
     security(("bearer_auth" = []))
 )]
 pub async fn revoke_key(
+    Extension(audit): Extension<AuditDiffSink>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    // Revoke in database. The audit before/after diff — key metadata with the
-    // hash redacted — is captured generically by the audit middleware.
-    let revoked = sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1")
+    // The first revocation keeps its date. The audit diff of a gateway key is
+    // captured generically by the audit middleware.
+    let mut revoked = sqlx::query("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, NOW()) WHERE id = $1")
         .bind(id)
         .execute(db.conn())
         .await
@@ -855,9 +941,83 @@ pub async fn revoke_key(
         .rows_affected();
 
     if revoked == 0 {
+        let row = sqlx::query_as::<_, (Option<String>, String, Option<chrono::DateTime<chrono::Utc>>, chrono::DateTime<chrono::Utc>)>(
+            "UPDATE automation_keys k SET revoked_at = COALESCE(k.revoked_at, NOW()) \
+               FROM (SELECT id, revoked_at FROM automation_keys WHERE id = $1 FOR UPDATE) was \
+              WHERE k.id = was.id \
+             RETURNING k.name, k.plane, was.revoked_at, k.revoked_at",
+        )
+        .bind(id)
+        .fetch_optional(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("revoke automation key: {e}");
+            ApiError::internal("failed to revoke key")
+        })?;
+        if let Some((name, plane, before, after)) = row {
+            revoked = 1;
+            if before.is_none() {
+                audit.record(
+                    Some(&serde_json::json!({ "name": name, "plane": plane, "revoked_at": before })),
+                    Some(&serde_json::json!({ "name": name, "plane": plane, "revoked_at": after })),
+                );
+            }
+        }
+    }
+    if revoked == 0 {
         return Err(ApiError::not_found("key not found", ApiErrorCode::KeyNotFound));
     }
 
-
     Ok(Json(ActionResponse::ok().with_message("Key revoked.")))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // API Keys — revoke is an action on the retained row, not a destroy
+        .routes(routes!(create_key, list_keys))
+        .routes(routes!(get_key, update_key))
+        .routes(routes!(revoke_key))
+        .routes(routes!(get_key_usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BudgetMode, KeyBudget};
+
+    fn budget(daily: Option<f64>, monthly: Option<f64>) -> KeyBudget {
+        KeyBudget { daily_budget: daily, monthly_budget: monthly, budget_mode: BudgetMode::AlertOnly }
+    }
+
+    #[test]
+    fn a_key_budget_that_caps_nothing_is_refused() {
+        // The last one is counted as 0 by the gateway.
+        for bad in [0.0, -0.01, f64::NAN, f64::INFINITY, 1e-9] {
+            assert!(KeyBudget::columns(Some(&budget(Some(bad), None))).is_err(), "daily {bad}");
+            assert!(KeyBudget::columns(Some(&budget(Some(5.0), Some(bad)))).is_err(), "monthly {bad}");
+        }
+    }
+
+    #[test]
+    fn a_key_budget_above_zero_is_kept_and_none_is_no_cap() {
+        assert_eq!(
+            KeyBudget::columns(Some(&budget(Some(0.01), None))).ok(),
+            Some((Some(0.01), None, BudgetMode::AlertOnly))
+        );
+        assert_eq!(KeyBudget::columns(Some(&budget(None, None))).ok(), Some((None, None, BudgetMode::AlertOnly)));
+        assert_eq!(KeyBudget::columns(None).ok(), Some((None, None, BudgetMode::Enforce)));
+    }
+}
+
+#[cfg(test)]
+mod key_state_tests {
+    use super::*;
+
+    /// The notices, the Dashboard's count and a listed key's state name the same keys.
+    #[test]
+    fn one_rule_says_which_keys_are_due() {
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&key_due_sql("k", 7).replace("k.", "")), words(KEY_EXPIRY_NOTICE));
+        assert!(key_status_sql("k").contains(&key_due_sql("k", 7)));
+    }
 }

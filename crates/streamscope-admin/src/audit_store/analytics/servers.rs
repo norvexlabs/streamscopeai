@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::audit_store::grain::Grain;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::routes::server_analytics::ServerTraffic;
 use crate::audit_store::filters::{AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder};
 use crate::routes::AnalyticsScope;
@@ -152,7 +152,7 @@ pub(crate) struct GrainRow {
 /// `grain`, in one pass.
 pub(crate) async fn fleet_rows(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     grain: Grain,
     scope_filter: &AnalyticsScope,
@@ -186,7 +186,7 @@ pub(crate) async fn fleet_rows(
          GROUP BY GROUPING SETS ((t.server_id), (t.server_id, {bucket_expr}))"
     );
     filters
-        .apply_query_as(sqlx::query_as::<_, FleetRow>(sqlx::AssertSqlSafe(&*fleet_sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as::<_, FleetRow>(sqlx::AssertSqlSafe(&*fleet_sql)).bind(tenant_id.as_uuid()))
         .fetch_all(&mut *conn)
         .await
 }
@@ -195,7 +195,7 @@ pub(crate) async fn fleet_rows(
 /// one pass; `GrainRow::grain` names the grouping set.
 pub(crate) async fn grain_rows(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server_id: Uuid,
     window: (DateTime<Utc>, DateTime<Utc>),
     grain: Grain,
@@ -242,7 +242,7 @@ pub(crate) async fn grain_rows(
     filters
         .apply_query_as(
             sqlx::query_as::<_, GrainRow>(sqlx::AssertSqlSafe(&*grains_sql))
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(server_id),
         )
         .fetch_all(&mut *conn)

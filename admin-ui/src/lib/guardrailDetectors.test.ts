@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-	credentialNote, detectorBody, dropsCredential, formOf, formProblem, TYPES, typeLabel, usedIn, whyNotReading,
+	createBody, credentialNote, dropsCredential, formOf, formProblem, TYPES, typeLabel, updateBody, usedIn, whyNotReading,
 	type ClassifierForm, type Detector, type DetectorForm,
 } from './guardrailDetectors.js';
 
@@ -22,17 +22,17 @@ const edited = (saved: Detector | null, over: Partial<ClassifierForm> = {}): Det
 	const form = formOf(saved);
 	return { ...form, kind: 'classifier', classifier: { ...form.classifier, ...over } };
 };
+const detectorBody = (form: DetectorForm, saved: Detector | null) => (saved ? updateBody(form, saved) : createBody(form));
 const sent = (form: DetectorForm, saved: Detector | null) => detectorBody(form, saved)?.classifier;
 
 describe('detectorBody', () => {
-	it('an_unchanged_classifier_keeps_every_value_and_its_credential', () => {
+	it('an_unchanged_classifier_sends_no_value_and_a_changed_one_only_that', () => {
 		const saved = detector();
-		expect(detectorBody(formOf(saved), saved)).toEqual({
-			name: 'Hosted',
-			classifier: {
-				protocol: 'azure_prompt_shields', url: 'https://acme.cognitiveservices.azure.com', model: null, timeout_ms: 1500, max_windows: 4,
-				max_windows_content: 8, problem_from: null, credential: undefined,
-			},
+		expect(updateBody(formOf(saved), saved)).toEqual({ name: 'Hosted', classifier: {} });
+		expect(updateBody(edited(saved, { timeoutMs: 900 }), saved)).toEqual({ name: 'Hosted', classifier: { timeout_ms: 900 } });
+		// A new one states them all.
+		expect(createBody(edited(null, { url: 'https://c.example.com' }))?.classifier).toMatchObject({
+			protocol: 'guardrail_check', url: 'https://c.example.com', timeout_ms: 2000, max_windows: 6, max_windows_content: 32, problem_from: 0.9,
 		});
 	});
 

@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
 
+use crate::config::TenantId;
 use crate::crypto::get_encryption_key;
+use crate::ids::{McpAccount, UpstreamId, VirtualServerId};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -155,13 +157,13 @@ pub enum TokenError {
 /// behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedSession {
-    pub tenant_id: Uuid,
+    pub tenant_id: TenantId,
     /// The account that opened it ([`crate::auth::UserContext::mcp_account`]).
-    pub account: Uuid,
-    pub virtual_server_id: Uuid,
+    pub account: McpAccount,
+    pub virtual_server_id: VirtualServerId,
     /// The upstream whose session it is, and that session's id there. Never
     /// sent to another upstream.
-    pub upstream_id: Uuid,
+    pub upstream_id: UpstreamId,
     pub upstream_session_id: String,
 }
 
@@ -174,12 +176,12 @@ pub struct DecodedSession {
 /// before forwarding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedRequest {
-    pub upstream_id: Uuid,
+    pub upstream_id: UpstreamId,
     pub upstream_session_id: String,
     pub original_id: serde_json::Value,
     pub minted_at_secs: u64,
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: McpAccount,
 }
 
 /// What we recover from an MRTR `requestState` blob (MCP 2026-07-28 § Multi
@@ -199,9 +201,9 @@ pub struct DecodedRequest {
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedRequestState {
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
-    pub virtual_server_id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: McpAccount,
+    pub virtual_server_id: VirtualServerId,
     pub method: String,
     pub params_digest: String,
     pub minted_at_secs: u64,
@@ -213,7 +215,7 @@ pub struct DecodedRequestState {
     /// nothing in it says which upstream it belongs to. Wrapping it here —
     /// under the same HMAC that already binds the principal and the call —
     /// is what makes the retry routable.
-    pub upstream_id: Option<Uuid>,
+    pub upstream_id: Option<UpstreamId>,
     /// The upstream's own `requestState`, verbatim. Opaque to the gateway:
     /// only the upstream that minted it can read it.
     pub upstream_state: Option<String>,
@@ -269,8 +271,8 @@ struct RequestStatePayloadOwned {
 /// same tenant — same posture as the `ssrid.…` request-id binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedEvent {
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: McpAccount,
     pub mcp_session_id: String,
     pub sequence: u64,
     pub minted_at_secs: u64,
@@ -368,10 +370,10 @@ fn verify(secret: &[u8; 32], payload: &[u8], tag: &[u8]) -> bool {
 pub fn encode_session_id(session: &DecodedSession) -> Result<String, TokenError> {
     let payload = SessionPayload {
         v: SCHEMA_VERSION,
-        n: session.tenant_id,
-        o: session.account,
-        g: session.virtual_server_id,
-        s: session.upstream_id,
+        n: session.tenant_id.uuid(),
+        o: session.account.uuid(),
+        g: session.virtual_server_id.uuid(),
+        s: session.upstream_id.uuid(),
         u: session.upstream_session_id.clone(),
     };
     let json = serde_json::to_vec(&payload).map_err(|_| TokenError::Payload)?;
@@ -395,10 +397,10 @@ pub fn decode_session_id(token: &str) -> Result<DecodedSession, TokenError> {
         return Err(TokenError::UnknownVersion(parsed.v));
     }
     Ok(DecodedSession {
-        tenant_id: parsed.n,
-        account: parsed.o,
-        virtual_server_id: parsed.g,
-        upstream_id: parsed.s,
+        tenant_id: TenantId::from_credential(parsed.n),
+        account: McpAccount::new(parsed.o),
+        virtual_server_id: VirtualServerId::new(parsed.g),
+        upstream_id: UpstreamId::new(parsed.s),
         upstream_session_id: parsed.u,
     })
 }
@@ -411,21 +413,21 @@ pub fn decode_session_id(token: &str) -> Result<DecodedSession, TokenError> {
 /// On decode, the handler asserts both match the inbound `AuthCtx` so a
 /// captured token can't be replayed by a sibling user in the same VS.
 pub fn encode_request_id(
-    upstream_id: Uuid,
+    upstream_id: UpstreamId,
     upstream_session_id: &str,
     original_id: &serde_json::Value,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    user_id: McpAccount,
 ) -> Result<String, TokenError> {
     let id_raw = serde_json::value::to_raw_value(original_id).map_err(|_| TokenError::Payload)?;
     let payload = RequestPayload {
         v: SCHEMA_VERSION,
-        s: upstream_id,
+        s: upstream_id.uuid(),
         u: upstream_session_id,
         i: &id_raw,
         t: now_secs(),
-        n: tenant_id,
-        o: user_id,
+        n: tenant_id.uuid(),
+        o: user_id.uuid(),
     };
     let json = serde_json::to_vec(&payload).map_err(|_| TokenError::Payload)?;
     let secret = token_secret(REQUEST_DOMAIN)?;
@@ -462,12 +464,12 @@ pub fn decode_request_id(token: &str, ttl_secs: u64) -> Result<DecodedRequest, T
         }
     }
     Ok(DecodedRequest {
-        upstream_id: parsed.s,
+        upstream_id: UpstreamId::new(parsed.s),
         upstream_session_id: parsed.u,
         original_id: parsed.i,
         minted_at_secs: parsed.t,
-        tenant_id: parsed.n,
-        user_id: parsed.o,
+        tenant_id: TenantId::from_credential(parsed.n),
+        user_id: McpAccount::new(parsed.o),
     })
 }
 
@@ -525,23 +527,23 @@ pub fn digest_request_params(params: Option<&serde_json::Value>) -> String {
 /// quoting back a state that was never issued), the other must echo `""`
 /// exactly.
 pub fn encode_request_state(
-    tenant_id: Uuid,
-    user_id: Uuid,
-    virtual_server_id: Uuid,
+    tenant_id: TenantId,
+    user_id: McpAccount,
+    virtual_server_id: VirtualServerId,
     method: &str,
     params_digest: &str,
-    upstream: Option<(Uuid, Option<&str>)>,
+    upstream: Option<(UpstreamId, Option<&str>)>,
     approval: Option<&StateApproval>,
 ) -> Result<String, TokenError> {
     let payload = RequestStatePayload {
         v: SCHEMA_VERSION,
-        n: tenant_id,
-        o: user_id,
-        g: virtual_server_id,
+        n: tenant_id.uuid(),
+        o: user_id.uuid(),
+        g: virtual_server_id.uuid(),
         m: method,
         d: params_digest,
         t: now_secs(),
-        s: upstream.map(|(id, _)| id),
+        s: upstream.map(|(id, _)| id.uuid()),
         x: upstream.and_then(|(_, state)| state),
         a: approval,
     };
@@ -592,13 +594,13 @@ pub fn decode_request_state(
         }
     }
     Ok(DecodedRequestState {
-        tenant_id: parsed.n,
-        user_id: parsed.o,
-        virtual_server_id: parsed.g,
+        tenant_id: TenantId::from_credential(parsed.n),
+        user_id: McpAccount::new(parsed.o),
+        virtual_server_id: VirtualServerId::new(parsed.g),
         method: parsed.m,
         params_digest: parsed.d,
         minted_at_secs: parsed.t,
-        upstream_id: parsed.s,
+        upstream_id: parsed.s.map(UpstreamId::new),
         upstream_state: parsed.x,
         approval: parsed.a,
     })
@@ -613,15 +615,15 @@ pub fn decode_request_state(
 /// captured id can't be used by a sibling user to replay another user's
 /// event stream.
 pub fn encode_event_id(
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    user_id: McpAccount,
     mcp_session_id: &str,
     sequence: u64,
 ) -> Result<String, TokenError> {
     let payload = EventPayload {
         v: SCHEMA_VERSION,
-        t: tenant_id,
-        u: user_id,
+        t: tenant_id.uuid(),
+        u: user_id.uuid(),
         s: mcp_session_id,
         q: sequence,
         ts: now_secs(),
@@ -664,8 +666,8 @@ pub fn decode_event_id(token: &str, ttl_secs: u64) -> Result<DecodedEvent, Token
         }
     }
     Ok(DecodedEvent {
-        tenant_id: parsed.t,
-        user_id: parsed.u,
+        tenant_id: TenantId::from_credential(parsed.t),
+        user_id: McpAccount::new(parsed.u),
         mcp_session_id: parsed.s,
         sequence: parsed.q,
         minted_at_secs: parsed.ts,
@@ -745,6 +747,22 @@ mod tests {
     use std::assert_matches;
     use serde_json::json;
 
+    fn a_tenant() -> TenantId {
+        TenantId::from_credential(Uuid::new_v4())
+    }
+
+    fn an_account() -> McpAccount {
+        McpAccount::new(Uuid::new_v4())
+    }
+
+    fn a_server() -> VirtualServerId {
+        VirtualServerId::new(Uuid::new_v4())
+    }
+
+    fn an_upstream() -> UpstreamId {
+        UpstreamId::new(Uuid::new_v4())
+    }
+
     fn with_test_secret<R>(f: impl FnOnce() -> R) -> R {
         // Tests must observe a stable ENCRYPTION_KEY: `crate::crypto` caches the
         // first key it finds (never its absence), so every setter in a test
@@ -760,10 +778,10 @@ mod tests {
 
     fn a_session() -> DecodedSession {
         DecodedSession {
-            tenant_id: Uuid::new_v4(),
-            account: Uuid::new_v4(),
-            virtual_server_id: Uuid::new_v4(),
-            upstream_id: Uuid::new_v4(),
+            tenant_id: a_tenant(),
+            account: an_account(),
+            virtual_server_id: a_server(),
+            upstream_id: an_upstream(),
             upstream_session_id: "upstream-sid-abc".into(),
         }
     }
@@ -783,10 +801,10 @@ mod tests {
     #[test]
     fn a_wrapped_upstream_state_round_trips_and_is_covered_by_the_signature() {
         with_test_secret(|| {
-            let tenant = Uuid::new_v4();
-            let user = Uuid::new_v4();
-            let vs = Uuid::new_v4();
-            let upstream = Uuid::new_v4();
+            let tenant = a_tenant();
+            let user = an_account();
+            let vs = a_server();
+            let upstream = an_upstream();
             let token = encode_request_state(
                 tenant,
                 user,
@@ -825,9 +843,9 @@ mod tests {
             // `Some("")` would send an empty `requestState` upstream, which
             // is a value, not an omission.
             let token = encode_request_state(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
+                a_tenant(),
+                an_account(),
+                a_server(),
                 "tools/call",
                 "digest",
                 None,
@@ -848,11 +866,11 @@ mod tests {
             // still has to reach THAT upstream, so the id travels alone —
             // this is the shape a single `Option` over the pair could not
             // express.
-            let upstream = Uuid::new_v4();
+            let upstream = an_upstream();
             let token = encode_request_state(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
+                a_tenant(),
+                an_account(),
+                a_server(),
                 "tools/call",
                 "digest",
                 Some((upstream, None)),
@@ -896,9 +914,9 @@ mod tests {
     #[test]
     fn request_round_trip_numeric_id() {
         with_test_secret(|| {
-            let up_id = Uuid::new_v4();
-            let tenant_id = Uuid::new_v4();
-            let user_id = Uuid::new_v4();
+            let up_id = an_upstream();
+            let tenant_id = a_tenant();
+            let user_id = an_account();
             let token =
                 encode_request_id(up_id, "u", &json!(42), tenant_id, user_id).unwrap();
             assert!(token.starts_with("ssrid."));
@@ -914,9 +932,9 @@ mod tests {
     #[test]
     fn request_round_trip_string_id() {
         with_test_secret(|| {
-            let up_id = Uuid::new_v4();
-            let tenant_id = Uuid::new_v4();
-            let user_id = Uuid::new_v4();
+            let up_id = an_upstream();
+            let tenant_id = a_tenant();
+            let user_id = an_account();
             let token =
                 encode_request_id(up_id, "u", &json!("req-abc"), tenant_id, user_id).unwrap();
             let decoded = decode_request_id(&token, 0).unwrap();
@@ -1063,8 +1081,8 @@ mod tests {
     #[test]
     fn event_round_trip() {
         with_test_secret(|| {
-            let tenant_id = Uuid::new_v4();
-            let user_id = Uuid::new_v4();
+            let tenant_id = a_tenant();
+            let user_id = an_account();
             let token = encode_event_id(tenant_id, user_id, "sess-abc", 42).unwrap();
             assert!(token.starts_with("ssevt."));
             let decoded = decode_event_id(&token, DEFAULT_TOKEN_TTL_SECS).unwrap();
@@ -1079,7 +1097,7 @@ mod tests {
     fn event_signature_tamper_rejected() {
         with_test_secret(|| {
             let token =
-                encode_event_id(Uuid::nil(), Uuid::nil(), "s", 1).unwrap();
+                encode_event_id(a_tenant(), an_account(), "s", 1).unwrap();
             let (lhs, sig) = token.rsplit_once('.').unwrap();
             let mut tampered_payload = lhs.to_string();
             let last = tampered_payload.pop().unwrap();
@@ -1105,7 +1123,7 @@ mod tests {
     fn event_ttl_expired_rejected() {
         with_test_secret(|| {
             let mut token =
-                encode_event_id(Uuid::nil(), Uuid::nil(), "s", 1).unwrap();
+                encode_event_id(a_tenant(), an_account(), "s", 1).unwrap();
             // Reach into the payload and rewrite `ts` to far past.
             let body = token.strip_prefix("ssevt.").unwrap();
             let (payload_b64, _) = body.split_once('.').unwrap();
@@ -1130,9 +1148,9 @@ mod tests {
         // and silently falls back to a fresh connect on mismatch. This test
         // documents that decoding succeeds — the rejection is at the caller.
         with_test_secret(|| {
-            let user_a = Uuid::new_v4();
-            let user_b = Uuid::new_v4();
-            let tenant_id = Uuid::new_v4();
+            let user_a = an_account();
+            let user_b = an_account();
+            let tenant_id = a_tenant();
             let token = encode_event_id(tenant_id, user_a, "s", 7).unwrap();
             let decoded = decode_event_id(&token, 0).unwrap();
             assert_eq!(decoded.user_id, user_a);
@@ -1163,7 +1181,7 @@ mod tests {
             let asking = StateApproval::asking("R-1", "call".into());
             assert!(!asking.expired());
             let mint = |a: Option<&StateApproval>| {
-                encode_request_state(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), "tools/call", "d", None, a).unwrap()
+                encode_request_state(a_tenant(), an_account(), a_server(), "tools/call", "d", None, a).unwrap()
             };
             let back = decode_request_state(&mint(Some(&asking)), DEFAULT_REQUEST_STATE_TTL_SECS).unwrap();
             assert_eq!(back.approval.as_ref(), Some(&asking));

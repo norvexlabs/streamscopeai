@@ -7,10 +7,12 @@ use crate::db::Global;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::AdminState;
 use crate::db::tenant::TenantConn;
@@ -187,10 +189,10 @@ pub struct OidcTestResponse {
 // ---------------------------------------------------------------------------
 
 /// Auth config routes (behind admin_auth middleware — self-service for tenant admins).
-pub fn auth_config_router() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/config", get(get_auth_config).patch(update_auth_config))
-        .route("/config/actions/test", post(test_oidc_config))
+pub fn auth_config_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_auth_config, update_auth_config))
+        .routes(routes!(test_oidc_config))
 }
 
 /// Public tenant auth info (no auth required).
@@ -205,7 +207,7 @@ pub fn public_auth_info_router() -> Router<Arc<AdminState>> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/config",
+    path = "/config",
     tag = "Auth Config",
     responses(
         (status = 200, description = "Current auth configuration", body = AuthConfigResponse),
@@ -316,7 +318,7 @@ pub(crate) async fn get_auth_config(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/config",
+    path = "/config",
     tag = "Auth Config",
     request_body = UpdateAuthConfigRequest,
     responses(
@@ -519,7 +521,7 @@ pub(crate) async fn update_auth_config(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/config/actions/test",
+    path = "/config/actions/test",
     tag = "Auth Config",
     request_body = OidcTestRequest,
     responses(
@@ -588,9 +590,8 @@ pub(crate) async fn test_oidc_config(
         let (_url, host, addrs) = resolve.map_err(|e| match e {
             streamscope_mcp_auth::SsrfError::InternalAddress => {
                 ApiError::bad_request(
-                    "the OIDC issuer has a private address that is not on the platform's oidc \
-                     egress list. A platform administrator can add it under Settings → Egress \
-                     (SYSTEM)",
+                    "the OIDC issuer has a private address, and the platform does not allow it yet. A platform \
+                     administrator can add it under Settings → Egress → Identity providers",
                 )
                 .code(ApiErrorCode::OidcIssuerSsrfBlocked)
             }

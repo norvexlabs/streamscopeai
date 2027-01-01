@@ -98,13 +98,13 @@ pub struct EdgeNodeMetadata {
     pub runtime: Option<EdgeRuntimeReport>,
 }
 
-pub use streamscope_edge_api::ingest::{EdgeCacheStats, EdgeProxyStats, EdgeRuntimeReport};
+pub use streamscope_edge_api::ingest::{EdgeProxyStats, EdgeRuntimeReport};
 
 /// Create a new edge node, returning a one-time plaintext token.
 /// Edge nodes are global infrastructure — uses raw pool (no TenantConn).
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/edge-nodes",
+    path = "/edge-nodes",
     tag = "Edge Nodes",
     request_body = CreateEdgeNodeRequest,
     responses(
@@ -159,7 +159,7 @@ pub async fn create_edge_node(
 /// Edge nodes are global infrastructure — uses raw pool (no TenantConn).
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/edge-nodes",
+    path = "/edge-nodes",
     tag = "Edge Nodes",
     params(PageQuery),
     responses(
@@ -202,7 +202,7 @@ pub async fn list_edge_nodes(
 /// Edge nodes are global infrastructure — uses raw pool (no TenantConn).
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/edge-nodes/{id}",
+    path = "/edge-nodes/{id}",
     tag = "Edge Nodes",
     params(("id" = Uuid, Path, description = "Edge node ID")),
     responses(
@@ -246,7 +246,7 @@ pub struct UpdateEdgeNodeRequest {
 /// left as it is.
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/edge-nodes/{id}",
+    path = "/edge-nodes/{id}",
     tag = "Edge Nodes",
     params(("id" = uuid::Uuid, Path, description = "Edge node ID")),
     request_body = UpdateEdgeNodeRequest,

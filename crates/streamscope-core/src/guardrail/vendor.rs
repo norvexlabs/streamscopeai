@@ -104,7 +104,9 @@ pub fn check_url(protocol: ClassifierProtocol, url: &str) -> Result<(), &'static
             ClassifierProtocol::GoogleModelArmor => {
                 "the Model Armor URL is the regional template's sanitize URL, …/v1/projects/P/locations/L/templates/T:sanitizeUserPrompt"
             }
-            _ => "the Bedrock URL is the guardrail's apply URL, …/guardrail/ID/version/V/apply",
+            ClassifierProtocol::AwsBedrockGuardrails => "the Bedrock URL is the guardrail's apply URL, …/guardrail/ID/version/V/apply",
+            // Any path is theirs (above).
+            ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => "the classifier URL is not a URL",
         })
     }
 }
@@ -186,7 +188,8 @@ impl VendorClassifier {
                 }),
             ),
             // Lakera screens the last interaction: the window as the user turn.
-            _ => {
+            // The two others are no vendor's, and never come here (`is_vendor`).
+            ClassifierProtocol::LakeraGuard | ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => {
                 let mut body = json!({
                     "messages": [{ "role": "user", "content": windows.first().copied().unwrap_or_default() }],
                     "breakdown": true,

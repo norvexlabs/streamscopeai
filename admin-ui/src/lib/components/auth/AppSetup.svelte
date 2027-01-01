@@ -13,6 +13,7 @@
   import Callout from '#lib/components/Callout.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import TextArea from '#lib/components/forms/TextArea.svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { CHECK_LABEL, PROVIDER_LABEL, sentence, problemText, librechatEnv, librechatYaml, mcpUrl, type OidcApp, type ProviderKind } from '#lib/oidcApps.js';
@@ -95,7 +96,9 @@
       {/if}
       {m.app_setup_everyone()}
     </p>
-    <FormError message={workspaceError} />
+    {#if workspaceError}
+      <ReadFailure title={m.ws_err_load()} error={workspaceError} onretry={() => void loadWorkspace(app.workspace_id)} />
+    {/if}
   </section>
 
   <section class="space-y-2" data-testid="app-setup-provider">
@@ -179,9 +182,10 @@
     </p>
     <TextArea id="app-token" aria-label={m.app_setup_token_label()} bind:value={token} rows={3} mono placeholder="eyJ…" />
     <button
+      type="button"
       onclick={check}
       disabled={checking || !token.trim()}
-      class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+      class="btn-primary"
       data-testid="app-token-check"
     >{checking ? m.app_setup_checking() : m.app_setup_check()}</button>
     <FormError message={checkError} />

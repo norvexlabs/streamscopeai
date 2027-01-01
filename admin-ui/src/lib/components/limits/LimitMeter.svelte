@@ -18,19 +18,21 @@
     note?: string;
     /** Said instead of "limit reached" when reaching it refuses nothing at once. */
     reachedNote?: string;
+    /** The percent of the cap it warns from: a budget's is its organisation's. */
+    warnFrom?: number;
   }
 
-  let { label, used, cap, fmt, note, reachedNote }: Props = $props();
+  let { label, used, cap, fmt, note, reachedNote, warnFrom }: Props = $props();
 
   const ratio = $derived(used == null ? null : meterRatio(used, cap));
-  const tone = $derived(meterTone(ratio));
+  const tone = $derived(meterTone(ratio, warnFrom));
   const TONE_VAR = { ok: 'var(--success)', warning: 'var(--warning)', error: 'var(--error)' } as const;
 </script>
 
 <div class="space-y-1 min-w-0">
   <div class="flex items-baseline justify-between gap-2 text-xs">
     <span class="text-(--text-secondary) min-w-0">
-      {label}{#if note}<span class="text-[10px]">{' · '}{note}</span>{/if}
+      {label}{#if note}<span class="text-xs">{' · '}{note}</span>{/if}
     </span>
     <span class="tabular-nums text-(--text-primary) whitespace-nowrap">
       {#if used == null}
@@ -45,6 +47,6 @@
   </div>
   {#if ratio != null}
     <Meter percent={ratio * 100} color={TONE_VAR[tone]} />
-    {#if tone === 'error'}<p class="text-[10px] font-medium {reachedNote ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{reachedNote ?? m.limits_reached()}</p>{/if}
+    {#if tone === 'error'}<p class="text-xs font-medium {reachedNote ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{reachedNote ?? m.limits_reached()}</p>{/if}
   {/if}
 </div>

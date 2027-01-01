@@ -11,7 +11,7 @@
   let changelogContent = $state('');
   let gotItButton = $state<HTMLButtonElement>();
 
-  // Check on mount if there's a new version the admin hasn't seen.
+  // The server knows what this account has seen; the browser's note only saves the question.
   $effect(() => {
     const lastSeen = localStorage.getItem(STORAGE_KEY);
     if (lastSeen !== APP_VERSION) {
@@ -21,7 +21,9 @@
 
   async function loadChangelog() {
     const { data } = await adminApi.GET('/api/v1/admin/changelog');
-    if (data) {
+    if (data && !data.pending) {
+      localStorage.setItem(STORAGE_KEY, APP_VERSION);
+    } else if (data) {
       changelogContent = data.content ?? '';
       showModal = true;
     }
@@ -50,7 +52,7 @@
       <button
         bind:this={gotItButton}
         onclick={dismiss}
-        class="px-4 py-2 bg-(--accent) text-(--accent-fg) rounded-lg hover:bg-(--accent-hover) text-sm font-medium"
+        class="btn-primary"
       >
         {m.changelog_got_it()}
       </button>

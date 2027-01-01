@@ -1,8 +1,7 @@
 import type { TagColor } from '#lib/components/TagBadge.svelte';
 
-/** Map a transform-program scope or content-kind string to its tag color.
- *  Used by /transforms (program list) and /transforms/[id] (diff view) so
- *  both surfaces agree on what each category looks like.
+/** Map a transform-program scope or content-kind string to its tag color, the
+ *  same wherever a program is shown.
  *
  *  Aliasing rule: synonymous scopes ("tools"/"tool", "messages"/"text")
  *  collapse to the same color so the user sees the same hue regardless of
@@ -19,9 +18,3 @@ export function scopeColor(scope: string): TagColor {
     default:               return 'neutral';
   }
 }
-
-/** Color for the per-program "models: …" and "apps: …" filter chips. */
-export const filterChipColor = {
-  models: 'blue',
-  apps:   'violet',
-} as const satisfies Record<string, TagColor>;

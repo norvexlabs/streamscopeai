@@ -726,7 +726,7 @@ mod tests {
             let detector = Classifier { timeout_ms: 1_000, ..fixture::at("http://descriptions.test") };
             Self {
                 settings: fixture::only(&detector, &[(fixture::INJECTION, Checkpoint::ToolDescriptions, mode, on_error)]),
-                me: Reader::new(Uuid::new_v4(), Uuid::new_v4()),
+                me: Reader::new(crate::config::TenantId::from_credential(Uuid::new_v4()), crate::ids::UserId::new(Uuid::new_v4())),
             }
         }
 
@@ -806,7 +806,7 @@ mod tests {
     fn row() -> crate::audit::AuditRecord {
         let id = Uuid::new_v4();
         let failed = AppError::Internal("x".to_string());
-        let mut row = crate::audit::AuditRecord::error_record(id, id, id, id, None, crate::pricing::Currency::USD, &failed);
+        let mut row = crate::audit::AuditRecord::error_record(id, crate::ids::UserId::new(id), crate::config::TenantId::from_credential(id), crate::ids::WorkspaceId::new(id), None, crate::pricing::Currency::USD, &failed);
         row.badges.clear();
         row.conversation_session_id = Some(id);
         row

@@ -112,7 +112,7 @@ impl PolicyDecision {
                 would_rewrite: mutated_params,
                 ..result
             })),
-            allow => allow,
+            allow @ Self::Allow(_) => allow,
         }
     }
 }
@@ -842,6 +842,7 @@ mod tests {
             is_builtin: false,
             profile_id: None,
             forked_from: None,
+            origin_id: None,
         }
     }
 
@@ -870,6 +871,7 @@ mod tests {
             is_builtin: false,
             profile_id: None,
             forked_from: None,
+            origin_id: None,
         }
     }
 
@@ -898,6 +900,7 @@ mod tests {
             is_builtin: false,
             profile_id: None,
             forked_from: None,
+            origin_id: None,
         }
     }
 

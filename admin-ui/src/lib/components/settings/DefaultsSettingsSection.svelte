@@ -1,7 +1,7 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
-  import { extractSettings, extractError, extractErrorCode, extractInheritedDefaults, updateSettings } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, updateSettings, type TenantSettings } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import RichText from '#lib/components/RichText.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
@@ -31,7 +31,7 @@
     return '';
   }
 
-  const read = (s: ReturnType<typeof extractSettings>) => ({
+  const read = (s: TenantSettings) => ({
     proxy: s.proxy_public_url ?? '',
     admin: s.admin_public_url ?? '',
     api: s.api_public_url ?? '',
@@ -42,9 +42,8 @@
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
     loadError = err ? extractError(err) : '';
     if (data) {
-      const s = extractSettings(data);
-      const inh = extractInheritedDefaults(data);
-      draft.seed(read(s));
+      const inh = data.inherited;
+      draft.seed(read(data));
       inheritedProxyUrl = inh.proxy_public_url ?? null;
       inheritedAdminUrl = inh.admin_public_url ?? null;
       inheritedApiUrl = inh.api_public_url ?? null;
@@ -65,8 +64,8 @@
     if (err) {
       toast.error(m.settings_url_save_failed(), { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else if (data) {
-      draft.savedChanges(sent, read(extractSettings(data)));
-      const inh = extractInheritedDefaults(data);
+      draft.savedChanges(sent, read(data));
+      const inh = data.inherited;
       inheritedProxyUrl = inh.proxy_public_url ?? null;
       inheritedAdminUrl = inh.admin_public_url ?? null;
       inheritedApiUrl = inh.api_public_url ?? null;

@@ -20,11 +20,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use streamscope_core::ids::WorkspaceId;
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::AdminState;
 
 /// The longest hold a class may ask for. The operator's own maximum is applied
@@ -36,6 +39,17 @@ const MAX_QUEUE_TTL_MS: i32 = 600_000;
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/// The kind of principal a new key is minted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum QosKeyKind {
+    /// A person's tool.
+    Interactive,
+    /// A service account.
+    Automation,
+}
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 pub struct QosClassRow {
@@ -52,9 +66,9 @@ pub struct QosClassRow {
     pub queue_ttl_ms: Option<i32>,
     /// The class every workspace without one of its own resolves to.
     pub is_default: bool,
-    /// `interactive` or `automation`: the class a key minted by that kind of
-    /// principal gets. `null` on every other class.
-    pub mint_default_for: Option<String>,
+    /// The class a new key minted by that kind of principal gets. `null` on
+    /// every other class.
+    pub mint_default_for: Option<QosKeyKind>,
     pub is_builtin: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -84,6 +98,12 @@ pub struct CreateQosClassRequest {
     pub sheddable: bool,
     #[serde(default)]
     pub queue_ttl_ms: Option<i32>,
+    /// `true` makes it the organisation's default class in place of the one that is.
+    #[serde(default)]
+    pub is_default: bool,
+    /// New keys of this kind start on it, in place of the class they start on now.
+    #[serde(default)]
+    pub mint_default_for: Option<QosKeyKind>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -101,12 +121,15 @@ pub struct UpdateQosClassRequest {
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<i32>)]
     pub queue_ttl_ms: Option<Option<i32>>,
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct SetMintDefaultRequest {
-    /// `interactive`, `automation`, or `null` to take the star off this class.
-    pub kind: Option<String>,
+    /// `true` makes it the organisation's default class in place of the one that
+    /// is. `false` on the default class is refused: one class always is.
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    /// New keys of this kind start on it, in place of the class they start on
+    /// now; `null` takes that away from it; absent leaves it as it is.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<QosKeyKind>)]
+    pub mint_default_for: Option<Option<QosKeyKind>>,
 }
 
 /// A deployment setting as the gateways run it.
@@ -165,21 +188,64 @@ fn validate_ttl(ttl: Option<i32>) -> Result<(), ApiError> {
     }
 }
 
-fn validate_name(name: &str) -> Result<&str, ApiError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request("name is required").code(ApiErrorCode::ValidationFailed));
-    }
-    Ok(trimmed)
-}
-
-fn name_taken(e: &sqlx::Error) -> ApiError {
+/// Which unique index refused the write: the name, or a default another
+/// administrator moved at the same moment.
+fn write_refused(e: &sqlx::Error) -> ApiError {
     if super::is_unique_violation(e) {
+        let taken = e.as_database_error().and_then(|db| db.constraint());
+        if matches!(
+            taken,
+            Some("idx_qos_classes_one_default_per_tenant" | "idx_qos_classes_one_mint_default_per_tenant")
+        ) {
+            return ApiError::conflict(
+                "another class became the default at the same time — reload and try again",
+                ApiErrorCode::QosClassStarTaken,
+            );
+        }
         ApiError::conflict("a QoS class with this name already exists", ApiErrorCode::QosClassNameTaken)
     } else {
         tracing::error!("qos class write: {e}");
         ApiError::internal("failed to write QoS class")
     }
+}
+
+/// Takes the defaults a write gives to one class away from the classes that hold
+/// them. It runs before that write, in its transaction: one class at most holds each.
+async fn free_defaults(
+    tx: &mut Scoped,
+    tenant_id: TenantId,
+    keep: Option<Uuid>,
+    is_default: bool,
+    mint_default_for: Option<QosKeyKind>,
+) -> Result<(), ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("move qos class default: {e}");
+        ApiError::internal("failed to write QoS class")
+    };
+    if is_default {
+        sqlx::query(
+            "UPDATE qos_classes SET is_default = false, updated_at = now() \
+             WHERE tenant_id = $1 AND is_default AND id IS DISTINCT FROM $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(keep)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    }
+    if let Some(kind) = mint_default_for {
+        sqlx::query(
+            "UPDATE qos_classes SET mint_default_for = NULL, updated_at = now() \
+             WHERE tenant_id = $1 AND mint_default_for = $2 AND id IS DISTINCT FROM $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(kind)
+        .bind(keep)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// How many workspaces, live keys and route targets name this class.
@@ -207,7 +273,7 @@ async fn reference_counts(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/qos-classes",
+    path = "/",
     tag = "QoS",
     params(PageQuery),
     responses(
@@ -273,7 +339,7 @@ pub(crate) fn deployment_limits(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/qos-classes/deployment-limits",
+    path = "/deployment-limits",
     tag = "QoS",
     responses(
         (status = 200, description = "The hold limits the gateways apply to every class", body = QosDeploymentLimits),
@@ -296,7 +362,7 @@ pub async fn get_qos_deployment_limits(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/qos-classes",
+    path = "/",
     tag = "QoS",
     request_body = CreateQosClassRequest,
     responses(
@@ -311,34 +377,44 @@ pub async fn create_qos_class(
     mut db: TenantConn,
     Json(req): Json<CreateQosClassRequest>,
 ) -> Result<(StatusCode, Json<QosClassRow>), ApiError> {
-    let name = validate_name(&req.name)?;
+    let name = super::given_name(&req.name)?;
     validate_ttl(req.queue_ttl_ms)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("create qos class (transaction): {e}");
+        ApiError::internal("failed to write QoS class")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    free_defaults(&mut tx, tenant_id, None, req.is_default, req.mint_default_for).await?;
 
     // `class_key` is the seed identity; a hand-made class gets its own id there
     // so it can never collide with a builtin the seed ships later.
     let row = sqlx::query_as::<_, QosClassRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO qos_classes \
-           (tenant_id, class_key, name, description, rank, sheddable, queue_ttl_ms, is_builtin) \
-         VALUES ($1, gen_random_uuid()::text, $2, $3, $4, $5, $6, false) \
+           (tenant_id, class_key, name, description, rank, sheddable, queue_ttl_ms, \
+            is_default, mint_default_for, is_builtin) \
+         VALUES ($1, gen_random_uuid()::text, $2, $3, $4, $5, $6, $7, $8, false) \
          RETURNING {CLASS_COLUMNS}"
     )))
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(name)
     .bind(&req.description)
     .bind(req.rank)
     .bind(req.sheddable)
     .bind(req.queue_ttl_ms)
-    .fetch_one(db.conn())
+    .bind(req.is_default)
+    .bind(req.mint_default_for)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| name_taken(&e))?;
+    .map_err(|e| write_refused(&e))?;
+    tx.commit().await.map_err(failed)?;
 
     Ok((StatusCode::CREATED, Json(row)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/qos-classes/{id}",
+    path = "/{id}",
     tag = "QoS",
     params(("id" = Uuid, Path, description = "QoS class id")),
     responses(
@@ -373,7 +449,7 @@ pub async fn get_qos_class(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/qos-classes/{id}",
+    path = "/{id}",
     tag = "QoS",
     params(("id" = Uuid, Path, description = "QoS class id")),
     request_body = UpdateQosClassRequest,
@@ -391,13 +467,27 @@ pub async fn update_qos_class(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateQosClassRequest>,
 ) -> Result<Json<QosClassRow>, ApiError> {
-    let name = req.name.as_deref().map(validate_name).transpose()?;
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
     if let Some(ttl) = req.queue_ttl_ms {
         validate_ttl(ttl)?;
     }
+    let tenant_id = db.tenant_id();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("update qos class (transaction): {e}");
+        ApiError::internal("failed to write QoS class")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    free_defaults(&mut tx, tenant_id, Some(id), req.is_default == Some(true), req.mint_default_for.flatten()).await?;
 
     // An edited builtin stops being seed-owned, exactly as every other seeded
-    // collection: the seed must not overwrite what an admin has changed.
+    // collection: the seed must not overwrite what an admin has changed. Which
+    // class is a default is the tenant's own, never the seed's, so moving one
+    // leaves the class seed-owned.
+    let edits_the_class = req.name.is_some()
+        || req.description.is_some()
+        || req.rank.is_some()
+        || req.sheddable.is_some()
+        || req.queue_ttl_ms.is_some();
     let row = sqlx::query_as::<_, QosClassRow>(sqlx::AssertSqlSafe(format!(
         "UPDATE qos_classes SET \
            name = COALESCE($2, name), \
@@ -405,7 +495,9 @@ pub async fn update_qos_class(
            rank = COALESCE($4, rank), \
            sheddable = COALESCE($5, sheddable), \
            queue_ttl_ms = CASE WHEN $6 THEN $7 ELSE queue_ttl_ms END, \
-           is_builtin = false, \
+           is_default = is_default OR COALESCE($8, false), \
+           mint_default_for = CASE WHEN $9 THEN $10 ELSE mint_default_for END, \
+           is_builtin = is_builtin AND NOT $11, \
            updated_at = now() \
          WHERE id = $1 AND NOT suppressed \
          RETURNING {CLASS_COLUMNS}"
@@ -417,19 +509,29 @@ pub async fn update_qos_class(
     .bind(req.sheddable)
     .bind(req.queue_ttl_ms.is_some())
     .bind(req.queue_ttl_ms.flatten())
-    .fetch_optional(db.conn())
+    .bind(req.is_default)
+    .bind(req.mint_default_for.is_some())
+    .bind(req.mint_default_for.flatten())
+    .bind(edits_the_class)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| name_taken(&e))?
+    .map_err(|e| write_refused(&e))?
     .ok_or_else(|| {
         ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound)
     })?;
 
+    // After the row lock: what is refused is the default as it stands now.
+    if req.is_default == Some(false) && row.is_default {
+        return Err(ApiError::bad_request("one class is always the default: make another class the default instead")
+            .code(ApiErrorCode::ValidationFailed));
+    }
+    tx.commit().await.map_err(failed)?;
     Ok(Json(row))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/qos-classes/{id}",
+    path = "/{id}",
     tag = "QoS",
     params(("id" = Uuid, Path, description = "QoS class id"), DeleteQosClassQuery),
     responses(
@@ -629,171 +731,15 @@ pub async fn delete_qos_class(
     Ok(Json(resp))
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/qos-classes/{id}/actions/set-default",
-    tag = "QoS",
-    params(("id" = Uuid, Path, description = "QoS class id")),
-    responses(
-        (status = 200, description = "Default class set", body = ActionResponse),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn set_default_qos_class(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
-
-    // Clear then set, in one transaction: the partial unique index forbids two
-    // defaults at once, so the clear has to land first.
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("set default qos class (begin): {e}");
-        ApiError::internal("failed to set the default class")
-    })?;
-    sqlx::query(
-        "UPDATE qos_classes SET is_default = false, updated_at = now() \
-         WHERE tenant_id = $1 AND is_default AND id <> $2",
-    )
-    .bind(tenant_id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("clear default qos class: {e}");
-        ApiError::internal("failed to set the default class")
-    })?;
-    let updated = sqlx::query(
-        "UPDATE qos_classes SET is_default = true, updated_at = now() \
-         WHERE id = $1 AND NOT suppressed",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        if super::is_unique_violation(&e) {
-            return ApiError::conflict("another class became the default — reload and try again", ApiErrorCode::QosClassStarTaken);
-        }
-        tracing::error!("set default qos class: {e}");
-        ApiError::internal("failed to set the default class")
-    })?
-    .rows_affected();
-    if updated == 0 {
-        return Err(
-            ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound)
-        );
-    }
-    tx.commit().await.map_err(|e| {
-        tracing::error!("set default qos class (commit): {e}");
-        ApiError::internal("failed to set the default class")
-    })?;
-
-    Ok(Json(ActionResponse::ok().with_message("default class set")))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/qos-classes/{id}/actions/set-mint-default",
-    tag = "QoS",
-    params(("id" = Uuid, Path, description = "QoS class id")),
-    request_body = SetMintDefaultRequest,
-    responses(
-        (status = 200, description = "Mint default set", body = ActionResponse),
-        (status = 400, description = "Unknown kind", body = ApiErrorResponse),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn set_mint_default_qos_class(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-    Json(req): Json<SetMintDefaultRequest>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
-    let kind = match req.kind.as_deref() {
-        None => None,
-        Some(k @ ("interactive" | "automation")) => Some(k.to_string()),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "kind must be \"interactive\", \"automation\" or null",
-            )
-            .code(ApiErrorCode::ValidationFailed));
-        }
-    };
-
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("set mint default (begin): {e}");
-        ApiError::internal("failed to change which new keys start on this class")
-    })?;
-    // Either way this class ends up holding exactly the star asked for; when one
-    // is given, the class that held it loses it first (one star per kind).
-    if let Some(kind) = &kind {
-        sqlx::query(
-            "UPDATE qos_classes SET mint_default_for = NULL, updated_at = now() \
-             WHERE tenant_id = $1 AND mint_default_for = $2 AND id <> $3",
-        )
-        .bind(tenant_id)
-        .bind(kind)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("clear mint default: {e}");
-            ApiError::internal("failed to change which new keys start on this class")
-        })?;
-    }
-    let updated = sqlx::query(
-        "UPDATE qos_classes SET mint_default_for = $2, updated_at = now() \
-         WHERE id = $1 AND NOT suppressed",
-    )
-    .bind(id)
-    .bind(kind.as_deref())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        // Two admins moving the same star at once: the partial unique index
-        // catches the loser, and that is an ordinary conflict the UI can retry,
-        // not a fault.
-        if super::is_unique_violation(&e) {
-            return ApiError::conflict("another class became the default for these keys — reload and try again", ApiErrorCode::QosClassStarTaken);
-        }
-        tracing::error!("set mint default: {e}");
-        ApiError::internal("failed to change which new keys start on this class")
-    })?
-    .rows_affected();
-    if updated == 0 {
-        return Err(
-            ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound)
-        );
-    }
-    tx.commit().await.map_err(|e| {
-        tracing::error!("set mint default (commit): {e}");
-        ApiError::internal("failed to change which new keys start on this class")
-    })?;
-
-    // Minting is admin-side: which class a NEW key gets changes no edge config,
-    // so this is the one class mutation that does not mark the tenant dirty.
-    Ok(Json(ActionResponse::ok().with_message("mint default set")))
-}
-
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn qos_classes_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, post};
-    axum::Router::new()
-        .route("/", get(list_qos_classes).post(create_qos_class))
-        .route("/deployment-limits", get(get_qos_deployment_limits))
-        .route(
-            "/{id}",
-            get(get_qos_class).patch(update_qos_class).delete(delete_qos_class),
-        )
-        .route("/{id}/actions/set-default", post(set_default_qos_class))
-        .route("/{id}/actions/set-mint-default", post(set_mint_default_qos_class))
+pub fn qos_classes_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_qos_classes, create_qos_class))
+        .routes(routes!(get_qos_deployment_limits))
+        .routes(routes!(get_qos_class, update_qos_class, delete_qos_class))
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +806,7 @@ pub(crate) async fn effective_workspace_rank(
 /// they asked for.
 pub(crate) async fn resolve_key_class(
     conn: &mut Scoped,
-    workspace_id: Uuid,
+    workspace_id: WorkspaceId,
     requested: Option<Uuid>,
     authority: ClassAuthority,
 ) -> Result<(Option<Uuid>, bool), ApiError> {
@@ -881,7 +827,7 @@ pub(crate) async fn resolve_key_class(
             ApiError::not_found("QoS class not found", ApiErrorCode::QosClassNotFound)
         );
     };
-    let workspace_rank = effective_workspace_rank(&mut *conn, workspace_id).await?;
+    let workspace_rank = effective_workspace_rank(&mut *conn, workspace_id.uuid()).await?;
     match (workspace_rank, authority) {
         // At most as important as the workspace: anyone who may mint here may ask for it.
         (Some(ws), _) if rank >= ws => Ok((Some(requested), false)),

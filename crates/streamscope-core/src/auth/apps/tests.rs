@@ -11,7 +11,6 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{Registry, TenantConfig, TenantId};
 
 const ISS: &str = "http://adfs.example.com/adfs/services/trust";
 const AUD: &str = "https://ai.example.com";
@@ -202,7 +201,7 @@ fn registry_of(tenants: Vec<(uuid::Uuid, AppsSpec)>) -> Registry {
             apps: Some(Arc::new(TenantApps::compile(spec))),
             ..TenantConfig::default()
         };
-        map.insert(TenantId(tenant), Arc::new(cfg));
+        map.insert(TenantId::from_config(tenant), Arc::new(cfg));
     }
     Registry::new(map)
 }
@@ -651,11 +650,11 @@ const TENANT_ID: uuid::Uuid = uuid::Uuid::from_u128(0xac);
 
 #[test]
 fn an_audience_is_the_tenants_prefix_and_more() {
-    let prefix = audience_prefix("https://ai.example.com/", TENANT_ID);
+    let prefix = audience_prefix("https://ai.example.com/", TenantId::from_config(TENANT_ID));
     assert_eq!(prefix, format!("https://ai.example.com/t/{TENANT_ID}/"));
     assert!(audience_in_tenant(&format!("{prefix}librechat"), &prefix));
     assert!(audience_in_tenant(&format!("{prefix}x"), &prefix));
-    let other_tenant = audience_prefix("https://ai.example.com", uuid::Uuid::from_u128(0xad));
+    let other_tenant = audience_prefix("https://ai.example.com", TenantId::from_config(uuid::Uuid::from_u128(0xad)));
     for other in [
         prefix.clone(),
         prefix.trim_end_matches('/').to_string(),

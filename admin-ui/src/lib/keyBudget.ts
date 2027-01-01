@@ -1,11 +1,14 @@
 import { formatAmount, formatCost, formatPercent } from '#lib/formatters.js';
+import type { components } from '#lib/generated/api-types.js';
 import { m } from '#lib/paraglide/messages.js';
+
+export type BudgetMode = components['schemas']['BudgetMode'];
 
 /** Per-key budget payload shared by the create form, mint form, and edit modal. */
 export interface KeyBudget {
   daily_budget?: number | null;
   monthly_budget?: number | null;
-  budget_mode: string;
+  budget_mode: BudgetMode;
 }
 
 /**
@@ -39,30 +42,22 @@ export function spendVsCap(
   return `${formatAmount(s)} / ${formatAmount(cap)} (${formatPercent(Math.round((s / cap) * 100), 0)})`;
 }
 
-/**
- * Parse a budget input to a positive number, or null when blank/invalid.
- * Accepts `number` too: Svelte coerces `bind:value` on `type="number"` inputs
- * to a number even when the bound state is typed as string.
- */
-function parseCap(v: string | number): number | null {
-  const t = String(v).trim();
-  if (t === '') return null;
-  const n = Number(t);
-  return Number.isFinite(n) && n > 0 ? n : null;
+/** Whether a typed cap can be saved: any amount above 0. */
+export function isValidCap(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
 }
 
 /**
- * Build a budget payload from the raw form fields. Returns `undefined` when no
- * cap is set (an alert-only mode with no cap is meaningless, so it's dropped) —
- * callers treat `undefined` as "no per-key budget".
+ * The per-key budget of a form's fields (`null` = the field is empty). Both
+ * empty is no budget; a cap that is not above 0 is refused, never read as "no
+ * budget": the key would then spend without a limit.
  */
-export function buildKeyBudget(
-  daily: string | number,
-  monthly: string | number,
-  mode: string,
-): KeyBudget | undefined {
-  const d = parseCap(daily);
-  const month = parseCap(monthly);
-  if (d == null && month == null) return undefined;
-  return { daily_budget: d, monthly_budget: month, budget_mode: mode };
+export function readKeyBudget(
+  daily: number | null,
+  monthly: number | null,
+  mode: BudgetMode,
+): { ok: true; budget: KeyBudget | undefined } | { ok: false } {
+  if ([daily, monthly].some((v) => v !== null && !isValidCap(v))) return { ok: false };
+  if (daily === null && monthly === null) return { ok: true, budget: undefined };
+  return { ok: true, budget: { daily_budget: daily, monthly_budget: monthly, budget_mode: mode } };
 }

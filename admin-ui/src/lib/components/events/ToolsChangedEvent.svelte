@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { isSelfScoped, portalWorkspace } from '#lib/selfScoped.js';
   import { fetchToolDefinition } from '#lib/toolDefinitions.js';
@@ -12,7 +13,8 @@
     components['schemas']['ConversationEvent'],
     { type: 'tools_changed' }
   >;
-  type Definition = unknown;
+  /** One side's list: what was read, or that it could not be; `null` before a read, and where the turn had none. */
+  type Side = { definition: unknown } | 'unread' | null;
 
   let { event }: { event: ToolsChangedEvent } = $props();
 
@@ -23,34 +25,32 @@
 
   let expanded = $state(false);
   let loading = $state(false);
-  let previous = $state<Definition | null>(null);
-  let current = $state<Definition | null>(null);
-  let error = $state('');
+  let previous = $state.raw<Side>(null);
+  let current = $state.raw<Side>(null);
 
-  async function fetchDefinition(hash: string): Promise<Definition | null> {
-    const found = await fetchToolDefinition(plane, hash);
-    if (!found) {
-      error = m.event_failed_fetch_tool_def({ hash: hash.slice(0, 8) });
-      return null;
+  const missing = (hash: string | null | undefined, side: Side): hash is string => !!hash && (side === null || side === 'unread');
+
+  /** Reads one side, unless it is held already. */
+  async function sideOf(hash: string | null | undefined, held: Side): Promise<Side> {
+    if (!missing(hash, held)) return held;
+    try {
+      const found = await fetchToolDefinition(plane, hash);
+      return found ? { definition: found.definition ?? null } : 'unread';
+    } catch {
+      return 'unread';
     }
-    return found.definition ?? null;
   }
 
-  async function toggle() {
+  async function read() {
+    if (loading) return;
+    loading = true;
+    [previous, current] = await Promise.all([sideOf(event.previous_hash, previous), sideOf(event.current_hash, current)]);
+    loading = false;
+  }
+
+  function toggle() {
     expanded = !expanded;
-    if (expanded && previous == null && current == null && !loading) {
-      loading = true;
-      error = '';
-      const tasks: Promise<void>[] = [];
-      if (event.previous_hash) {
-        tasks.push(fetchDefinition(event.previous_hash).then((d) => { previous = d; }));
-      }
-      if (event.current_hash) {
-        tasks.push(fetchDefinition(event.current_hash).then((d) => { current = d; }));
-      }
-      await Promise.all(tasks);
-      loading = false;
-    }
+    if (expanded && (missing(event.previous_hash, previous) || missing(event.current_hash, current))) void read();
   }
 
   const label = $derived(
@@ -60,6 +60,16 @@
   );
 </script>
 
+{#snippet list(side: Side, hash: string | null | undefined)}
+  {#if side === 'unread'}
+    <ReadFailure title={m.event_failed_fetch_tool_def({ hash: hash?.slice(0, 8) ?? '' })} error={m.common_load_failed()} onretry={() => void read()} />
+  {:else if side && side.definition != null}
+    <pre class="text-[11px] font-mono whitespace-pre-wrap text-(--text-primary) max-h-64 overflow-auto">{JSON.stringify(side.definition, null, 2)}</pre>
+  {:else}
+    <p class="text-xs text-(--text-tertiary) italic">{m.event_no_tools()}</p>
+  {/if}
+{/snippet}
+
 <div class="flex items-center gap-3 py-1">
   <div class="flex-1 border-t border-dashed border-(--accent)"></div>
   <button
@@ -67,7 +77,7 @@
     class="text-xs text-(--accent) font-medium flex items-center gap-1.5 px-3 py-1 rounded-full bg-(--accent)/10 border border-(--accent) hover:bg-(--accent)/15 transition-colors"
     aria-expanded={expanded}
   >
-    <span class="inline-block text-[10px] transition-transform {expanded ? 'rotate-90' : ''}">&#9654;</span>
+    <span class="inline-block text-xs transition-transform {expanded ? 'rotate-90' : ''}">&#9654;</span>
     {label}
   </button>
   <div class="flex-1 border-t border-dashed border-(--accent)"></div>
@@ -77,29 +87,19 @@
   <div class="rounded-lg border border-dashed border-(--accent) bg-(--accent)/5 overflow-hidden">
     {#if loading}
       <div class="px-3 py-2"><Skeleton variant="text" count={2} /></div>
-    {:else if error}
-      <p class="px-3 py-2 text-xs text-(--error)">{error}</p>
     {:else}
       <div class="grid grid-cols-1 md:grid-cols-2 divide-x divide-(--border)">
         <div class="p-3">
-          <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
+          <p class="text-xs font-semibold text-(--text-secondary) mb-2">
             {event.kind === 'policy_modified' ? m.event_client_sent_available() : m.event_previous_turn()}
           </p>
-          {#if previous != null}
-            <pre class="text-[11px] font-mono whitespace-pre-wrap text-(--text-primary) max-h-64 overflow-auto">{JSON.stringify(previous, null, 2)}</pre>
-          {:else}
-            <p class="text-xs text-(--text-tertiary) italic">{m.event_no_tools()}</p>
-          {/if}
+          {@render list(previous, event.previous_hash)}
         </div>
         <div class="p-3">
-          <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
+          <p class="text-xs font-semibold text-(--text-secondary) mb-2">
             {event.kind === 'policy_modified' ? m.event_after_policy_effective() : m.event_this_turn()}
           </p>
-          {#if current != null}
-            <pre class="text-[11px] font-mono whitespace-pre-wrap text-(--text-primary) max-h-64 overflow-auto">{JSON.stringify(current, null, 2)}</pre>
-          {:else}
-            <p class="text-xs text-(--text-tertiary) italic">{m.event_no_tools()}</p>
-          {/if}
+          {@render list(current, event.current_hash)}
         </div>
       </div>
     {/if}

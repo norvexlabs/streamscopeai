@@ -22,6 +22,7 @@ use sha2::Digest as _;
 use streamscope_core::audit::AskOutcome;
 use streamscope_core::config::tool_rules::RiskResult;
 use streamscope_core::mcp::tokens::{APPROVAL_TTL_SECS, ApprovalStage, StateApproval};
+use streamscope_core::ids::UpstreamId;
 use uuid::Uuid;
 
 use super::modern::{InputResponses, RequestMeta};
@@ -159,9 +160,9 @@ pub(super) fn refused_anyway(state: Option<&StateApproval>, params: Option<&Valu
 }
 
 /// Names one call: what would be sent, and to which tool of which upstream.
-pub(super) fn call_digest(params: Option<&Value>, upstream_id: Uuid, tool: &str) -> String {
+pub(super) fn call_digest(params: Option<&Value>, upstream_id: UpstreamId, tool: &str) -> String {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(upstream_id.as_bytes());
+    hasher.update(upstream_id.uuid().as_bytes());
     hasher.update(tool.as_bytes());
     hasher.update([0]);
     hasher.update(streamscope_core::mcp::tokens::digest_request_params(params));
@@ -484,10 +485,10 @@ mod tests {
         /// Two calls that differ are never one approval.
         #[test]
         fn a_call_is_named_by_all_of_it(a in any::<String>(), b in any::<String>(), tool in "[a-z]{1,8}") {
-            let up = Uuid::from_u128(1);
+            let up = UpstreamId::new(Uuid::from_u128(1));
             let of = |v: &str, up, tool: &str| call_digest(Some(&json!({ "arguments": { "x": v } })), up, tool);
             prop_assert_eq!(a == b, of(&a, up, &tool) == of(&b, up, &tool));
-            prop_assert_ne!(of(&a, up, &tool), of(&a, Uuid::from_u128(2), &tool));
+            prop_assert_ne!(of(&a, up, &tool), of(&a, UpstreamId::new(Uuid::from_u128(2)), &tool));
             prop_assert_ne!(of(&a, up, &tool), of(&a, up, &format!("{tool}x")));
         }
     }

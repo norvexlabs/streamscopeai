@@ -252,7 +252,7 @@
       aria-disabled={!auto && !live}
       title={auto ? (!live ? autoRefresh.heldHereTitle : held ? autoRefresh.pausedTitle : autoRefresh.stopLabel) : live ? autoRefresh.startLabel : autoRefresh.manualTitle}
       aria-label={autoRefresh.name}
-      class="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-r-lg text-[10px] font-medium font-mono transition-colors {auto
+      class="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-r-lg text-xs font-medium font-mono transition-colors {auto
         ? 'text-(--text-secondary) hover:text-(--text-primary)'
         : live
           ? 'text-(--text-tertiary) hover:text-(--text-secondary)'

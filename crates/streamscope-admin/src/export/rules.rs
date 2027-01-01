@@ -5,12 +5,39 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use streamscope_core::audit::AlertLevel;
 use streamscope_core::guardrail::GuardrailCategory;
+use streamscope_core::ids::WorkspaceId;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::audit_store::exports::Finding;
 use crate::conversation::export::ExportLevel;
 use crate::db::tenant::Scoped;
+
+/// Who raises an alert: an expert, or a question of the guardrail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RaiserKind {
+    Expert,
+    Question,
+}
+
+/// One that a rule names. It is the same whatever its name: `name` is what it is
+/// called now, or was called last when it no longer exists.
+#[derive(Debug, Clone, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRaiser {
+    pub kind: RaiserKind,
+    pub id: Uuid,
+    /// Read only.
+    #[serde(default)]
+    pub name: String,
+}
+
+impl PartialEq for ExportRaiser {
+    fn eq(&self, other: &Self) -> bool {
+        (self.kind, self.id) == (other.kind, other.id)
+    }
+}
 
 /// What a rule sends on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -20,9 +47,10 @@ pub enum ExportTrigger {
     Alert {
         /// This level or a more severe one.
         min_level: AlertLevel,
-        /// Only these experts, by axis; empty for every expert.
+        /// Only those these raise; empty for every one, an administrator's
+        /// included.
         #[serde(default)]
-        experts: Vec<String>,
+        raisers: Vec<ExportRaiser>,
     },
     /// The guardrail found something in a request, an answer or fetched
     /// content of the session.
@@ -63,13 +91,13 @@ impl ExportTrigger {
         matches!(self, Self::Alert { .. } | Self::Guardrail { .. } | Self::ToolBlocked {})
     }
 
-    /// Whether an alert of `level` raised by the expert, or the question of the guardrail, named `axis` is one it
-    /// sends on. One an administrator raised has no axis: a rule for named
-    /// experts leaves it out.
-    pub fn on_alert(&self, axis: Option<&str>, level: AlertLevel) -> bool {
+    /// Whether an alert of `level` raised by the expert, or the question of the
+    /// guardrail, `raiser` is one it sends on. One an administrator raised has
+    /// none: a rule that names its raisers leaves it out.
+    pub fn on_alert(&self, raiser: Option<Uuid>, level: AlertLevel) -> bool {
         match self {
-            Self::Alert { min_level, experts } => {
-                severity(level) >= severity(*min_level) && (experts.is_empty() || axis.is_some_and(|axis| experts.iter().any(|e| e == axis)))
+            Self::Alert { min_level, raisers } => {
+                severity(level) >= severity(*min_level) && (raisers.is_empty() || raiser.is_some_and(|id| raisers.iter().any(|r| r.id == id)))
             }
             _ => false,
         }
@@ -82,7 +110,7 @@ impl ExportTrigger {
                 (signal.blocked || !blocked_only) && (categories.is_empty() || categories.contains(category))
             }
             (Self::ToolBlocked {}, Finding::ToolBlocked) => true,
-            (Self::Alert { .. }, Finding::Expert { axis, signal }) => self.on_alert(Some(axis), signal.level.into()),
+            (Self::Alert { .. }, Finding::Question { id, signal, .. }) => self.on_alert(Some(*id), signal.level.into()),
             _ => false,
         }
     }
@@ -270,9 +298,9 @@ impl TenantRules {
     /// level among its rules that asked for it — those of `asked` and, when
     /// `manual`, the manual ones — with the names of their triggers; `None`
     /// when none of them applies any more.
-    pub fn level(&self, workspace: Uuid, destination: Uuid, asked: &[Uuid], manual: bool) -> Option<(ExportLevel, Vec<String>)> {
+    pub fn level(&self, workspace: WorkspaceId, destination: Uuid, asked: &[Uuid], manual: bool) -> Option<(ExportLevel, Vec<String>)> {
         let matching: Vec<&Rule> = self
-            .of(workspace)
+            .of(workspace.uuid())
             .into_iter()
             .filter(|r| r.destination_id == destination && r.sends.session())
             .filter(|r| if r.trigger == (ExportTrigger::Manual {}) { manual } else { asked.contains(&r.id) })
@@ -287,9 +315,9 @@ impl TenantRules {
     /// The level a session of `workspace` linked to one sent to `destination`
     /// at `level` travels at: its own workspace's highest there, and never
     /// more than `level`; `None` when its own workspace sends nothing there.
-    pub fn linked_level(&self, workspace: Uuid, destination: Uuid, level: ExportLevel) -> Option<ExportLevel> {
+    pub fn linked_level(&self, workspace: WorkspaceId, destination: Uuid, level: ExportLevel) -> Option<ExportLevel> {
         let own = self
-            .of(workspace)
+            .of(workspace.uuid())
             .into_iter()
             .filter(|r| r.destination_id == destination && r.sends.session())
             .map(|r| r.level)

@@ -13,11 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use streamscope_core::audit::{ErrorCategory, FailureKind};
 use utoipa::ToSchema;
-use uuid::Uuid;
 
 use super::filters::{AnalyticsFilterBuilder, FAILED};
 use super::grain::Grain;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::routes::AnalyticsScope;
 use crate::routes::audit::AuditKind;
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
@@ -285,7 +284,7 @@ pub struct FailureShare {
 /// The window's failed requests by what became of them.
 pub(crate) async fn totals(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: AuditKind,
@@ -303,7 +302,7 @@ pub(crate) async fn totals(
 /// The window's failed requests, one entry per class, each with its rows.
 pub(crate) async fn shares(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: AuditKind,
@@ -323,7 +322,7 @@ pub(crate) async fn shares(
 /// The failed requests of the window by bucket, of one protocol or of all.
 pub(crate) async fn by_bucket(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
     kind: Option<AuditKind>,
@@ -349,7 +348,7 @@ pub(crate) async fn by_bucket(
     );
     let mut tx = super::begin_without_jit(conn).await?;
     let rows: Vec<(DateTime<Utc>, String, i64)> = filters
-        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid()))
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -364,7 +363,7 @@ pub(crate) async fn by_bucket(
 /// another server had failed or had been refused: failures nobody saw.
 pub(crate) async fn saved_by_failover(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     window: (DateTime<Utc>, DateTime<Utc>),
     scope: &AnalyticsScope,
 ) -> sqlx::Result<i64> {
@@ -382,7 +381,7 @@ pub(crate) async fn saved_by_failover(
         super::filters::AUDIT_LOG_JOIN,
         filters.where_sql()
     );
-    filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id)).fetch_one(&mut *conn).await
+    filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id.as_uuid())).fetch_one(&mut *conn).await
 }
 
 #[cfg(test)]

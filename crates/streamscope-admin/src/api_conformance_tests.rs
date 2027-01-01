@@ -13,12 +13,14 @@
 //! `/api/v1/cli/oauth/*`), whose errors are RFC-shaped, and the edge protocol
 //! (`/api/v2/edge/*`), which only our own edge speaks.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use regex::Regex;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -145,16 +147,6 @@ fn every_security_requirement_names_a_defined_scheme() {
     fail_on(violations, "the only security scheme is `bearer_auth`");
 }
 
-/// `PUT`s whose body is all-optional on purpose: each replaces a whole limit
-/// set, and an absent field means "no limit", not "unchanged".
-const FULL_REPLACE_PUTS: [&str; 5] = [
-    "/api/v1/admin/workspaces/{id}/rate-limits",
-    "/api/v1/admin/workspaces/{id}/member-defaults",
-    "/api/v1/admin/workspaces/{id}/rate-limit-overrides/{user_id}",
-    "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/budget",
-    "/api/v1/portal/workspaces/{id}/members/{uid}/limits",
-];
-
 /// Sign-in and account-creation steps: verbs by nature, addressed by fixed
 /// URLs that browsers, the IdP redirect and invite links already carry.
 const SESSION_VERBS: [&str; 10] = [
@@ -187,9 +179,6 @@ fn a_put_body_that_requires_nothing_is_a_patch() {
     let spec = serde_json::to_value(published_api_doc()).expect("the spec serialises");
     let mut violations = Vec::new();
     for o in operations().into_iter().filter(|o| o.method == "put") {
-        if FULL_REPLACE_PUTS.contains(&o.path.as_str()) {
-            continue;
-        }
         let Some(schema) = request_schema(&spec, &o.op) else { continue };
         let requires_nothing = schema["required"].as_array().is_none_or(|r| r.is_empty());
         if schema["type"] == "object" && requires_nothing {
@@ -476,4 +465,142 @@ async fn a_request_without_a_credential_is_refused_in_the_envelope_exactly_where
     }
     assert!(secured > 300, "only {secured} secured operations were driven");
     fail_on(violations, "the credential fence and the spec must agree");
+}
+
+/// The served routes the spec leaves out, and why.
+const UNDOCUMENTED: &[(&str, &str)] = &[
+    ("/health", "a probe of the deployment"),
+    ("/ready", "a probe of the deployment"),
+    ("/api/docs", "the page that shows the spec"),
+    ("/api/docs/openapi.json", "the spec itself"),
+];
+
+/// Every `(method, path)` the router serves. axum lists its routes nowhere but in its `Debug` text; a
+/// format this cannot read finds too few, which the test below sees.
+fn served(app: &axum::Router) -> BTreeSet<(&'static str, String)> {
+    let text = format!("{app:?}");
+    let table = text.split(", fallback_router: ").next().expect("the first part");
+    let (routes, paths) = table.split_once(", node: Node { paths: {").expect("the routes, then their paths");
+    let entries = |part: &'_ str| -> HashMap<String, String> {
+        part.split("RouteId(")
+            .skip(1)
+            .filter_map(|e| e.split_once("): "))
+            .map(|(id, value)| (id.to_string(), value.to_string()))
+            .collect()
+    };
+    let paths = entries(paths);
+    let mut out = BTreeSet::new();
+    for (id, route) in entries(routes) {
+        let path = paths[&id].split('"').nth(1).expect("a quoted path").to_string();
+        for method in METHODS {
+            if !route.contains(&format!("{method}: None")) {
+                out.insert((method, path.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Every route served is in the spec, or on [`UNDOCUMENTED`] with its reason; and every operation of the
+/// spec is served. A handler routed but never registered would be missing from the API document and from
+/// the console's typed client, and nothing else would say so.
+#[tokio::test]
+async fn the_spec_lists_every_route_served_and_no_other() {
+    let served = served(&build_app(dead_pool_state()));
+    let spec = serde_json::to_value(published_api_doc()).expect("the spec serialises");
+    let documented: BTreeSet<(&str, String)> = spec["paths"]
+        .as_object()
+        .expect("spec has paths")
+        .iter()
+        .flat_map(|(path, item)| METHODS.iter().filter(|m| item.get(**m).is_some()).map(|m| (*m, path.clone())))
+        .collect();
+    assert!(served.len() > 300, "only {} routes were read from the router", served.len());
+
+    // An entry nothing needs any more fails too.
+    let undocumented = UNDOCUMENTED.iter().map(|(path, _)| ("get", (*path).to_string())).collect();
+    let compare = |found: BTreeSet<_>, listed: BTreeSet<_>, is: &str| -> Vec<String> {
+        found.symmetric_difference(&listed).map(|(m, p): &(&str, String)| format!("{} {p}: {is}", m.to_uppercase())).collect()
+    };
+    let mut violations = compare(
+        served.difference(&documented).cloned().collect(),
+        undocumented,
+        "served and not in the spec, or on UNDOCUMENTED without need",
+    );
+    violations.extend(compare(
+        documented.difference(&served).cloned().collect(),
+        BTreeSet::new(),
+        "in the spec and not served",
+    ));
+    fail_on(violations, "the router and the spec must list the same routes");
+}
+
+/// The schemas of the types a macro writes (`audit/category.rs`), which no source line declares.
+const MADE_BY_A_MACRO: [&str; 5] =
+    ["FailedCategory", "InvalidCategory", "RefusedCategory", "StoppedCategory", "ToolCategory"];
+
+/// The names of the types in `source` that have a schema, derived or written by hand, each as the spec calls it.
+fn schema_names(source: &str) -> Vec<String> {
+    static TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        // The attributes and comments of an item, then its name.
+        Regex::new(r"(?m)((?:^[ \t]*(?:#\[(?:[^\[\]]|\[[^\[\]]*\])*\]|//[^\n]*)[ \t]*(?://[^\n]*)?\n)+)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(\w+)")
+            .expect("a valid pattern")
+    });
+    static DERIVED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"derive\([^)]*\bToSchema\b").expect("a valid pattern"));
+    static RENAMED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"schema\((?:[^)]*,\s*)?as\s*=\s*(\w+)").expect("a valid pattern"));
+    static BY_HAND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*impl (?:utoipa::)?ToSchema for (\w+)").expect("a valid pattern"));
+    TYPE.captures_iter(source)
+        .filter(|c| DERIVED.is_match(&c[1]))
+        .map(|c| RENAMED.captures(&c[1]).map_or_else(|| c[2].to_string(), |r| r[1].to_string()))
+        .chain(BY_HAND.captures_iter(source).map(|c| c[1].to_string()))
+        .collect()
+}
+
+/// Every `.rs` file of the workspace's crates.
+fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("a readable folder").map(|e| e.expect("an entry").path()) {
+        if entry.is_dir() {
+            sources(&entry, out);
+        } else if entry.extension().is_some_and(|e| e == "rs") {
+            out.push(entry);
+        }
+    }
+}
+
+/// No two types share a schema name. The spec holds one schema for a name and says nothing of the
+/// other, so every field of the second type would be published with the shape of the first.
+#[test]
+fn every_schema_name_belongs_to_one_type() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates folder");
+    let mut files = Vec::new();
+    for krate in std::fs::read_dir(crates).expect("a readable folder") {
+        let src = krate.expect("an entry").path().join("src");
+        if src.is_dir() {
+            sources(&src, &mut files);
+        }
+    }
+    let mut named: BTreeMap<String, Vec<String>> =
+        MADE_BY_A_MACRO.iter().map(|name| ((*name).to_string(), vec!["a macro".to_string()])).collect();
+    for file in &files {
+        for name in schema_names(&std::fs::read_to_string(file).expect("a readable file")) {
+            named.entry(name).or_default().push(file.strip_prefix(crates).expect("under crates").display().to_string());
+        }
+    }
+    let shared = named.iter().filter(|(_, at)| at.len() > 1).map(|(name, at)| format!("{name}: {}", at.join(", "))).collect();
+    fail_on(shared, "give each type a schema name of its own: another name, or `#[schema(as = …)]`");
+
+    // The scan reads every form a type is written in: each schema the spec publishes was found.
+    let spec = serde_json::to_value(crate::api_doc()).expect("the spec serialises");
+    let unseen: Vec<String> = spec["components"]["schemas"]
+        .as_object()
+        .expect("the spec has schemas")
+        .keys()
+        .filter(|name| !["i64", "u64"].contains(&name.as_str()))
+        // A generic type's schema is named after the type and its parameters.
+        .filter(|name| !named.contains_key(name.split('_').next().unwrap_or(name)))
+        .cloned()
+        .collect();
+    fail_on(unseen, "a published schema whose type the scan did not find");
 }

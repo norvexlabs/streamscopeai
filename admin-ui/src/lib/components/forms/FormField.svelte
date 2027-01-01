@@ -1,8 +1,6 @@
 <script lang="ts">
-  // Canonical label + control + helper-text triple. Adopt instead of
-  // hand-rolling the `<label class="block text-xs uppercase tracking-wider …">`
-  // + `<p class="text-[10px] text-(--text-secondary) mt-1">` pair on every
-  // form field. Pair with TextInput / SelectInput / NumberInput / TextArea —
+  // Canonical label + control + helper-text triple, for every form field, never
+  // a `<label>` and a `<p>` of your own. Pair with TextInput / SelectInput / NumberInput / TextArea —
   // pass the control's `id` as `for` so clicking the label focuses it.
   import type { Snippet } from 'svelte';
 
@@ -48,13 +46,13 @@
 <div class={cls} {@attach describeControl}>
   {#if forId}
     <label
-      class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1"
+      class="block text-xs font-medium text-(--text-secondary) mb-1"
       for={forId}
     >
       {label}{#if hint}{' '}{@render hint()}{/if}
     </label>
   {:else}
-    <span class="block text-xs uppercase tracking-wider text-(--text-secondary) mb-1">
+    <span class="block text-xs font-medium text-(--text-secondary) mb-1">
       {label}{#if hint}{' '}{@render hint()}{/if}
     </span>
   {/if}
@@ -63,9 +61,9 @@
     <p id="{uid}-error" class="text-xs text-(--error-text) mt-1">{error}</p>
   {:else if help}
     {#if typeof help === 'string'}
-      <p class="text-[10px] text-(--text-secondary) mt-1">{help}</p>
+      <p class="text-xs text-(--text-tertiary) mt-1">{help}</p>
     {:else}
-      <p class="text-[10px] text-(--text-secondary) mt-1">{@render help()}</p>
+      <p class="text-xs text-(--text-tertiary) mt-1">{@render help()}</p>
     {/if}
   {/if}
 </div>

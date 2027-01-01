@@ -4,6 +4,7 @@
   import SourceLink from '#lib/components/SourceLink.svelte';
   import RefreshButton from '#lib/components/RefreshButton.svelte';
   import { page } from '$app/state';
+  import { fetchAllPages } from '#lib/api-helpers.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { isLiveView } from '#lib/liveViews.js';
   import { isPlatformOperator } from '#lib/home.js';
@@ -15,6 +16,7 @@
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
   import CommandPalette from '#lib/components/nav/CommandPalette.svelte';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
   import ThemeButton from '#lib/components/ThemeButton.svelte';
@@ -70,15 +72,17 @@
   async function loadWorkspaces() {
     const tenant = slug;
     const gen = ++workspacesGen;
-    const { data: res } = await adminApi
-      .GET('/api/v1/admin/workspaces', { params: { query: { limit: 200 } } })
-      .catch(() => ({ data: null }));
+    // Every page of them: "all workspaces" is sent as this list, so one that is
+    // missing here is missing from every figure.
+    const all = await fetchAllPages((offset, limit) =>
+      adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }),
+    ).catch(() => null);
     // Only the latest read lands — never an older one, nor one for a tenant
     // since left. A failed read keeps the list: an empty one means "every
     // workspace, the agent's included", which would silently widen every
     // scoped query (another tenant's list is never read here — `TenantHeld`).
-    if (gen !== workspacesGen || tenant !== slug || !res) return;
-    const lite = res.items.map((w) => ({
+    if (gen !== workspacesGen || tenant !== slug || !all) return;
+    const lite = all.map((w) => ({
       id: w.id,
       name: w.name,
       role: w.role,
@@ -173,14 +177,14 @@
       {#if !collapsed}
         <div class="overflow-hidden whitespace-nowrap flex-1">
           <h1 class="text-lg font-bold text-(--text-primary) leading-tight">Streamscope AI</h1>
-          <p class="text-[10px] text-(--text-secondary) leading-tight">{m.console_layout_subtitle()}</p>
+          <p class="text-xs text-(--text-secondary) leading-tight">{m.console_layout_subtitle()}</p>
         </div>
       {/if}
     </div>
 
     <!-- Scrollable body: nav tree, over a footer that stays in sight -->
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
-      <CommandPalette nav={filteredNav} {collapsed} />
+      <CommandPalette nav={filteredNav} viewer={{ isSystemTenant, isSuperAdmin: !!data.user?.is_super_admin }} {collapsed} />
       <SidebarNav nav={filteredNav} {collapsed} />
     </div>
     <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
@@ -213,13 +217,10 @@
            for a screen with room to spare, and for a screen reader. -->
       <div class="flex flex-wrap items-center gap-2 max-[115rem]:**:data-scope-caption:sr-only">
         {#if data.user?.role === 'read_only'}
-          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium text-(--warning-text) bg-(--warning-bg) border border-(--warning-border)" title={m.console_layout_read_only_title()}>
-            <Icon name="lock" size="sm" tone="warning" />
-            {m.common_read_only()}
-          </span>
+          <StatusChip label={m.common_read_only()} icon="lock" tone="warning" title={m.console_layout_read_only_title()} />
         {/if}
         {#if syncStatus}
-          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium {syncStatus.all_synced ? 'text-(--success)' : 'text-(--warning)'}" title={m.console_layout_sync_title()}>
+          <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium {syncStatus.all_synced ? 'text-(--success)' : 'text-(--warning)'}" title={m.console_layout_sync_title()}>
             <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
             <span class={{ 'max-[115rem]:sr-only': syncStatus.all_synced }}>{syncStatus.all_synced ? m.console_layout_synced() : m.console_layout_syncing()}</span>
           </span>
@@ -256,7 +257,7 @@
             <div class="flex flex-col">
               <span class="text-sm text-(--text-primary) font-medium leading-tight">{data.user.email.split('@')[0] || data.user.email}</span>
               {#if data.user.tenant_name}
-                <span class="text-[10px] text-(--text-secondary) leading-tight">{data.user.tenant_name}</span>
+                <span class="text-xs text-(--text-secondary) leading-tight">{data.user.tenant_name}</span>
               {/if}
             </div>
           </div>

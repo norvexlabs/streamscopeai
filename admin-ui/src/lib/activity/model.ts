@@ -122,6 +122,15 @@ function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeIn
 
 const bySession = (events: readonly Ev[]): Map<string, Ev[]> => Map.groupBy(events, (e) => e.at.session ?? sessionNode(null));
 
+/** The nodes of a session and of its sub-agents, theirs included. */
+export function familyOf(session: string, sessions: ActivityResponse['sessions']): ReadonlySet<string> {
+  const under = Map.groupBy(sessions, (s) => s.parent_session_id);
+  const family = new Set([session]);
+  // A set visits what is added to it on the way, and holds each once: a loop of links ends.
+  for (const id of family) for (const s of under.get(id) ?? []) family.add(s.session_id);
+  return new Set([...family].map(sessionNode));
+}
+
 /** A session reads by its first message; one of calls alone, by what it called. */
 function nameSessions(events: readonly Ev[], nodes: Map<string, NodeInfo>, titles: ReadonlyMap<string, string>) {
   for (const [id, own] of bySession(events)) {

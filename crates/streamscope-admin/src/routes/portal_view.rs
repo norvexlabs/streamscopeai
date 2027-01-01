@@ -11,7 +11,9 @@
 //!   (`client_access_profiles::SESSION_ALERTS_SHOWN` and its siblings), per
 //!   row, so one workspace's choice is never overruled by another the member
 //!   belongs to, else that of the guardrail and the tool rules. Which expert
-//!   raised it and what it wrote never reach a member. Session linkage is not a
+//!   raised it and what it wrote reach a member only for a session of their own,
+//!   through the list of what was found (`audit_store::findings::of_session`),
+//!   where the alerts are shown; its score never does. Session linkage is not a
 //!   finding and stays.
 //! - [`WithoutContent`], for a member whose conversation content is hidden
 //!   (`HiddenPages::content_hidden`): a request-list row keeps its metadata —
@@ -57,7 +59,8 @@ impl MemberView for SessionSummary {
     }
 }
 
-/// Its finding is chosen as [`SessionSummary`]'s; the experts' own text is not theirs.
+/// Its finding is chosen as [`SessionSummary`]'s. The experts' own text is left
+/// out: the list of what was found carries it, where the workspace shows it.
 impl MemberView for ConversationResponse {
     fn for_member(mut self) -> Self {
         (self.alert_level, self.alert_expert_axis, self.alert_note) = (None, None, None);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { formatErrorCategory } from '#lib/failures.js';
   import { isSelfScoped, portalWorkspace, sessionHref, workspaceQuery } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
@@ -28,6 +28,10 @@
   import A2aCallEvent from '#lib/components/events/A2aCallEvent.svelte';
   import { RULE_ACTIONS } from '#lib/toolRuleWords.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
 
   type A2aAuditLogEntry = components['schemas']['A2aAuditLogEntry'];
   type ConversationEvent = components['schemas']['ConversationEvent'];
@@ -58,34 +62,45 @@
   // canonical blocks. Fetched on mount — the drawer only renders when the row is
   // already expanded, and the payload is small.
   let callEvent = $state<A2aCallEventShape | null>(null);
-  let traceError = $state(false);
+  /** The gateway kept no content of this call. */
+  let noContent = $state(false);
+  /** Why the content could not be read. */
+  let unread = $state('');
   let showRaw = $state(false);
 
-  $effect(() => {
-    let cancelled = false;
+  // Only the latest read is kept: the answer for a row that is gone is dropped.
+  let gen = 0;
+  async function loadCall(requestId: string) {
+    const mine = ++gen;
     callEvent = null;
-    traceError = false;
-    void (async () => {
+    noContent = false;
+    unread = '';
+    try {
       const { data, error } = selfScoped
         ? await portalApi.GET('/api/v1/portal/audit/{request_id}', {
-            params: { path: { request_id: row.request_id }, query: workspaceQuery(viewedWorkspace()) },
+            params: { path: { request_id: requestId }, query: workspaceQuery(viewedWorkspace()) },
           })
         : await adminApi.GET('/api/v1/admin/traces/{request_id}', {
-            params: { path: { request_id: row.request_id }, query: { format: 'parsed_raw' } },
+            params: { path: { request_id: requestId }, query: { format: 'parsed_raw' } },
           });
-      if (cancelled) return;
+      if (mine !== gen) return;
       const ev = data?.events?.find(
         (e): e is A2aCallEventShape => e.type === 'a2a_call',
       );
-      if (error || !ev) {
-        traceError = true;
-      } else {
-        // The drawer's own header owns the policy ledger and guardrail banners,
-        // so the shared event renders content only — no duplicate banners.
-        callEvent = { ...ev, guardrails: [], blocked: null };
-      }
-    })();
-    return () => { cancelled = true; };
+      // The drawer's own header owns the policy ledger and guardrail banners,
+      // so the shared event renders content only — no duplicate banners.
+      if (ev) callEvent = { ...ev, guardrails: [], blocked: null };
+      else if (data || extractErrorCode(error) === 'audit_record_not_found') noContent = true;
+      else unread = extractError(error, m.common_load_failed());
+    } catch (e: unknown) {
+      if (mine === gen) unread = extractError(e, m.common_load_failed());
+    }
+  }
+
+  $effect(() => {
+    const id = row.request_id;
+    untrack(() => void loadCall(id));
+    return () => { gen++; };
   });
 
   let hasRaw = $derived(!!(row.params || row.result || row.stream_events));
@@ -206,8 +221,8 @@
       {#each policyFindings as p, i (i)}
         <div class="flex items-center gap-2">
           <StatusPill tone={p.action === 'block' && !p.not_applied ? 'error' : 'warning'}>{RULE_ACTIONS[p.action as keyof typeof RULE_ACTIONS] ?? p.action}</StatusPill>
-          {#if p.not_applied}<span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>{/if}
-          <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">{p.phase === 'response' ? m.audit_detail_response() : m.audit_detail_request()}</span>
+          {#if p.not_applied}<TagBadge color="amber">{m.conv_not_applied()}</TagBadge>{/if}
+          <span class="text-xs text-(--text-tertiary)">{p.phase === 'response' ? m.audit_detail_response() : m.audit_detail_request()}</span>
           {#if p.rule_id && selfScoped}
             <span class="font-mono text-[11px] text-(--text-primary)">{p.rule_id}</span>
           {:else if p.rule_id}
@@ -221,7 +236,7 @@
         </div>
         {#if p.would_rewrite && p.would_rewrite.length > 0}
           <div class="pl-2 space-y-1">
-            <div class="text-[10px] font-semibold uppercase tracking-wider text-(--warning)">{m.browse_detail_would_rewrite()}</div>
+            <div class="text-xs font-semibold text-(--warning)">{m.browse_detail_would_rewrite()}</div>
             {#each p.would_rewrite as w, j (j)}
               <div class="font-mono text-[11px]">
                 <span class="text-(--text-tertiary)">{w.pointer}</span>
@@ -230,7 +245,7 @@
             {/each}
           </div>
         {:else if p.would_rewrite_omitted_bytes}
-          <div class="pl-2 text-[10px] text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(p.would_rewrite_omitted_bytes) })}</div>
+          <div class="pl-2 text-xs text-(--warning)">{m.browse_detail_would_rewrite_omitted({ size: formatNumber(p.would_rewrite_omitted_bytes) })}</div>
         {/if}
       {/each}
     </div>
@@ -244,11 +259,12 @@
   <!-- ─── The call, rendered as a conversation ─────────────────────── -->
   <div class="space-y-2 pt-3 border-t border-(--border)">
     <div class="flex items-center justify-between">
-      <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.event_a2a_message()} · {m.event_a2a_reply()}</p>
+      <p class="text-xs font-semibold text-(--text-secondary)">{m.event_a2a_message()} · {m.event_a2a_reply()}</p>
       {#if hasRaw}
         <button
           onclick={() => (showRaw = !showRaw)}
-          class="px-2 py-0.5 rounded-sm text-[10px] font-medium transition-colors {showRaw ? 'bg-(--accent) text-(--accent-fg)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
+          aria-pressed={showRaw}
+          class="px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {showRaw ? 'bg-(--bg-elevated) text-(--text-primary)' : 'text-(--text-secondary) hover:text-(--text-primary)'}"
         >JSON</button>
       {/if}
     </div>
@@ -271,13 +287,12 @@
       </div>
     {:else if callEvent}
       <A2aCallEvent event={callEvent} defaultExpanded />
-    {:else if traceError}
+    {:else if unread}
+      <ReadFailure title={m.audit_detail_content_err_load()} error={unread} onretry={() => void loadCall(row.request_id)} />
+    {:else if noContent}
       <p class="text-xs text-(--text-secondary) py-3 text-center">{m.audit_detail_no_content()}</p>
     {:else}
-      <div class="flex items-center gap-2 text-xs text-(--text-secondary) py-3 justify-center">
-        <div class="w-3 h-3 border border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-        {m.audit_detail_loading_trace()}
-      </div>
+      <Skeleton variant="text" count={4} />
     {/if}
   </div>
 
@@ -285,7 +300,7 @@
     <div class="pt-2 border-t border-(--border)">
       <a
         href={sessionHref(slug, page.url.pathname, row.session_id, viewedWorkspace())}
-        class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
+        class="btn-secondary inline-block"
       >
         {m.audit_detail_view_session()}
       </a>

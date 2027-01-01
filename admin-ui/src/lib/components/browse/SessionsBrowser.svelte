@@ -32,6 +32,7 @@
   import RunRow from '#lib/components/browse/RunRow.svelte';
   import SessionListHead from '#lib/components/browse/SessionListHead.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
@@ -75,6 +76,8 @@
   let apps = $state<Map<string, { name?: string }>>(new Map());
   let experts = $state<{ id: string; name: string }[]>([]);
   let loading = $state(true);
+  /** Why the list asked for was not read: said in its place, never as an empty list. */
+  let error = $state('');
   // A refresh keeps what is shown; a filter or page change shows the skeleton.
   const view = useRefreshView(() => loading);
 
@@ -116,11 +119,10 @@
   const userFilter = $derived(p.filtersByUser(scope));
 
   usePeriodicLoad(async () => {
-    try {
-      [apps, experts] = await Promise.all([p.apps(), p.experts()]);
-    } catch (e) {
-      toast.error(extractError(e));
-    }
+    // Without them the list is still right: ids stand for the names.
+    const read = await p.options().catch((e: unknown) => ({ error: e }) as Awaited<ReturnType<typeof p.options>>);
+    if (read.data) ({ apps, experts } = read.data);
+    else toast.error(m.browse_filters_err_load(), { body: extractError(read.error) });
     await loadSessions();
     filters.arm();
     filters.pushToUrl();
@@ -160,6 +162,17 @@
   // read it, never the filter boxes, whose text may not be applied yet.
   let asked = $state.raw<{ q: SessionFilterQuery; scope: Record<string, string>; linked?: string }>({ q: {}, scope: {} });
 
+  /** A failed refresh keeps what the page showed, and says so once. */
+  function notRead(e: unknown) {
+    const reason = extractError(e, m.common_load_failed());
+    if (view.refreshing) {
+      if (!error) toast.error(m.browse_refresh_failed(), { body: reason });
+      return;
+    }
+    error = reason;
+    sessions = [];
+  }
+
   // Monotonic load token: only the latest load writes.
   let loadGen = 0;
   async function loadSessions() {
@@ -176,10 +189,9 @@
       if (gen !== loadGen) return;
       nested = nests(q.linked);
       if (err) {
-        toast.error(extractError(err));
-        // A failed refresh keeps the list it showed.
-        if (!view.refreshing) { sessions = []; }
+        notRead(err);
       } else {
+        error = '';
         sessions = pager.absorbOffset(data);
         // A refresh keeps what is open and still shown, read again; a flat
         // list shows nothing under a row.
@@ -188,8 +200,7 @@
         for (const row of open) void loadChildren(row);
       }
     } catch (e) {
-      toast.error(extractError(e));
-      if (gen === loadGen && !view.refreshing) { sessions = []; }
+      if (gen === loadGen) notRead(e);
     } finally {
       if (gen === loadGen) loading = false;
     }
@@ -414,6 +425,8 @@
     <div class="card p-4">
       <Skeleton variant="row" count={8} height="3rem" />
     </div>
+  {:else if error}
+    <ReadFailure title={m.browse_sessions_err_load()} {error} onretry={() => void loadSessions()} />
   {:else}
     <div class="card @container overflow-hidden">
       <div class="divide-y divide-(--border)">
@@ -427,6 +440,9 @@
         <EmptyState title={filters.values.expert_id || filters.values.expert_result || filters.values.expert_found ? m.browse_expert_empty_title() : m.browse_sessions_empty_title()} body={m.browse_sessions_empty_body()}>
           {#snippet icon()}
             <Icon name="chat" size="lg" tone="neutral" />
+          {/snippet}
+          {#snippet action()}
+            <button type="button" onclick={clearFilters} class="btn-secondary">{m.browse_clear_filters()}</button>
           {/snippet}
         </EmptyState>
       {/if}

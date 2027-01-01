@@ -22,6 +22,7 @@ const BY_CODE: Record<string, () => string> = {
   read_only_account: m.error_read_only_account,
   user_inactive: m.error_user_inactive,
   account_not_found: m.error_account_not_found,
+  password_too_short: m.account_err_short,
   cannot_delete_self: m.error_cannot_delete_self,
   key_not_found: m.error_key_not_found,
   key_already_revoked: m.error_key_already_revoked,

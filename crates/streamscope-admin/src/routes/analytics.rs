@@ -10,6 +10,7 @@ use crate::db::Global;
 use std::collections::HashMap;
 use streamscope_core::api::domain_request::DomainToolSummary;
 use streamscope_core::api::sse::ApiVersion;
+use streamscope_core::ids::WorkspaceId;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -21,6 +22,8 @@ use super::drill::DrillDown;
 use uuid::Uuid;
 
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::sql_pattern::{contains_pattern, prefix_pattern, search_text};
 use super::{ApiError, ApiErrorResponse};
@@ -31,7 +34,7 @@ use crate::audit_store::grain::Grain;
 use crate::audit_store::analytics::{
     a2a as a2a_store, mcp as mcp_store, tools as tools_store, usage, web as web_store,
 };
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::routes::{
     AnalyticsScope, SpendBreakdown,
     SpendTotal, TimeWindow, WindowQuery, WindowWorkspacesQuery,
@@ -179,7 +182,7 @@ pub struct UsageSummary {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/overview",
+    path = "/analytics/overview",
     tag = "Analytics",
     params(UsageQuery),
     responses(
@@ -195,7 +198,7 @@ pub async fn usage_summary(
 ) -> Result<Json<UsageSummary>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::usage_summary(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -318,7 +321,7 @@ pub struct BreakdownEntry {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/breakdown",
+    path = "/analytics/breakdown",
     tag = "Analytics",
     params(BreakdownQuery),
     responses(
@@ -335,7 +338,7 @@ pub async fn usage_breakdown(
 ) -> Result<Json<UsageBreakdown>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let group_by = query.by.unwrap_or_default();
     usage::usage_breakdown(db.conn(), tenant_id, start_ts, end_ts, scope, group_by, query.sort_by.unwrap_or_default()).await.map(Json)
 }
@@ -516,222 +519,6 @@ pub struct ProfileCoverage {
     pub top_unprofiled: Vec<UnprofiledTool>,
 }
 
-// ── App Registry ─────────────────────────────────────────────────────────
-
-/// Metadata for a known AI coding client.
-#[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]
-pub struct AppInfo {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub url: String,
-    /// Whether this entry is built-in (true) or user-defined (false).
-    #[serde(default)]
-    pub builtin: bool,
-    /// User-Agent substrings used for detection (case-insensitive).
-    #[serde(default)]
-    pub ua_patterns: Vec<String>,
-    /// Referer domain substrings used for detection (case-insensitive).
-    #[serde(default)]
-    pub referer_patterns: Vec<String>,
-    /// Substrings of the opening of the system prompt (case-insensitive), tried
-    /// only when no header named the app. Each is at least
-    /// `MIN_PROMPT_PATTERN_CHARS` characters: it is tried against every
-    /// unclassified request, so a short one would claim other clients' traffic.
-    #[serde(default)]
-    pub prompt_patterns: Vec<String>,
-}
-
-/// One `apps` table row (the storage projection of [`AppInfo`]).
-#[derive(sqlx::FromRow)]
-struct AppRow {
-    app_key: String,
-    name: String,
-    description: String,
-    url: String,
-    is_builtin: bool,
-    ua_patterns: Vec<String>,
-    referer_patterns: Vec<String>,
-    prompt_patterns: Vec<String>,
-}
-
-impl From<AppRow> for AppInfo {
-    fn from(r: AppRow) -> Self {
-        AppInfo {
-            id: r.app_key,
-            name: r.name,
-            description: r.description,
-            url: r.url,
-            builtin: r.is_builtin,
-            ua_patterns: r.ua_patterns,
-            referer_patterns: r.referer_patterns,
-            prompt_patterns: r.prompt_patterns,
-        }
-    }
-}
-
-/// Load the tenant's live (non-suppressed) app registry from the `apps` table.
-///
-/// The DB is the single source of truth — seeded from `seeds/apps/` at tenant
-/// creation, synced on startup. RLS-scoped via the tenant connection.
-async fn merged_app_registry(executor: &mut Scoped) -> Vec<AppInfo> {
-    match sqlx::query_as::<_, AppRow>(
-        "SELECT app_key, name, description, url, is_builtin, ua_patterns, referer_patterns, prompt_patterns \
-         FROM apps WHERE NOT suppressed ORDER BY app_key",
-    )
-    .fetch_all(executor)
-    .await
-    {
-        Ok(rows) => rows.into_iter().map(AppInfo::from).collect(),
-        Err(e) => {
-            tracing::warn!("failed to query apps: {e}");
-            vec![]
-        }
-    }
-}
-
-/// Load the app registry for the config snapshot, tenant bound explicitly
-/// (defense-in-depth on top of RLS). Best-effort: an error yields an empty set
-/// (app attribution degrades gracefully — it never blocks a request).
-pub(crate) async fn load_apps_snapshot(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-) -> Vec<AppInfo> {
-    match sqlx::query_as::<_, AppRow>(
-        "SELECT app_key, name, description, url, is_builtin, ua_patterns, referer_patterns, prompt_patterns \
-         FROM apps WHERE tenant_id = $1 AND NOT suppressed ORDER BY app_key",
-    )
-    .bind(tenant_id)
-    .fetch_all(&mut *conn)
-    .await
-    {
-        Ok(rows) => rows.into_iter().map(AppInfo::from).collect(),
-        Err(e) => {
-            tracing::warn!(%tenant_id, "failed to load apps for snapshot: {e}");
-            vec![]
-        }
-    }
-}
-
-/// Refuse a prompt pattern shorter than `MIN_PROMPT_PATTERN_CHARS` (after
-/// trimming): it is tried against the opening of every request no header named,
-/// so "you are" would attribute every other client's traffic to this app.
-fn validate_prompt_patterns(apps: &[AppInfo]) -> Result<(), ApiError> {
-    use streamscope_core::middleware::attribution::MIN_PROMPT_PATTERN_CHARS;
-    for a in apps {
-        if let Some(p) = a
-            .prompt_patterns
-            .iter()
-            .find(|p| p.trim().chars().count() < MIN_PROMPT_PATTERN_CHARS)
-        {
-            return Err(ApiError::bad_request(format!(
-                "app '{}': prompt pattern {p:?} is shorter than {MIN_PROMPT_PATTERN_CHARS} characters",
-                a.id
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Full-array replace of the tenant's app registry from a settings PATCH payload
-/// (the only apps-edit surface). Each incoming app is upserted; an app that came
-/// from the seed (`seeded` or still builtin) and is no longer in the array is
-/// soft-deleted (`suppressed=true`, so seed-sync won't resurrect it) and a user
-/// app no longer in the array is removed outright.
-/// Runs inside the caller's settings transaction (multiple statements, no lock —
-/// concurrent edits to different rows never contend).
-pub(crate) async fn replace_apps(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    apps: &[AppInfo],
-) -> Result<(), ApiError> {
-    validate_prompt_patterns(apps)?;
-    // Only the seed makes an app builtin: a request may hand one to the admin
-    // (`builtin: false`, an edit) but never make one — a new app, or a deleted
-    // one re-added, is the admin's, and an existing app's flag can only be
-    // lowered.
-    for a in apps {
-        sqlx::query(
-            "INSERT INTO apps \
-               (tenant_id, app_key, name, description, url, is_builtin, ua_patterns, referer_patterns, prompt_patterns, suppressed) \
-             VALUES ($1, $2, $3, $4, $5, false, $7, $8, $9, false) \
-             ON CONFLICT (tenant_id, app_key) DO UPDATE SET \
-               name = EXCLUDED.name, description = EXCLUDED.description, url = EXCLUDED.url, \
-               is_builtin = apps.is_builtin AND NOT apps.suppressed AND $6, ua_patterns = EXCLUDED.ua_patterns, \
-               referer_patterns = EXCLUDED.referer_patterns, prompt_patterns = EXCLUDED.prompt_patterns, \
-               suppressed = false, updated_at = now()",
-        )
-        .bind(tenant_id)
-        .bind(&a.id)
-        .bind(&a.name)
-        .bind(&a.description)
-        .bind(&a.url)
-        .bind(a.builtin)
-        .bind(&a.ua_patterns)
-        .bind(&a.referer_patterns)
-        .bind(&a.prompt_patterns)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("apps upsert: {e}");
-            ApiError::internal("failed to update settings")
-        })?;
-    }
-    let keys: Vec<String> = apps.iter().map(|a| a.id.clone()).collect();
-    sqlx::query(
-        "UPDATE apps SET suppressed = true, updated_at = now() \
-         WHERE tenant_id = $1 AND seeded AND NOT suppressed AND app_key <> ALL($2)",
-    )
-    .bind(tenant_id)
-    .bind(&keys)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("apps suppress-missing: {e}");
-        ApiError::internal("failed to update settings")
-    })?;
-    sqlx::query(
-        "DELETE FROM apps WHERE tenant_id = $1 AND NOT seeded AND app_key <> ALL($2)",
-    )
-    .bind(tenant_id)
-    .bind(&keys)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("apps delete-missing: {e}");
-        ApiError::internal("failed to update settings")
-    })?;
-    Ok(())
-}
-
-/// GET /analytics/apps — returns the merged registry of known + custom AI clients.
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/analytics/apps",
-    tag = "Analytics",
-    params(super::PageQuery),
-    responses(
-        (status = 200, description = "Paginated registry of known AI client apps", body = super::TotalPage<AppInfo>),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_apps(
-    mut db: TenantConn,
-    Query(page): Query<super::PageQuery>,
-) -> Json<super::TotalPage<AppInfo>> {
-    let all = merged_app_registry(db.conn()).await;
-    let total = all.len() as i64;
-    let (limit, offset) = page.resolve();
-    let start = offset.max(0) as usize;
-    let end = (start + limit as usize).min(all.len());
-    let items = if start < all.len() { all[start..end].to_vec() } else { Vec::new() };
-    Json(super::TotalPage::new(items, limit, offset, total))
-}
-
 // ── Tool Inventory ───────────────────────────────────────────────────────
 
 // Re-export shared matching from streamscope-core.
@@ -874,7 +661,7 @@ pub struct TransformStatEntry {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/transforms",
+    path = "/analytics/transforms",
     tag = "Analytics",
     params(TransformStatsQuery),
     responses(
@@ -898,7 +685,7 @@ pub async fn transform_stats(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/tools",
+    path = "/analytics/tools",
     tag = "Analytics",
     params(ToolInventoryQuery),
     responses(
@@ -914,7 +701,7 @@ pub async fn tool_inventory(
 ) -> Result<Json<ToolInventoryResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     tools_store::tool_inventory_impl(
         db.conn(),
         tenant_id,
@@ -1190,7 +977,7 @@ pub struct ToolInvocation {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-calls",
+    path = "/tool-calls",
     tag = "Analytics",
     params(ToolCallsQuery),
     responses(
@@ -1452,7 +1239,7 @@ async fn collect_tool_invocations(
     // start/end.
     let default_days = if query.request_id.is_some() { 365 } else { 1 };
     let (start_ts, end_ts) = query.time_window().resolve(default_days)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // The term once: its contains-pattern, its prefix pattern, and (below) the
     // folded text the per-call filter tests.
@@ -2079,7 +1866,7 @@ pub struct TimeseriesResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/timeseries",
+    path = "/analytics/timeseries",
     tag = "Analytics",
     params(TimeseriesQuery),
     responses(
@@ -2095,7 +1882,7 @@ pub async fn usage_timeseries(
 ) -> Result<Json<TimeseriesResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(1)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::usage_timeseries(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -2211,7 +1998,7 @@ impl UsersKeysDaysQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/users-keys",
+    path = "/analytics/users-keys",
     tag = "Analytics",
     params(UsersKeysDaysQuery),
     responses(
@@ -2273,7 +2060,7 @@ pub struct TranslationPair {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/proxy",
+    path = "/analytics/proxy",
     tag = "Analytics",
     params(WindowWorkspacesQuery),
     responses(
@@ -2287,7 +2074,7 @@ pub async fn proxy_dashboard(
     mut db: TenantConn,
     Query(params): Query<WindowWorkspacesQuery>,
 ) -> Result<Json<ProxyDashboard>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let (start_ts, end_ts) = params.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     usage::proxy_dashboard(db.conn(), tenant_id, start_ts, end_ts, &params).await.map(Json)
 }
@@ -2355,7 +2142,7 @@ pub struct ErrorAnalytics {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/errors",
+    path = "/analytics/errors",
     tag = "Analytics",
     params(ErrorQuery),
     responses(
@@ -2371,7 +2158,7 @@ pub async fn error_analytics(
 ) -> Result<Json<ErrorAnalytics>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::error_analytics(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -2433,7 +2220,7 @@ pub struct GlobalUsageSummary {
 /// not a tenant's load.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/analytics/overview",
+    path = "/analytics/overview",
     tag = "Analytics",
     params(WindowQuery),
     responses(
@@ -2471,7 +2258,7 @@ pub async fn global_usage_summary(
                 ApiError::internal("database query failed")
             })?;
 
-        let row = usage::tenant_usage_totals(db.conn(), *tid, start_ts, end_ts)
+        let row = usage::tenant_usage_totals(db.conn(), TenantId::from_row(*tid), start_ts, end_ts)
             .await
             .map_err(|e| {
                 tracing::error!("global usage summary tenant {}: {e}", tslug);
@@ -2673,6 +2460,61 @@ fn overhead_percentiles_ms(hist: &Option<Vec<i64>>) -> (f64, f64, f64) {
     )
 }
 
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Analytics — the consolidated surface.
+        // overview/timeseries/breakdown/proxy/users-keys/tools/tools-activity/transforms
+        // are the primary endpoints. The specialized errors/media/apps surfaces are
+        // kept alongside since their response shapes carry dimensions that don't fit
+        // a generic breakdown (error_category, media direction).
+        .routes(routes!(usage_summary))
+        .routes(routes!(usage_breakdown))
+        .routes(routes!(tool_inventory))
+        .routes(routes!(tool_calls))
+        .routes(routes!(transform_stats))
+        .routes(routes!(usage_timeseries))
+        .routes(routes!(users_keys_dashboard))
+        .routes(routes!(proxy_dashboard))
+        .routes(routes!(error_analytics))
+        .routes(routes!(media_analytics))
+        .routes(routes!(cache_analytics))
+        // MCP Dashboard panels — all under /mcp/dashboard. The 9 top-N
+        // panels delegate to the shared `mcp_dashboard_panel` SQL builder
+        // pivoting on different `MCP_AUDIT_JOIN` columns. Plus 3 substantial
+        // endpoints: summary (6 metric cards), timeseries (call volume by
+        // method + dual-latency split), errors-by-method.
+        .routes(routes!(mcp_dashboard_by_resource))
+        .routes(routes!(mcp_dashboard_by_prompt))
+        .routes(routes!(mcp_dashboard_by_tool))
+        .routes(routes!(mcp_dashboard_by_endpoint))
+        .routes(routes!(mcp_dashboard_by_upstream))
+        .routes(routes!(mcp_dashboard_by_method))
+        .routes(routes!(mcp_dashboard_by_user))
+        .routes(routes!(mcp_dashboard_by_app))
+        .routes(routes!(mcp_dashboard_summary))
+        // A2A Dashboard panels — the agent-to-agent analog of the MCP set: what
+        // agents were called, with which operations, and how their tasks ended.
+        .routes(routes!(a2a_dashboard_summary))
+        .routes(routes!(a2a_dashboard_by_agent))
+        .routes(routes!(a2a_dashboard_by_method))
+        .routes(routes!(a2a_dashboard_by_task_state))
+        .routes(routes!(a2a_dashboard_by_user))
+        .routes(routes!(a2a_dashboard_by_app))
+        .routes(routes!(mcp_dashboard_timeseries))
+        .routes(routes!(mcp_dashboard_errors_by_method))
+        // Web Dashboard panels — pivot on web_audit (search/fetch) joined to gateway_audit.
+        .routes(routes!(web_dashboard_summary))
+        .routes(routes!(web_dashboard_by_host))
+        .routes(routes!(web_dashboard_by_query))
+        .routes(routes!(web_dashboard_by_user))
+        // Cross-protocol analytics (Dashboard Overview consumers).
+        .routes(routes!(cross_overview))
+        .routes(routes!(cross_timeseries))
+        .routes(routes!(cross_upstream_timeseries))
+        .routes(routes!(cross_attention))
+}
+
 #[cfg(test)]
 mod overhead_tests {
     use super::*;
@@ -2738,7 +2580,7 @@ macro_rules! loss_delta_sql {
 /// raw pool (edge telemetry is global infrastructure, no RLS).
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/edge-stats",
+    path = "/edge-stats",
     tag = "Analytics",
     params(EdgeStatsQuery),
     responses(
@@ -3026,7 +2868,7 @@ pub struct MediaUserStat {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/media",
+    path = "/analytics/media",
     tag = "Analytics",
     params(MediaAnalyticsQuery),
     responses(
@@ -3041,7 +2883,7 @@ pub async fn media_analytics(
 ) -> Result<Json<MediaAnalyticsResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::media_analytics(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -3180,7 +3022,7 @@ pub struct CacheAliasStat {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/cache",
+    path = "/analytics/cache",
     tag = "Analytics",
     params(CacheAnalyticsQuery),
     responses(
@@ -3195,7 +3037,7 @@ pub async fn cache_analytics(
 ) -> Result<Json<CacheAnalyticsResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let workspace_ids = query.scope().workspace_ids;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::cache_analytics(db.conn(), tenant_id, start_ts, end_ts, workspace_ids).await.map(Json)
 }
 
@@ -3238,8 +3080,12 @@ impl DashboardSortBy {
 pub struct McpInvocationCount {
     /// Pivot value: `tool_id`, `prompt_id`, `resource_uri`, or a UUID/string
     /// identifier (virtual_server_id, upstream_server_id, user_id, app_id).
-    /// Always cast to TEXT server-side so the UI can resolve display names.
+    /// Always TEXT.
     pub key: String,
+    /// The name of the virtual or upstream server `key` identifies. Absent for
+    /// every other pivot, and for a server that was deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub call_count: i64,
     /// Distinct virtual servers that hosted this pivot value. Always 1 when
     /// pivot is `virtual_server_id`.
@@ -3312,7 +3158,7 @@ impl McpDashboardQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-resource",
+    path = "/mcp/dashboard/by-resource",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3333,7 +3179,7 @@ pub async fn mcp_dashboard_by_resource(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-prompt",
+    path = "/mcp/dashboard/by-prompt",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3354,7 +3200,7 @@ pub async fn mcp_dashboard_by_prompt(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-tool",
+    path = "/mcp/dashboard/by-tool",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3375,7 +3221,7 @@ pub async fn mcp_dashboard_by_tool(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-endpoint",
+    path = "/mcp/dashboard/by-endpoint",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3396,7 +3242,7 @@ pub async fn mcp_dashboard_by_endpoint(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-upstream",
+    path = "/mcp/dashboard/by-upstream",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3417,7 +3263,7 @@ pub async fn mcp_dashboard_by_upstream(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-method",
+    path = "/mcp/dashboard/by-method",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3438,7 +3284,7 @@ pub async fn mcp_dashboard_by_method(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-user",
+    path = "/mcp/dashboard/by-user",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3459,7 +3305,7 @@ pub async fn mcp_dashboard_by_user(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/by-app",
+    path = "/mcp/dashboard/by-app",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3524,7 +3370,7 @@ pub struct McpDashboardSummary {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/summary",
+    path = "/mcp/dashboard/summary",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3570,7 +3416,7 @@ pub struct McpTimeseriesResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/timeseries",
+    path = "/mcp/dashboard/timeseries",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3612,7 +3458,7 @@ pub struct McpErrorsByMethodResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/dashboard/errors-by-method",
+    path = "/mcp/dashboard/errors-by-method",
     tag = "MCP Dashboard",
     params(McpDashboardQuery),
     responses(
@@ -3740,7 +3586,7 @@ pub struct WebDashboardPanel {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/web/dashboard/summary",
+    path = "/web/dashboard/summary",
     tag = "Web Dashboard",
     params(WebDashboardQuery),
     responses(
@@ -3762,7 +3608,7 @@ pub async fn web_dashboard_summary(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/web/dashboard/by-host",
+    path = "/web/dashboard/by-host",
     tag = "Web Dashboard",
     params(WebDashboardQuery),
     responses(
@@ -3782,7 +3628,7 @@ pub async fn web_dashboard_by_host(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/web/dashboard/by-query",
+    path = "/web/dashboard/by-query",
     tag = "Web Dashboard",
     params(WebDashboardQuery),
     responses(
@@ -3802,7 +3648,7 @@ pub async fn web_dashboard_by_query(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/web/dashboard/by-user",
+    path = "/web/dashboard/by-user",
     tag = "Web Dashboard",
     params(WebDashboardQuery),
     responses(
@@ -3893,7 +3739,7 @@ pub struct CrossOverview {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/cross/overview",
+    path = "/analytics/cross/overview",
     tag = "Analytics",
     params(CrossQuery),
     responses(
@@ -3909,7 +3755,7 @@ pub async fn cross_overview(
 ) -> Result<Json<CrossOverview>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::cross_overview(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -3933,7 +3779,7 @@ pub struct CrossTimeseriesResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/cross/timeseries",
+    path = "/analytics/cross/timeseries",
     tag = "Analytics",
     params(CrossQuery),
     responses(
@@ -3949,7 +3795,7 @@ pub async fn cross_timeseries(
 ) -> Result<Json<CrossTimeseriesResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     usage::cross_timeseries(db.conn(), tenant_id, start_ts, end_ts, scope).await.map(Json)
 }
 
@@ -4033,7 +3879,7 @@ pub struct UpstreamTimeseriesResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/cross/upstream-timeseries",
+    path = "/analytics/cross/upstream-timeseries",
     tag = "Analytics",
     params(UpstreamTimeseriesQuery),
     responses(
@@ -4049,7 +3895,7 @@ pub async fn cross_upstream_timeseries(
 ) -> Result<Json<UpstreamTimeseriesResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope = query.scope();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let limit = query.resolved_limit();
     usage::cross_upstream_timeseries(db.conn(), tenant_id, start_ts, end_ts, scope, limit, &query).await.map(Json)
 }
@@ -4138,7 +3984,7 @@ pub struct AttentionBudget {
     /// Scopes (organisation ceiling, workspace pool, member limit, or per-key cap) at or over
     /// their daily/monthly budget cap in the current window.
     pub breached: i64,
-    /// Scopes between 80% and 100% of cap (approaching the ceiling).
+    /// Scopes between the organisation's alert level and 100% of cap (approaching the ceiling).
     pub approaching: i64,
     /// Worst offender's spend as a fraction of its cap (≥0). `None` when no cap
     /// is configured or no spend recorded. Surfaces as the tile's subtitle.
@@ -4185,12 +4031,9 @@ pub(crate) struct BudgetScopeStatus {
     /// to know the counter's unit.
     pub spent: f64,
     pub cap: f64,
+    /// The organisation's alert level.
+    pub alert_percent: u32,
 }
-
-/// The share of a budget at which it is "approaching" — the band the budget
-/// notifications fire at and the portal Home warns from (the console meters
-/// colour from the same value, `meterTone` in `lib/limits.ts`).
-const BUDGET_APPROACHING_SHARE: f64 = 0.8;
 
 impl BudgetScopeStatus {
     /// spend / cap. `cap` is always > 0 — only capped scopes are returned.
@@ -4198,24 +4041,24 @@ impl BudgetScopeStatus {
         self.spent / self.cap
     }
 
-    /// 0 = ok, 1 = approaching (≥80%), 2 = breached (≥100%).
+    /// 0 = ok, 1 = approaching (the organisation's level), 2 = breached (≥100%).
     pub fn band(&self) -> i16 {
-        budget_band(self.spent, self.cap)
+        budget_band(self.spent, self.cap, self.alert_percent)
     }
 }
 
 /// Where `used` stands against `cap`: 0 = ok, 1 = approaching (≥
-/// [`BUDGET_APPROACHING_SHARE`]), 2 = breached (≥ the cap). No cap (`cap ≤ 0`)
+/// `alert_percent` of it), 2 = breached (≥ the cap). No cap (`cap ≤ 0`)
 /// is always 0. The one decision behind the budget notifications and the
 /// portal Home's warnings — keep every reader on it.
-pub(crate) fn budget_band(used: f64, cap: f64) -> i16 {
+pub(crate) fn budget_band(used: f64, cap: f64, alert_percent: u32) -> i16 {
     if cap <= 0.0 {
         return 0;
     }
     let r = used / cap;
     if r >= 1.0 {
         2
-    } else if r >= BUDGET_APPROACHING_SHARE {
+    } else if r >= f64::from(alert_percent) / 100.0 {
         1
     } else {
         0
@@ -4239,8 +4082,8 @@ pub(crate) fn budget_band(used: f64, cap: f64) -> i16 {
 /// ([`streamscope_core::auth::member_limits::member_scope_id`]).
 pub(crate) async fn evaluate_budget_scopes(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_filter: Option<Uuid>,
+    tenant_id: TenantId,
+    workspace_filter: Option<WorkspaceId>,
 ) -> Result<Vec<BudgetScopeStatus>, sqlx::Error> {
     use streamscope_core::auth::member_limits::member_scope_id;
     let now_ms = streamscope_core::usage::now_ms();
@@ -4259,15 +4102,15 @@ pub(crate) async fn evaluate_budget_scopes(
     let mut caps: Vec<(&'static str, Uuid, Uuid, Uuid, f64, f64)> = Vec::new();
     let settings = crate::limits::load_tenant_budget_settings(&mut *conn).await?;
     if workspace_filter.is_none() {
-        caps.push(("tenant", tenant_id, tenant_id, Uuid::nil(), settings.org_daily, settings.org_monthly));
+        caps.push(("tenant", tenant_id.as_uuid(), tenant_id.as_uuid(), Uuid::nil(), settings.org_daily, settings.org_monthly));
     }
     for (ws, pool) in crate::limits::load_pools_with_default(&mut *conn, settings.default).await? {
-        if workspace_filter.is_none_or(|f| f == ws) {
+        if workspace_filter.is_none_or(|f| f.uuid() == ws) {
             caps.push(("workspace", ws, ws, ws, pool.daily_budget, pool.monthly_budget));
         }
     }
     for ((ws, user), bucket) in crate::limits::load_member_buckets(&mut *conn, workspace_filter, None).await? {
-        caps.push(("user", user, member_scope_id(ws, user), ws, bucket.daily_budget, bucket.monthly_budget));
+        caps.push(("user", user.uuid(), member_scope_id(ws, user), ws.uuid(), bucket.daily_budget, bucket.monthly_budget));
     }
     let key_caps: Vec<(Uuid, Uuid, Option<f64>, Option<f64>)> = sqlx::query_as(
         "SELECT id, workspace_id, daily_budget, monthly_budget FROM api_keys \
@@ -4275,8 +4118,8 @@ pub(crate) async fn evaluate_budget_scopes(
             AND (daily_budget > 0 OR monthly_budget > 0) \
             AND ($2::uuid IS NULL OR workspace_id = $2)",
     )
-    .bind(tenant_id)
-    .bind(workspace_filter)
+    .bind(tenant_id.as_uuid())
+    .bind(workspace_filter.map(WorkspaceId::uuid))
     .fetch_all(&mut *conn)
     .await?;
     for (key, ws, daily, monthly) in key_caps {
@@ -4295,7 +4138,7 @@ pub(crate) async fn evaluate_budget_scopes(
           WHERE tenant_id = $1 AND metric = 'budget_micros' \
             AND ((window_kind = 'daily' AND window_start = $2) OR (window_kind = 'monthly' AND window_start = $3))",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(daily_start)
     .bind(monthly_start)
     .fetch_all(&mut *conn)
@@ -4325,6 +4168,7 @@ pub(crate) async fn evaluate_budget_scopes(
                 window_start,
                 spent: spent.unwrap_or(0.0),
                 cap,
+                alert_percent: settings.alert_percent,
             });
         }
     }
@@ -4339,12 +4183,13 @@ pub(crate) async fn evaluate_budget_scopes(
 /// not the user id. A scope with no recorded spend is absent. Lets the per-user-override and per-key budget surfaces show
 /// spend-vs-cap the same way the workspace ceiling does (the workspace ceiling
 /// has its own single-scope fetch). Window starts match the edge's epoch
-/// alignment exactly, like [`evaluate_budget_scopes`].
+/// alignment exactly, like [`evaluate_budget_scopes`]. A failed read is an error: "nothing
+/// spent" would be read as room left.
 pub(crate) async fn current_budget_spend(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     scope_kind: &str,
-) -> Result<HashMap<Uuid, (f64, f64)>, sqlx::Error> {
+) -> Result<HashMap<Uuid, (f64, f64)>, ApiError> {
     let now_ms = streamscope_core::usage::now_ms();
     let daily_start = DateTime::<Utc>::from_timestamp_millis(
         streamscope_core::usage::UsageWindowKind::Daily.window_start_ms(now_ms) as i64,
@@ -4361,12 +4206,16 @@ pub(crate) async fn current_budget_spend(
             AND ((window_kind = 'daily' AND window_start = $2) OR (window_kind = 'monthly' AND window_start = $3)) \
           GROUP BY scope_id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(daily_start)
     .bind(monthly_start)
     .bind(scope_kind)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .map_err(|e| {
+        tracing::error!("read budget spend: {e}");
+        ApiError::internal("failed to read what was spent")
+    })?;
     Ok(rows
         .into_iter()
         .map(|(id, daily_micros, monthly_micros)| (id, (daily_micros / 1_000_000.0, monthly_micros / 1_000_000.0)))
@@ -4393,6 +4242,8 @@ pub struct AttentionResponse {
     /// no longer a manager of their workspace, or an administrator. Whatever the
     /// period and the workspace filter.
     pub keys_of_left_makers: i64,
+    /// The administrator has yet to end the setup (`GET /setup`).
+    pub setup_open: bool,
     pub errors: AttentionErrors,
     pub budget: AttentionBudget,
     pub upstreams: AttentionUpstreams,
@@ -4405,7 +4256,7 @@ pub struct AttentionResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/analytics/cross/attention",
+    path = "/analytics/cross/attention",
     tag = "Analytics",
     params(CrossAttentionQuery),
     responses(
@@ -4420,7 +4271,7 @@ pub async fn cross_attention(
     mut db: TenantConn,
     Query(query): Query<CrossAttentionQuery>,
 ) -> Result<Json<AttentionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let window = TimeWindow { days: query.days, start: query.start, end: query.end }.resolve(DEFAULT_USAGE_DAYS)?;
     let expiry_window_days = query.expiry_window_days.unwrap_or(7).clamp(1, 90);
     tools_store::cross_attention(&mut db, tenant_id, window, expiry_window_days, &query).await.map(Json)
@@ -4464,16 +4315,19 @@ mod tests {
         use super::budget_band;
         // 80 % of a cap of 10 is 8; the ratio form avoids `cap * share`
         // rounding (0.3 * 0.8 is 0.24000000000000002).
-        assert_eq!(budget_band(7.99, 10.0), 0);
-        assert_eq!(budget_band(8.0, 10.0), 1);
-        assert_eq!(budget_band(0.24, 0.3), 1);
-        assert_eq!(budget_band(9.99, 10.0), 1);
-        assert_eq!(budget_band(10.0, 10.0), 2);
-        assert_eq!(budget_band(15.0, 10.0), 2);
-        assert_eq!(budget_band(0.0, 10.0), 0);
+        assert_eq!(budget_band(7.99, 10.0, 80), 0);
+        assert_eq!(budget_band(8.0, 10.0, 80), 1);
+        assert_eq!(budget_band(0.24, 0.3, 80), 1);
+        assert_eq!(budget_band(9.99, 10.0, 80), 1);
+        assert_eq!(budget_band(10.0, 10.0, 80), 2);
+        assert_eq!(budget_band(15.0, 10.0, 80), 2);
+        assert_eq!(budget_band(0.0, 10.0, 80), 0);
         // No cap: never a band, however much was spent.
-        assert_eq!(budget_band(5.0, 0.0), 0);
-        assert_eq!(budget_band(5.0, -1.0), 0);
+        assert_eq!(budget_band(5.0, 0.0, 80), 0);
+        // The organisation's own level, on both sides.
+        assert_eq!((budget_band(4.99, 10.0, 50), budget_band(5.0, 10.0, 50)), (0, 1));
+        assert_eq!((budget_band(9.89, 10.0, 99), budget_band(9.9, 10.0, 99)), (0, 1));
+        assert_eq!(budget_band(5.0, -1.0, 80), 0);
     }
 
     /// The events of one stored turn: its request's messages, and its answer's
@@ -4625,90 +4479,6 @@ mod tests {
         assert!(super::json_values_contain(&raw, "path"));
         assert!(!super::json_values_contain(&serde_json::Value::Null, "null"));
     }
-    use super::AppInfo;
-
-    #[test]
-    fn a_prompt_pattern_shorter_than_the_minimum_is_refused() {
-        use streamscope_core::middleware::attribution::MIN_PROMPT_PATTERN_CHARS;
-        let app = |pattern: String| AppInfo {
-            id: "custom".into(),
-            name: String::new(),
-            description: String::new(),
-            url: String::new(),
-            builtin: false,
-            ua_patterns: vec![],
-            referer_patterns: vec![],
-            prompt_patterns: vec![pattern],
-        };
-        let at = "é".repeat(MIN_PROMPT_PATTERN_CHARS);
-        let below = "é".repeat(MIN_PROMPT_PATTERN_CHARS - 1);
-        assert!(super::validate_prompt_patterns(&[app(at.clone())]).is_ok());
-        // Surrounding whitespace is not part of the pattern.
-        assert!(super::validate_prompt_patterns(&[app(format!("  {below}  "))]).is_err());
-        assert!(super::validate_prompt_patterns(&[app(String::new())]).is_err());
-        // An app with no prompt pattern is untouched by the rule.
-        let mut none = app(at);
-        none.prompt_patterns.clear();
-        assert!(super::validate_prompt_patterns(&[none]).is_ok());
-    }
-
-    #[test]
-    fn appinfo_deserialize_all_fields() {
-        let json = serde_json::json!({
-            "id": "cursor",
-            "name": "Cursor",
-            "description": "AI code editor",
-            "url": "https://cursor.com",
-            "builtin": true,
-            "ua_patterns": ["cursor/"],
-            "referer_patterns": ["cursor.sh"]
-        });
-        let info: AppInfo = serde_json::from_value(json).unwrap();
-        assert_eq!(info.id, "cursor");
-        assert_eq!(info.name, "Cursor");
-        assert_eq!(info.description, "AI code editor");
-        assert_eq!(info.url, "https://cursor.com");
-        assert!(info.builtin);
-        assert_eq!(info.ua_patterns, vec!["cursor/"]);
-        assert_eq!(info.referer_patterns, vec!["cursor.sh"]);
-    }
-
-    #[test]
-    fn appinfo_deserialize_minimal() {
-        let json = serde_json::json!({"id": "custom-app"});
-        let info: AppInfo = serde_json::from_value(json).unwrap();
-        assert_eq!(info.id, "custom-app");
-        assert_eq!(info.name, "");
-        assert_eq!(info.description, "");
-        assert_eq!(info.url, "");
-        assert!(!info.builtin);
-        assert!(info.ua_patterns.is_empty());
-        assert!(info.referer_patterns.is_empty());
-    }
-
-    #[test]
-    fn appinfo_vec_survives_partial_entries() {
-        let json = serde_json::json!([
-            {"id": "full", "name": "Full App", "description": "Has everything", "url": "https://example.com", "builtin": true},
-            {"id": "minimal"},
-            {"id": "partial", "name": "Partial", "ua_patterns": ["partial/"]}
-        ]);
-        let apps: Vec<AppInfo> = serde_json::from_value(json).unwrap();
-        assert_eq!(apps.len(), 3);
-        assert_eq!(apps[0].id, "full");
-        assert_eq!(apps[1].id, "minimal");
-        assert_eq!(apps[1].name, "");
-        assert_eq!(apps[2].id, "partial");
-        assert_eq!(apps[2].ua_patterns, vec!["partial/"]);
-    }
-
-    #[test]
-    fn appinfo_missing_id_fails() {
-        let json = serde_json::json!({"name": "No ID App"});
-        let result: Result<AppInfo, _> = serde_json::from_value(json);
-        assert!(result.is_err());
-    }
-
     #[test]
     fn overhead_percentiles_interpolate_from_delta_histogram() {
         use streamscope_core::metrics::OVERHEAD_BUCKET_COUNT;
@@ -4740,7 +4510,7 @@ mod tests {
 // it created.
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct A2aDashboardQuery {
     pub days: Option<i32>,
@@ -4835,7 +4605,7 @@ pub struct A2aDashboardPanel {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/summary",
+    path = "/a2a/dashboard/summary",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(
@@ -4855,7 +4625,7 @@ pub async fn a2a_dashboard_summary(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/by-agent",
+    path = "/a2a/dashboard/by-agent",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(
@@ -4874,7 +4644,7 @@ pub async fn a2a_dashboard_by_agent(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/by-method",
+    path = "/a2a/dashboard/by-method",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(
@@ -4893,7 +4663,7 @@ pub async fn a2a_dashboard_by_method(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/by-task-state",
+    path = "/a2a/dashboard/by-task-state",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(
@@ -4912,7 +4682,7 @@ pub async fn a2a_dashboard_by_task_state(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/by-user",
+    path = "/a2a/dashboard/by-user",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(
@@ -4931,7 +4701,7 @@ pub async fn a2a_dashboard_by_user(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/a2a/dashboard/by-app",
+    path = "/a2a/dashboard/by-app",
     tag = "A2A Dashboard",
     params(A2aDashboardQuery),
     responses(

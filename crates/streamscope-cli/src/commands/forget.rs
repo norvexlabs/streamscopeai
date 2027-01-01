@@ -64,6 +64,7 @@ pub async fn run(clients: &[String], selector: Option<&str>) -> Result<()> {
         }
     }
     super::installed_skills::release();
+    crate::sandbox::claude_run::forget_files();
     elsewhere.sort();
     elsewhere.dedup();
     for client in elsewhere {

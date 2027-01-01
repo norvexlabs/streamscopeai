@@ -30,6 +30,7 @@ use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use streamscope_core::ids::{UserId, VirtualServerId};
 use streamscope_mcp_auth::jwt::{
     encode_access_token, new_jti, ACCESS_TOKEN_TYP,
 };
@@ -40,12 +41,15 @@ use streamscope_mcp_auth::{
     audience_for_slug, verify_s256_challenge, Keyring, McpAccessClaims, SURFACE_MCP, TOKEN_ISSUER,
 };
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::admin_auth::keyring;
+use super::cli_oauth::LoginChain;
 use super::oauth_common::{
     authorization_error_redirect, authorization_redirect, generate_authorization_code,
-    require_tenant_portal_session, resolve_tenant_id, retire_chain_on_reuse, surface_issuer,
+    require_tenant_portal_session, resolve_tenant_id, surface_issuer,
     token_ok, OauthSurface,
     validate_redirect_uri, AuthorizeApproveResponse, AuthorizeRejection, TokenReply, TokenRequest,
     TokenResponse, ACCESS_TOKEN_TTL_SECS, AUTH_CODE_TTL_SECS, REFRESH_TOKEN_TTL_SECS,
@@ -55,7 +59,7 @@ use super::oauth_error::{OauthError, OauthErrorCode, OauthErrorResponse, OauthFo
 use super::{
     ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery,
 };
-use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use crate::db::tenant::{Locked, Scoped, TenantConn, TenantId, TxLock};
 use crate::AdminState;
 
 
@@ -69,11 +73,8 @@ pub struct OauthClientRow {
     pub id: Uuid,
     pub client_id: String,
     pub name: String,
-    /// Always returned as a JSON array of strings. Empty arrays are rejected
-    /// at write time, but a corrupted DB row could surface as `null` — the
-    /// handler treats that as `[]` for forward compat.
     #[schema(value_type = Vec<String>)]
-    pub redirect_uris: serde_json::Value,
+    pub redirect_uris: sqlx::types::Json<Vec<String>>,
     pub registration_method: String,
     pub client_id_metadata_url: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -114,8 +115,7 @@ pub struct CreateOauthClientResponse {
     pub id: Uuid,
     pub client_id: String,
     pub name: String,
-    #[schema(value_type = Vec<String>)]
-    pub redirect_uris: serde_json::Value,
+    pub redirect_uris: Vec<String>,
     pub registration_method: String,
 }
 
@@ -128,7 +128,7 @@ pub struct OauthClientListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/oauth-clients",
+    path = "/mcp/oauth-clients",
     tag = "MCP OAuth",
     params(OauthClientListQuery),
     responses(
@@ -165,7 +165,7 @@ pub async fn list_oauth_clients(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/oauth-clients",
+    path = "/mcp/oauth-clients",
     tag = "MCP OAuth",
     request_body = CreateOauthClient,
     responses(
@@ -179,9 +179,7 @@ pub async fn create_oauth_client(
     mut db: TenantConn,
     Json(body): Json<CreateOauthClient>,
 ) -> Result<(axum::http::StatusCode, Json<CreateOauthClientResponse>), ApiError> {
-    if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty"));
-    }
+    let name = super::given_name(&body.name)?;
     if body.redirect_uris.is_empty() {
         return Err(ApiError::bad_request("at least one redirect URI required")
             .code(ApiErrorCode::McpOauthRedirectUriInvalid));
@@ -211,13 +209,6 @@ pub async fn create_oauth_client(
     // Generate an opaque random client_id. Format: `mco-<base58 24 bytes>`.
     let client_id = generate_client_id();
     let id = Uuid::new_v4();
-    let redirect_uris_json = serde_json::Value::Array(
-        body.redirect_uris
-            .iter()
-            .map(|s| serde_json::Value::String(s.clone()))
-            .collect(),
-    );
-
     sqlx::query(
         r#"INSERT INTO mcp_oauth_clients
                (id, tenant_id, client_id, name, redirect_uris, registration_method,
@@ -227,8 +218,8 @@ pub async fn create_oauth_client(
     .bind(id)
     .bind(db.tenant_uuid())
     .bind(&client_id)
-    .bind(&body.name)
-    .bind(&redirect_uris_json)
+    .bind(name)
+    .bind(sqlx::types::Json(&body.redirect_uris))
     .bind(registration_method)
     .bind(&body.client_id_metadata_url)
     .bind(ctx.admin_account_id)
@@ -248,8 +239,8 @@ pub async fn create_oauth_client(
         Json(CreateOauthClientResponse {
             id,
             client_id,
-            name: body.name,
-            redirect_uris: redirect_uris_json,
+            name: name.to_string(),
+            redirect_uris: body.redirect_uris,
             registration_method: registration_method.to_string(),
         }),
     ))
@@ -257,7 +248,7 @@ pub async fn create_oauth_client(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/oauth-clients/{id}",
+    path = "/mcp/oauth-clients/{id}",
     tag = "MCP OAuth",
     params(("id" = Uuid, Path, description = "OAuth client UUID")),
     responses(
@@ -290,7 +281,7 @@ pub async fn get_oauth_client(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/oauth-clients/{id}",
+    path = "/mcp/oauth-clients/{id}",
     tag = "MCP OAuth",
     params(("id" = Uuid, Path, description = "OAuth client UUID")),
     request_body = UpdateOauthClient,
@@ -305,6 +296,7 @@ pub async fn update_oauth_client(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateOauthClient>,
 ) -> Result<Json<OauthClientRow>, ApiError> {
+    let name = body.name.as_deref().map(super::given_name).transpose()?;
     if let Some(uris) = &body.redirect_uris {
         if uris.is_empty() {
             return Err(ApiError::bad_request("at least one redirect URI required")
@@ -333,13 +325,6 @@ pub async fn update_oauth_client(
         Some(None) => (None, true),
         Some(Some(url)) => (Some(url.as_str()), false),
     };
-    let redirect_uris_json: Option<serde_json::Value> = body.redirect_uris.as_ref().map(|uris| {
-        serde_json::Value::Array(
-            uris.iter()
-                .map(|s| serde_json::Value::String(s.clone()))
-                .collect(),
-        )
-    });
     let row = sqlx::query_as::<_, OauthClientRow>(
         r#"UPDATE mcp_oauth_clients SET
                name = COALESCE($2, name),
@@ -358,8 +343,8 @@ pub async fn update_oauth_client(
                      client_id_metadata_url, created_at, updated_at"#,
     )
     .bind(id)
-    .bind(body.name.as_deref())
-    .bind(redirect_uris_json.as_ref())
+    .bind(name)
+    .bind(body.redirect_uris.as_ref().map(sqlx::types::Json))
     .bind(cimd_url_change)
     .bind(clear_cimd)
     .fetch_optional(db.conn())
@@ -376,7 +361,7 @@ pub async fn update_oauth_client(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/oauth-clients/{id}",
+    path = "/mcp/oauth-clients/{id}",
     tag = "MCP OAuth",
     params(("id" = Uuid, Path, description = "OAuth client UUID")),
     responses(
@@ -404,539 +389,24 @@ pub async fn delete_oauth_client(
         tracing::error!("delete mcp_oauth_client: {e}");
         ApiError::internal("failed to delete OAuth client")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    hold_mcp_grants(&mut tx, tenant_id).await?;
+    let mut grants = tx.lock(WithdrawMcpGrants(tenant_id)).await?;
     let deleted: Option<(String, Option<String>)> = sqlx::query_as(
         "DELETE FROM mcp_oauth_clients WHERE id = $1 RETURNING client_id, client_id_metadata_url",
     )
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *grants)
     .await
     .map_err(failed)?;
     let Some((client_id, metadata_url)) = deleted else {
         return Err(ApiError::not_found("OAuth client not found", ApiErrorCode::McpOauthClientNotFound));
     };
     for identity in std::iter::once(client_id).chain(metadata_url) {
-        withdraw_client(&mut tx, &identity, ctx.admin_account_id).await?;
+        grants.withdraw_client(&identity, ctx.admin_account_id).await?;
     }
     tx.commit().await.map_err(failed)?;
     Ok(Json(ActionResponse::ok()))
-}
-
-/// End everything a client holds under `client_id`: its tokens, access and
-/// refresh alike (a live refresh token would mint a fresh pair), and the codes
-/// it has not exchanged. Returns how many tokens were live. The caller holds
-/// the tenant's grants ([`hold_mcp_grants`]).
-async fn withdraw_client(tx: &mut Scoped, client_id: &str, by: Uuid) -> Result<u64, ApiError> {
-    let failed = |e: sqlx::Error| {
-        tracing::error!("withdraw mcp client: {e}");
-        ApiError::internal("failed to revoke the client's tokens")
-    };
-    let revoked = sqlx::query(
-        "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = $2 \
-          WHERE surface = 'mcp' AND client_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(client_id)
-    .bind(by)
-    .execute(&mut *tx)
-    .await
-    .map_err(failed)?
-    .rows_affected();
-    sqlx::query("DELETE FROM oauth_authorization_codes WHERE client_id = $1 AND surface = 'mcp'")
-        .bind(client_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
-    Ok(revoked)
-}
-
-// ===========================================================================
-// Admin: CIMD client inventory
-// ===========================================================================
-
-/// One CIMD client observed holding tokens in this tenant.
-///
-/// A client that identifies itself by a published metadata URL never registers,
-/// so it has **no `mcp_oauth_clients` row** — it is absent from the OAuth-client
-/// list and out of reach of that list's revoke. This inventory is derived from
-/// the tokens themselves, which is the only record such a client leaves.
-#[derive(Serialize, sqlx::FromRow, ToSchema)]
-pub struct CimdClientRow {
-    /// The metadata-document URL the client presented as its `client_id`.
-    pub client_id: String,
-    pub first_seen: DateTime<Utc>,
-    pub last_issued: DateTime<Utc>,
-    /// Every token ever minted for this client, revoked and expired included.
-    pub tokens_issued: i64,
-    /// Tokens that would still be honoured right now.
-    pub tokens_active: i64,
-    /// Distinct grants — one per consent, however many rotations it has been
-    /// through.
-    ///
-    /// Counted by login chain rather than by user **deliberately**: a token row
-    /// outlives its subject (`user_id` is `ON DELETE SET NULL`, so a revocation
-    /// survives the account), and counting users would silently drop exactly
-    /// the orphaned rows an operator most needs to see here.
-    pub grants: i64,
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/mcp/cimd-clients",
-    tag = "MCP OAuth",
-    params(OauthClientListQuery),
-    responses(
-        (status = 200, description = "Observed CIMD clients", body = OffsetPage<CimdClientRow>),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_cimd_clients(
-    mut db: TenantConn,
-    Query(query): Query<OauthClientListQuery>,
-) -> Result<Json<OffsetPage<CimdClientRow>>, ApiError> {
-    let (limit, offset) = PageQuery {
-        limit: query.limit,
-        offset: query.offset,
-    }
-    .resolve();
-    // Registered clients are excluded: they already appear in the OAuth-client
-    // list and its delete revokes their tokens under both identities. Listing
-    // them here too would make one client look like two, and leave it ambiguous
-    // which surface actually governs it.
-    //
-    // No join to `users` anywhere in this statement — see `grants`.
-    let rows = sqlx::query_as::<_, CimdClientRow>(
-        r#"SELECT t.client_id,
-                  MIN(t.issued_at)                                          AS first_seen,
-                  MAX(t.issued_at)                                          AS last_issued,
-                  COUNT(*)::bigint                                          AS tokens_issued,
-                  COUNT(*) FILTER (
-                      WHERE t.revoked_at IS NULL AND t.expires_at > NOW()
-                  )::bigint                                                 AS tokens_active,
-                  COUNT(DISTINCT t.login_chain)::bigint                     AS grants
-             FROM oauth_issued_tokens t
-            WHERE t.surface = 'mcp'
-              AND t.client_id LIKE 'https://%'
-              AND NOT EXISTS (
-                    SELECT 1 FROM mcp_oauth_clients c
-                     WHERE c.client_id = t.client_id
-                        OR c.client_id_metadata_url = t.client_id
-                  )
-            GROUP BY t.client_id
-            ORDER BY MAX(t.issued_at) DESC
-            LIMIT $1 OFFSET $2"#,
-    )
-    .bind(limit + 1)
-    .bind(offset)
-    .fetch_all(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("list cimd clients: {e}");
-        ApiError::internal("failed to list CIMD clients")
-    })?;
-    Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct RevokeCimdClientRequest {
-    /// The `client_id` exactly as it appears in the inventory.
-    pub client_id: String,
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/mcp/cimd-clients/actions/revoke",
-    tag = "MCP OAuth",
-    request_body = RevokeCimdClientRequest,
-    responses(
-        (status = 200, description = "Revoked", body = ActionResponse),
-        (status = 400, description = "Invalid input", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn revoke_cimd_client(
-    Extension(ctx): Extension<crate::db::tenant::AdminTenantCtx>,
-    Extension(diff): Extension<crate::middleware::audit_common::AuditDiffSink>,
-    mut db: TenantConn,
-    Json(body): Json<RevokeCimdClientRequest>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    if !body.client_id.starts_with("https://") {
-        return Err(ApiError::bad_request(
-            "a CIMD client_id is the https:// URL of its metadata document",
-        )
-        .code(ApiErrorCode::McpOauthClientNotFound));
-    }
-    let failed = |e: sqlx::Error| {
-        tracing::error!("revoke cimd client: {e}");
-        ApiError::internal("failed to revoke the client's tokens")
-    };
-    let tenant_id = db.tenant_uuid();
-    let mut tx = db.conn().begin().await.map_err(failed)?;
-    hold_mcp_grants(&mut tx, tenant_id).await?;
-    let revoked = withdraw_client(&mut tx, &body.client_id, ctx.admin_account_id).await?;
-    tx.commit().await.map_err(failed)?;
-
-    // A summary, not the generic single-row snapshot: this client has no row of
-    // its own — that absence is the whole reason this surface exists — so there
-    // is nothing for the registry-driven diff to read.
-    diff.set(
-        serde_json::json!({ "client_id": body.client_id, "live_tokens": revoked }),
-        serde_json::json!({ "client_id": body.client_id, "live_tokens": 0 }),
-    );
-
-    Ok(Json(ActionResponse::ok()
-        .with_message(format!("revoked {revoked} token(s)"))))
-}
-
-// ===========================================================================
-// Admin: issued tokens list/revoke
-// ===========================================================================
-
-/// One row in the `/mcp/issued-tokens` list. Joins display fields (user
-/// email + display_name, client name, endpoint slug) so the UI can render
-/// without secondary lookups.
-#[derive(Serialize, sqlx::FromRow, ToSchema)]
-pub struct IssuedTokenRow {
-    pub jti: Uuid,
-    pub user_id: Uuid,
-    pub user_email: String,
-    pub user_display_name: Option<String>,
-    pub client_id: String,
-    pub client_name: Option<String>,
-    pub virtual_server_id: Uuid,
-    pub virtual_server_slug: Option<String>,
-    pub audience: String,
-    pub scope: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-}
-
-/// Status filter for the issued-tokens list.
-#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenStatusFilter {
-    /// Default: revoked_at IS NULL AND expires_at > NOW().
-    #[default]
-    Active,
-    /// revoked_at IS NOT NULL.
-    Revoked,
-    /// revoked_at IS NULL AND expires_at <= NOW().
-    Expired,
-    /// No status filter.
-    All,
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct IssuedTokenListQuery {
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-    pub client_id: Option<String>,
-    pub audience: Option<String>,
-    pub virtual_server_id: Option<Uuid>,
-    pub user_id: Option<Uuid>,
-    /// Status filter. Default `active`.
-    pub status: Option<TokenStatusFilter>,
-    /// Filter `issued_at >= start` when present.
-    pub start: Option<DateTime<Utc>>,
-    /// Filter `issued_at < end` when present.
-    pub end: Option<DateTime<Utc>>,
-    /// Substring match on jti (UUID text) or scope.
-    pub q: Option<String>,
-}
-
-/// Counts of tokens by status, scoped to the same filters as the list
-/// (excluding the `status` filter itself). Powers the Tokens-tab header.
-#[derive(Serialize, ToSchema)]
-pub struct TokenStatusBreakdown {
-    /// Total tokens in scope (active + revoked + expired).
-    pub issued: i64,
-    pub active: i64,
-    pub revoked: i64,
-    pub expired: i64,
-}
-
-/// Tokens-tab list payload: page of rows + the same-scope status counts
-/// rendered above the table. One round trip for both.
-#[derive(Serialize, ToSchema)]
-pub struct IssuedTokensListResponse {
-    pub items: Vec<IssuedTokenRow>,
-    pub limit: i64,
-    pub offset: i64,
-    pub has_more: bool,
-    pub total_breakdown: TokenStatusBreakdown,
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/mcp/issued-tokens",
-    tag = "MCP OAuth",
-    params(IssuedTokenListQuery),
-    responses(
-        (status = 200, description = "Issued tokens (paginated) + same-scope status counts", body = IssuedTokensListResponse),
-        (status = 400, description = "`start` is not before `end`", body = ApiErrorResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_issued_tokens(
-    mut db: TenantConn,
-    Query(query): Query<IssuedTokenListQuery>,
-) -> Result<Json<IssuedTokensListResponse>, ApiError> {
-    super::check_bounds(query.start, query.end)?;
-    let page = PageQuery {
-        limit: query.limit,
-        offset: query.offset,
-    };
-    let (limit, offset) = page.resolve();
-    let status = query.status.unwrap_or_default();
-    // The free-text term as every list search binds it: trimmed, escaped, and
-    // absent when blank.
-    let search = crate::sql_pattern::search_pattern(query.q.as_deref());
-
-    // Build common WHERE clause for filters that scope BOTH the list and the
-    // status breakdown (status is intentionally excluded from the breakdown
-    // filter — the breakdown counts each status under the same other filters).
-    let mut where_clauses: Vec<String> = Vec::new();
-    let mut next_idx: u32 = 3; // $1 = limit+1, $2 = offset
-    if query.client_id.is_some() {
-        where_clauses.push(format!("t.client_id = ${next_idx}"));
-        next_idx += 1;
-    }
-    if query.audience.is_some() {
-        where_clauses.push(format!("t.audience = ${next_idx}"));
-        next_idx += 1;
-    }
-    if query.virtual_server_id.is_some() {
-        where_clauses.push(format!("t.virtual_server_id = ${next_idx}"));
-        next_idx += 1;
-    }
-    if query.user_id.is_some() {
-        where_clauses.push(format!("t.user_id = ${next_idx}"));
-        next_idx += 1;
-    }
-    if query.start.is_some() {
-        where_clauses.push(format!("t.issued_at >= ${next_idx}"));
-        next_idx += 1;
-    }
-    if query.end.is_some() {
-        where_clauses.push(format!("t.issued_at < ${next_idx}"));
-        next_idx += 1;
-    }
-    if search.is_some() {
-        where_clauses.push(format!(
-            "(t.jti::TEXT ILIKE ${next_idx} OR t.scope ILIKE ${next_idx})"
-        ));
-        // q is the last conditional bind — no further increment needed.
-    }
-    let _ = next_idx;
-    let scope_where = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" AND {}", where_clauses.join(" AND "))
-    };
-
-    // Status predicate for the LIST query only. The breakdown query
-    // computes all three statuses inline via FILTER (WHERE …).
-    let status_predicate = match status {
-        TokenStatusFilter::Active => " AND t.revoked_at IS NULL AND t.expires_at > NOW()",
-        TokenStatusFilter::Revoked => " AND t.revoked_at IS NOT NULL",
-        TokenStatusFilter::Expired => " AND t.revoked_at IS NULL AND t.expires_at <= NOW()",
-        TokenStatusFilter::All => "",
-    };
-
-    // List query — JOIN display fields. RLS scopes oauth_issued_tokens,
-    // mcp_oauth_clients, mcp_virtual_servers, and users to the tenant. The
-    // surface predicate keeps CLI-provisioning rows (NULL virtual_server_id /
-    // audience) out of this MCP-shaped view.
-    let list_sql = format!(
-        "SELECT t.jti, \
-                t.user_id, \
-                u.email AS user_email, \
-                u.display_name AS user_display_name, \
-                t.client_id, \
-                c.name AS client_name, \
-                t.virtual_server_id, \
-                vs.slug AS virtual_server_slug, \
-                t.audience, \
-                t.scope, \
-                t.issued_at, \
-                t.expires_at, \
-                t.revoked_at \
-         FROM oauth_issued_tokens t \
-         /* INNER JOIN, deliberately: `user_id` is ON DELETE SET NULL, so a row */ \
-         /* whose subject was deleted has none and drops out. That is the right */ \
-         /* rendering for a listing of who holds what — but it means this view */ \
-         /* is NOT a complete inventory of rows. Every such row is revoked (the */ \
-         /* delete revokes under a subject lock), so nothing live is hidden.    */ \
-         JOIN users u ON u.id = t.user_id \
-         LEFT JOIN mcp_oauth_clients c ON c.client_id = t.client_id \
-         LEFT JOIN mcp_virtual_servers vs ON vs.id = t.virtual_server_id \
-         WHERE t.surface = 'mcp'{scope_where}{status_predicate} \
-         ORDER BY t.issued_at DESC \
-         LIMIT $1 OFFSET $2"
-    );
-    let mut q = sqlx::query_as::<_, IssuedTokenRow>(sqlx::AssertSqlSafe(&*list_sql))
-        .bind(limit + 1)
-        .bind(offset);
-    if let Some(client_id) = &query.client_id {
-        q = q.bind(client_id);
-    }
-    if let Some(audience) = &query.audience {
-        q = q.bind(audience);
-    }
-    if let Some(vs_id) = query.virtual_server_id {
-        q = q.bind(vs_id);
-    }
-    if let Some(uid) = query.user_id {
-        q = q.bind(uid);
-    }
-    if let Some(start) = query.start {
-        q = q.bind(start);
-    }
-    if let Some(end) = query.end {
-        q = q.bind(end);
-    }
-    if let Some(pattern) = &search {
-        q = q.bind(pattern.clone());
-    }
-    let rows = q.fetch_all(db.conn()).await.map_err(|e| {
-        tracing::error!("list mcp_issued_tokens: {e}");
-        ApiError::internal("failed to list issued tokens")
-    })?;
-
-    // Breakdown query — same filters minus status, three FILTER aggregates.
-    //
-    // Carries the list's `JOIN users` too, so the counts describe exactly the
-    // rows the list can display. Without it a row whose subject was deleted
-    // (revoked, `user_id` NULL) would inflate `revoked` above anything the
-    // operator can see, and a count that disagrees with its own list reads as a
-    // bug in the filter rather than as rows deliberately withheld.
-    let breakdown_sql = format!(
-        "SELECT \
-            COUNT(*) FILTER (WHERE t.revoked_at IS NULL AND t.expires_at > NOW())::BIGINT AS active, \
-            COUNT(*) FILTER (WHERE t.revoked_at IS NOT NULL)::BIGINT AS revoked, \
-            COUNT(*) FILTER (WHERE t.revoked_at IS NULL AND t.expires_at <= NOW())::BIGINT AS expired \
-         FROM oauth_issued_tokens t \
-         JOIN users u ON u.id = t.user_id \
-         WHERE t.surface = 'mcp'{scope_where_unindexed}",
-        scope_where_unindexed = {
-            // Re-emit clauses with bind indices starting at $1 (no limit/offset
-            // for breakdown).
-            let mut clauses: Vec<String> = Vec::new();
-            let mut idx: u32 = 1;
-            if query.client_id.is_some() { clauses.push(format!("t.client_id = ${idx}")); idx += 1; }
-            if query.audience.is_some() { clauses.push(format!("t.audience = ${idx}")); idx += 1; }
-            if query.virtual_server_id.is_some() { clauses.push(format!("t.virtual_server_id = ${idx}")); idx += 1; }
-            if query.user_id.is_some() { clauses.push(format!("t.user_id = ${idx}")); idx += 1; }
-            if query.start.is_some() { clauses.push(format!("t.issued_at >= ${idx}")); idx += 1; }
-            if query.end.is_some() { clauses.push(format!("t.issued_at < ${idx}")); idx += 1; }
-            if search.is_some() {
-                clauses.push(format!("(t.jti::TEXT ILIKE ${idx} OR t.scope ILIKE ${idx})"));
-            }
-            if clauses.is_empty() { String::new() } else { format!(" AND {}", clauses.join(" AND ")) }
-        }
-    );
-    let mut bq = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(&*breakdown_sql));
-    if let Some(client_id) = &query.client_id {
-        bq = bq.bind(client_id);
-    }
-    if let Some(audience) = &query.audience {
-        bq = bq.bind(audience);
-    }
-    if let Some(vs_id) = query.virtual_server_id {
-        bq = bq.bind(vs_id);
-    }
-    if let Some(uid) = query.user_id {
-        bq = bq.bind(uid);
-    }
-    if let Some(start) = query.start {
-        bq = bq.bind(start);
-    }
-    if let Some(end) = query.end {
-        bq = bq.bind(end);
-    }
-    if let Some(pattern) = &search {
-        bq = bq.bind(pattern.clone());
-    }
-    let (active, revoked, expired) = bq.fetch_one(db.conn()).await.map_err(|e| {
-        tracing::error!("list mcp_issued_tokens (breakdown): {e}");
-        ApiError::internal("failed to compute token status breakdown")
-    })?;
-
-    let has_more = rows.len() as i64 > limit;
-    let mut items = rows;
-    if has_more {
-        items.truncate(limit as usize);
-    }
-    Ok(Json(IssuedTokensListResponse {
-        items,
-        limit,
-        offset,
-        has_more,
-        total_breakdown: TokenStatusBreakdown {
-            issued: active + revoked + expired,
-            active,
-            revoked,
-            expired,
-        },
-    }))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/mcp/issued-tokens/{jti}/actions/revoke",
-    tag = "MCP OAuth",
-    params(("jti" = Uuid, Path, description = "Token JTI")),
-    responses(
-        (status = 200, description = "Revoked, with every other token of the same sign-in", body = ActionResponse),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn revoke_issued_token(
-    Extension(ctx): Extension<crate::db::tenant::AdminTenantCtx>,
-    mut db: TenantConn,
-    Path(jti): Path<Uuid>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    let failed = |e: sqlx::Error| {
-        tracing::error!("revoke mcp_issued_token: {e}");
-        ApiError::internal("failed to revoke token")
-    };
-    let gone = || ApiError::not_found("token not found or already revoked", ApiErrorCode::McpOauthTokenNotFound);
-    let mut tx = db.conn().begin().await.map_err(failed)?;
-    // `surface = 'mcp'`: this endpoint owns the MCP-shaped tokens it lists, and
-    // nothing else. A CLI login is revoked through its own surface, which knows
-    // that revocation needs no config body change.
-    let chain: Option<Uuid> = sqlx::query_scalar(
-        "SELECT login_chain FROM oauth_issued_tokens WHERE jti = $1 AND surface = 'mcp' AND revoked_at IS NULL",
-    )
-    .bind(jti)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(failed)?;
-    let chain = chain.ok_or_else(gone)?;
-    // The sign-in, not the one row (RFC 7009 § 2.1): its refresh token would make
-    // another. Under the chain's lock, as a refresh is, so none is missed.
-    super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp revoke").await?;
-    super::cli_oauth::lock_chain_subject(&mut tx, chain).await?;
-    let revoked = sqlx::query(
-        "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = $2 \
-          WHERE login_chain = $1 AND surface = 'mcp' AND revoked_at IS NULL",
-    )
-    .bind(chain)
-    .bind(ctx.admin_account_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(failed)?;
-    if revoked.rows_affected() == 0 {
-        return Err(gone());
-    }
-    tx.commit().await.map_err(failed)?;
-    Ok(Json(ActionResponse::ok().with_message("token revoked")))
 }
 
 // ===========================================================================
@@ -1006,7 +476,7 @@ pub async fn jwks_document(
 async fn resolve_active_tenant_id(
     state: &AdminState,
     tenant_slug: &str,
-) -> Result<Uuid, ApiError> {
+) -> Result<TenantId, ApiError> {
     // A lookup the database could not answer is a 503, never "no such tenant".
     let Some((tenant_id, is_active)) = super::admin_auth::lookup_tenant_slug(&state.db, tenant_slug).await? else {
         return Err(ApiError::not_found("tenant not found", ApiErrorCode::TenantNotFound));
@@ -1162,7 +632,7 @@ struct AuthorizeClient {
 /// open reintroduces the stall through the sibling door.
 async fn resolve_authorize_client(
     db: &crate::db::Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     client_id: &str,
 ) -> Result<AuthorizeClient, ApiError> {
     // A `client_id` that is an `https://` URL **is** a CIMD client id — that
@@ -1182,7 +652,7 @@ async fn resolve_authorize_client(
         });
     }
 
-    let mut conn = TenantConn::acquire(db, TenantId::from_row(tenant_id)).await.map_err(|e| {
+    let mut conn = TenantConn::acquire(db, tenant_id).await.map_err(|e| {
         tracing::error!("authorize: tdb: {e}");
         super::db_read_error(&e, "the database did not answer")
     })?;
@@ -1222,15 +692,7 @@ async fn resolve_authorize_client(
         })?;
         fetch_cimd(db, url).await?.redirect_uris
     } else {
-        client
-            .redirect_uris
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        client.redirect_uris.0
     };
     Ok(AuthorizeClient {
         client_id: client.client_id,
@@ -1388,8 +850,8 @@ fn looks_like_cimd_client_id(client_id: &str) -> bool {
 ///
 /// Reads on its own short-lived connection and releases it before returning —
 /// callers must not hold one across the CIMD fetch that follows.
-async fn cimd_enabled(db: &crate::db::Db, tenant_id: Uuid) -> Result<bool, ApiError> {
-    let mut conn = TenantConn::acquire(db, TenantId::from_row(tenant_id)).await.map_err(|e| {
+async fn cimd_enabled(db: &crate::db::Db, tenant_id: TenantId) -> Result<bool, ApiError> {
+    let mut conn = TenantConn::acquire(db, tenant_id).await.map_err(|e| {
         tracing::error!("cimd_enabled: tdb: {e}");
         super::db_read_error(&e, "the database did not answer")
     })?;
@@ -1452,95 +914,133 @@ struct McpVirtualServerStub {
 ///
 /// **Invariant: once a withdrawal commits, nothing it withdrew is live.** A
 /// withdrawal retires the rows it can see, and a pair being issued is not one
-/// of them until its transaction commits; [`hold_mcp_grants`] waits for that,
+/// of them until its transaction commits; [`WithdrawMcpGrants`] waits for that,
 /// and whatever is issued after it reads the access as withdrawn.
 ///
 /// Taken AFTER the chain, user and virtual-server locks and BEFORE any code or
 /// token row: its holder then waits for nothing a withdrawal may hold.
-async fn share_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2::text))")
-        .bind(crate::leader::LOCK_MCP_GRANTS)
-        .bind(tenant_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("mcp grant: lock: {e}");
-            ApiError::internal("failed to issue the token")
-        })?;
-    Ok(())
+struct IssueMcpGrant(TenantId);
+
+impl TxLock for IssueMcpGrant {
+    type Read = ();
+
+    async fn take(&self, conn: &mut Scoped) -> Result<(), ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2::text))")
+            .bind(crate::leader::LOCK_MCP_GRANTS)
+            .bind(self.0.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("mcp grant: lock: {e}");
+                ApiError::internal("failed to issue the token")
+            })?;
+        Ok(())
+    }
 }
 
-/// The other side of [`share_mcp_grants`]: taken by every withdrawal of a client
-/// or of access (the end of one sign-in takes its chain's lock), in its transaction, before it looks for the rows to retire.
-async fn hold_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
-        .bind(crate::leader::LOCK_MCP_GRANTS)
-        .bind(tenant_id)
-        .execute(&mut *tx)
+/// The other side of [`IssueMcpGrant`]: taken by every withdrawal of a client
+/// or of access (the end of one sign-in takes its chain's lock), in its transaction,
+/// before it looks for the rows to retire. The withdrawals are its methods.
+pub(crate) struct WithdrawMcpGrants(pub TenantId);
+
+impl TxLock for WithdrawMcpGrants {
+    type Read = ();
+
+    async fn take(&self, conn: &mut Scoped) -> Result<(), ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+            .bind(crate::leader::LOCK_MCP_GRANTS)
+            .bind(self.0.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("mcp withdrawal: lock: {e}");
+                ApiError::internal("failed to revoke MCP tokens")
+            })?;
+        Ok(())
+    }
+}
+
+impl Locked<'_, WithdrawMcpGrants> {
+    /// End everything a client holds under `client_id`: its tokens, access and
+    /// refresh alike (a live refresh token would mint a fresh pair), and the codes
+    /// it has not exchanged. Returns how many tokens were live.
+    pub(super) async fn withdraw_client(&mut self, client_id: &str, by: Uuid) -> Result<u64, ApiError> {
+        let failed = |e: sqlx::Error| {
+            tracing::error!("withdraw mcp client: {e}");
+            ApiError::internal("failed to revoke the client's tokens")
+        };
+        let revoked = sqlx::query(
+            "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = $2 \
+              WHERE surface = 'mcp' AND client_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(client_id)
+        .bind(by)
+        .execute(&mut **self)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        sqlx::query("DELETE FROM oauth_authorization_codes WHERE client_id = $1 AND surface = 'mcp'")
+            .bind(client_id)
+            .execute(&mut **self)
+            .await
+            .map_err(failed)?;
+        Ok(revoked)
+    }
+
+    /// Revoke every MCP OAuth token whose access path no longer exists, an expired
+    /// one included: a notification stream opened with it may still be open.
+    ///
+    /// Removing a workspace member, or a workspace's grant on a virtual server,
+    /// cuts that member's `sk-` keys the moment config resync lands — but an OAuth
+    /// bearer is not a key. It lives until `exp`, and its refresh token renews for
+    /// thirty days. Revocation is the only thing that withdraws one, so every path
+    /// that takes access away must call this: the revoked jtis reach the proxy in
+    /// the tenant's config body.
+    ///
+    /// **The predicate mirrors [`resolve_mcp_workspace`] deliberately** — a token
+    /// survives exactly while some workspace both contains its subject and grants
+    /// its virtual server, which is the same question asked at mint time. Sweeping
+    /// the whole tenant rather than the pair that changed is what makes it
+    /// impossible to miss a case; the table keeps a token for thirty days after it
+    /// expires.
+    ///
+    /// On the transaction that removes the access, after the removal: the two
+    /// commit or roll back together, and the lock orders them with a sign-in being
+    /// issued ([`IssueMcpGrant`]).
+    pub(crate) async fn revoke_orphaned_tokens(&mut self) -> Result<u64, ApiError> {
+        let tenant_id = self.held().0;
+        let result = sqlx::query(
+            r#"UPDATE oauth_issued_tokens t
+                  SET revoked_at = NOW()
+                WHERE t.tenant_id = $1
+                  AND t.surface = 'mcp'
+                  AND t.revoked_at IS NULL
+                  AND NOT EXISTS (
+                        SELECT 1
+                          FROM workspaces w
+                          JOIN workspace_members m
+                            ON m.workspace_id = w.id AND m.user_id = t.user_id
+                         WHERE w.tenant_id = t.tenant_id
+                           AND EXISTS (
+                                 SELECT 1 FROM workspace_mcp_access a
+                                  WHERE a.workspace_id = w.id
+                                    AND a.virtual_server_id = t.virtual_server_id
+                               )
+                      )"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .execute(&mut **self)
         .await
         .map_err(|e| {
-            tracing::error!("mcp withdrawal: lock: {e}");
+            tracing::error!("revoke_orphaned_tokens: {e}");
             ApiError::internal("failed to revoke MCP tokens")
         })?;
-    Ok(())
-}
-
-/// Revoke every MCP OAuth token whose access path no longer exists, an expired
-/// one included: a notification stream opened with it may still be open.
-///
-/// Removing a workspace member, or a workspace's grant on a virtual server,
-/// cuts that member's `sk-` keys the moment config resync lands — but an OAuth
-/// bearer is not a key. It lives until `exp`, and its refresh token renews for
-/// thirty days. Revocation is the only thing that withdraws one, so every path
-/// that takes access away must call this: the revoked jtis reach the proxy in
-/// the tenant's config body.
-///
-/// **The predicate mirrors [`resolve_mcp_workspace`] deliberately** — a token
-/// survives exactly while some workspace both contains its subject and grants
-/// its virtual server, which is the same question asked at mint time. Sweeping
-/// the whole tenant rather than the pair that changed is what makes it
-/// impossible to miss a case; the table keeps a token for thirty days after it
-/// expires.
-///
-/// On the transaction that removes the access, after the removal: the two
-/// commit or roll back together, and the lock orders them with a sign-in being
-/// issued ([`share_mcp_grants`]).
-pub(crate) async fn revoke_orphaned_mcp_tokens(
-    tx: &mut Scoped,
-    tenant_id: Uuid,
-) -> Result<u64, ApiError> {
-    hold_mcp_grants(tx, tenant_id).await?;
-    let result = sqlx::query(
-        r#"UPDATE oauth_issued_tokens t
-              SET revoked_at = NOW()
-            WHERE t.tenant_id = $1
-              AND t.surface = 'mcp'
-              AND t.revoked_at IS NULL
-              AND NOT EXISTS (
-                    SELECT 1
-                      FROM workspaces w
-                      JOIN workspace_members m
-                        ON m.workspace_id = w.id AND m.user_id = t.user_id
-                     WHERE w.tenant_id = t.tenant_id
-                       AND EXISTS (
-                             SELECT 1 FROM workspace_mcp_access a
-                              WHERE a.workspace_id = w.id
-                                AND a.virtual_server_id = t.virtual_server_id
-                           )
-                  )"#,
-    )
-    .bind(tenant_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("revoke_orphaned_mcp_tokens: {e}");
-        ApiError::internal("failed to revoke MCP tokens")
-    })?;
-    let revoked = result.rows_affected();
-    if revoked > 0 {
-        tracing::info!(tenant_id = %tenant_id, revoked, "revoked MCP tokens whose access was removed");
+        let revoked = result.rows_affected();
+        if revoked > 0 {
+            tracing::info!(tenant_id = %tenant_id, revoked, "revoked MCP tokens whose access was removed");
+        }
+        Ok(revoked)
     }
-    Ok(revoked)
 }
 
 /// The row a successful rotation retires, and everything the replacement pair
@@ -1572,10 +1072,10 @@ struct RotatedRow {
 /// Tenant-scoped explicitly via `w.tenant_id` (FK validation alone would bypass
 /// RLS on a superuser connection).
 async fn resolve_mcp_workspace(
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     db: &mut Scoped,
-    user_id: Uuid,
-    vs_id: Uuid,
+    user_id: UserId,
+    vs_id: VirtualServerId,
 ) -> Result<Option<Uuid>, ApiError> {
     let row: Option<(Uuid,)> = sqlx::query_as(
         r#"SELECT w.id
@@ -1591,9 +1091,9 @@ async fn resolve_mcp_workspace(
             ORDER BY (w.role = 'default') DESC, w.name
             LIMIT 1"#,
     )
-    .bind(user_id)
-    .bind(tenant_id)
-    .bind(vs_id)
+    .bind(user_id.uuid())
+    .bind(tenant_id.as_uuid())
+    .bind(vs_id.uuid())
     .fetch_optional(&mut *db)
     .await
     .map_err(|e| {
@@ -1647,7 +1147,7 @@ pub async fn authorize_preview(
     )
     .await?;
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("authorize_preview: tdb: {e}");
@@ -1673,7 +1173,7 @@ pub async fn authorize_preview(
     // Checked here as well as on approve so a non-member is told before being
     // shown an Approve button that cannot work — rendered, not redirected, for
     // the reason spelled out at the approve site.
-    if resolve_mcp_workspace(db.tenant_uuid(), db.conn(), portal.user_id, vs.id)
+    if resolve_mcp_workspace(db.tenant_id(), db.conn(), UserId::new(portal.user_id), VirtualServerId::new(vs.id))
         .await?
         .is_none()
     {
@@ -1740,7 +1240,7 @@ pub async fn authorize_deny(
     )
     .await?;
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("authorize_deny: tdb: {e}");
@@ -1814,7 +1314,7 @@ pub async fn authorize_approve(
     // returns a code minted by a different one. Resolved up front because an
     // error redirect has to carry the same `iss` a success would.
     let issuer = surface_issuer(&state.db, tenant_id, &tenant_slug, OauthSurface::Mcp).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("authorize_approve: tdb: {e}");
@@ -1852,7 +1352,7 @@ pub async fn authorize_approve(
     // user*, and only they (or their admin) can act on it. A redirect would
     // hand the client an `access_denied` whose reason the person standing at
     // the consent page never sees.
-    if resolve_mcp_workspace(db.tenant_uuid(), db.conn(), portal.user_id, vs.id)
+    if resolve_mcp_workspace(db.tenant_id(), db.conn(), UserId::new(portal.user_id), VirtualServerId::new(vs.id))
         .await?
         .is_none()
     {
@@ -1873,14 +1373,14 @@ pub async fn authorize_approve(
     })?;
     super::oauth_common::hold_portal_session(&mut tx, &portal).await?;
     hold_virtual_server(&mut tx, Some(vs.id)).await?;
-    share_mcp_grants(&mut tx, tenant_id).await?;
+    let mut issue = tx.lock(IssueMcpGrant(tenant_id)).await?;
     // Read again under the lock: a registered client deleted since it was
     // resolved gets no code, as deleting it purged those it had.
     if !looks_like_cimd_client_id(&client.client_id) {
         let registered: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_oauth_clients WHERE client_id = $1)")
                 .bind(&client.client_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *issue)
                 .await
                 .map_err(|e| {
                     tracing::error!("authorize_approve: client re-check: {e}");
@@ -1897,7 +1397,7 @@ pub async fn authorize_approve(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9, $10)"#,
     )
     .bind(&code)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&client.client_id)
     .bind(portal.user_id)
     .bind(vs.id)
@@ -1906,7 +1406,7 @@ pub async fn authorize_approve(
     .bind(&body.redirect_uri)
     .bind(&scope)
     .bind(expires_at)
-    .execute(&mut *tx)
+    .execute(&mut *issue)
     .await
     .map_err(|e| {
         tracing::error!("authorize_approve: insert code: {e}");
@@ -2078,7 +1578,7 @@ pub async fn register_dynamic_client(
         ));
     }
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("register_dynamic_client: tdb: {e}");
@@ -2165,7 +1665,7 @@ pub async fn register_dynamic_client(
                     "CIMD document had no redirect_uris",
                 ));
             }
-            db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id)).await.map_err(|e| {
+            db = TenantConn::acquire(&state.db, tenant_id).await.map_err(|e| {
                 tracing::error!("register_dynamic_client: tdb after the document: {e}");
                 super::db_read_error(&e, "the database did not answer")
             })?;
@@ -2520,7 +2020,7 @@ async fn token_authorization_code(
             .code(ApiErrorCode::McpOauthInvalidGrant)
     })?;
     let tenant_id = resolve_tenant_id(&state.db, &tenant_slug).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("token: tdb: {e}");
@@ -2546,7 +2046,7 @@ async fn token_authorization_code(
         super::cli_oauth::lock_subject(&mut tx, user).await?;
         hold_virtual_server(&mut tx, server).await?;
     }
-    share_mcp_grants(&mut tx, tenant_id).await?;
+    let mut issue = tx.lock(IssueMcpGrant(tenant_id)).await?;
 
     // Atomically consume the code in one statement so concurrent /token calls
     // can't both pass the "not yet consumed" check. The RETURNING clause
@@ -2564,7 +2064,7 @@ async fn token_authorization_code(
                       expires_at, consumed_at"#,
     )
     .bind(&code)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *issue)
     .await
     .map_err(|e| {
         tracing::error!("token: consume code: {e}");
@@ -2621,11 +2121,11 @@ async fn token_authorization_code(
 
     // Disabled since they consented: a token minted now would miss the
     // revocation that ended their others.
-    super::oauth_common::require_active_subject(&mut tx, user_id).await?;
+    super::oauth_common::require_active_subject(&mut issue, user_id).await?;
 
     // Re-resolve the access-granting workspace (membership may have changed
     // since the code was issued); reject if the subject no longer has a path.
-    let workspace_id = resolve_mcp_workspace(tenant_id, &mut tx, user_id, virtual_server_id)
+    let workspace_id = resolve_mcp_workspace(tenant_id, &mut issue, UserId::new(user_id), VirtualServerId::new(virtual_server_id))
         .await?
         .ok_or_else(|| {
             ApiError::forbidden("no workspace grants access to this MCP server")
@@ -2677,7 +2177,7 @@ async fn token_authorization_code(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
     )
     .bind(jti_uuid)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(user_id)
     .bind(&stored_client_id)
     .bind(virtual_server_id)
@@ -2685,20 +2185,18 @@ async fn token_authorization_code(
     .bind(&scope)
     .bind(expires_at)
     .bind(login_chain)
-    .execute(&mut *tx)
+    .execute(&mut *issue)
     .await
     .map_err(|e| {
         tracing::error!("token: persist issued: {e}");
         ApiError::internal("failed to record issued token")
     })?;
 
-    let (refresh_token, refresh_expires_in) = mint_refresh_token(
-        tenant_id,
-        &mut tx,
+    let (refresh_token, refresh_expires_in) = issue.mint_refresh_token(
         &ring,
         &claims,
         &jti,
-        virtual_server_id,
+        VirtualServerId::new(virtual_server_id),
         login_chain,
         now,
     )
@@ -2772,7 +2270,7 @@ async fn token_refresh(
     // endpoint is unauthenticated, so we treat the JWT's tenant_id as the
     // load-bearing identifier and use the slug only as a sanity check.
     let url_tenant_id = resolve_tenant_id(&state.db, &tenant_slug).await?;
-    let token_tenant_id = Uuid::parse_str(&presented_claims.tenant_id).map_err(|_| {
+    let token_tenant_id = Uuid::parse_str(&presented_claims.tenant_id).map(TenantId::from_credential).map_err(|_| {
         ApiError::bad_request("invalid refresh token")
             .code(ApiErrorCode::McpOauthInvalidGrant)
     })?;
@@ -2782,7 +2280,7 @@ async fn token_refresh(
                 .code(ApiErrorCode::McpOauthInvalidGrant),
         );
     }
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_credential(token_tenant_id))
+    let mut db = TenantConn::acquire(&state.db, token_tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("refresh: tdb: {e}");
@@ -2811,15 +2309,17 @@ async fn token_refresh(
                 tracing::error!("refresh: resolve chain: {e}");
                 ApiError::internal("failed to rotate refresh token")
             })?;
-    if let Some((chain, subject, server)) = holder {
-        super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp refresh").await?;
-        // Absent once the user was deleted: the token is revoked then.
-        if let Some(subject) = subject {
-            super::cli_oauth::lock_subject(&mut tx, subject).await?;
-        }
-        hold_virtual_server(&mut tx, server).await?;
+    let not_recognised = || {
+        ApiError::bad_request("refresh token revoked, expired, or not recognised").code(ApiErrorCode::McpOauthInvalidGrant)
+    };
+    let (chain, subject, server) = holder.ok_or_else(not_recognised)?;
+    let mut login = tx.lock(LoginChain { id: chain, doing: "mcp refresh" }).await?;
+    // Absent once the user was deleted: the token is revoked then.
+    if let Some(subject) = subject {
+        super::cli_oauth::lock_subject(&mut login, subject).await?;
     }
-    share_mcp_grants(&mut tx, token_tenant_id).await?;
+    hold_virtual_server(&mut login, server).await?;
+    let mut issue = login.lock(IssueMcpGrant(token_tenant_id)).await?;
     // Atomically revoke the presented refresh-jti — same race-safety pattern
     // as the authorization-code consume path. If RETURNING is empty, the
     // refresh was already used / revoked / never issued.
@@ -2833,7 +2333,7 @@ async fn token_refresh(
             RETURNING tenant_id, user_id, client_id, virtual_server_id, audience, scope, login_chain"#,
     )
     .bind(presented_jti)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *issue)
     .await
     .map_err(|e| {
         tracing::error!("refresh: revoke old jti: {e}");
@@ -2857,18 +2357,15 @@ async fn token_refresh(
         // the loser's client simply re-consents onto a fresh chain and reports
         // itself healthy — so the theft ends with the attacker holding the only
         // working credential and nobody alerted. Retire the whole lineage.
-        retire_chain_on_reuse(&mut tx, token_tenant_id, presented_jti, SURFACE_MCP).await?;
+        login.retire_on_reuse(token_tenant_id, presented_jti, SURFACE_MCP).await?;
         // Committed before the refusal, which would otherwise undo it.
         tx.commit().await.map_err(|e| {
             tracing::error!("refresh: commit retirement: {e}");
             ApiError::internal("failed to revoke refresh token")
         })?;
-        return Err(
-            ApiError::bad_request("refresh token revoked, expired, or not recognised")
-                .code(ApiErrorCode::McpOauthInvalidGrant),
-        );
+        return Err(not_recognised());
     };
-    if stored_tenant_id != token_tenant_id || stored_client_id != body.client_id {
+    if stored_tenant_id != token_tenant_id.as_uuid() || stored_client_id != body.client_id {
         return Err(
             ApiError::bad_request("refresh token claims mismatch")
                 .code(ApiErrorCode::McpOauthInvalidGrant),
@@ -2885,11 +2382,11 @@ async fn token_refresh(
     // outlive its access token — present a refresh token and you get another
     // hour, plus another 30 days of refresh — so without this a disabled user
     // renews forever.
-    super::oauth_common::require_active_subject(&mut tx, user_id).await?;
+    super::oauth_common::require_active_subject(&mut issue, user_id).await?;
 
     // Re-resolve the workspace on rotation so a member moved between workspaces
     // (or stripped of access) gets a token reflecting current state.
-    let workspace_id = resolve_mcp_workspace(token_tenant_id, &mut tx, user_id, virtual_server_id)
+    let workspace_id = resolve_mcp_workspace(token_tenant_id, &mut issue, UserId::new(user_id), VirtualServerId::new(virtual_server_id))
         .await?
         .ok_or_else(|| {
             ApiError::forbidden("no workspace grants access to this MCP server")
@@ -2932,7 +2429,7 @@ async fn token_refresh(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
     )
     .bind(new_access_jti_uuid)
-    .bind(token_tenant_id)
+    .bind(token_tenant_id.as_uuid())
     .bind(user_id)
     .bind(&stored_client_id)
     .bind(virtual_server_id)
@@ -2940,20 +2437,18 @@ async fn token_refresh(
     .bind(&scope)
     .bind(access_expires)
     .bind(login_chain)
-    .execute(&mut *tx)
+    .execute(&mut *issue)
     .await
     .map_err(|e| {
         tracing::error!("refresh: persist new access: {e}");
         ApiError::internal("failed to record issued token")
     })?;
 
-    let (new_refresh_token, refresh_expires_in) = mint_refresh_token(
-        token_tenant_id,
-        &mut tx,
+    let (new_refresh_token, refresh_expires_in) = issue.mint_refresh_token(
         &ring,
         &access_claims,
         &new_access_jti,
-        virtual_server_id,
+        VirtualServerId::new(virtual_server_id),
         login_chain,
         now,
     )
@@ -2973,75 +2468,75 @@ async fn token_refresh(
     }))
 }
 
-/// Issue a refresh-token JWT and persist its `jti` in `oauth_issued_tokens`
-/// so it can be revoked. Returns the encoded JWT and its TTL in seconds.
-/// `virtual_server_id` is required for `surface = 'mcp'` rows; pass the
-/// same one bound to the access token this refresh is paired with.
-///
-/// `login_chain` threads every pair a single consent produced. A fresh grant
-/// starts a chain; a rotation continues the one it is rotating. That continuity
-/// is what lets a replayed refresh token retire everything descended from the
-/// same consent instead of only itself — see
-/// [`super::oauth_common::retire_chain_on_reuse`].
-#[expect(clippy::too_many_arguments)]
-async fn mint_refresh_token(
-    tenant_id: Uuid,
-    db: &mut Scoped,
-    ring: &Keyring,
-    access_claims: &McpAccessClaims,
-    access_jti: &str,
-    virtual_server_id: Uuid,
-    login_chain: Uuid,
-    now: DateTime<Utc>,
-) -> Result<(String, i64), ApiError> {
-    let refresh_jti = new_jti();
-    let refresh_expires_at = now + Duration::seconds(REFRESH_TOKEN_TTL_SECS);
-    let refresh_claims = McpRefreshClaims {
-        sub: access_claims.sub.clone(),
-        aud: access_claims.aud.clone(),
-        iss: TOKEN_ISSUER.to_string(),
-        tenant_id: access_claims.tenant_id.clone(),
-        workspace_id: access_claims.workspace_id.clone(),
-        client_id: access_claims.client_id.clone(),
-        scope: access_claims.scope.clone(),
-        jti: refresh_jti.clone(),
-        typ: REFRESH_TOKEN_TYP.to_string(),
-        original_jti: access_jti.to_string(),
-        surface: SURFACE_MCP.to_string(),
-        iat: now.timestamp(),
-        nbf: now.timestamp(),
-        exp: refresh_expires_at.timestamp(),
-    };
-    let refresh_token = encode_refresh_claims(&refresh_claims, ring).map_err(|e| {
-        tracing::error!("refresh: encode jwt: {e}");
-        ApiError::internal("failed to issue refresh token")
-    })?;
-    let refresh_jti_uuid = Uuid::parse_str(&refresh_jti).map_err(|e| {
-        tracing::error!("refresh: parse jti: {e}");
-        ApiError::internal("internal error")
-    })?;
-    sqlx::query(
-        r#"INSERT INTO oauth_issued_tokens
-               (jti, tenant_id, surface, user_id, client_id, virtual_server_id,
-                audience, scope, expires_at, login_chain)
-           VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
-    )
-    .bind(refresh_jti_uuid)
-    .bind(tenant_id)
-    .bind(Uuid::parse_str(&access_claims.sub).unwrap_or(Uuid::nil()))
-    .bind(&access_claims.client_id)
-    .bind(virtual_server_id)
-    .bind(&access_claims.aud)
-    .bind(&access_claims.scope)
-    .bind(refresh_expires_at)
-    .bind(login_chain)
-    .execute(&mut *db)
-    .await
-    .map_err(|e| {
-        tracing::error!("refresh: persist refresh jti: {e}");
-        ApiError::internal("failed to record refresh token")
-    })?;
-    Ok((refresh_token, REFRESH_TOKEN_TTL_SECS))
+impl Locked<'_, IssueMcpGrant> {
+    /// Issue a refresh-token JWT and persist its `jti` in `oauth_issued_tokens`
+    /// so it can be revoked. Returns the encoded JWT and its TTL in seconds.
+    /// `virtual_server_id` is required for `surface = 'mcp'` rows; pass the
+    /// same one bound to the access token this refresh is paired with.
+    ///
+    /// `login_chain` threads every pair a single consent produced. A fresh grant
+    /// starts a chain; a rotation continues the one it is rotating. That continuity
+    /// is what lets a replayed refresh token retire everything descended from the
+    /// same consent instead of only itself — see
+    /// `Locked<'_, LoginChain>::retire_on_reuse`.
+    async fn mint_refresh_token(
+        &mut self,
+        ring: &Keyring,
+        access_claims: &McpAccessClaims,
+        access_jti: &str,
+        virtual_server_id: VirtualServerId,
+        login_chain: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(String, i64), ApiError> {
+        let refresh_jti = new_jti();
+        let refresh_expires_at = now + Duration::seconds(REFRESH_TOKEN_TTL_SECS);
+        let refresh_claims = McpRefreshClaims {
+            sub: access_claims.sub.clone(),
+            aud: access_claims.aud.clone(),
+            iss: TOKEN_ISSUER.to_string(),
+            tenant_id: access_claims.tenant_id.clone(),
+            workspace_id: access_claims.workspace_id.clone(),
+            client_id: access_claims.client_id.clone(),
+            scope: access_claims.scope.clone(),
+            jti: refresh_jti.clone(),
+            typ: REFRESH_TOKEN_TYP.to_string(),
+            original_jti: access_jti.to_string(),
+            surface: SURFACE_MCP.to_string(),
+            iat: now.timestamp(),
+            nbf: now.timestamp(),
+            exp: refresh_expires_at.timestamp(),
+        };
+        let refresh_token = encode_refresh_claims(&refresh_claims, ring).map_err(|e| {
+            tracing::error!("refresh: encode jwt: {e}");
+            ApiError::internal("failed to issue refresh token")
+        })?;
+        let refresh_jti_uuid = Uuid::parse_str(&refresh_jti).map_err(|e| {
+            tracing::error!("refresh: parse jti: {e}");
+            ApiError::internal("internal error")
+        })?;
+        sqlx::query(
+            r#"INSERT INTO oauth_issued_tokens
+                   (jti, tenant_id, surface, user_id, client_id, virtual_server_id,
+                    audience, scope, expires_at, login_chain)
+               VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
+        )
+        .bind(refresh_jti_uuid)
+        .bind(self.held().0.as_uuid())
+        .bind(Uuid::parse_str(&access_claims.sub).unwrap_or(Uuid::nil()))
+        .bind(&access_claims.client_id)
+        .bind(virtual_server_id.uuid())
+        .bind(&access_claims.aud)
+        .bind(&access_claims.scope)
+        .bind(refresh_expires_at)
+        .bind(login_chain)
+        .execute(&mut **self)
+        .await
+        .map_err(|e| {
+            tracing::error!("refresh: persist refresh jti: {e}");
+            ApiError::internal("failed to record refresh token")
+        })?;
+        Ok((refresh_token, REFRESH_TOKEN_TTL_SECS))
+    }
 }
 
 fn encode_refresh_claims(
@@ -3152,7 +2647,7 @@ pub async fn revoke_endpoint(
     };
     let (Ok(url_tenant_id), Ok(token_tenant_id)) = (
         resolve_tenant_id(&state.db, &tenant_slug).await,
-        Uuid::parse_str(&claims.tenant_id),
+        Uuid::parse_str(&claims.tenant_id).map(TenantId::from_credential),
     ) else {
         return done;
     };
@@ -3162,7 +2657,7 @@ pub async fn revoke_endpoint(
     let Ok(jti) = Uuid::parse_str(&claims.jti) else {
         return done;
     };
-    let Ok(mut db) = TenantConn::acquire(&state.db, TenantId::from_credential(token_tenant_id)).await else {
+    let Ok(mut db) = TenantConn::acquire(&state.db, token_tenant_id).await else {
         tracing::error!("mcp revoke: failed to acquire tenant connection");
         return Err(OauthError::server_error("failed to revoke token"));
     };
@@ -3191,13 +2686,9 @@ pub async fn revoke_endpoint(
     let Some(chain) = chain else {
         return done;
     };
-    super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp revoke").await?;
-    super::cli_oauth::lock_chain_subject(&mut tx, chain).await?;
-    sqlx::query("UPDATE oauth_issued_tokens SET revoked_at = NOW() WHERE login_chain = $1 AND surface = 'mcp' AND revoked_at IS NULL")
-        .bind(chain)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
+    let mut login = tx.lock(LoginChain { id: chain, doing: "mcp revoke" }).await?;
+    login.lock_subject().await?;
+    login.retire_tokens(SURFACE_MCP, None).await.map_err(failed)?;
     tx.commit().await.map_err(failed)?;
 
     done
@@ -3214,6 +2705,14 @@ fn generate_client_id() -> String {
         "mco-{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     )
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // MCP spec-OAuth: OAuth client CRUD + issued token revoke.
+        .routes(routes!(list_oauth_clients, create_oauth_client))
+        .routes(routes!(get_oauth_client, update_oauth_client, delete_oauth_client))
 }
 
 #[cfg(test)]

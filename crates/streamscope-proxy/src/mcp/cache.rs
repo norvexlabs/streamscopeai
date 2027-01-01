@@ -38,8 +38,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use streamscope_core::config::TenantId;
 use streamscope_core::config::mcp::{McpAuthMode, McpUpstreamServer};
-use uuid::Uuid;
+use streamscope_core::ids::UpstreamId;
 
 use super::jsonrpc::JsonRpcResponse;
 use super::session::Leg;
@@ -67,8 +68,8 @@ const DEFAULT_MAX_ENTRIES: usize = 4096;
 /// the boundary.
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub struct CacheKey {
-    pub tenant_id: Uuid,
-    pub upstream_id: Uuid,
+    pub tenant_id: TenantId,
+    pub upstream_id: UpstreamId,
     pub cred_version: i64,
     /// JSON-RPC method, e.g. `"tools/list"`. `&'static str` would be ideal
     /// but the handler builds method names dynamically.
@@ -225,9 +226,14 @@ pub fn is_cacheable_method(method: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
     use crate::mcp::jsonrpc::{JsonRpcResponse, RpcId};
     use crate::mcp::modern::UpstreamEra;
     use crate::mcp::session::Declared;
+
+    fn a_tenant() -> TenantId {
+        TenantId::from_config(Uuid::new_v4())
+    }
 
     fn upstream(auth: McpAuthMode, fillers: &[&str], enabled: bool) -> McpUpstreamServer {
         let headers: Vec<serde_json::Value> = (0..fillers.len())
@@ -247,9 +253,9 @@ mod tests {
         u
     }
 
-    fn key(upstream_id: Uuid, cred_version: i64, method: &str) -> CacheKey {
+    fn key(upstream_id: UpstreamId, cred_version: i64, method: &str) -> CacheKey {
         CacheKey {
-            tenant_id: Uuid::new_v4(),
+            tenant_id: a_tenant(),
             upstream_id,
             cred_version,
             method: method.into(),
@@ -258,7 +264,7 @@ mod tests {
         }
     }
 
-    fn key_t(tenant_id: Uuid, upstream_id: Uuid, cred_version: i64, method: &str) -> CacheKey {
+    fn key_t(tenant_id: TenantId, upstream_id: UpstreamId, cred_version: i64, method: &str) -> CacheKey {
         CacheKey {
             tenant_id,
             upstream_id,
@@ -276,7 +282,7 @@ mod tests {
     #[test]
     fn get_returns_inserted() {
         let cache = CapabilityCache::new();
-        let k = key(Uuid::new_v4(), 1, "tools/list");
+        let k = key(UpstreamId::new(Uuid::new_v4()), 1, "tools/list");
         let resp = ok_resp(serde_json::json!({"tools": []}));
         cache.insert(k.clone(), resp.clone());
         let hit = cache.get(&k).expect("cached");
@@ -286,8 +292,8 @@ mod tests {
     #[test]
     fn cred_version_bump_misses() {
         let cache = CapabilityCache::new();
-        let tenant = Uuid::new_v4();
-        let upstream_id = Uuid::new_v4();
+        let tenant = a_tenant();
+        let upstream_id = UpstreamId::new(Uuid::new_v4());
         cache.insert(
             key_t(tenant, upstream_id, 1, "tools/list"),
             ok_resp(serde_json::json!({})),
@@ -307,8 +313,8 @@ mod tests {
         // wins and the other client is handed the wrong half of the server,
         // in a response that looks perfectly well-formed.
         let cache = CapabilityCache::new();
-        let tenant = Uuid::new_v4();
-        let upstream_id = Uuid::new_v4();
+        let tenant = a_tenant();
+        let upstream_id = UpstreamId::new(Uuid::new_v4());
         let legacy = key_t(tenant, upstream_id, 1, "tools/list");
         let modern = CacheKey { leg: UpstreamEra::Modern.into(), ..legacy.clone() };
         let asks_nothing = CacheKey { leg: Leg::new(UpstreamEra::Legacy, Declared::Nothing), ..legacy.clone() };
@@ -343,9 +349,9 @@ mod tests {
         // catches future regressions if someone removes `tenant_id` from the
         // key while an upstream_id collision could be engineered.
         let cache = CapabilityCache::new();
-        let upstream_id = Uuid::new_v4();
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
+        let upstream_id = UpstreamId::new(Uuid::new_v4());
+        let t1 = a_tenant();
+        let t2 = a_tenant();
         let v1 = ok_resp(serde_json::json!({"src": "tenant_1"}));
         let v2 = ok_resp(serde_json::json!({"src": "tenant_2"}));
         cache.insert(key_t(t1, upstream_id, 1, "tools/list"), v1.clone());
@@ -366,7 +372,7 @@ mod tests {
     #[test]
     fn ttl_expiry() {
         let cache = CapabilityCache::with_ttl(Duration::from_millis(10));
-        let k = key(Uuid::new_v4(), 1, "tools/list");
+        let k = key(UpstreamId::new(Uuid::new_v4()), 1, "tools/list");
         cache.insert(k.clone(), ok_resp(serde_json::json!({})));
         std::thread::sleep(Duration::from_millis(25));
         assert!(cache.get(&k).is_none());

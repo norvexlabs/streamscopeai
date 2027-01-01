@@ -18,6 +18,7 @@
 
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
+  import { extractError } from '#lib/api-helpers.js';
   import { m } from '#lib/paraglide/messages.js';
 
   let {
@@ -41,6 +42,7 @@
     onselect?: (item: PickerItem | null) => void;
   } = $props();
 
+  const uid = $props.id();
   let query = $state('');
   let results = $state<PickerItem[]>([]);
   let open = $state(false);
@@ -51,6 +53,8 @@
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   // Monotonic token so a slow earlier search can't overwrite a newer one.
   let searchSeq = 0;
+  /** Why the last search failed: said in the list, never as "nothing found". */
+  let failure = $state('');
 
   function runSearch(q: string) {
     const seq = ++searchSeq;
@@ -59,10 +63,12 @@
       .then((items) => {
         if (seq !== searchSeq) return; // a newer search superseded this one
         results = items;
+        failure = '';
         activeIndex = items.length > 0 ? 0 : -1;
       })
-      .catch(() => {
+      .catch((e: unknown) => {
         if (seq !== searchSeq) return;
+        failure = extractError(e);
         results = [];
         activeIndex = -1;
       })
@@ -136,7 +142,8 @@
       type="text"
       role="combobox"
       aria-expanded={open}
-      aria-controls="entity-picker-list"
+      aria-controls="{uid}-list"
+      aria-activedescendant={open && results[activeIndex] ? `${uid}-${activeIndex}` : undefined}
       autocomplete="off"
       {placeholder}
       aria-label={label}
@@ -161,17 +168,19 @@
 
   {#if open}
     <ul
-      id="entity-picker-list"
+      id="{uid}-list"
       role="listbox"
       class="absolute z-30 mt-1 w-full max-h-64 overflow-auto rounded-lg border border-(--border) bg-(--bg-card) shadow-(--shadow-pop) py-1"
     >
       {#if loading}
         <li class="px-3 py-2 text-xs text-(--text-secondary)">{m.picker_searching()}</li>
+      {:else if failure}
+        <li class="px-3 py-2 text-xs text-(--error-text)">{m.picker_failed()} {failure}</li>
       {:else if results.length === 0}
         <li class="px-3 py-2 text-xs text-(--text-secondary)">{emptyText}</li>
       {:else}
         {#each results as item, i (item.id)}
-          <li role="option" aria-selected={activeIndex === i}>
+          <li id="{uid}-{i}" role="option" aria-selected={activeIndex === i}>
             <button
               type="button"
               onclick={() => choose(item)}
@@ -182,7 +191,7 @@
             >
               <span class="text-sm text-(--text-primary) truncate">{item.label}</span>
               {#if item.sublabel}
-                <span class="text-[10px] font-mono text-(--text-tertiary) truncate">{item.sublabel}</span>
+                <span class="text-xs font-mono text-(--text-tertiary) truncate">{item.sublabel}</span>
               {/if}
             </button>
           </li>

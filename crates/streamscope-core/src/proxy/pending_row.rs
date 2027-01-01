@@ -353,6 +353,19 @@ pub(crate) mod tests {
         assert!(rx.try_recv().is_err(), "a second row");
     }
 
+    /// With no price there is no estimate: the row says that its model has no price, and never that it shows an estimated cost.
+    #[tokio::test]
+    async fn a_client_that_left_a_model_with_no_price_leaves_a_row_unpriced_and_not_estimated() {
+        let (state, mut rx) = state(8);
+        let mut pending = row(&state, RequestMeta { pricing: Rates::unknown(), ..priced_meta() });
+        sent(&mut pending);
+        drop(pending);
+        let record = written(&state, &mut rx).await.expect("the abandoned request's row");
+        assert_eq!((record.status_code, record.cost), (Some(499), 0.0));
+        assert!(record.badges.contains(&AuditBadge::Unpriced), "{:?}", record.badges);
+        assert!(!record.badges.contains(&AuditBadge::CostEstimated), "{:?}", record.badges);
+    }
+
     /// A first request that got no answer and its retry are one conversation; one
     /// that was answered, though its row says it failed (the provider counted
     /// nothing), and the same request later are two.
@@ -363,9 +376,9 @@ pub(crate) mod tests {
         let config = crate::config::TenantConfig::default();
         let arrive = |body: &str| {
             let hashes = [crate::proxy::session_detector::LinkHash::of(body)];
-            let nil = uuid::Uuid::nil();
-            let key = crate::proxy::session_detector::request_key(nil, nil, None, "chat_completions", "m", false, body.as_bytes());
-            let (info, held) = state.session_detector.detect_serving(nil, nil, nil, &hashes, Some(hashes[0]), None, key);
+            let user = crate::ids::UserId::new(uuid::Uuid::nil());
+            let key = crate::proxy::session_detector::request_key(user, None, None, "chat_completions", "m", false, body.as_bytes());
+            let (info, held) = state.session_detector.detect_serving(user, None, crate::config::TenantId::from_config(uuid::Uuid::nil()), &hashes, Some(hashes[0]), None, key);
             (info.session_id, Arc::new(held))
         };
         for (body, answer, same) in [("refused", "", true), ("answered", "hi", false)] {
@@ -498,7 +511,7 @@ pub(crate) mod tests {
         let mut ts = TransformState { client_disconnected: true, ..ts };
         crate::pipeline::response_pipeline::finalize_audit(&mut ts, &mut meta, false, &state, &Default::default(), true).await;
         let scope = crate::usage::UsageScope {
-            tenant_id: meta.tenant_id,
+            tenant_id: meta.tenant_id.uuid(),
             scope_kind: crate::usage::UsageScopeKind::Workspace,
             scope_id: meta.workspace_id,
             metric: crate::usage::UsageMetric::TokensPerMinute,
@@ -573,6 +586,25 @@ pub(crate) mod tests {
         assert_eq!(record.billed_units.get(&Unit::InputToken).map(|l| l.count), Some(500_000));
         assert!(record.badges.contains(&AuditBadge::CostEstimated) && !record.badges.contains(&AuditBadge::Unpriced), "{:?}", record.badges);
         assert_eq!(per_minute, 600_000);
+    }
+
+    /// With a price for the input alone, the row says that its cost is an estimate exactly where one was charged: the input it
+    /// estimated, never an output with no price beside an input the provider counted.
+    #[tokio::test]
+    async fn an_estimate_is_said_where_it_moved_the_cost() {
+        let marks = |r: &AuditRecord| (r.badges.contains(&AuditBadge::CostEstimated), r.badges.contains(&AuditBadge::Unpriced));
+        let mut ts = TransformState::new(crate::api::sse::ApiVersion::ChatCompletions);
+        wrote(&mut ts, "an answer");
+        let (in_part, _) = left_a_stream(priced_meta(), ts).await;
+        assert!((in_part.cost - 2.0).abs() < 1e-9, "charged {}", in_part.cost);
+        assert_eq!(marks(&in_part), (true, true));
+
+        let mut ts = TransformState::new(crate::api::sse::ApiVersion::AnthropicMessages);
+        ts.process_event(&crate::api::domain::DomainEvent::Usage(counted(500_000, 0)));
+        wrote(&mut ts, "an answer");
+        let (as_counted, _) = left_a_stream(priced_meta(), ts).await;
+        assert!((as_counted.cost - 1.0).abs() < 1e-9, "charged {}", as_counted.cost);
+        assert_eq!(marks(&as_counted), (false, true));
     }
 
     /// Estimated for the call under way alone: a round the provider counted is
@@ -667,7 +699,7 @@ pub(crate) mod tests {
             class_id: None,
             sheddable: false,
             over_limit: false,
-            scope: (uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+            scope: (crate::ids::WorkspaceId::new(uuid::Uuid::new_v4()), crate::ids::UserId::new(uuid::Uuid::new_v4())),
             weight: 1,
             input_tokens: 0,
             output_weight: 2.0,

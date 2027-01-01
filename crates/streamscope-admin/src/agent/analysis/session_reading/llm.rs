@@ -6,7 +6,7 @@
 //! INVARIANT: what a session says cannot pass for the form: only a line written
 //! here starts at the margin, a text's own further lines are indented.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use streamscope_core::api::domain_request::DomainContentBlock;
 use streamscope_core::audit::{ErrorCategory, FailureKind};
@@ -55,6 +55,8 @@ struct Told<'a> {
     media: HashMap<String, usize>,
     /// The calls the gateway recorded, by kind.
     gateway: HashMap<&'static str, usize>,
+    /// The turns whose answer the client did not wait for.
+    stopped: BTreeSet<i32>,
 }
 
 /// Truncate a string at a char boundary, returning at most `max_bytes` bytes.
@@ -71,7 +73,8 @@ pub(super) fn render(meta: &SessionMeta, events: &[ConversationEvent], gaps: usi
     let mut told = told(events);
     let mut out = header(meta, &told, gaps);
     let whole: usize = told.conversation.iter().map(|e| e.text.len()).sum();
-    let remaining = budget.saturating_sub(out.len());
+    let stopped = stopped_line(&told.stopped).unwrap_or_default();
+    let remaining = budget.saturating_sub(out.len() + stopped.len());
     if remaining < 100 {
         return SessionText { text: out, share_read: share(0, whole) };
     }
@@ -91,6 +94,7 @@ pub(super) fn render(meta: &SessionMeta, events: &[ConversationEvent], gaps: usi
         out.push('\n');
     }
     let blocks_room = (remaining * 85 / 1000).min(blocks_budget_needed(&told.framework_blocks));
+    out.push_str(&stopped);
     // One byte for the line that ends the text. INVARIANT: never the whole
     // budget: it counts four bytes to a token, and code or JSON has fewer.
     let room = budget.saturating_sub(out.len() + blocks_room + 1).min(remaining * 85 / 100);
@@ -111,6 +115,7 @@ fn told(events: &[ConversationEvent]) -> Told<'_> {
     let mut seen_blocks: HashMap<&str, usize> = HashMap::new();
     for event in events {
         let conversation = &mut told.conversation;
+        told.stopped.extend(stopped_turn(event));
         match event {
             ConversationEvent::SystemPrompt { content, .. } => {
                 if told.system_prompt.is_empty() {
@@ -240,8 +245,9 @@ fn told(events: &[ConversationEvent]) -> Told<'_> {
                 conversation.extend(refused_call(*turn, &what, blocked.as_deref()));
             }
             ConversationEvent::Web { .. } => *told.gateway.entry("web").or_default() += 1,
-            // These say nothing of how the session went.
-            ConversationEvent::ContextReset { .. } | ConversationEvent::ToolsChanged { .. } => {}
+            // These say nothing of how the session went; a request that got no
+            // answer is the gateway's doing, never the agent's.
+            ConversationEvent::ContextReset { .. } | ConversationEvent::ToolsChanged { .. } | ConversationEvent::UnansweredRequest { .. } => {}
         }
     }
     told.conversation.extend(error);
@@ -259,13 +265,51 @@ fn abnormal_finish(metadata: &TurnMetadata) -> Option<String> {
 
 fn failed_turn(turn: i32, metadata: &TurnMetadata) -> Option<Shown> {
     let category = metadata.error_category.as_deref()?;
+    // One line above the conversation says it. INVARIANT: never a line of the
+    // conversation: a small model takes one for the assistant's answer.
+    if was_stopped(category) {
+        return None;
+    }
     let status = metadata.status_code.unwrap_or(0);
     let detail = match metadata.error_detail.as_deref() {
         Some(detail) if !detail.is_empty() => format!(" — {}", safe_truncate(detail, 200)),
         _ => String::new(),
     };
-    let rank = if was_stopped(category) { Rank::Other } else { Rank::Failed };
-    Some(Shown::new(turn, "error", format!("[ERROR: {category} {status}{detail}]")).ranked(rank, None))
+    Some(Shown::new(turn, "error", format!("[ERROR: {category} {status}{detail}]")).ranked(Rank::Failed, None))
+}
+
+/// The turn of `event`, when the client closed the connection before its answer ended.
+fn stopped_turn(event: &ConversationEvent) -> Option<i32> {
+    let (turn, metadata) = match event {
+        ConversationEvent::Message { turn, metadata, .. }
+        | ConversationEvent::ToolCall { turn, metadata, .. }
+        | ConversationEvent::MediaApiCall { turn, metadata, .. } => (turn, metadata.as_ref()),
+        ConversationEvent::TurnBoundary { turn, metadata, .. } => (turn, metadata.as_deref()),
+        _ => return None,
+    };
+    metadata?.error_category.as_deref().filter(|c| was_stopped(c)).map(|_| *turn)
+}
+
+/// What an expert is told of the turns the client did not wait for: all of them,
+/// a run of turns as one range, or the latest ranges when they are many.
+fn stopped_line(turns: &BTreeSet<i32>) -> Option<String> {
+    const NAMED: usize = 40;
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    for &turn in turns {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == turn => *last = turn,
+            _ => ranges.push((turn, turn)),
+        }
+    }
+    let left_out = ranges.len().saturating_sub(NAMED);
+    let named: Vec<String> = ranges[left_out..].iter().map(|(a, b)| if a == b { format!("T{a}") } else { format!("T{a}-T{b}") }).collect();
+    let earlier = if left_out > 0 { ", and in some turns before those" } else { "" };
+    (!named.is_empty()).then(|| {
+        format!(
+            "\nStopped: the user closed the connection before the assistant answered in {}{earlier}. There is no complete answer to judge there: do not report that it is missing or cut off.\n",
+            named.join(", ")
+        )
+    })
 }
 
 /// What the user stopped is no failure.
@@ -899,7 +943,20 @@ mod tests {
         events.extend((2..42).map(|turn| ended(turn, "client_disconnect")));
         let said = text(&events, 6000);
         assert!(said.contains("[T1 error] [ERROR: upstream_error"), "{said}");
-        assert!(said.matches("client_disconnect").count() < 10, "{said}");
+        assert!(said.contains("\nStopped: the user closed the connection before the assistant answered in T2-T41. "), "{said}");
+        // Nothing in the conversation reads as an error, or as an answer.
+        assert_eq!((said.matches("ERROR").count(), said.contains("client_disconnect")), (1, false), "{said}");
+    }
+
+    /// Every stopped turn is named, up to forty runs of them: then the latest are.
+    #[test]
+    fn the_stopped_turns_are_named_by_range() {
+        let line = |turns: Vec<i32>| stopped_line(&turns.into_iter().collect());
+        assert_eq!(line(vec![]), None);
+        assert!(line(vec![7, 2, 3, 4]).unwrap().contains(" answered in T2-T4, T7. "));
+        let apart = |runs: i32| line((0..runs).map(|t| t * 2).collect()).unwrap();
+        assert!(apart(40).contains(" in T0, T2, ") && apart(40).contains(", T78. "));
+        assert!(apart(41).contains(" in T2, T4, ") && apart(41).contains(", T80, and in some turns before those. "));
     }
 
     /// Calls of one answer that repeat an id take its results in order, and one
@@ -1153,7 +1210,7 @@ mod tests {
         /// header is, and it is called whole only when every event is in it.
         #[test]
         fn a_session_is_told_within_its_budget(
-            said in prop::collection::vec((0u8..7, "[a-zé\n\u{2028}]{0,40}", 0usize..80), 0..60),
+            said in prop::collection::vec((0u8..8, "[a-zé\n\u{2028}]{0,40}", 0usize..80), 0..60),
             prompt in 0usize..3000,
             budget in 0usize..12_000,
         ) {
@@ -1167,7 +1224,8 @@ mod tests {
                     3 => refused(call("x", "d", json!({ "a": content }), turn), false),
                     4 => result("c", &content, None, turn),
                     5 => result("d", &content, Some(true), turn),
-                    _ => reminder(content, turn),
+                    6 => reminder(content, turn),
+                    _ => with_meta(message("user", &content, turn), TurnMetadata { error_category: Some("client_disconnect".into()), ..turn_meta() }),
                 }
             }));
             let header = header(&meta(), &told(&events), 0).len();

@@ -68,8 +68,8 @@ fn a_refused_request_names_its_model_and_its_conversation() {
     let request = parse_request(ApiVersion::ChatCompletions, &bytes::Bytes::from_static(body.as_bytes()), CHAT).unwrap();
     let content = content::extract_request_content(&request, body.len());
     let key = session_detector::request_key(
-        user().user_id,
-        user().key_id.unwrap(),
+        user().user(),
+        user().credential(),
         None,
         ApiVersion::ChatCompletions.as_str(),
         "fast",
@@ -77,9 +77,9 @@ fn a_refused_request_names_its_model_and_its_conversation() {
         body.as_bytes(),
     );
     let (retry, _serving) = d.detect_serving(
-        user().user_id,
-        user().key_id.unwrap(),
-        user().tenant_id,
+        user().user(),
+        user().credential(),
+        user().tenant(),
         &content.session_hashes,
         content.thread_root,
         None,
@@ -125,7 +125,7 @@ fn who_sent_it_is_stamped_as_on_a_served_row() {
     assert_eq!(record.app_id.as_deref(), Some("my-app"));
     assert_eq!(record.detection_method.as_deref(), Some("header"));
     assert_eq!(record.user_agent.as_deref(), Some("claude-cli/2.1.0"));
-    assert_eq!(record.session_id, Some(content::session_id_from_client("s-1", user().tenant_id, user().user_id)));
+    assert_eq!(record.session_id, Some(content::session_id_from_client("s-1", user().tenant(), user().user())));
     // No session named, none written.
     sent_by(None).stamp(&mut record);
     assert_eq!(record.session_id, None);

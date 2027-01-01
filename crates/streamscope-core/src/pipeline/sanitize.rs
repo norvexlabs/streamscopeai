@@ -1,9 +1,19 @@
-//! Tool name sanitization for OpenAI API compliance.
+//! Tool names every upstream takes, and the client's own given back.
 //!
-//! OpenAI requires tool/function names to match `[a-zA-Z0-9_-]{1,64}`. This
-//! module strips invalid characters from tool definitions, tool calls in messages,
-//! and tool result references across all three API formats. Applied as the last
+//! OpenAI's function names match `[a-zA-Z0-9_-]{1,64}`; Anthropic and Gemini
+//! take 128 characters. A request may be sent to any of them, so a name is held
+//! to the narrowest. The request pass rewrites tool definitions, tool calls in
+//! messages and tool result references on every protocol, as the last
 //! request-phase transform step.
+//!
+//! Invariant to preserve: a name the request pass changes becomes one that
+//! nothing else has ([`fit_name`]), and [`SentNames`] gives the tool its own
+//! name back in the answer before a rule, the audit or the client reads it. A
+//! client runs no tool under a name it never declared. Leaving out the characters
+//! no name may have is not enough: `read.file` would read as the client's, a
+//! removed or another server's `readfile`.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::api::ApiRequest;
 use crate::api::domain::DomainEvent;
@@ -33,14 +43,201 @@ pub fn sanitize_name(name: &str) -> (String, bool) {
     (cleaned, changed)
 }
 
+/// `name` without the characters no tool name may have, however long.
+fn legal_characters(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+/// How much of a name [`fit_name`] keeps before `_` and eight characters of
+/// the whole name's hash: [`MAX_TOOL_NAME_LEN`] in all.
+const KEPT_OF_A_LONG_NAME: usize = MAX_TOOL_NAME_LEN - 9;
+
+/// A name an upstream takes, for one that cannot be sent as it is: the start
+/// of it and a hash of all of it, so that two names alike in their first
+/// characters stay two, and a name is sent the same on every turn.
+pub(crate) fn fit_name(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let clean = legal_characters(name);
+    let hash = hex::encode(&Sha256::digest(name.as_bytes())[..4]);
+    // Legal characters are ASCII: any cut is at a character.
+    format!("{}_{hash}", &clean[..clean.len().min(KEPT_OF_A_LONG_NAME)])
+}
+
+/// Whether a tool named `name` was sent as `sent`: as it is, or fitted.
+pub(crate) fn is_sent_as(name: &str, sent: &str) -> bool {
+    name == sent || (sanitize_name(name).1 && fit_name(name) == sent)
+}
+
+/// The tools a request names otherwise than its client, and how an answer that
+/// calls one is read. Empty for a request whose names all went as declared.
+///
+/// Invariant to preserve: a name in an answer is changed only into a tool of the
+/// request ([`Self::repaired`]), and never when it is a tool's own name. Any
+/// other is the model's or a tool's this module has not read, and changed it
+/// would be a name no rule, no binding and no client knows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SentNames {
+    /// The name in the answer → the one it is read by: the name sent → the
+    /// client's own, and for a tool the gateway runs, its own → the name sent.
+    read_as: HashMap<String, String>,
+    /// The names of the tools the request declares, as sent.
+    declared: HashSet<String>,
+    /// The tools of the request that `tools` does not declare, by their own
+    /// names: a rule withheld it, or the input alone defines it.
+    undeclared: HashSet<String>,
+}
+
+/// The members of an answer that hold a call's arguments: a `name` in there is
+/// the model's data, not a tool's name.
+const ARGUMENT_MEMBERS: [&str; 3] = ["args", "arguments", "input"];
+
+impl SentNames {
+    pub fn is_empty(&self) -> bool {
+        self.read_as.is_empty()
+    }
+
+    /// The tools the gateway runs itself (`gateway_runs`, by the name sent) are
+    /// read by the name each was sent under, which is how its calls are found.
+    pub fn run_by_the_gateway(mut self, gateway_runs: impl Fn(&str) -> bool) -> Self {
+        self.read_as =
+            self.read_as.into_iter().map(|(sent, own)| if gateway_runs(&sent) { (own, sent) } else { (sent, own) }).collect();
+        self
+    }
+
+    /// Know the tools a rule withheld from the request, by their own names.
+    pub fn withholding<'a>(mut self, tools: impl Iterator<Item = &'a str>) -> Self {
+        self.undeclared.extend(tools.map(str::to_string));
+        self
+    }
+
+    /// The name a call to `name` is read by: `name` itself where it was sent as
+    /// declared.
+    pub fn read<'a>(&'a self, name: &'a str) -> &'a str {
+        self.read_as.get(name).map_or(name, String::as_str)
+    }
+
+    /// Whether `name` is a tool's own name that `tools` does not declare as it is.
+    pub(super) fn knows(&self, name: &str) -> bool {
+        self.undeclared.contains(name) || self.read_as.iter().any(|(called, read)| called == name || read == name)
+    }
+
+    /// The tool a name written with characters no tool name may have stands for:
+    /// the one named by what is left without them. A withheld tool is one too:
+    /// known by its name, a call to it is refused. None for any other name.
+    fn repaired(&self, name: &str) -> Option<String> {
+        let clean = legal_characters(name);
+        let is_a_tool = self.declared.contains(&clean) || self.undeclared.contains(&clean);
+        (clean != name && is_a_tool && !self.knows(name)).then_some(clean)
+    }
+
+    /// Give each call of a parsed stream frame the client's name.
+    pub fn restore_in_events(&self, events: &mut [DomainEvent]) {
+        if self.is_empty() {
+            return;
+        }
+        for event in events {
+            if let DomainEvent::ToolCallDelta { function_name: Some(name), .. } = event
+                && let Some(read) = self.read_as.get(name.as_str())
+            {
+                name.clone_from(read);
+            }
+        }
+    }
+
+    /// Give each tool named in an answer, or in a frame of one, the client's
+    /// name. Every protocol names a tool in a `name` member — the call, and on
+    /// Responses the declarations the answer echoes — and a `tool_reference` of
+    /// Anthropic's tool search in `tool_name`. A tool of another origin (a
+    /// provider's MCP connector, a namespace's member by its bare name) never has
+    /// a name that was sent. Returns whether one was changed.
+    pub fn restore_in_json(&self, value: &mut serde_json::Value) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut changed = false;
+                for (key, member) in map.iter_mut() {
+                    if let ("name" | "tool_name", serde_json::Value::String(name)) = (key.as_str(), &mut *member) {
+                        if let Some(read) = self.read_as.get(name.as_str()) {
+                            name.clone_from(read);
+                            changed = true;
+                        }
+                    } else if !ARGUMENT_MEMBERS.contains(&key.as_str()) {
+                        changed |= self.restore_in_json(member);
+                    }
+                }
+                changed
+            }
+            serde_json::Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= self.restore_in_json(item);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Self::restore_in_json`] on a frame a pass-through client reads as the
+    /// upstream wrote it. A frame that names no such tool keeps its bytes.
+    pub fn restore_in_frame(&self, event: &mut SseEvent) {
+        if self.is_empty() || !self.read_as.keys().any(|called| event.data.contains(called.as_str())) {
+            return;
+        }
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&event.data)
+            && self.restore_in_json(&mut value)
+        {
+            event.data = value.to_string();
+        }
+    }
+}
+
 /// Sanitize all tool-related names in the request.
 ///
 /// Returns `(count_fixed, renames)` where renames is a deduped list of `original → sanitized` pairs.
 /// Walks tool definitions, tool calls in messages, and tool result references
-/// across all three API formats.
+/// on every protocol: a name an upstream does not take is sent as [`fit_name`]
+/// makes it, wherever it stands, so the history follows the declaration.
 pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, String)>) {
+    let (fixed, renames, _) = send_names(request, |_| true);
+    (fixed, renames)
+}
+
+/// The names a request pass may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitNames {
+    Off,
+    /// Those the gateway's own rules and scripts gave a tool. The client's stay
+    /// as sent, for an answer that does not come back through the gateway.
+    Introduced,
+    All,
+}
+
+/// [`sanitize_tool_names`] for the names `may_change` answers for, and the names
+/// to give back in the answer.
+fn send_names(
+    request: &mut ApiRequest,
+    may_change: impl Fn(&str) -> bool,
+) -> (usize, Vec<(String, String)>, SentNames) {
+    // A namespace's member changed here is known by the name sent, so a call to
+    // it still finds it: the client gets it back as the member of its namespace
+    // (`NamespacedTools::split`), not from here.
+    let members = match &mut *request {
+        ApiRequest::Responses(req) => {
+            req.namespaced.fit_names(&may_change);
+            req.namespaced.joined_by_sent()
+        }
+        _ => HashMap::new(),
+    };
+    let sanitize_name = |name: &str| {
+        let changed = sanitize_name(name).1 && may_change(name);
+        (if changed { fit_name(name) } else { name.to_string() }, changed)
+    };
     let mut fixed = 0;
     let mut renames: Vec<(String, String)> = Vec::new();
+    let mut undeclared = HashSet::new();
 
     // Helper: record a rename pair (deduped)
     let mut record = |original: &str, clean: &str| {
@@ -96,14 +293,8 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
         }
 
         ApiRequest::Responses(req) => {
-            // A namespace's member keeps a name of its own when its joined name
-            // is changed, so a call to it still finds it.
-            let members: std::collections::HashMap<String, String> = req.namespaced.fit_names().into_iter().collect();
-            let sanitize_name = |name: &str| match members.get(name) {
-                Some(sent) => (sent.clone(), true),
-                None => sanitize_name(name),
-            };
-
+            let declared: HashSet<String> =
+                req.tools.iter().flatten().filter_map(|t| t.function_name().map(str::to_string)).collect();
             // Tool definitions — flat (`name` beside `type`) or nested alike.
             if let Some(tools) = &mut req.tools {
                 for tool in tools.iter_mut() {
@@ -116,6 +307,25 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
                             fixed += 1;
                         }
                     }
+                }
+            }
+
+            // The tools the input itself defines or refers to: an answer's
+            // `tool_search_output`, given back in the client's names, returns here.
+            // One that `tools` does not declare keeps its name: the provider may
+            // hold the item for a later turn, whose request does not name the
+            // tool, and its answer could not be given back.
+            for tool in req.input_tools_by_name_mut() {
+                let Some(name) = tool.get("name").and_then(|n| n.as_str()).map(str::to_string) else { continue };
+                if !declared.contains(&name) {
+                    undeclared.insert(name);
+                    continue;
+                }
+                let (clean, changed) = sanitize_name(&name);
+                if changed {
+                    record(&name, &clean);
+                    tool.insert("name".into(), clean.into());
+                    fixed += 1;
                 }
             }
 
@@ -154,6 +364,24 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
                 }
             }
 
+            // The tools a system message adds by value, and what refers to them.
+            let mut added: HashMap<String, String> = HashMap::new();
+            for tool in req.system_tool_definitions_mut() {
+                let Some(name) = tool.get("name").and_then(|n| n.as_str()).map(str::to_string) else { continue };
+                let (clean, changed) = sanitize_name(&name);
+                if changed {
+                    record(&name, &clean);
+                    tool["name"] = clean.clone().into();
+                    added.insert(name, clean);
+                    fixed += 1;
+                }
+            }
+            if !added.is_empty() {
+                use crate::api::messages::ReferenceFate;
+                let fate = |name: &str| added.get(name).map_or(ReferenceFate::Keep, |to| ReferenceFate::Rename(to.clone()));
+                fixed += req.retarget_tool_references(fate, |_| String::new()).len();
+            }
+
             // Messages: tool_use content blocks
             for msg in &mut req.messages {
                 if let crate::api::messages::AnthropicContent::Blocks(blocks) = &mut msg.content {
@@ -189,17 +417,21 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
                     }
                 }
             }
-            // Messages: functionCall parts in contents
+            // Messages: functionCall parts in contents, and the
+            // functionResponse that answers each by the same name.
             for content in &mut req.contents {
                 for part in &mut content.parts {
-                    if let crate::api::gemini::GeminiPart::FunctionCall { function_call, .. } = part {
-                        let (clean, changed) = sanitize_name(&function_call.name);
-                        if changed {
-                            tracing::debug!(original = %function_call.name, sanitized = %clean, "sanitized gemini functionCall name");
-                            record(&function_call.name, &clean);
-                            function_call.name = clean;
-                            fixed += 1;
-                        }
+                    let name = match part {
+                        crate::api::gemini::GeminiPart::FunctionCall { function_call, .. } => &mut function_call.name,
+                        crate::api::gemini::GeminiPart::FunctionResponse { function_response } => &mut function_response.name,
+                        _ => continue,
+                    };
+                    let (clean, changed) = sanitize_name(name);
+                    if changed {
+                        tracing::debug!(original = %name, sanitized = %clean, "sanitized gemini function name");
+                        record(name, &clean);
+                        *name = clean;
+                        fixed += 1;
                     }
                 }
             }
@@ -210,7 +442,14 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
     // that is no longer declared.
     request.follow_tool_renames(&renames, crate::api::Became::Renamed);
 
-    (fixed, renames)
+    let sent = renames.iter().filter(|(_, sent)| !members.contains_key(sent)).map(|(own, sent)| (sent.clone(), own.clone()));
+    let mut declared: HashSet<String> =
+        request.tool_definitions_with_server_type().into_iter().map(|(name, _)| name).collect();
+    if let ApiRequest::AnthropicMessages(req) = &*request {
+        declared.extend(req.system_tool_definitions().filter_map(|t| Some(t.get("name")?.as_str()?.to_string())));
+    }
+    let sent = SentNames { read_as: sent.collect(), declared, undeclared };
+    (fixed, renames, sent)
 }
 
 /// Result of request sanitization.
@@ -220,20 +459,26 @@ pub struct SanitizeResult {
     pub step_diff: Option<TransformStepDiff>,
     /// Tool name renames: (original, sanitized).
     pub renames: Vec<(String, String)>,
+    /// The tools sent under another name than the client's.
+    pub sent_names: SentNames,
 }
 
 /// Entry point for request sanitization. Returns the rename count and optional diff for audit.
+/// `introduced` answers for a name the gateway gave a tool ([`FitNames::Introduced`]).
 pub fn sanitize_request(
     request: &mut ApiRequest,
-    sanitize_tool_names_enabled: bool,
+    fit: FitNames,
+    introduced: impl Fn(&str) -> bool,
     capture_diffs: bool,
 ) -> SanitizeResult {
     let mut renamed_count: u32 = 0;
     let mut diff_lines: Vec<String> = Vec::new();
     let mut all_renames: Vec<(String, String)> = Vec::new();
+    let mut sent_names = SentNames::default();
 
-    if sanitize_tool_names_enabled {
-        let (count, renames) = sanitize_tool_names(request);
+    if fit != FitNames::Off {
+        let (count, renames, sent) = send_names(request, |name| fit == FitNames::All || introduced(name));
+        sent_names = sent;
         if count > 0 {
             renamed_count = count as u32;
             if capture_diffs {
@@ -259,25 +504,29 @@ pub fn sanitize_request(
         renamed_count,
         step_diff,
         renames: all_renames,
+        sent_names,
     }
 }
 
 // ---- Response-side sanitization ----
 //
-// Counterpart to the request-side `sanitize_tool_names` pass: rewrite tool
-// names emitted by the model **before** they reach the client or audit. The
-// request-side pass remains as a safety net for clients that arrive with
-// already-corrupted state; this pass prevents fresh corruption at the source.
+// A model may write a tool's name with characters no tool name may have. Where
+// what is left without them is a tool of the request, the call is that tool's,
+// for the rules, the audit and the client. Any other name stays as written.
 
-/// Sanitize `function_name` on each `DomainEvent::ToolCallDelta` in place.
-/// Returns one `(original, sanitized)` pair per *distinct* rewrite — the
-/// caller projects this into the raw-SSE patch list and the
-/// `transform_diff.response_tool_renames`-style chips.
+/// Repair `function_name` on each `DomainEvent::ToolCallDelta` in place
+/// ([`SentNames::repaired`]). Returns one `(written, repaired)` pair per
+/// *distinct* rewrite — the caller projects this into the raw-SSE patch list and
+/// the `transform_diff.response_tool_renames`-style chips.
 ///
 /// A call to a namespace's member reads by the name the request sent for it
 /// ([`NamespacedTools::sent_as`]) and is no rewrite: the client is given its
 /// own names back.
-pub fn sanitize_domain_events(events: &mut [DomainEvent], namespaced: &NamespacedTools) -> Vec<(String, String)> {
+pub fn sanitize_domain_events(
+    events: &mut [DomainEvent],
+    namespaced: &NamespacedTools,
+    sent_names: &SentNames,
+) -> Vec<(String, String)> {
     let mut renames: Vec<(String, String)> = Vec::new();
     for event in events.iter_mut() {
         if let DomainEvent::ToolCallDelta {
@@ -289,12 +538,11 @@ pub fn sanitize_domain_events(events: &mut [DomainEvent], namespaced: &Namespace
                 *name = sent.to_string();
                 continue;
             }
-            let (clean, changed) = sanitize_name(name);
-            if changed {
+            if let Some(tool) = sent_names.repaired(name) {
                 if !renames.iter().any(|(o, _)| o == name) {
-                    renames.push((name.clone(), clean.clone()));
+                    renames.push((name.clone(), tool.clone()));
                 }
-                *name = clean;
+                *name = tool;
             }
         }
     }
@@ -353,8 +601,8 @@ fn walk_and_rename_name_fields(value: &mut serde_json::Value, renames: &[(String
             }
             // Recurse into all values (covers nested `function.name`,
             // `content_block.name`, `item.name`, `functionCall.name`).
-            for v in map.values_mut() {
-                if walk_and_rename_name_fields(v, renames) {
+            for (key, v) in map.iter_mut() {
+                if !ARGUMENT_MEMBERS.contains(&key.as_str()) && walk_and_rename_name_fields(v, renames) {
                     any = true;
                 }
             }
@@ -371,34 +619,52 @@ fn walk_and_rename_name_fields(value: &mut serde_json::Value, renames: &[(String
     any
 }
 
-/// Walk a non-streaming response JSON tree and sanitize any tool name found
-/// under a `"name"` key (same shape rule as the streaming patcher). Returns
-/// the deduped rename pairs so the audit / badge layer can report them.
-pub fn sanitize_response_json(value: &mut serde_json::Value) -> Vec<(String, String)> {
+/// [`sanitize_domain_events`] on a whole answer: every tool named in a `name`
+/// member, never in a call's arguments, which are the model's data. A Responses
+/// item that states its `namespace` names a member of it, and is left as it is.
+/// Returns the deduped rename pairs so the audit / badge layer can report them.
+pub fn sanitize_response_json(
+    value: &mut serde_json::Value,
+    namespaced: &NamespacedTools,
+    sent_names: &SentNames,
+) -> Vec<(String, String)> {
     let mut renames: Vec<(String, String)> = Vec::new();
-    sanitize_response_json_inner(value, &mut renames);
+    sanitize_response_json_inner(value, namespaced, sent_names, &mut renames);
+    // Repaired, a name is the one sent: the client has its own for it.
+    sent_names.restore_in_json(value);
     renames
 }
 
-fn sanitize_response_json_inner(value: &mut serde_json::Value, renames: &mut Vec<(String, String)>) {
+fn sanitize_response_json_inner(
+    value: &mut serde_json::Value,
+    namespaced: &NamespacedTools,
+    sent_names: &SentNames,
+    renames: &mut Vec<(String, String)>,
+) {
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(s)) = map.get_mut("name") {
-                let (clean, changed) = sanitize_name(s);
-                if changed {
+            let of_a_group = map.get("namespace").and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty());
+            if let Some(serde_json::Value::String(s)) = map.get_mut("name")
+                && !of_a_group
+            {
+                if let Some(sent) = namespaced.sent_as(s) {
+                    *s = sent.to_string();
+                } else if let Some(tool) = sent_names.repaired(s) {
                     if !renames.iter().any(|(o, _)| o == s) {
-                        renames.push((s.clone(), clean.clone()));
+                        renames.push((s.clone(), tool.clone()));
                     }
-                    *s = clean;
+                    *s = tool;
                 }
             }
-            for v in map.values_mut() {
-                sanitize_response_json_inner(v, renames);
+            for (key, v) in map.iter_mut() {
+                if !ARGUMENT_MEMBERS.contains(&key.as_str()) {
+                    sanitize_response_json_inner(v, namespaced, sent_names, renames);
+                }
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr.iter_mut() {
-                sanitize_response_json_inner(v, renames);
+                sanitize_response_json_inner(v, namespaced, sent_names, renames);
             }
         }
         _ => {}
@@ -406,527 +672,5 @@ fn sanitize_response_json_inner(value: &mut serde_json::Value, renames: &mut Vec
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::sse::ApiVersion;
-    use bytes::Bytes;
-
-    #[test]
-    fn sanitize_name_valid_unchanged() {
-        let (result, changed) = sanitize_name("Read");
-        assert_eq!(result, "Read");
-        assert!(!changed);
-    }
-
-    #[test]
-    fn sanitize_name_strips_brackets() {
-        let (result, changed) = sanitize_name("Read[TOOL_CALLS]");
-        assert_eq!(result, "ReadTOOL_CALLS");
-        assert!(changed);
-    }
-
-    #[test]
-    fn sanitize_name_strips_spaces_and_special() {
-        let (result, changed) = sanitize_name("my tool!@#name");
-        assert_eq!(result, "mytoolname");
-        assert!(changed);
-    }
-
-    #[test]
-    fn sanitize_name_preserves_hyphens_underscores() {
-        let (result, changed) = sanitize_name("my-tool_name");
-        assert_eq!(result, "my-tool_name");
-        assert!(!changed);
-    }
-
-    #[test]
-    fn sanitize_name_truncates_to_64() {
-        let long = "a".repeat(100);
-        let (result, changed) = sanitize_name(&long);
-        assert_eq!(result.len(), 64);
-        assert!(changed);
-    }
-
-    #[test]
-    fn sanitize_name_empty_becomes_unknown() {
-        let (result, changed) = sanitize_name("[]{}()");
-        assert_eq!(result, "_unknown_");
-        assert!(changed);
-    }
-
-    #[test]
-    fn sanitize_name_empty_string() {
-        let (result, changed) = sanitize_name("");
-        assert_eq!(result, "_unknown_");
-        assert!(changed);
-    }
-
-    #[test]
-    fn chat_completions_tool_calls_sanitized() {
-        let json = r#"{
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "Read[TOOL_CALLS]", "arguments": "{}"}
-                    }]
-                },
-                {
-                    "role": "tool",
-                    "name": "Read[TOOL_CALLS]",
-                    "tool_call_id": "call_1",
-                    "content": "result"
-                }
-            ],
-            "tools": [
-                {"type": "function", "function": {"name": "Read[TOOL_CALLS]", "parameters": {}}}
-            ],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let (count, renames) = sanitize_tool_names(&mut req);
-        assert_eq!(count, 3); // definition + tool_call + tool message name
-        assert_eq!(renames.len(), 1); // deduped to one unique rename
-        assert_eq!(renames[0].0, "Read[TOOL_CALLS]");
-        assert_eq!(renames[0].1, "ReadTOOL_CALLS");
-
-        if let ApiRequest::ChatCompletions(chat) = &req {
-            assert_eq!(
-                chat.tools.as_ref().unwrap()[0]
-                    .function
-                    .as_ref()
-                    .unwrap()
-                    .name,
-                "ReadTOOL_CALLS"
-            );
-            assert_eq!(
-                chat.messages[1].tool_calls.as_ref().unwrap()[0].name().unwrap(),
-                "ReadTOOL_CALLS"
-            );
-            assert_eq!(
-                chat.messages[2].name.as_deref().unwrap(),
-                "ReadTOOL_CALLS"
-            );
-        } else {
-            panic!("expected ChatCompletions");
-        }
-    }
-
-    #[test]
-    fn chat_completions_clean_names_noop() {
-        let json = r#"{
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "Read", "arguments": "{}"}
-                    }]
-                }
-            ],
-            "tools": [
-                {"type": "function", "function": {"name": "Read", "parameters": {}}}
-            ],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let (count, renames) = sanitize_tool_names(&mut req);
-        assert_eq!(count, 0);
-        assert!(renames.is_empty());
-    }
-
-    #[test]
-    fn anthropic_messages_tool_use_sanitized() {
-        let json = r#"{
-            "model": "claude-sonnet-4-20250514",
-            "max_tokens": 1024,
-            "tools": [{"name": "Read[TOOL_CALLS]", "input_schema": {"type": "object"}}],
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "tool_use", "id": "tu_1", "name": "Read[TOOL_CALLS]", "input": {}}
-                    ]
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
-                    ]
-                }
-            ]
-        }"#;
-        let mut req =
-            ApiRequest::parse(ApiVersion::AnthropicMessages, &Bytes::from(json)).unwrap();
-
-        let (count, _) = sanitize_tool_names(&mut req);
-        assert_eq!(count, 2); // definition + tool_use block
-
-        if let ApiRequest::AnthropicMessages(msg) = &req {
-            assert_eq!(msg.tools.as_ref().unwrap()[0].name, "ReadTOOL_CALLS");
-            if let crate::api::messages::AnthropicContent::Blocks(blocks) = &msg.messages[1].content
-            {
-                if let crate::api::messages::ContentBlock::ToolUse { name, .. } = &blocks[0] {
-                    assert_eq!(name, "ReadTOOL_CALLS");
-                } else {
-                    panic!("expected tool_use block");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn responses_input_items_sanitized() {
-        let json = r#"{
-            "model": "gpt-4o",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-                {"type": "function_call", "name": "Read[TOOL_CALLS]", "call_id": "c1", "arguments": "{}"},
-                {"type": "function_call_output", "name": "Read[TOOL_CALLS]", "call_id": "c1", "output": "ok"}
-            ],
-            "tools": [
-                {"type": "function", "function": {"name": "Read[TOOL_CALLS]", "parameters": {}}}
-            ]
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::Responses, &Bytes::from(json)).unwrap();
-
-        let (count, _) = sanitize_tool_names(&mut req);
-        assert_eq!(count, 3); // definition + function_call + function_call_output
-
-        if let ApiRequest::Responses(resp) = &req {
-            assert_eq!(
-                resp.tools.as_ref().unwrap()[0]
-                    .function
-                    .as_ref()
-                    .unwrap()
-                    .name,
-                "ReadTOOL_CALLS"
-            );
-            if let crate::api::domain::ResponseInput::Raw(items) = &resp.input {
-                assert_eq!(items[1]["name"].as_str().unwrap(), "ReadTOOL_CALLS");
-                assert_eq!(items[2]["name"].as_str().unwrap(), "ReadTOOL_CALLS");
-            }
-        }
-    }
-
-    /// A custom (freeform) tool is renamed everywhere its name appears — its
-    /// declaration (nested under `custom` on Chat, flat on Responses), the
-    /// history's calls to it, and a choice forcing it, which stays a custom
-    /// choice. Left behind, the history names a tool the request no longer
-    /// declares and the choice forces one that does not exist.
-    #[test]
-    fn a_custom_tool_is_renamed_wherever_it_is_named() {
-        let chat = serde_json::json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "tool_calls": [
-                    {"id": "c1", "type": "custom", "custom": {"name": "apply patch", "input": "x"}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-            ],
-            "tools": [{"type": "custom", "custom": {"name": "apply patch"}}],
-            "tool_choice": {"type": "custom", "custom": {"name": "apply patch"}},
-        });
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(chat.to_string())).unwrap();
-        let (count, renames) = sanitize_tool_names(&mut req);
-        assert_eq!(renames, [("apply patch".to_string(), "applypatch".to_string())]);
-        assert_eq!(count, 2);
-        let body: serde_json::Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
-        assert_eq!(body["tools"][0], serde_json::json!({"type": "custom", "custom": {"name": "applypatch"}}));
-        assert_eq!(body["messages"][1]["tool_calls"][0]["custom"]["name"], "applypatch");
-        assert_eq!(body["tool_choice"], serde_json::json!({"type": "custom", "custom": {"name": "applypatch"}}));
-
-        let responses = serde_json::json!({
-            "model": "m",
-            "input": [
-                {"type": "message", "role": "user", "content": "hi"},
-                {"type": "custom_tool_call", "call_id": "c1", "name": "apply patch", "input": "x"},
-                {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"},
-            ],
-            "tools": [{"type": "custom", "name": "apply patch"}],
-            "tool_choice": {"type": "custom", "name": "apply patch"},
-        });
-        let mut req = ApiRequest::parse(ApiVersion::Responses, &Bytes::from(responses.to_string())).unwrap();
-        let (count, _) = sanitize_tool_names(&mut req);
-        assert_eq!(count, 2);
-        let body: serde_json::Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
-        assert_eq!(body["tools"][0], serde_json::json!({"type": "custom", "name": "applypatch"}));
-        assert_eq!(body["input"][1]["name"], "applypatch");
-        assert_eq!(body["tool_choice"], serde_json::json!({"type": "custom", "name": "applypatch"}));
-    }
-
-    #[test]
-    fn sanitize_request_disabled_is_noop() {
-        let json = r#"{
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "Read[TOOL_CALLS]", "arguments": "{}"}
-                    }]
-                }
-            ],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let result = sanitize_request(&mut req, false, false);
-        assert_eq!(result.renamed_count, 0);
-        assert!(result.step_diff.is_none());
-
-        if let ApiRequest::ChatCompletions(chat) = &req {
-            assert_eq!(
-                chat.messages[1].tool_calls.as_ref().unwrap()[0].name().unwrap(),
-                "Read[TOOL_CALLS]"
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_request_returns_tag_with_count() {
-        let json = r#"{
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "Read[TOOL_CALLS]", "arguments": "{}"}
-                    }]
-                }
-            ],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let result = sanitize_request(&mut req, true, false);
-        assert_eq!(result.renamed_count, 1);
-        assert!(result.step_diff.is_none()); // capture_diffs=false
-    }
-
-    #[test]
-    fn sanitize_request_produces_diff_when_enabled() {
-        let json = r#"{
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "Read[TOOL_CALLS]", "arguments": "{}"}
-                    }]
-                }
-            ],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let result = sanitize_request(&mut req, true, true);
-        assert_eq!(result.renamed_count, 1);
-        let diff = result.step_diff.unwrap();
-        assert_eq!(diff.name, "sanitize");
-        assert!(diff.diff.contains("Read[TOOL_CALLS]"));
-        assert!(diff.diff.contains("ReadTOOL_CALLS"));
-    }
-
-    #[test]
-    fn sanitize_request_no_diff_when_clean() {
-        let json = r#"{
-            "model": "test",
-            "messages": [{"role": "user", "content": "hello"}],
-            "stream": false
-        }"#;
-        let mut req = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(json)).unwrap();
-
-        let result = sanitize_request(&mut req, true, true);
-        assert_eq!(result.renamed_count, 0);
-        assert!(result.step_diff.is_none());
-    }
-
-    #[test]
-    fn sanitize_domain_events_rewrites_function_name() {
-        let mut events = vec![
-            DomainEvent::ToolCallDelta {
-                index: 0,
-                id: Some("call_1".to_string()),
-                function_name: Some("Read[TOOL_CALLS]".to_string()),
-                arguments_delta: String::new(),
-                form: crate::api::domain::CallArguments::Json,
-            },
-            // Second delta in the same call carries no name — leave alone.
-            DomainEvent::ToolCallDelta {
-                index: 0,
-                id: None,
-                function_name: None,
-                arguments_delta: "{\"path\":\"/tmp\"}".to_string(),
-                form: crate::api::domain::CallArguments::Json,
-            },
-        ];
-        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
-        assert_eq!(renames, vec![("Read[TOOL_CALLS]".to_string(), "ReadTOOL_CALLS".to_string())]);
-        if let DomainEvent::ToolCallDelta { function_name, .. } = &events[0] {
-            assert_eq!(function_name.as_deref(), Some("ReadTOOL_CALLS"));
-        } else {
-            panic!("expected ToolCallDelta");
-        }
-    }
-
-    #[test]
-    fn sanitize_domain_events_noop_when_clean() {
-        let mut events = vec![DomainEvent::ToolCallDelta {
-            index: 0,
-            id: Some("call_1".to_string()),
-            function_name: Some("Read".to_string()),
-            arguments_delta: String::new(),
-            form: crate::api::domain::CallArguments::Json,
-        }];
-        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
-        assert!(renames.is_empty());
-    }
-
-    #[test]
-    fn sanitize_domain_events_dedupes_repeated_renames() {
-        let mut events = vec![
-            DomainEvent::ToolCallDelta {
-                index: 0,
-                id: Some("call_1".to_string()),
-                function_name: Some("Read[!]".to_string()),
-                arguments_delta: String::new(),
-                form: crate::api::domain::CallArguments::Json,
-            },
-            DomainEvent::ToolCallDelta {
-                index: 1,
-                id: Some("call_2".to_string()),
-                function_name: Some("Read[!]".to_string()),
-                arguments_delta: String::new(),
-                form: crate::api::domain::CallArguments::Json,
-            },
-        ];
-        let renames = sanitize_domain_events(&mut events, &NamespacedTools::default());
-        assert_eq!(renames.len(), 1);
-    }
-
-    #[test]
-    fn apply_renames_to_sse_event_rewrites_chat_shape() {
-        let mut event = SseEvent {
-            event_type: None,
-            data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Read[!]","arguments":""}}]}}]}"#.to_string(),
-            id: None,
-        };
-        let renames = vec![("Read[!]".to_string(), "Read".to_string())];
-        assert!(apply_renames_to_sse_event(&mut event, &renames));
-        assert!(event.data.contains("\"name\":\"Read\""));
-        assert!(!event.data.contains("Read[!]"));
-    }
-
-    #[test]
-    fn apply_renames_to_sse_event_rewrites_anthropic_shape() {
-        let mut event = SseEvent {
-            event_type: Some("content_block_start".to_string()),
-            data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"Read[!]","input":{}}}"#.to_string(),
-            id: None,
-        };
-        let renames = vec![("Read[!]".to_string(), "Read".to_string())];
-        assert!(apply_renames_to_sse_event(&mut event, &renames));
-        assert!(event.data.contains("\"name\":\"Read\""));
-    }
-
-    #[test]
-    fn apply_renames_to_sse_event_noop_when_no_match() {
-        let mut event = SseEvent {
-            event_type: None,
-            data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Other","arguments":""}}]}}]}"#.to_string(),
-            id: None,
-        };
-        let renames = vec![("Read[!]".to_string(), "Read".to_string())];
-        assert!(!apply_renames_to_sse_event(&mut event, &renames));
-        assert!(event.data.contains("\"name\":\"Other\""));
-    }
-
-    #[test]
-    fn apply_renames_to_sse_event_noop_when_renames_empty() {
-        let mut event = SseEvent {
-            event_type: None,
-            data: r#"{"choices":[]}"#.to_string(),
-            id: None,
-        };
-        assert!(!apply_renames_to_sse_event(&mut event, &[]));
-    }
-
-    #[test]
-    fn sanitize_response_json_walks_chat_completions_shape() {
-        let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"Read[!]","arguments":"{}"}}]}}]}"#,
-        )
-        .unwrap();
-        let renames = sanitize_response_json(&mut value);
-        assert_eq!(renames, vec![("Read[!]".to_string(), "Read".to_string())]);
-        assert_eq!(
-            value["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
-                .as_str()
-                .unwrap(),
-            "Read"
-        );
-    }
-
-    #[test]
-    fn sanitize_response_json_walks_anthropic_shape() {
-        let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"content":[{"type":"tool_use","id":"tu_1","name":"Read[!]","input":{}}]}"#,
-        )
-        .unwrap();
-        let renames = sanitize_response_json(&mut value);
-        assert_eq!(renames.len(), 1);
-        assert_eq!(value["content"][0]["name"].as_str().unwrap(), "Read");
-    }
-
-    #[test]
-    fn sanitize_response_json_walks_responses_shape() {
-        let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"output":[{"type":"function_call","id":"fc_1","name":"Read[!]","arguments":"{}"}]}"#,
-        )
-        .unwrap();
-        let renames = sanitize_response_json(&mut value);
-        assert_eq!(renames.len(), 1);
-        assert_eq!(value["output"][0]["name"].as_str().unwrap(), "Read");
-    }
-
-    #[test]
-    fn sanitize_response_json_walks_gemini_shape() {
-        let mut value: serde_json::Value = serde_json::from_str(
-            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read[!]","args":{}}}]}}]}"#,
-        )
-        .unwrap();
-        let renames = sanitize_response_json(&mut value);
-        assert_eq!(renames.len(), 1);
-        assert_eq!(
-            value["candidates"][0]["content"]["parts"][0]["functionCall"]["name"]
-                .as_str()
-                .unwrap(),
-            "Read"
-        );
-    }
-}
+#[path = "sanitize_tests.rs"]
+mod tests;

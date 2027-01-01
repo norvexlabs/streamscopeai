@@ -24,7 +24,13 @@
   import TrendingValue from '#lib/components/dashboard/TrendingValue.svelte';
   import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
 
-  let { items, loading = false, class: klass = '' }: { items: AttentionItem[]; loading?: boolean; class?: string } = $props();
+  let { items, loading = false, setupOpen = false, class: klass = '' }: {
+    items: AttentionItem[];
+    loading?: boolean;
+    /** Setup steps are still listed on the page: it does not say that nothing is left to do. */
+    setupOpen?: boolean;
+    class?: string;
+  } = $props();
 
   const RANK = { critical: 0, warning: 1, info: 2, ok: 3 };
   const COLOR = { critical: 'var(--error)', warning: 'var(--warning)', info: 'var(--accent)', ok: 'var(--text-tertiary)' };
@@ -36,7 +42,7 @@
 </script>
 
 <!-- Nothing read is not "nothing found": the strip stays away and the page says why. -->
-{#if view.skeleton || known}
+{#if (view.skeleton || known) && !(setupOpen && !open.length)}
 <section class="card overflow-hidden flex flex-wrap {klass}" aria-label={m.dash_attention_title()} data-attention-strip>
   {#if view.skeleton}
     <div class="h-14 flex-1 m-1 bg-(--bg-primary) rounded-lg animate-pulse"></div>

@@ -5,7 +5,9 @@
   import { toast } from '#lib/toast.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import Callout from '#lib/components/Callout.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import RichText from '#lib/components/RichText.svelte';
+  import EmptyState from '#lib/components/EmptyState.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import Modal from '#lib/components/Modal.svelte';
@@ -13,6 +15,8 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { formatDuration } from '#lib/formatters.js';
@@ -21,11 +25,11 @@
 
   type QosClass = components['schemas']['QosClass'];
   type DeploymentLimits = components['schemas']['QosDeploymentLimits'];
-  type MintKind = 'interactive' | 'automation';
 
   let classes = $state<QosClass[]>([]);
   let limits = $state<DeploymentLimits | null>(null);
   let loading = $state(true);
+  let loadFailure = $state('');
 
   // ── Editor ──
   const form = useDirtyForm();
@@ -81,11 +85,8 @@
       adminApi.GET('/api/v1/admin/qos-classes', {}),
       adminApi.GET('/api/v1/admin/qos-classes/deployment-limits', {}),
     ]);
-    if (c.error) {
-      toast.error(m.settings_qos_load_failed(), { body: extractError(c.error) });
-    } else {
-      classes = c.data?.items ?? [];
-    }
+    loadFailure = c.error ? extractError(c.error) : '';
+    if (c.data) classes = c.data.items;
     // Without the limits the page still works; waits read "deployment
     // default" instead of a number rather than guessing one.
     limits = l.error ? null : (l.data ?? null);
@@ -112,30 +113,9 @@
     showForm = true;
   }
 
-  /** Moves or clears the stars the editor changed. Each is its own action on
-   *  the server; the first to fail stops the rest and says which. */
-  async function applyStars(id: string, before: QosClass | null): Promise<string | null> {
-    if (formDefault && !before?.is_default) {
-      const { error } = await adminApi.POST('/api/v1/admin/qos-classes/{id}/actions/set-default', {
-        params: { path: { id } },
-      });
-      if (error) return m.settings_qos_star_failed({ reason: extractError(error) });
-    }
-    const wasMint = before?.mint_default_for ?? null;
-    const wantMint: MintKind | null = formMintInteractive ? 'interactive' : formMintAutomation ? 'automation' : null;
-    if (wantMint !== wasMint) {
-      const { error } = await adminApi.POST('/api/v1/admin/qos-classes/{id}/actions/set-mint-default', {
-        params: { path: { id } },
-        body: { kind: wantMint },
-      });
-      if (error) return m.settings_qos_mint_failed({ reason: extractError(error) });
-    }
-    return null;
-  }
-
   async function save() {
     if (!formName.trim()) {
-      formError = m.settings_name_required();
+      formError = m.form_name_required();
       return;
     }
     if (formRank == null) {
@@ -151,36 +131,18 @@
       rank: formRank,
       sheddable: formSheddable,
       queue_ttl_ms,
+      mint_default_for: formMintInteractive ? 'interactive' as const : formMintAutomation ? 'automation' as const : null,
+      is_default: formDefault,
     };
-    let id = editing?.id ?? null;
-    if (editing) {
-      const { error } = await adminApi.PATCH('/api/v1/admin/qos-classes/{id}', {
-        params: { path: { id: editing.id } },
-        body,
-      });
-      if (error) {
-        saving = false;
-        formError = extractError(error);
-        return;
-      }
-    } else {
-      const { data, error } = await adminApi.POST('/api/v1/admin/qos-classes', { body });
-      if (error || !data) {
-        saving = false;
-        formError = error ? extractError(error) : m.settings_qos_not_created();
-        return;
-      }
-      id = data.id;
-    }
-    const starError = id ? await applyStars(id, editing) : null;
+    const { error } = editing
+      ? await adminApi.PATCH('/api/v1/admin/qos-classes/{id}', { params: { path: { id: editing.id } }, body })
+      : await adminApi.POST('/api/v1/admin/qos-classes', { body });
     saving = false;
-    await load();
-    if (starError) {
-      // The class itself is saved; keep the editor open on what did not land.
-      editing = classes.find((c) => c.id === id) ?? editing;
-      formError = starError;
+    if (error) {
+      formError = extractError(error);
       return;
     }
+    void load();
     closeForm();
     toast.success(editing ? m.settings_qos_updated() : m.settings_qos_created());
   }
@@ -221,7 +183,7 @@
 
 <div class="space-y-6">
   <div>
-    <h3 class="text-sm font-semibold text-(--text-primary)">{m.settings_qos_title()}</h3>
+    <h3 class="text-lg font-semibold text-(--text-primary)">{m.settings_qos_title()}</h3>
     <p class="text-xs text-(--text-secondary) mt-1 max-w-3xl">
       {m.settings_qos_intro()}
     </p>
@@ -238,37 +200,35 @@
     {/if}
   </div>
 
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-4">
     <div>
       <h4 class="text-sm font-semibold text-(--text-primary)">{m.settings_qos_classes()}</h4>
       <p class="text-xs text-(--text-secondary) mt-0.5">
         {m.settings_qos_classes_help()}
       </p>
     </div>
-    <button
-      onclick={() => openForm(null)}
-      class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors"
-    >
-      {m.settings_qos_new()}
-    </button>
+    <button type="button" onclick={() => openForm(null)} disabled={!!loadFailure && classes.length === 0} class="btn-primary shrink-0">{m.settings_qos_new()}</button>
   </div>
 
-  {#if loading}
-    <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
+  {#if loadFailure}
+    <ReadFailure title={m.settings_qos_load_failed()} error={loadFailure} onretry={() => void load()} />
+  {/if}
+  {#if loading && classes.length === 0}
+    <Skeleton variant="row" count={4} />
   {:else if classes.length === 0}
-    <p class="text-xs text-(--text-secondary) px-3 py-4 text-center">
-      {m.settings_qos_none()}
-    </p>
+    {#if !loadFailure}
+      <div class="card"><EmptyState title={m.settings_qos_none()} /></div>
+    {/if}
   {:else}
-    <div class="overflow-x-auto">
+    <div class="card overflow-x-auto">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border)">
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_class()}</th>
-            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_rank()}</th>
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_saturation()}</th>
-            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.settings_qos_waits()}</th>
-            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title={m.settings_qos_assigned_tip()}>{m.settings_qos_assigned()}</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.settings_qos_class()}</th>
+            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium">{m.settings_qos_rank()}</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.settings_qos_saturation()}</th>
+            <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium">{m.settings_qos_waits()}</th>
+            <th class="px-3 py-2 text-left text-xs text-(--text-secondary) font-medium" title={m.settings_qos_assigned_tip()}>{m.settings_qos_assigned()}</th>
             <th class="px-3 py-2"></th>
           </tr>
         </thead>
@@ -276,10 +236,10 @@
           {#each classes as c (c.id)}
             {const wait = $derived(effectiveWait(c.queue_ttl_ms, holds))}
             {const assigned = $derived(assignmentSummary(c))}
-            <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors" data-qos-class={c.name}>
+            <tr class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) transition-colors" data-qos-class={c.name}>
               <td class="px-3 py-2">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="font-medium text-(--text-primary)">{c.name}</span>
+                  <button type="button" onclick={() => openForm(c)} class="text-left font-medium text-(--text-primary) hover:text-(--accent) hover:underline">{c.name}</button>
                   {#if c.is_default}
                     <TagBadge color="teal" title={m.settings_qos_default_tip()}>{m.settings_qos_star_default()}</TagBadge>
                   {/if}
@@ -315,10 +275,10 @@
                 {assigned.length > 0 ? assigned.join(' · ') : m.settings_qos_nothing()}
               </td>
               <td class="px-3 py-2 text-right whitespace-nowrap">
-                <button onclick={() => openForm(c)} class="text-xs text-(--accent) hover:underline">{m.common_edit()}</button>
-                {#if !c.is_default}
-                  <button onclick={() => openDelete(c)} class="ml-3 text-xs text-(--error) hover:underline">{m.common_delete()}</button>
-                {/if}
+                <RowMenu name={c.name} actions={[
+                  { label: m.common_edit(), run: () => openForm(c) },
+                  !c.is_default && { label: m.common_delete(), run: () => openDelete(c), danger: true },
+                ]} />
               </td>
             </tr>
           {/each}
@@ -334,7 +294,7 @@
   {form}
   {saving}
   error={formError}
-  saveLabel={m.common_save()}
+  saveLabel={editing ? m.common_save() : m.common_create()}
   onclose={closeForm}
   onsave={save}
   maxWidth="max-w-lg"
@@ -387,7 +347,7 @@
   {/if}
 
   <div class="pt-2 border-t border-(--border) space-y-3">
-    <p class="text-xs text-(--text-secondary) uppercase tracking-wider">{m.settings_qos_default_for()}</p>
+    <p class="text-sm font-medium text-(--text-primary)">{m.settings_qos_default_for()}</p>
     <ToggleSetting
       label={m.settings_qos_any()}
       description={editing?.is_default
@@ -433,20 +393,16 @@
     {:else}
       <p class="text-sm text-(--text-secondary) mt-2">{m.settings_qos_delete_unused()}</p>
     {/if}
-    <div class="flex items-center gap-3 mt-4">
-      <button
-        onclick={confirmDelete}
-        disabled={deleting || (referenceCount(deleteTarget) > 0 && !reassignTo)}
-        class="px-3 py-1.5 bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
-      >
-        {deleting ? m.common_deleting() : m.common_delete()}
-      </button>
-      <button
-        onclick={() => (deleteTarget = null)}
-        class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg transition-colors"
-      >
-        {m.common_cancel()}
-      </button>
-    </div>
   {/if}
+  {#snippet footer()}
+    <div class="flex justify-end gap-2">
+      <button type="button" onclick={() => (deleteTarget = null)} class="btn-secondary">{m.common_cancel()}</button>
+      <button
+        type="button"
+        onclick={confirmDelete}
+        disabled={deleting || !deleteTarget || (referenceCount(deleteTarget) > 0 && !reassignTo)}
+        class="rounded-lg bg-(--error) px-4 py-2 text-sm font-medium text-(--error-fg) transition-colors hover:bg-(--error)/85 disabled:opacity-50"
+      >{deleting ? m.common_deleting() : m.common_delete()}</button>
+    </div>
+  {/snippet}
 </Modal>

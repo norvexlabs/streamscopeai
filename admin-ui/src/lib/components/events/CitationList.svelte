@@ -26,8 +26,8 @@
       class="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-(--bg-elevated) transition-colors"
       aria-expanded={open}
     >
-      <span class="inline-block text-[10px] transition-transform text-(--text-secondary) {open ? 'rotate-90' : ''}">&#9654;</span>
-      <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_citations({ count: citations.length })}</span>
+      <span class="inline-block text-xs transition-transform text-(--text-secondary) {open ? 'rotate-90' : ''}">&#9654;</span>
+      <span class="text-xs font-semibold text-(--text-secondary)">{m.conv_citations({ count: citations.length })}</span>
     </button>
     {#if open}
       <ol class="px-3 pb-2 space-y-2 list-decimal list-inside">

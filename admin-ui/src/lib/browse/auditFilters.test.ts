@@ -69,6 +69,18 @@ describe('auditFilterFields', () => {
     }
   });
 
+  it('sends a session, a client address and an end user under every kind, hidden content or not', () => {
+    const v = { session_id: '00000000-0000-4000-8000-000000000001', client_ip: '2001:db8::1', end_user: 'dana' };
+    for (const kind of ['all', 'llm', 'decision', 'model', 'mcp', 'web', 'a2a'] as const) {
+      expect(auditFilterFields(v, kind, true), kind).toMatchObject(v);
+    }
+  });
+
+  it('leaves out a client address that is none', () => {
+    expect(auditFilterFields({ client_ip: '10.0.0' }, 'all', false).client_ip).toBeUndefined();
+    expect(auditFilterFields({ client_ip: ' 10.0.0.1 ' }, 'all', false).client_ip).toBe('10.0.0.1');
+  });
+
   it('sends a model under every kind of model call, and what only a request has under none of a decision', () => {
     const v = { model_used: 'm', upstream_server_id: 's', api_version: 'responses', media_type: 'image', cache: 'not_hit', has_blocked: 'true' };
     for (const kind of ['llm', 'model'] as const) {

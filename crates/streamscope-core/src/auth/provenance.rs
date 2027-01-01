@@ -162,7 +162,7 @@ pub(super) fn authenticate_run_key(bearer: &str, registry: &Registry, now: i64) 
     // is what proves it.
     let (kid, kid_tenant) = keys::kid_and_tenant_of(jws).map_err(|_| refuse("unreadable kid"))?;
     let tenant = uuid::Uuid::parse_str(&kid_tenant).map_err(|_| refuse("kid names no tenant"))?;
-    let config = registry.get(&TenantId(tenant)).ok_or_else(|| refuse("unknown tenant"))?;
+    let config = registry.get(&TenantId::unverified(tenant)).ok_or_else(|| refuse("unknown tenant"))?;
     let key = keys::ec_key_from_jwks(&kid, &config.mcp.jwks).map_err(|_| refuse("unknown signing key"))?;
     let claims = run_key::verify(jws, &kid_tenant, &key, now).map_err(|e| match e {
         McpJwtError::Expired => AppError::Auth(AuthError::KeyExpired(shown())),

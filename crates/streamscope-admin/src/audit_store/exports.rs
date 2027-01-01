@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::filters::{window_sql, A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_TURN_WINDOW, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW};
 use crate::db::tenant::Scoped;
+use streamscope_core::ids::WorkspaceId;
 use crate::routes::audit::Found;
 
 /// A session as the export decides on it.
@@ -50,7 +51,7 @@ pub(crate) async fn sessions(conn: &mut Scoped, ids: &[Uuid]) -> sqlx::Result<Ve
 /// The conversation a call made at `at` under the client session `client` is
 /// shown in: the one under way then, half an hour around it, as a session's
 /// replay reads its calls. The latest when several were.
-pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTime<Utc>, workspace: Uuid) -> sqlx::Result<Option<ExportSession>> {
+pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTime<Utc>, workspace: WorkspaceId) -> sqlx::Result<Option<ExportSession>> {
     sqlx::query_as(concat!(
         export_session!(),
         "WHERE s.correlation_id = $1 AND s.turn_count > 0 AND s.workspace_id = $3 \
@@ -59,7 +60,7 @@ pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTim
     ))
     .bind(client)
     .bind(at)
-    .bind(workspace)
+    .bind(workspace.uuid())
     .fetch_optional(&mut *conn)
     .await
 }
@@ -86,8 +87,8 @@ pub(crate) enum Finding {
     /// What a classifier or the search for personal information found.
     Guardrail { category: GuardrailCategory, signal: Signal },
     ToolBlocked,
-    /// What a question asked while the request passed found, by its name.
-    Expert { axis: String, signal: Signal },
+    /// What a question asked while the request passed found.
+    Question { id: Uuid, name: String, signal: Signal },
 }
 
 impl Finding {
@@ -171,7 +172,7 @@ impl MarkedRow {
         // Of one category, what was blocked says more than what passed.
         let key = |f: &Finding| match f {
             Finding::Guardrail { category, signal } => (category.badge_str(), std::cmp::Reverse((signal.blocked, signal.level))),
-            Finding::ToolBlocked | Finding::Expert { .. } => ("", std::cmp::Reverse((false, FindingLevel::Minor))),
+            Finding::ToolBlocked | Finding::Question { .. } => ("", std::cmp::Reverse((false, FindingLevel::Minor))),
         };
         findings.sort_by_key(key);
         findings.dedup_by_key(|f| key(f).0);
@@ -243,22 +244,22 @@ pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: Date
 /// a finding here too, as a detector's is ([`MarkedRow::detection`]): the call may be in
 /// no session. It has no stored finding, and was only recorded.
 async fn questions_found(conn: &mut Scoped, sessions: &[Uuid], window: (DateTime<Utc>, DateTime<Utc>)) -> sqlx::Result<Vec<Detection>> {
-    type Row = (Uuid, Uuid, Uuid, DateTime<Utc>, bool, String, Found);
+    type Row = (Uuid, Uuid, Uuid, DateTime<Utc>, bool, Uuid, String, Found);
     let sql = format!(
-        "SELECT x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind <> 'llm', x.expert, \
+        "SELECT x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind <> 'llm', x.expert_id, x.expert, \
                 MAX(COALESCE(x.finding, CASE x.level WHEN 'major' THEN {major} ELSE {minor} END))::smallint \
            FROM expert_results x JOIN gateway_audit g ON g.request_id = x.request_id AND g.timestamp = x.timestamp \
           WHERE x.session_id = ANY($1) AND x.detector_kind = 'question' AND x.unchecked IS NULL \
             AND (x.finding IS NOT NULL AND x.action <> 'replaced_again' OR x.action = 'repeated'){} \
-          GROUP BY x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind, x.expert ORDER BY x.timestamp, x.request_id, x.expert",
+          GROUP BY x.session_id, x.workspace_id, x.request_id, x.timestamp, g.kind, x.expert_id, x.expert ORDER BY x.timestamp, x.request_id, x.expert",
         window_sql(&["x.timestamp", "g.timestamp"], 2, 3),
         major = Signal { level: FindingLevel::Major, blocked: false }.rank(),
         minor = Signal { level: FindingLevel::Minor, blocked: false }.rank(),
     );
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(sessions).bind(window.0).bind(window.1).fetch_all(&mut *conn).await?;
     let mut found: Vec<Detection> = Vec::new();
-    for (session_id, workspace_id, request_id, timestamp, call, axis, found_by) in rows {
-        let finding = Finding::Expert { axis, signal: found_by.0 };
+    for (session_id, workspace_id, request_id, timestamp, call, id, name, found_by) in rows {
+        let finding = Finding::Question { id, name, signal: found_by.0 };
         match found.last_mut().filter(|d| (d.request_id, d.timestamp) == (request_id, timestamp)) {
             Some(held) => held.findings.push(finding),
             None => found.push(Detection { session_id, workspace_id, request_id, timestamp, call, findings: vec![finding] }),

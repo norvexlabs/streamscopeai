@@ -155,7 +155,12 @@ fn open_inner(sealed: Option<&str>, key: Option<&[u8; 32]>, for_protocol: Classi
                 .client_email;
             VendorSecret::ServiceAccount { document, client_email }
         }
-        _ => VendorSecret::ApiKey {
+        // The first two hold no sealed credential: `protocol_token` refused them above.
+        ClassifierProtocol::GuardrailCheck
+        | ClassifierProtocol::OpenaiModerations
+        | ClassifierProtocol::LakeraGuard
+        | ClassifierProtocol::AzurePromptShields
+        | ClassifierProtocol::AwsBedrockGuardrails => VendorSecret::ApiKey {
             key: field("api_key").ok_or(CredentialMiss::Undecryptable)?.to_string(),
             project_id: field("project_id").map(str::to_string),
         },
@@ -229,7 +234,11 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
                     }
                     p
                 }
-                _ => None,
+                ClassifierProtocol::GuardrailCheck
+                | ClassifierProtocol::OpenaiModerations
+                | ClassifierProtocol::AzurePromptShields
+                | ClassifierProtocol::GoogleModelArmor
+                | ClassifierProtocol::AwsBedrockGuardrails => None,
             };
             Ok(VendorSecret::ApiKey { key, project_id })
         }

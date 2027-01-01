@@ -10,6 +10,9 @@
  * are computed here and not spelled at each `cookies.set`.
  */
 
+import type { Cookies } from '@sveltejs/kit';
+import { cookiesAreSecure } from './cookie-security.js';
+
 export type Plane = 'admin' | 'portal';
 
 /** The session cookie's name for a plane. */
@@ -20,6 +23,18 @@ export function sessionCookieName(plane: Plane): string {
 /** The path a plane's session cookie is scoped to. */
 export function sessionCookiePath(plane: Plane, slug: string): string {
   return plane === 'portal' ? `/portal/t/${slug}` : `/t/${slug}`;
+}
+
+const NINETY_DAYS = 60 * 60 * 24 * 90;
+
+/**
+ * Keep a session the gateway opened, for as long as the gateway says it lasts,
+ * and remember its tenant for the landings that name none.
+ */
+export function openSession(cookies: Cookies, plane: Plane, slug: string, session: { token: string; expires_in: number }) {
+  const shared = { httpOnly: true, sameSite: 'lax', secure: cookiesAreSecure() } as const;
+  cookies.set(sessionCookieName(plane), session.token, { ...shared, path: sessionCookiePath(plane, slug), maxAge: session.expires_in });
+  cookies.set(plane === 'portal' ? 'portal_tenant' : 'admin_tenant', slug, { ...shared, path: '/', maxAge: NINETY_DAYS });
 }
 
 /**

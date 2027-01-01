@@ -4,10 +4,9 @@
 //! `retention.rs`.
 
 use chrono::{DateTime, Utc};
-use uuid::Uuid;
 
 use crate::batch_delete::batch_delete_conn;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// Delete the tenant's `gateway_audit` rows older than `cutoff` (their
 /// children with them), `batch_size` at a time; the number deleted.
@@ -74,19 +73,19 @@ pub(crate) async fn expired_expert_results(conn: &mut Scoped, cutoff: &DateTime<
 /// Delete every fact row of `tenant_id`, before the tenant row itself: the
 /// partitioned tables are not reached by the `tenants` CASCADE. Turns first,
 /// then `gateway_audit` (its children cascade from it).
-pub(crate) async fn delete_tenant_facts(conn: &mut Scoped, tenant_id: Uuid) -> sqlx::Result<()> {
+pub(crate) async fn delete_tenant_facts(conn: &mut Scoped, tenant_id: TenantId) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM conversation_turns WHERE tenant_id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await?;
 
     sqlx::query("DELETE FROM gateway_audit WHERE tenant_id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await?;
 
     sqlx::query("DELETE FROM expert_results WHERE tenant_id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await?;
     Ok(())

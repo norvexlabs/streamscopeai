@@ -62,7 +62,7 @@
 <!-- Side by side in a grid, the inputs stay on one line whatever the length of the
      descriptions: the label fills its cell, and the input sits at its foot. -->
 <label class="flex h-full flex-col">
-  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider flex items-center gap-1">
+  <span class="text-xs text-(--text-secondary) flex items-center gap-1">
     {label}
     {#if help}<HelpTooltip body={help} />{/if}
   </span>

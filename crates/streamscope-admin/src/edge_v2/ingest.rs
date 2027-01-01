@@ -58,14 +58,14 @@ use crate::routes::{ApiError, ApiErrorResponse};
 use crate::db::Global;
 use crate::db::tenant::{IngestConn, TenantConn, TenantId};
 use super::writers::{
-    ShareRow, ShareWrite, health_notification, ingest_llm_audit, is_mcp_fanout_method,
+    LoadBeat, ShareRow, ShareWrite, health_notification, ingest_llm_audit, is_mcp_fanout_method,
     insert_a2a_audit_jsonb, insert_load_samples, insert_mcp_audit_jsonb, insert_mcp_sse_events_jsonb,
     insert_stats_sample, insert_web_audit_jsonb, json_array,
     merge_usage_reports, prune_deleted_tenants, record_endpoint_health, record_endpoint_stands,
     record_model_missing, upstream_server_name, write_tenant_share_rows,
 };
 
-use super::auth::{instance_id};
+use super::auth::{instance_id, Sender};
 use crate::content_store::media_blobs::insert_blobs;
 use crate::content_store::messages::insert_messages_jsonb;
 use crate::content_store::not_held;
@@ -132,7 +132,8 @@ async fn ingest(state: &Arc<AdminState>, remote: SocketAddr, request: axum::extr
         tracing::error!(%node_id, instance = %req.instance, "edge ingest: {what}: {e}");
         ApiError::internal("Failed to record the edge instance").into_response()
     };
-    let instance = match instance_id(&state.db, node_id, req.instance).await {
+    let from = Sender { node_id, instance: req.instance };
+    let instance = match instance_id(&state.db, from).await {
         Ok(id) => id,
         Err(e) => return internal("instance", e),
     };
@@ -141,7 +142,7 @@ async fn ingest(state: &Arc<AdminState>, remote: SocketAddr, request: axum::extr
         Err(e) => return internal("epoch", e),
     };
 
-    let shares = write_shares(state, node_id, req.instance, req.shares).await;
+    let shares = write_shares(state, from, req.shares).await;
     // The one place a share's outcome is final: `write_shares` answers each
     // share exactly once, whether the request's transaction committed, was
     // retried or fell back to one transaction per share, and nothing below
@@ -153,7 +154,7 @@ async fn ingest(state: &Arc<AdminState>, remote: SocketAddr, request: axum::extr
     match verdict {
         EpochVerdict::Current { epoch_started_at } => {
             if let Some(st) = &req.instance_state {
-                one_shots_settled = apply_instance_state(state, node_id, instance, epoch, epoch_started_at, st).await;
+                one_shots_settled = apply_instance_state(state, ReportOf { node_id, instance, epoch, epoch_started_at }, st).await;
             }
             if let Some(report) = req.usage {
                 let merge = merge_usage_reports(state, instance, report.counters, epoch).await;
@@ -345,7 +346,7 @@ impl ShareRow for ShareItem {
 
 /// One share, read into the rows its writers take, before anything is written.
 struct PreparedShare {
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     items: Vec<ShareItem>,
     /// Every body its records name that it does not carry. Each must be held
     /// by admin-api, unless it is `unavailable`.
@@ -374,7 +375,7 @@ struct ContentCheck {
 /// at once (one stamp and one read per store, [`not_held`]); answered
 /// index-aligned with `shares`.
 async fn check_content(conn: &mut IngestConn, shares: &[&PreparedShare]) -> Result<Vec<ContentCheck>, sqlx::Error> {
-    let named: HashSet<(uuid::Uuid, ContentKey)> =
+    let named: HashSet<(TenantId, ContentKey)> =
         shares.iter().flat_map(|s| s.uncarried.iter().map(|k| (s.tenant, k.clone()))).collect();
     let absent = if named.is_empty() { HashSet::new() } else { not_held(conn, &named).await? };
     Ok(shares
@@ -431,7 +432,7 @@ fn add_badge(record: &mut serde_json::Value, badge: &streamscope_core::audit::Au
 /// What a request's single transaction found and wrote.
 struct RequestWritten {
     /// The tenants that exist.
-    live: HashSet<uuid::Uuid>,
+    live: HashSet<TenantId>,
     /// Per share index: the bodies its tenant does not hold and the edge must
     /// send (the share was not written).
     missing: HashMap<usize, Vec<ContentKey>>,
@@ -440,13 +441,9 @@ struct RequestWritten {
 }
 
 /// Write every share and answer each, in request order.
-/// `origin` is the edge's own instance id, which its MCP events carry.
-async fn write_shares(
-    state: &AdminState,
-    node_id: uuid::Uuid,
-    origin: uuid::Uuid,
-    shares: Vec<TenantShare>,
-) -> Vec<ShareOutcome> {
+/// The sender's own instance id is the origin its MCP events carry.
+async fn write_shares(state: &AdminState, from: Sender, shares: Vec<TenantShare>) -> Vec<ShareOutcome> {
+    let Sender { node_id, instance: origin } = from;
     // A request carrying usage or instance state only opens no transaction.
     if shares.is_empty() {
         return Vec::new();
@@ -486,7 +483,7 @@ async fn write_shares(
                 outcomes.push(ShareOutcome::Retry { missing: Vec::new() });
                 continue;
             }
-            let (outcome, outage) = write_share_alone(state, node_id, origin, share).await;
+            let (outcome, outage) = write_share_alone(state, from, share).await;
             out = outage;
             outcomes.push(outcome);
         }
@@ -542,7 +539,8 @@ fn is_outage_sqlstate(code: &str) -> bool {
 /// Read a share into the rows its writers take. A record naming another tenant
 /// than its share's is refused here, never written into that tenant's rows.
 fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
-    let tenant = share.tenant;
+    let tenant = TenantId::from_edge(share.tenant);
+    let tenant_id = tenant.as_uuid();
     let mut refused: Vec<RowRef> = Vec::new();
     let mut items: Vec<ShareItem> = Vec::new();
     for m in &share.content.messages {
@@ -551,7 +549,7 @@ fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
             row: None,
             key: Some(ContentKey::Message { hash: m.hash.clone() }),
             names: Vec::new(),
-            value: serde_json::json!({ "tenant_id": tenant, "hash": m.hash, "message": m.message, "content_size": m.content_size }),
+            value: serde_json::json!({ "tenant_id": tenant_id, "hash": m.hash, "message": m.message, "content_size": m.content_size }),
         });
     }
     for t in &share.content.tool_definitions {
@@ -560,7 +558,7 @@ fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
             row: None,
             key: Some(ContentKey::ToolDefinition { hash: t.hash.clone() }),
             names: Vec::new(),
-            value: serde_json::json!({ "tenant_id": tenant, "hash": t.hash, "definition": t.definition, "content_size": t.content_size }),
+            value: serde_json::json!({ "tenant_id": tenant_id, "hash": t.hash, "definition": t.definition, "content_size": t.content_size }),
         });
     }
     for p in &share.content.system_prompts {
@@ -569,7 +567,7 @@ fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
             row: None,
             key: Some(ContentKey::SystemPrompt { hash: p.hash.clone() }),
             names: Vec::new(),
-            value: serde_json::json!({ "tenant_id": tenant, "hash": p.hash, "prompt": p.prompt, "content_size": p.content_size }),
+            value: serde_json::json!({ "tenant_id": tenant_id, "hash": p.hash, "prompt": p.prompt, "content_size": p.content_size }),
         });
     }
     for b in &share.content.blobs {
@@ -579,7 +577,7 @@ fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
             key: Some(ContentKey::from(b.blob_ref())),
             names: Vec::new(),
             value: serde_json::json!({
-                "tenant_id": tenant,
+                "tenant_id": tenant_id,
                 "content_hash": b.content_hash,
                 "blob_type": b.blob_type.as_str(),
                 "media_type": b.media_type,
@@ -589,7 +587,7 @@ fn prepare_share(node_id: uuid::Uuid, share: &TenantShare) -> PreparedShare {
     }
     for record in &share.records {
         let row = record.row_ref();
-        if record.tenant_id() != tenant {
+        if record.tenant_id() != tenant_id {
             tracing::error!(%node_id, %tenant, key = %row.key, kind = row.kind.as_str(),
                 "edge ingest record names another tenant than its share — dropped");
             refused.push(row);
@@ -632,13 +630,12 @@ async fn write_request(
     shares: &[PreparedShare],
 ) -> Result<RequestWritten, sqlx::Error> {
     let mut tx = state.db.begin_ingest().await?;
-    let named: Vec<uuid::Uuid> = shares.iter().map(|s| s.tenant).collect::<HashSet<_>>().into_iter().collect();
-    let live: HashSet<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tenants WHERE id = ANY($1)")
+    let named: Vec<uuid::Uuid> = shares.iter().map(|s| s.tenant.as_uuid()).collect::<HashSet<_>>().into_iter().collect();
+    let existing: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tenants WHERE id = ANY($1)")
         .bind(&named)
         .fetch_all(tx.conn())
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+    let live: HashSet<TenantId> = existing.into_iter().map(TenantId::from_row).collect();
     let mut missing: HashMap<usize, Vec<ContentKey>> = HashMap::new();
     let mut writable: Vec<Cow<'_, ShareItem>> = Vec::new();
     let checked: Vec<(usize, &PreparedShare)> =
@@ -661,12 +658,8 @@ async fn write_request(
 
 /// Write one share in its own transaction — the fallback when the request's
 /// failed — isolating any row the database refuses for its data.
-async fn write_share_alone(
-    state: &AdminState,
-    node_id: uuid::Uuid,
-    origin: uuid::Uuid,
-    share: &PreparedShare,
-) -> (ShareOutcome, bool) {
+async fn write_share_alone(state: &AdminState, from: Sender, share: &PreparedShare) -> (ShareOutcome, bool) {
+    let Sender { node_id, instance: origin } = from;
     let tenant = share.tenant;
     // Checked in a transaction of its own. A tenant deleted between it and the
     // share's write fails that write (every row references the tenant), and
@@ -675,7 +668,7 @@ async fn write_share_alone(
     let checked: Result<(bool, ContentCheck), sqlx::Error> = async {
         let mut tx = state.db.begin_ingest().await?;
         let live: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1)")
-            .bind(tenant)
+            .bind(tenant.as_uuid())
             .fetch_one(tx.conn())
             .await?;
         let check = if live {
@@ -720,7 +713,7 @@ async fn write_share_alone(
     let Some(dropped) = write_tenant_share_rows(&state.db, tenant, node_id, CHANNEL, &content, write).await else {
         return (ShareOutcome::Retry { missing: Vec::new() }, false);
     };
-    let mut refused_bodies: HashSet<(uuid::Uuid, ContentKey)> = HashSet::new();
+    let mut refused_bodies: HashSet<(TenantId, ContentKey)> = HashSet::new();
     for d in &dropped {
         let what = match &d.item.key {
             Some(ContentKey::Message { .. }) => "a message body",
@@ -732,7 +725,7 @@ async fn write_share_alone(
         refused_bodies.extend(d.item.key.clone().map(|k| (tenant, k)));
     }
     if !refused_bodies.is_empty() {
-        let absent: Result<HashSet<(uuid::Uuid, ContentKey)>, sqlx::Error> = async {
+        let absent: Result<HashSet<(TenantId, ContentKey)>, sqlx::Error> = async {
             let mut tx = state.db.begin_ingest().await?;
             let absent = not_held(tx.conn(), &refused_bodies).await?;
             tx.commit().await?;
@@ -797,7 +790,7 @@ type NewRows = Arc<Mutex<HashSet<uuid::Uuid>>>;
 /// announcement costs a notification, not data.
 async fn announce_mcp_events(
     state: &AdminState,
-    tenant: uuid::Uuid,
+    tenant: TenantId,
     origin: uuid::Uuid,
     items: &[ShareItem],
     new_mcp: &mut HashSet<uuid::Uuid>,
@@ -948,19 +941,23 @@ impl TenantState<'_> {
     }
 }
 
+/// What an instance-state report is of: the instance's current epoch.
+struct ReportOf {
+    /// The node it runs on, for the logs.
+    node_id: uuid::Uuid,
+    /// The `edge_instances.id`.
+    instance: uuid::Uuid,
+    epoch: i64,
+    epoch_started_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Apply an instance-state report of the instance's current epoch. Best-effort:
 /// the next report restates the stated parts and every unanswered event, so a
 /// failure is logged — and a tenant whose write failed claims nothing, so a
 /// redelivery of the same report applies it. Returns whether every tenant's
 /// one-shot events are stored: only then may the edge stop restating them.
-async fn apply_instance_state(
-    state: &AdminState,
-    node_id: uuid::Uuid,
-    instance: uuid::Uuid,
-    epoch: i64,
-    epoch_started_at: chrono::DateTime<chrono::Utc>,
-    st: &InstanceState,
-) -> bool {
+async fn apply_instance_state(state: &AdminState, of: ReportOf, st: &InstanceState) -> bool {
+    let ReportOf { node_id, instance, epoch, epoch_started_at } = of;
     let Ok(seq) = i64::try_from(st.seq) else {
         tracing::warn!(%node_id, %instance, "edge instance state seq out of range — not applied");
         return false;
@@ -1008,24 +1005,24 @@ async fn apply_instance_state(
         tracing::warn!(%node_id, %instance, "edge instance state: stats sample failed: {e}");
     }
 
-    let mut by_tenant: HashMap<uuid::Uuid, TenantState<'_>> = HashMap::new();
+    let mut by_tenant: HashMap<TenantId, TenantState<'_>> = HashMap::new();
     for r in &st.endpoints.load {
-        by_tenant.entry(r.tenant_id).or_default().load.push(r.clone());
+        by_tenant.entry(TenantId::from_edge(r.tenant_id)).or_default().load.push(r.clone());
     }
     for s in &st.endpoints.states {
-        by_tenant.entry(s.tenant_id).or_default().states.push(s.clone());
+        by_tenant.entry(TenantId::from_edge(s.tenant_id)).or_default().states.push(s.clone());
     }
     for h in &st.health {
-        by_tenant.entry(h.event.tenant_id).or_default().health.push(h);
+        by_tenant.entry(TenantId::from_edge(h.event.tenant_id)).or_default().health.push(h);
     }
     for m in &st.model_missing {
-        by_tenant.entry(m.event.tenant_id).or_default().model_missing.push(m);
+        by_tenant.entry(TenantId::from_edge(m.event.tenant_id)).or_default().model_missing.push(m);
     }
     prune_deleted_tenants(&state.db, node_id, "ingest_instance_state", &mut by_tenant).await;
     let beat_id = uuid::Uuid::new_v5(&instance, format!("{epoch}/{seq}").as_bytes());
     for (tenant, part) in by_tenant {
         let applied: Result<bool, sqlx::Error> = async {
-            let mut tdb = TenantConn::acquire(&state.db, TenantId::from_edge(tenant)).await?;
+            let mut tdb = TenantConn::acquire(&state.db, tenant).await?;
             let mut tx = tdb.conn().begin().await?;
             // The stated part, newer-wins: a report not newer than the claim
             // writes none of it.
@@ -1039,7 +1036,7 @@ async fn apply_instance_state(
                       WHERE edge_instance_tenant_state.process_epoch <> EXCLUDED.process_epoch \
                          OR edge_instance_tenant_state.state_seq < EXCLUDED.state_seq",
                 )
-                .bind(tenant)
+                .bind(tenant.as_uuid())
                 .bind(instance)
                 .bind(epoch)
                 .bind(seq)
@@ -1049,7 +1046,7 @@ async fn apply_instance_state(
                     > 0;
             if claimed {
                 record_endpoint_stands(&mut tx, tenant, instance, epoch_started_at, &part.states).await?;
-                insert_load_samples(&mut tx, tenant, instance, beat_id, &part.load).await?;
+                insert_load_samples(&mut tx, tenant, LoadBeat { instance_id: instance, beat_id }, &part.load).await?;
             }
             // The one-shot part, once per event id, whichever report carries
             // it: the edge restates each event until a request carrying it is

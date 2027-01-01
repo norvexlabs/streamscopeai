@@ -17,15 +17,16 @@ use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use streamscope_core::proxy::response_cache::{CacheMode, CacheShareScope};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use crate::db::tenant::TenantConn;
 use crate::AdminState;
 
-const MODES: [&str; 3] = ["exact", "semantic", "observe"];
-const SHARE_SCOPES: [&str; 3] = ["workspace", "user", "tenant"];
 /// Matches the schema's `cache_presets_ttl_check` upper bound (30 days).
 const MAX_TTL_SECONDS: i32 = 2_592_000;
 
@@ -37,13 +38,13 @@ const MAX_TTL_SECONDS: i32 = 2_592_000;
 pub struct CachePreset {
     pub id: Uuid,
     pub name: String,
-    /// `exact` | `semantic` | `observe`.
-    pub mode: String,
+    #[sqlx(try_from = "String")]
+    pub mode: CacheMode,
     pub ttl_seconds: i32,
     /// Cosine-similarity floor for a semantic hit. Ignored in the other modes.
     pub threshold: f32,
-    /// `workspace` | `user` | `tenant`.
-    pub share_scope: String,
+    #[sqlx(try_from = "String")]
+    pub share_scope: CacheShareScope,
     /// How many aliases reference this preset. Drives the delete-impact warning.
     pub route_count: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -55,13 +56,13 @@ pub struct CreateCachePresetRequest {
     /// Defaults to `observe` — a new preset records before it serves, which is
     /// the tuning path the admin flow is built around.
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<CacheMode>,
     #[serde(default)]
     pub ttl_seconds: Option<i32>,
     #[serde(default)]
     pub threshold: Option<f32>,
     #[serde(default)]
-    pub share_scope: Option<String>,
+    pub share_scope: Option<CacheShareScope>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -69,13 +70,13 @@ pub struct UpdateCachePresetRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<CacheMode>,
     #[serde(default)]
     pub ttl_seconds: Option<i32>,
     #[serde(default)]
     pub threshold: Option<f32>,
     #[serde(default)]
-    pub share_scope: Option<String>,
+    pub share_scope: Option<CacheShareScope>,
 }
 
 const PRESET_SELECT: &str = "SELECT p.id, p.name, p.mode, p.ttl_seconds, p.threshold, \
@@ -89,31 +90,13 @@ const PRESET_SELECT: &str = "SELECT p.id, p.name, p.mode, p.ttl_seconds, p.thres
 
 fn validate(
     name: Option<&str>,
-    mode: Option<&str>,
     ttl_seconds: Option<i32>,
     threshold: Option<f32>,
-    share_scope: Option<&str>,
 ) -> Result<(), ApiError> {
     if let Some(n) = name
         && n.trim().is_empty()
     {
         return Err(ApiError::bad_request("name must not be empty"));
-    }
-    if let Some(m) = mode
-        && !MODES.contains(&m)
-    {
-        return Err(ApiError::bad_request(format!(
-            "mode must be one of {}",
-            MODES.join(", ")
-        )));
-    }
-    if let Some(s) = share_scope
-        && !SHARE_SCOPES.contains(&s)
-    {
-        return Err(ApiError::bad_request(format!(
-            "share_scope must be one of {}",
-            SHARE_SCOPES.join(", ")
-        )));
     }
     if let Some(t) = ttl_seconds
         && !(1..=MAX_TTL_SECONDS).contains(&t)
@@ -152,7 +135,7 @@ fn map_write_error(e: sqlx::Error, what: &str) -> ApiError {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/cache-presets",
+    path = "/",
     tag = "Cache Presets",
     params(PageQuery),
     responses(
@@ -183,7 +166,7 @@ pub async fn list_cache_presets(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/cache-presets/{id}",
+    path = "/{id}",
     tag = "Cache Presets",
     params(("id" = Uuid, Path, description = "Cache preset ID")),
     responses(
@@ -215,7 +198,7 @@ pub async fn get_cache_preset(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/cache-presets",
+    path = "/",
     tag = "Cache Presets",
     request_body = CreateCachePresetRequest,
     responses(
@@ -232,10 +215,8 @@ pub async fn create_cache_preset(
 ) -> Result<(StatusCode, Json<CachePreset>), ApiError> {
     validate(
         Some(&body.name),
-        body.mode.as_deref(),
         body.ttl_seconds,
         body.threshold,
-        body.share_scope.as_deref(),
     )?;
     let tenant_id = db.tenant_uuid();
 
@@ -247,10 +228,10 @@ pub async fn create_cache_preset(
     )
     .bind(tenant_id)
     .bind(body.name.trim())
-    .bind(body.mode.as_deref())
+    .bind(body.mode.map(CacheMode::as_str))
     .bind(body.ttl_seconds)
     .bind(body.threshold)
-    .bind(body.share_scope.as_deref())
+    .bind(body.share_scope.map(CacheShareScope::as_str))
     .fetch_one(db.conn())
     .await
     .map_err(|e| map_write_error(e, "create cache preset"))?;
@@ -271,7 +252,7 @@ pub async fn create_cache_preset(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/cache-presets/{id}",
+    path = "/{id}",
     tag = "Cache Presets",
     params(("id" = Uuid, Path, description = "Cache preset ID")),
     request_body = UpdateCachePresetRequest,
@@ -291,10 +272,8 @@ pub async fn update_cache_preset(
 ) -> Result<Json<CachePreset>, ApiError> {
     validate(
         body.name.as_deref(),
-        body.mode.as_deref(),
         body.ttl_seconds,
         body.threshold,
-        body.share_scope.as_deref(),
     )?;
 
     let updated: Option<Uuid> = sqlx::query_scalar(
@@ -308,10 +287,10 @@ pub async fn update_cache_preset(
     )
     .bind(id)
     .bind(body.name.as_deref().map(str::trim))
-    .bind(body.mode.as_deref())
+    .bind(body.mode.map(CacheMode::as_str))
     .bind(body.ttl_seconds)
     .bind(body.threshold)
-    .bind(body.share_scope.as_deref())
+    .bind(body.share_scope.map(CacheShareScope::as_str))
     .fetch_optional(db.conn())
     .await
     .map_err(|e| map_write_error(e, "update cache preset"))?;
@@ -338,7 +317,7 @@ pub async fn update_cache_preset(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/cache-presets/{id}",
+    path = "/{id}",
     tag = "Cache Presets",
     params(("id" = Uuid, Path, description = "Cache preset ID")),
     responses(
@@ -391,15 +370,8 @@ pub async fn delete_cache_preset(
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn cache_presets_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::get;
-
-    axum::Router::new()
-        .route("/", get(list_cache_presets).post(create_cache_preset))
-        .route(
-            "/{id}",
-            get(get_cache_preset)
-                .patch(update_cache_preset)
-                .delete(delete_cache_preset),
-        )
+pub fn cache_presets_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_cache_presets, create_cache_preset))
+        .routes(routes!(get_cache_preset, update_cache_preset, delete_cache_preset))
 }

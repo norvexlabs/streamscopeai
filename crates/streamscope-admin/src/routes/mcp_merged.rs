@@ -16,12 +16,13 @@ use std::collections::HashMap;
 
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+use streamscope_core::ids::WorkspaceId;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::quickstart::McpServerSelection;
 use super::{ApiError, ApiErrorCode, is_unique_violation};
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 
 /// How a workspace's clients reach a server granted to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
@@ -44,8 +45,8 @@ pub enum McpAccessMode {
 /// can then not each miss what the other is about to write.
 pub(crate) async fn set_mode(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
     server_id: Uuid,
     mode: McpAccessMode,
 ) -> Result<Option<McpAccessMode>, ApiError> {
@@ -64,7 +65,7 @@ pub(crate) async fn set_mode(
     let before: Option<McpAccessMode> = sqlx::query_scalar(
         "SELECT mode FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2 FOR UPDATE",
     )
-    .bind(workspace_id)
+    .bind(workspace_id.uuid())
     .bind(server_id)
     .fetch_optional(&mut *tx)
     .await
@@ -75,7 +76,7 @@ pub(crate) async fn set_mode(
         ensure_connection(tx, tenant_id, workspace_id).await?;
     }
     sqlx::query("UPDATE workspace_mcp_access SET mode = $3 WHERE workspace_id = $1 AND virtual_server_id = $2")
-        .bind(workspace_id)
+        .bind(workspace_id.uuid())
         .bind(server_id)
         .bind(mode)
         .execute(&mut *tx)
@@ -186,13 +187,13 @@ pub(crate) async fn sign_in_servers(conn: &mut Scoped, workspace_id: Uuid) -> Re
 }
 
 /// The workspace's merged connection and its grant on it, made when missing.
-async fn ensure_connection(tx: &mut Scoped, tenant_id: Uuid, workspace_id: Uuid) -> Result<(), ApiError> {
+async fn ensure_connection(tx: &mut Scoped, tenant_id: TenantId, workspace_id: WorkspaceId) -> Result<(), ApiError> {
     let failed = |e: sqlx::Error| {
         tracing::error!("make merged mcp connection: {e}");
         ApiError::internal("failed to make the workspace's merged MCP connection")
     };
     let name: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
-        .bind(workspace_id)
+        .bind(workspace_id.uuid())
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?
@@ -202,8 +203,8 @@ async fn ensure_connection(tx: &mut Scoped, tenant_id: Uuid, workspace_id: Uuid)
          VALUES ($1, $2, $3, $4, true, true) \
          ON CONFLICT (tenant_id, workspace_id) WHERE workspace_id IS NOT NULL DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(workspace_id)
+    .bind(tenant_id.as_uuid())
+    .bind(workspace_id.uuid())
     .bind(connection_slug(&name))
     .bind(format!("{name}: tools"))
     .execute(&mut *tx)
@@ -221,7 +222,7 @@ async fn ensure_connection(tx: &mut Scoped, tenant_id: Uuid, workspace_id: Uuid)
          SELECT $1, id, tenant_id FROM mcp_virtual_servers WHERE workspace_id = $1 \
          ON CONFLICT DO NOTHING",
     )
-    .bind(workspace_id)
+    .bind(workspace_id.uuid())
     .execute(&mut *tx)
     .await
     .map_err(failed)?;

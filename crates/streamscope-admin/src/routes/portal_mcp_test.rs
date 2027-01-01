@@ -47,7 +47,7 @@ use super::mcp_inputs;
 use super::portal_auth::PortalUser;
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::AdminState;
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 #[derive(Serialize, ToSchema)]
 pub struct PortalMcpTestResponse {
@@ -66,6 +66,41 @@ pub struct PortalMcpTestVirtualServer {
     pub name: String,
 }
 
+/// What a test of one upstream found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTestState {
+    Ok,
+    /// The user's OAuth sign-in, or a value they must give, is missing.
+    NeedsConnection,
+    TokenExpired,
+    /// The client sends a required header on each request; not a failure.
+    NeedsClientHeader,
+    /// The administrator's settings are incomplete or unreadable.
+    Unavailable,
+    /// A 3xx, never followed.
+    Redirected,
+    HttpError,
+    JsonrpcError,
+    Disabled,
+}
+
+impl McpTestState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NeedsConnection => "needs_connection",
+            Self::TokenExpired => "token_expired",
+            Self::NeedsClientHeader => "needs_client_header",
+            Self::Unavailable => "unavailable",
+            Self::Redirected => "redirected",
+            Self::HttpError => "http_error",
+            Self::JsonrpcError => "jsonrpc_error",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct PortalMcpTestRouteResult {
     pub upstream_id: Uuid,
@@ -73,13 +108,7 @@ pub struct PortalMcpTestRouteResult {
     pub upstream_url: String,
     pub auth_mode: String,
     pub prefix: String,
-    /// One of: `ok`, `needs_connection` (the user's OAuth sign-in or a
-    /// required input of theirs is missing), `token_expired`,
-    /// `needs_client_header` (the client sends a required header on each
-    /// request; not a failure), `unavailable` (the administrator's settings
-    /// are incomplete or unreadable), `redirected` (a 3xx, never followed),
-    /// `http_error`, `jsonrpc_error`, `disabled`.
-    pub status: String,
+    pub status: McpTestState,
     /// Human-readable detail when `status != ok`. None on success.
     pub error: Option<String>,
     /// Namespaced tool names (`<prefix>__<name>` when prefix is set).
@@ -256,7 +285,7 @@ pub async fn test_virtual_server(
                 upstream_url: route.upstream_url,
                 auth_mode: route.auth_mode,
                 prefix: route.prefix,
-                status: "disabled".into(),
+                status: McpTestState::Disabled,
                 error: Some("upstream disabled".into()),
                 tools: vec![],
                 prompts: vec![],
@@ -273,13 +302,13 @@ pub async fn test_virtual_server(
         // configured?). No live call — there is nothing dynamic to probe
         // for these.
         if is_internal_upstream_url(&route.upstream_url) {
-            // Pull tenant_uuid first — it borrows `db` immutably, and the
+            // Pull tenant_id first — it borrows `db` immutably, and the
             // mutable `db.conn()` borrow on the next line would otherwise
             // conflict (E0502).
-            let tenant_uuid = db.tenant_uuid();
+            let tenant_id = db.tenant_id();
             let preview = preview_internal_upstream(
                 db.conn(),
-                tenant_uuid,
+                tenant_id,
                 &route.upstream_url,
                 &route.prefix,
             )
@@ -296,7 +325,7 @@ pub async fn test_virtual_server(
                 upstream_url: route.upstream_url,
                 auth_mode: route.auth_mode,
                 prefix: route.prefix,
-                status: "ok".into(),
+                status: McpTestState::Ok,
                 error: None,
                 tools: preview.tools,
                 prompts: preview.prompts,
@@ -316,7 +345,7 @@ pub async fn test_virtual_server(
                     upstream_url: route.upstream_url,
                     auth_mode: route.auth_mode,
                     prefix: route.prefix,
-                    status: status.into(),
+                    status,
                     error: Some(msg),
                     tools: vec![],
                     prompts: vec![],
@@ -342,7 +371,7 @@ pub async fn test_virtual_server(
             upstream_url: route.upstream_url,
             auth_mode: route.auth_mode,
             prefix: route.prefix,
-            status: probe.status.into(),
+            status: probe.status,
             error: probe.error,
             tools: probe.tools,
             prompts: probe.prompts,
@@ -363,7 +392,7 @@ pub async fn test_virtual_server(
 /// What one probe of an upstream found: the catalog it lists, or why the call
 /// failed (`status` as in [`PortalMcpTestRouteResult::status`]).
 pub(crate) struct ProbeOutcome {
-    pub status: &'static str,
+    pub status: McpTestState,
     pub error: Option<String>,
     pub tools: Vec<PortalMcpTestEntry>,
     pub prompts: Vec<PortalMcpTestEntry>,
@@ -387,7 +416,7 @@ pub(crate) async fn probe_upstream(
     // previewed by the callers and never reach this.
     if !upstream_url.starts_with("http://") && !upstream_url.starts_with("https://") {
         return ProbeOutcome {
-            status: "http_error",
+            status: McpTestState::HttpError,
             error: Some("upstream_url must be http(s)://...".into()),
             tools: vec![],
             prompts: vec![],
@@ -439,7 +468,7 @@ pub(crate) async fn probe_upstream(
     // prompts/list and resources/list are best-effort: many servers don't
     // implement them.
     let (status, error, tools) = match &tools_res {
-        Ok(v) => ("ok", None, extract_named(v, "tools", prefix)),
+        Ok(v) => (McpTestState::Ok, None, extract_named(v, "tools", prefix)),
         Err(e) => (e.status(), Some(e.message.clone()), vec![]),
     };
     let prompts = prompts_res.as_ref().map(|v| extract_named(v, "prompts", prefix)).unwrap_or_default();
@@ -493,11 +522,11 @@ impl RpcError {
     fn quiet() -> Self {
         Self { kind: RpcErrorKind::Http, message: String::new() }
     }
-    fn status(&self) -> &'static str {
+    fn status(&self) -> McpTestState {
         match self.kind {
-            RpcErrorKind::Http => "http_error",
-            RpcErrorKind::Redirected => "redirected",
-            RpcErrorKind::JsonRpc => "jsonrpc_error",
+            RpcErrorKind::Http => McpTestState::HttpError,
+            RpcErrorKind::Redirected => McpTestState::Redirected,
+            RpcErrorKind::JsonRpc => McpTestState::JsonrpcError,
         }
     }
 }
@@ -676,12 +705,12 @@ async fn resolve_for_user(
     db: &mut TenantConn,
     user_id: Uuid,
     route: &RouteUpstreamRow,
-) -> Result<Result<UpstreamAuth, (&'static str, String)>, ApiError> {
+) -> Result<Result<UpstreamAuth, (McpTestState, String)>, ApiError> {
     let tenant_id = db.tenant_uuid();
     let oauth = mcp_inputs::is_oauth(&route.auth_mode);
     let unavailable = || {
         Err((
-            "unavailable",
+            McpTestState::Unavailable,
             "this server is not fully set up — ask your administrator".to_string(),
         ))
     };
@@ -709,13 +738,13 @@ async fn resolve_for_user(
         Ok(auth) => auth,
         Err(ResolveError::Missing(m)) if !m.user.is_empty() => {
             return Ok(Err((
-                "needs_connection",
+                McpTestState::NeedsConnection,
                 "fill in your values for this server under Connections first".to_string(),
             )));
         }
         Err(ResolveError::Missing(m)) if m.admin.is_empty() && !m.client.is_empty() => {
             return Ok(Err((
-                "needs_client_header",
+                McpTestState::NeedsClientHeader,
                 format!("needs the client's header: {}", m.client.join(", ")),
             )));
         }
@@ -745,7 +774,7 @@ async fn resolve_for_user(
             ApiError::internal("failed to look up credential")
         })?;
         let connect_first = || {
-            Err(("needs_connection", "no stored OAuth credential — connect first".to_string()))
+            Err((McpTestState::NeedsConnection, "no stored OAuth credential — connect first".to_string()))
         };
         let token = match cred {
             None => return Ok(connect_first()),
@@ -755,7 +784,7 @@ async fn resolve_for_user(
             // fine, it just needs a reconnect to verify here.
             Some(c) if c.expires_at.is_some_and(|e| e <= chrono::Utc::now()) => {
                 return Ok(Err((
-                    "token_expired",
+                    McpTestState::TokenExpired,
                     "OAuth token expired — reconnect to test here (real calls refresh it automatically)"
                         .to_string(),
                 )));
@@ -835,7 +864,7 @@ pub(crate) struct InternalPreview {
 
 pub(crate) async fn preview_internal_upstream(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     upstream_url: &str,
     prefix: &str,
 ) -> Result<InternalPreview, ApiError> {
@@ -860,7 +889,7 @@ pub(crate) async fn preview_internal_upstream(
 
 async fn preview_builtin_web(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     prefix: &str,
 ) -> Result<InternalPreview, ApiError> {
     // Admin-side configuration check. The tool list comes from the same
@@ -874,7 +903,7 @@ async fn preview_builtin_web(
          WHERE name = $1 AND tenant_id = $2 AND built_in",
     )
     .bind(BUILTIN_WEB_UPSTREAM_NAME)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| {

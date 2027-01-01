@@ -25,7 +25,7 @@
         <a
           href={pthref(slug, '/portal/mcp/connections')}
           data-testid="mcp-connect-banner-link"
-          class="inline-block px-3 py-1.5 rounded-lg border border-(--accent) text-(--accent) text-xs font-semibold hover:bg-(--bg-hover) transition-colors">{m.portal_mcp_banner_action()}</a>
+          class="btn-secondary">{m.portal_mcp_banner_action()}</a>
       {/snippet}
     </Callout>
   </div>

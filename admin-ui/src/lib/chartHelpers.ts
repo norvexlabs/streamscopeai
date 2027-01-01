@@ -207,6 +207,15 @@ export function formatClockTooltip(d: Date): string {
   return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
+/** A tick of a time axis of any width, down to parts of a second: the date where a day
+ *  starts, else the time on a 24-hour clock, as the rest of the page writes it. */
+export function formatTimeTick(d: Date): string {
+  if (d.getMilliseconds()) return `.${String(d.getMilliseconds()).padStart(3, '0')}`;
+  if (d.getSeconds()) return formatClockTooltip(d);
+  if (d.getHours() || d.getMinutes()) return formatClockTick(d);
+  return d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
+}
+
 /** An x-axis tick for a bucket start. Buckets shorter than a day read as a
  *  time, except the first one to start in a day, which reads as the date —
  *  otherwise two ticks 24 h apart both read "09:00". It is not always midnight's:

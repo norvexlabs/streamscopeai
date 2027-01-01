@@ -104,7 +104,7 @@ pub async fn run_request_phase(
     tool_enforcement: crate::config::tool_enforcement::ToolEnforcement,
     field_profiles: Option<&crate::config::tool_rules::FieldProfileSet>,
     mcp_config: Option<&crate::config::mcp::McpConfig>,
-    sanitize_tool_names: bool,
+    fit_names: sanitize::FitNames,
     script_fail_mode: crate::scripting::ScriptFailMode,
     request_content: Option<&crate::proxy::content::RequestContent>,
     conversation: Option<uuid::Uuid>,
@@ -128,7 +128,7 @@ pub async fn run_request_phase(
         tool_enforcement,
         field_profiles,
         mcp_config,
-        sanitize_tool_names,
+        fit_names,
         script_fail_mode,
     )
     .await?;

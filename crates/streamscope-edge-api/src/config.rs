@@ -21,7 +21,12 @@ pub struct ConfigResponse {
     /// name; `null` while it has none that can serve.
     pub apps: Option<EdgeApps>,
     pub settings: HashMap<String, serde_json::Value>,
+    /// The transform programs some profile runs, each once; no other.
     pub transform_programs: Vec<EdgeTransformProgram>,
+    /// What each transform profile runs, settled by the control plane; a profile
+    /// that runs none is absent. Required: a body without it says nothing of which
+    /// programs run, and a proxy never serves on a guess.
+    pub transform_profiles: Vec<EdgeTransformProfile>,
     /// MCP gateway tables synced verbatim. Empty when no MCP servers
     /// have been registered for the tenant.
     pub mcp_upstream_servers: Vec<EdgeMcpUpstreamServer>,
@@ -336,15 +341,18 @@ pub struct EdgeTransformProgram {
     pub phase: String,
     pub scope: String,
     pub priority: i32,
-    pub enabled: bool,
     pub version: i32,
     pub model_filter: Option<String>,
     pub app_filter: Option<String>,
     pub trigger_regex: Option<String>,
     pub match_mode: Option<String>,
-    /// Transform profile scope. `None` → shared (every profile's baseline);
-    /// `Some` → specific to that profile. Carried as text on the wire.
-    pub profile_id: Option<String>,
+}
+
+/// The programs one transform profile runs, by id.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct EdgeTransformProfile {
+    pub profile_id: uuid::Uuid,
+    pub program_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -505,6 +513,10 @@ impl ConfigResponse {
         }
         self.transform_programs
             .sort_by(|a, b| (a.priority, &a.name, &a.id).cmp(&(b.priority, &b.name, &b.id)));
+        self.transform_profiles.sort_by_key(|p| p.profile_id);
+        for profile in &mut self.transform_profiles {
+            profile.program_ids.sort();
+        }
         self.mcp_upstream_servers.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
         self.mcp_virtual_servers.sort_by(|a, b| (&a.slug, a.id).cmp(&(&b.slug, b.id)));
         self.mcp_virtual_routes.sort_by(|a, b| {
@@ -569,7 +581,7 @@ mod tests {
         let transform = |id: &str, name: &str, priority: i32| {
             serde_json::json!({
                 "id": id, "name": name, "source": "", "phase": "request", "scope": "global",
-                "priority": priority, "enabled": true, "version": 1,
+                "priority": priority, "version": 1,
             })
         };
         let key = |hash: &str| {
@@ -681,6 +693,9 @@ mod tests {
         // Set apart: one literal of every field passes the macro's recursion limit.
         body["classifiers"] = serde_json::json!([stored_classifier(3), stored_classifier(1), stored_classifier(2)]);
         body["questions"] = serde_json::json!([question(2), question(1)]);
+        body["transform_profiles"] = serde_json::json!([
+            { "profile_id": uuid(8), "program_ids": ["t2", "t0"] }, { "profile_id": uuid(3), "program_ids": ["t3", "t1", "t2"] },
+        ]);
         serde_json::from_value(body).expect("fixture parses")
     }
 
@@ -711,6 +726,10 @@ mod tests {
                 shuffle(&mut workspace.members, seed ^ 14);
             }
             shuffle(&mut shuffled.transform_programs, seed ^ 2);
+            shuffle(&mut shuffled.transform_profiles, seed ^ 21);
+            for profile in &mut shuffled.transform_profiles {
+                shuffle(&mut profile.program_ids, seed ^ 22);
+            }
             shuffle(&mut shuffled.mcp_virtual_routes, seed ^ 3);
             shuffle(&mut shuffled.mcp_revoked_jtis, seed ^ 4);
             shuffle(shuffled.active_user_ids.as_mut().unwrap(), seed ^ 20);
@@ -743,6 +762,16 @@ mod tests {
         body["active_user_ids"] = serde_json::json!([]);
         let read: ConfigResponse = serde_json::from_value(body).expect("reads");
         assert_eq!(read.active_user_ids, Some(vec![]));
+    }
+
+    /// A body of a release that did not settle the profiles' programs is refused
+    /// whole: read as "no program runs", it would serve requests unchanged.
+    #[test]
+    fn a_body_that_does_not_say_what_each_profile_runs_is_refused() {
+        let mut body = serde_json::to_value(fixture()).expect("serializes");
+        assert!(serde_json::from_value::<ConfigResponse>(body.clone()).is_ok());
+        body.as_object_mut().expect("an object").remove("transform_profiles").expect("the field ships");
+        assert!(serde_json::from_value::<ConfigResponse>(body).is_err());
     }
 
     #[test]

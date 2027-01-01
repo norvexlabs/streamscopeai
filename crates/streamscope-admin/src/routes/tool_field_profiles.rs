@@ -17,6 +17,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use streamscope_core::config::tool_rules::{
     self, FieldProfile, FieldProfileValidationError,
@@ -26,7 +28,7 @@ use streamscope_core::config::tool_rules_normalize::Normalizer;
 use crate::seed_loader::ToolIdEntry;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, SourceFilter};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 
 const MAX_PROFILE_ID_LEN: usize = 96;
@@ -136,6 +138,9 @@ pub use super::ResetImpact;
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DiscoveredField {
     pub tool_name: String,
+    /// The `tool_pattern` a field profile of this tool uses: the tool's own
+    /// name, without the MCP server's prefix when `mcp_server` names one.
+    pub tool_pattern: String,
     pub field: String,
     /// How many distinct tool definitions in the lookback window included
     /// this field. Higher = more confident the field is real, not a typo.
@@ -183,7 +188,7 @@ pub struct DiscoverQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-field-profiles",
+    path = "/tool-field-profiles",
     tag = "Tool Field Profiles",
     params(FieldProfileListQuery),
     responses(
@@ -213,7 +218,7 @@ pub async fn list_tool_field_profiles(
         ),
     };
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let profiles = load_profiles(db.conn(), tenant_id).await?;
 
     let filtered: Vec<FieldProfile> = profiles
@@ -268,7 +273,7 @@ pub async fn list_tool_field_profiles(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-field-profiles/{id}",
+    path = "/tool-field-profiles/{id}",
     tag = "Tool Field Profiles",
     params(("id" = String, Path, description = "Field profile id")),
     responses(
@@ -283,7 +288,7 @@ pub async fn get_tool_field_profile(
     mut db: TenantConn,
     Path(id): Path<String>,
 ) -> Result<Json<FieldProfile>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let profiles = load_profiles(db.conn(), tenant_id).await?;
     let profile = profiles
         .into_iter()
@@ -296,7 +301,7 @@ pub async fn get_tool_field_profile(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/tool-field-profiles",
+    path = "/tool-field-profiles",
     tag = "Tool Field Profiles",
     request_body = CreateFieldProfile,
     responses(
@@ -313,7 +318,7 @@ pub async fn create_tool_field_profile(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Json(body): Json<CreateFieldProfile>,
 ) -> Result<(StatusCode, Json<FieldProfile>), ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let id = body
         .id
         .clone()
@@ -357,7 +362,7 @@ pub async fn create_tool_field_profile(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/tool-field-profiles/{id}",
+    path = "/tool-field-profiles/{id}",
     tag = "Tool Field Profiles",
     params(("id" = String, Path, description = "Field profile id")),
     request_body = UpdateFieldProfile,
@@ -376,7 +381,7 @@ pub async fn update_tool_field_profile(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Json(body): Json<UpdateFieldProfile>,
 ) -> Result<Json<FieldProfile>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Lock just this profile's row for the read→patch→write (FOR UPDATE) so a
     // concurrent PATCH to the SAME profile serializes; other rows never contend.
     let mut tx = db.conn().begin().await.map_err(|e| {
@@ -388,7 +393,7 @@ pub async fn update_tool_field_profile(
                 server_type, field, wire_field, normalizer, priority, is_builtin \
          FROM tool_field_profiles WHERE tenant_id = $1 AND profile_key = $2 AND NOT suppressed FOR UPDATE",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&id)
     .fetch_optional(&mut *tx)
     .await
@@ -492,7 +497,7 @@ pub async fn update_tool_field_profile(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/tool-field-profiles/{id}",
+    path = "/tool-field-profiles/{id}",
     tag = "Tool Field Profiles",
     params(("id" = String, Path, description = "Field profile id")),
     responses(
@@ -508,14 +513,14 @@ pub async fn delete_tool_field_profile(
     Path(id): Path<String>,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Load the one row first (for the audit before-image), then remove it.
     let row: Option<FieldProfileRow> = sqlx::query_as(
         "SELECT profile_key, description, source, tool_id, tool_pattern, app_filter, mcp_server, \
                 server_type, field, wire_field, normalizer, priority, is_builtin \
          FROM tool_field_profiles WHERE tenant_id = $1 AND profile_key = $2 AND NOT suppressed",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&id)
     .fetch_optional(db.conn())
     .await
@@ -546,7 +551,7 @@ pub async fn delete_tool_field_profile(
            RETURNING 1) \
          SELECT (SELECT count(*) FROM hidden) + (SELECT count(*) FROM removed)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&id)
     .fetch_one(db.conn())
     .await
@@ -565,7 +570,7 @@ pub async fn delete_tool_field_profile(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/tool-field-profiles/actions/reset",
+    path = "/tool-field-profiles/actions/reset",
     tag = "Tool Field Profiles",
     responses(
         (status = 200, description = "Builtins restored", body = ActionResponse),
@@ -578,7 +583,7 @@ pub async fn reset_tool_field_profiles(
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let loader = crate::seed_loader::SeedLoader::new();
     let seed_profiles = loader.load_tool_field_profiles();
 
@@ -598,7 +603,7 @@ pub async fn reset_tool_field_profiles(
     let cleared_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tool_field_profiles WHERE tenant_id = $1 AND suppressed AND profile_key = ANY($2)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&seed_keys)
     .fetch_one(&mut *tx)
     .await
@@ -636,7 +641,7 @@ pub async fn reset_tool_field_profiles(
                wire_field = EXCLUDED.wire_field, normalizer = EXCLUDED.normalizer, priority = EXCLUDED.priority, \
                seq = EXCLUDED.seq, is_builtin = true, suppressed = false, updated_at = now()",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&key)
         .bind(&profile.description)
         .bind(&profile.source)
@@ -667,7 +672,7 @@ pub async fn reset_tool_field_profiles(
         "DELETE FROM tool_field_profiles \
          WHERE tenant_id = $1 AND is_builtin AND NOT suppressed AND profile_key <> ALL($2)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&restored_keys)
     .execute(&mut *tx)
     .await
@@ -679,7 +684,7 @@ pub async fn reset_tool_field_profiles(
     let preserved_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tool_field_profiles WHERE tenant_id = $1 AND NOT is_builtin AND NOT suppressed",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -715,7 +720,7 @@ pub async fn reset_tool_field_profiles(
 /// fields tools actually expose before authoring profiles.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-field-profiles/discover",
+    path = "/tool-field-profiles/discover",
     tag = "Tool Field Profiles",
     params(DiscoverQuery),
     responses(
@@ -730,7 +735,7 @@ pub async fn discover_tool_fields(
     Query(query): Query<DiscoverQuery>,
 ) -> Result<Json<DiscoverResponse>, ApiError> {
     let lookback = query.lookback.unwrap_or(500).clamp(1, 5000);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let fields = aggregate_field_coverage(db.conn(), tenant_id, lookback).await?;
     Ok(Json(DiscoverResponse { fields }))
 }
@@ -740,7 +745,7 @@ pub async fn discover_tool_fields(
 /// covers it. Returned sorted by occurrences DESC.
 async fn aggregate_field_coverage(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     lookback: i64,
 ) -> Result<Vec<DiscoveredField>, ApiError> {
     let scan_err = |e: sqlx::Error| {
@@ -795,6 +800,7 @@ async fn aggregate_field_coverage(
                     Some(&profile_set),
                 );
             let mcp_server = mcp_server.map(str::to_string);
+            let tool_pattern = effective.to_string();
             let suggested_tool_id = if !already_covered && mcp_server.is_some() {
                 profile_set
                     .resolve_tool_id(effective, None, mcp_server.as_deref())
@@ -809,6 +815,7 @@ async fn aggregate_field_coverage(
             };
             DiscoveredField {
                 tool_name,
+                tool_pattern,
                 field,
                 occurrences,
                 already_covered,
@@ -908,7 +915,7 @@ pub struct ToolIdsResponse {
 /// this list is documentation, not an enum.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-ids",
+    path = "/tool-ids",
     tag = "Tool Field Profiles",
     responses(
         (status = 200, description = "Canonical tool_id taxonomy", body = ToolIdsResponse),
@@ -936,7 +943,7 @@ pub struct KnownServerToolTypesResponse {
 /// suggestion list, not a closed set.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tool-field-profiles/known-server-types",
+    path = "/tool-field-profiles/known-server-types",
     tag = "Tool Field Profiles",
     responses(
         (status = 200, description = "Known native server-tool tags", body = KnownServerToolTypesResponse),
@@ -964,7 +971,7 @@ pub struct ResourceIdsResponse {
 /// this.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/resource-ids",
+    path = "/resource-ids",
     tag = "Tool Field Profiles",
     responses(
         (status = 200, description = "Canonical resource_id taxonomy", body = ResourceIdsResponse),
@@ -987,7 +994,7 @@ pub struct PromptIdsResponse {
 /// `(request, prompt_invocations)` autocompletes against this.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/prompt-ids",
+    path = "/prompt-ids",
     tag = "Tool Field Profiles",
     responses(
         (status = 200, description = "Canonical prompt_id taxonomy", body = PromptIdsResponse),
@@ -1111,14 +1118,14 @@ fn normalizer_str(n: &Normalizer) -> String {
 /// bound explicitly (snapshot + admin handlers). Malformed rows are dropped.
 pub(crate) async fn load_profiles(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<Vec<FieldProfile>, ApiError> {
     let rows: Vec<FieldProfileRow> = sqlx::query_as(
         "SELECT profile_key, description, source, tool_id, tool_pattern, app_filter, mcp_server, \
                 server_type, field, wire_field, normalizer, priority, is_builtin \
          FROM tool_field_profiles WHERE tenant_id = $1 AND NOT suppressed ORDER BY seq, profile_key",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
@@ -1150,10 +1157,10 @@ fn into_profile_logged(r: FieldProfileRow) -> Option<FieldProfile> {
 }
 
 /// Next `seq` for a new profile (MAX + STEP), tenant bound.
-async fn next_seq(conn: &mut Scoped, tenant_id: uuid::Uuid) -> Result<i64, ApiError> {
+async fn next_seq(conn: &mut Scoped, tenant_id: TenantId) -> Result<i64, ApiError> {
     let max: Option<i64> =
         sqlx::query_scalar("SELECT MAX(seq) FROM tool_field_profiles WHERE tenant_id = $1")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| {
@@ -1167,7 +1174,7 @@ async fn next_seq(conn: &mut Scoped, tenant_id: uuid::Uuid) -> Result<i64, ApiEr
 /// same key is resurrected; a live row is a collision → `Ok(false)`.
 async fn insert_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     p: &FieldProfile,
     seq: i64,
 ) -> Result<bool, ApiError> {
@@ -1185,7 +1192,7 @@ async fn insert_profile(
          WHERE tool_field_profiles.suppressed \
          RETURNING profile_key",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(p.id.as_deref().unwrap_or_default())
     .bind(&p.description)
     .bind(&p.source)
@@ -1211,7 +1218,7 @@ async fn insert_profile(
 /// Single-row UPDATE of an existing profile (every column except `seq`/`suppressed`).
 async fn write_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     id: &str,
     p: &FieldProfile,
 ) -> Result<(), ApiError> {
@@ -1222,7 +1229,7 @@ async fn write_profile(
            priority = $13, is_builtin = $14, updated_at = now() \
          WHERE tenant_id = $1 AND profile_key = $2",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(id)
     .bind(&p.description)
     .bind(&p.source)
@@ -1268,12 +1275,12 @@ pub(crate) const TOOL_FIELD_PROFILE_UPSERT: &str = "INSERT INTO tool_field_profi
 /// resurrects a soft-deleted builtin; a fresh row inserts. Shared by seed-sync.
 pub(crate) async fn upsert_builtin_profile(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     p: &FieldProfile,
     seq: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(TOOL_FIELD_PROFILE_UPSERT)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(p.id.as_deref().unwrap_or_default())
     .bind(&p.description)
     .bind(&p.source)
@@ -1290,6 +1297,25 @@ pub(crate) async fn upsert_builtin_profile(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Tool Field Profiles — typed per-(tool, field) normaliser registry.
+        .routes(routes!(discover_tool_fields))
+        .routes(routes!(list_known_server_tool_types))
+        .routes(routes!(reset_tool_field_profiles))
+        .routes(routes!(list_tool_field_profiles, create_tool_field_profile))
+        .routes(routes!(get_tool_field_profile, update_tool_field_profile, delete_tool_field_profile))
+        // Canonical tool_id taxonomy — read-only, sourced from
+        // `seeds/tool-policy/tool_ids.json`. UI uses this for autocomplete.
+        .routes(routes!(list_tool_ids))
+        // Parallel resource_id and prompt_id taxonomies for the
+        // `(_, resource_reads)` and `(request, prompt_invocations)` rule
+        // editor autocomplete. Same shape as `/tool-ids`.
+        .routes(routes!(list_resource_ids))
+        .routes(routes!(list_prompt_ids))
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
   import { thref } from '#lib/tenant.js';
   import type { components } from '#lib/generated/api-types.js';
   import type { ExpertDashboardResponse, CrossSessionIssue } from '#lib/api-types.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { extractError } from '#lib/api-helpers.js';
   import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardScopeParams } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
@@ -17,8 +17,7 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import ScoredExperts from '#lib/components/experts/ScoredExperts.svelte';
-  import { sessionFigures, type ExpertFigures } from '#lib/expertResults.js';
-  import { expertName } from '#lib/expertQuestions.js';
+  import type { ExpertFigures } from '#lib/expertResults.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import RichText from '#lib/components/RichText.svelte';
   import Callout from '#lib/components/Callout.svelte';
@@ -67,27 +66,6 @@
   const running = $derived(scored.filter((e) => !e.nowhere || e.checked + e.not_checked > 0));
   const idle = $derived(scored.length - running.length);
 
-  type Window = ReturnType<typeof currentPeriodQuery> & ReturnType<typeof currentWorkspaceQuery>;
-
-  /** The figures of every expert that gives a score, over the shown period. */
-  async function readScored(query: Window): Promise<ExpertFigures[]> {
-    const all = await fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } }));
-    return Promise.all(
-      all.filter((e) => e.question).map(async (e) => ({
-        id: e.id,
-        name: expertName(e),
-        nowhere: e.used_by.length === 0,
-        ...sessionFigures(await readWordings(e.id, query)),
-      })),
-    );
-  }
-
-  async function readWordings(expert_id: string, query: Window) {
-    const { data, error } = await adminApi.GET('/api/v1/admin/session-answers/summary', { params: { query: { ...query, expert_id } } });
-    if (error) throw new Error(extractError(error));
-    return data.wordings;
-  }
-
   const reads = new LatestRead();
   async function loadData() {
     loading = true;
@@ -107,10 +85,7 @@
           // workspaces belongs to none, and the "all" view must keep it.
           params: { query: { ...period, ...(consoleScope.workspace === 'all' ? {} : workspaces), limit: 100 } },
         }),
-        readScored({ ...period, ...workspaces }).then(
-          (data) => ({ data, error: undefined }),
-          (e: unknown) => ({ data: undefined, error: e instanceof Error ? e.message : String(e) }),
-        ),
+        adminApi.GET('/api/v1/admin/session-answers/by-expert', { params: { query: { ...period, ...workspaces } } }),
       ]);
       const read = settled();
       if (!read) return;
@@ -120,8 +95,8 @@
       crossIssues = read.settle(issuesRes.data?.items, crossIssues, []);
       crossIssuesHasMore = read.settle(issuesRes.data?.has_more, crossIssuesHasMore, false);
       dashboardError = readFailure([dashboardRes, foundRes, issuesRes], read.kept);
-      scored = read.settle(scoredRes.data, scored, []);
-      scoredError = scoredRes.error ? m.dash_exp_read_failed({ error: scoredRes.error }) : '';
+      scored = read.settle(scoredRes.data?.experts, scored, []);
+      scoredError = scoredRes.error ? m.dash_exp_read_failed({ error: extractError(scoredRes.error) }) : '';
     } finally {
       loading = false;
     }

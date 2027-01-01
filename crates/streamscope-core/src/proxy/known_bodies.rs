@@ -33,6 +33,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::config::TenantId;
+
 /// How long an entry is trusted after it was added.
 pub const LIFETIME: Duration = Duration::from_secs(3600);
 
@@ -60,7 +62,7 @@ impl Kind {
 
 /// A tenant's stored key of one kind, as bytes (the 64 hex digits of the
 /// store's hash, decoded).
-type Key = (uuid::Uuid, Kind, [u8; 32]);
+type Key = (TenantId, Kind, [u8; 32]);
 
 static KNOWN: LazyLock<moka::sync::Cache<Key, ()>> = LazyLock::new(|| {
     moka::sync::Cache::builder()
@@ -105,7 +107,7 @@ fn key_bytes(hex_key: &str) -> Option<[u8; 32]> {
 }
 
 /// Whether the content store holds the body of `kind` stored under `key` for `tenant`.
-pub fn holds(tenant: uuid::Uuid, kind: Kind, key: &str) -> bool {
+pub fn holds(tenant: TenantId, kind: Kind, key: &str) -> bool {
     // `get`, not `contains_key`: a hit is a use, so the set evicts the least
     // recently used.
     let found = key_bytes(key).is_some_and(|k| KNOWN.get(&(tenant, kind, k)).is_some());
@@ -115,7 +117,7 @@ pub fn holds(tenant: uuid::Uuid, kind: Kind, key: &str) -> bool {
 
 /// The content store now holds these bodies of `tenant`'s (the outbox
 /// committed them with a record that names them).
-pub fn add<'a>(tenant: uuid::Uuid, keys: impl IntoIterator<Item = (Kind, &'a str)>) {
+pub fn add<'a>(tenant: TenantId, keys: impl IntoIterator<Item = (Kind, &'a str)>) {
     for (kind, key) in keys {
         if let Some(k) = key_bytes(key) {
             KNOWN.insert((tenant, kind, k), ());
@@ -124,7 +126,7 @@ pub fn add<'a>(tenant: uuid::Uuid, keys: impl IntoIterator<Item = (Kind, &'a str
 }
 
 /// These bodies of `tenant`'s are held nowhere any more.
-pub fn remove<'a>(tenant: uuid::Uuid, keys: impl IntoIterator<Item = (Kind, &'a str)>) {
+pub fn remove<'a>(tenant: TenantId, keys: impl IntoIterator<Item = (Kind, &'a str)>) {
     for (kind, key) in keys {
         if let Some(k) = key_bytes(key)
             && KNOWN.remove(&(tenant, kind, k)).is_some()
@@ -135,7 +137,7 @@ pub fn remove<'a>(tenant: uuid::Uuid, keys: impl IntoIterator<Item = (Kind, &'a 
 }
 
 /// `tenant` was deleted: none of its bodies is held.
-pub fn remove_tenant(tenant: uuid::Uuid) {
+pub fn remove_tenant(tenant: TenantId) {
     // An invalidation predicate would need moka's `support_invalidation_closures`;
     // the set is small enough to walk.
     let keys: Vec<Key> = KNOWN.iter().filter(|(k, _)| k.0 == tenant).map(|(k, _)| *k).collect();
@@ -171,7 +173,7 @@ pub fn stats() -> KnownBodiesStats {
 /// carried. `tenant` is `None` when nothing may be named by key (a request
 /// whose media the finalize pass rewrites and summarises over its whole
 /// history): every message is carried, as sent.
-pub fn capture(messages: Vec<String>, tenant: Option<uuid::Uuid>, keep: Option<usize>) -> Vec<CapturedMessage> {
+pub fn capture(messages: Vec<String>, tenant: Option<TenantId>, keep: Option<usize>) -> Vec<CapturedMessage> {
     let Some(tenant) = tenant else {
         return messages.into_iter().map(CapturedMessage::Body).collect();
     };
@@ -212,7 +214,7 @@ pub struct CapturedTools {
 /// A tool set as captured: its tree, read once into the stored JSON and its
 /// key and then dropped. `tenant` is `None` when nothing may be named by key:
 /// the set is carried.
-pub fn capture_tools(tools: Option<serde_json::Value>, tenant: Option<uuid::Uuid>) -> Option<CapturedTools> {
+pub fn capture_tools(tools: Option<serde_json::Value>, tenant: Option<TenantId>) -> Option<CapturedTools> {
     let json = serde_json::to_string(&tools?).ok()?;
     let hash = super::content::hash_tools_json(&json);
     let known = tenant.is_some_and(|t| holds(t, Kind::ToolDefinition, &hash));
@@ -230,7 +232,7 @@ mod tests {
 
     #[test]
     fn a_known_message_is_named_by_the_key_its_body_is_stored_under() {
-        let tenant = uuid::Uuid::new_v4();
+        let tenant = TenantId::from_config(uuid::Uuid::new_v4());
         let old = r#"{"role":"user","content":"first"}"#.to_string();
         let new = r#"{"role":"assistant","content":"second"}"#.to_string();
         add(tenant, [(Kind::Message, key_of(&old).as_str())]);
@@ -240,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_kept_message_and_a_request_with_no_tenant_carry_every_body() {
-        let tenant = uuid::Uuid::new_v4();
+        let tenant = TenantId::from_config(uuid::Uuid::new_v4());
         let old = r#"{"role":"user","content":"opening"}"#.to_string();
         add(tenant, [(Kind::Message, key_of(&old).as_str())]);
         assert_eq!(capture(vec![old.clone()], Some(tenant), Some(0)), vec![CapturedMessage::Body(old.clone())]);
@@ -251,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_body_is_known_to_its_own_tenant_alone_and_until_removed() {
-        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (a, b) = (TenantId::from_config(uuid::Uuid::new_v4()), TenantId::from_config(uuid::Uuid::new_v4()));
         let key = key_of(r#"{"role":"user","content":"x"}"#);
         fn msg(k: &str) -> [(Kind, &str); 1] {
             [(Kind::Message, k)]
@@ -271,7 +273,7 @@ mod tests {
 
     #[test]
     fn a_known_tool_set_is_named_by_the_key_the_writer_stores_it_under() {
-        let tenant = uuid::Uuid::new_v4();
+        let tenant = TenantId::from_config(uuid::Uuid::new_v4());
         let tools = serde_json::json!([{"name": "read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]);
         let carried = capture_tools(Some(tools.clone()), Some(tenant)).unwrap();
         assert_eq!(carried.hash, super::super::content::hash_tools_blob(&tools));

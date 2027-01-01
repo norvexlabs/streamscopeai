@@ -5,10 +5,11 @@
   // (console: user + workspaces; portal: Me/Team + a teammate in a team view),
   // and the period default. Every kind (LLM, MCP, A2A, web) lists as one card
   // per row, a link to that request's own page (`RequestView`).
+  import { untrack } from 'svelte';
   import { beforeNavigate } from '$app/navigation';
   import { page } from '$app/state';
   import type { AuditLogRow, AuditKind } from '#lib/api-types.js';
-  import type { AuditFilterQuery, AuditOptions, BrowsePlane } from '#lib/browse/planes.js';
+  import { NO_OPTIONS, type AuditFilterQuery, type AuditOptions, type BrowsePlane } from '#lib/browse/planes.js';
   import { extractError } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
@@ -26,6 +27,7 @@
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import PeriodSelector from '#lib/components/PeriodSelector.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -42,6 +44,7 @@
   import { RESULT_IS } from '#lib/detectorResults.js';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
   import { parseBadgeFilter, sentBadgeFilter, type BadgeSurface } from '#lib/badges.js';
+  import { isIpAddress } from '#lib/browse/ipAddress.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -62,16 +65,12 @@
   const slug = $derived(page.params.slug ?? '');
 
   let logs = $state<AuditLogRow[]>([]);
-  let options = $state<AuditOptions>({
-    apps: new Map(),
-    virtualServers: [],
-    upstreamServers: [],
-    a2aAgents: [],
-    qosClassNames: new Map(),
-    keys: [],
-    detectors: [],
-  });
+  let options = $state.raw<AuditOptions>(NO_OPTIONS);
+  /** The keys of the key filter, read once it is shown. */
+  let keys = $state.raw<{ id: string; name: string }[]>([]);
   let loading = $state(true);
+  /** Why the list asked for was not read: said in its place, never as an empty list. */
+  let error = $state('');
   // A refresh keeps what is shown, so a refresh never blanks it; a filter or
   // page change shows the skeleton (`useRefreshView`).
   const view = useRefreshView(() => loading);
@@ -104,6 +103,7 @@
 
   const pager = usePagination({ limit: 50 });
   const shortSearch = $derived(!contentHidden && searchTooShort(filters.values.search));
+  const badAddress = $derived(!!filters.values.client_ip?.trim() && !isIpAddress(filters.values.client_ip.trim()));
   // A search term is applied (long enough, content shown): the list then
   // reads newest first, whatever the order picked.
   const searching = $derived(!contentHidden && !shortSearch && !!filters.values.search?.trim());
@@ -134,11 +134,10 @@
   const badgesSent = $derived(sentBadgeFilter(filters.values.badges, badgeSurfaces));
 
   usePeriodicLoad(async () => {
-    try {
-      options = await p.auditOptions();
-    } catch (e) {
-      toast.error(extractError(e));
-    }
+    // Without them the list is still right: ids stand for the names.
+    const read = await p.options().catch((e: unknown) => ({ error: e }) as Awaited<ReturnType<typeof p.options>>);
+    if (read.data) options = read.data;
+    else toast.error(m.browse_filters_err_load(), { body: extractError(read.error) });
     await loadLogs();
     // Arm URL → state sync only after the first load, so the seed from the
     // URL does not re-write a redundant URL.
@@ -168,6 +167,17 @@
     };
   }
 
+  /** A failed refresh keeps what the page showed, and says so once. */
+  function notRead(e: unknown) {
+    const reason = extractError(e, m.common_load_failed());
+    if (view.refreshing) {
+      if (!error) toast.error(m.browse_refresh_failed(), { body: reason });
+      return;
+    }
+    error = reason;
+    logs = [];
+  }
+
   // Monotonic load token: only the latest load writes.
   let loadGen = 0;
   async function loadLogs() {
@@ -185,15 +195,13 @@
       const { data, error: err } = await p.listAudit(q, scope);
       if (gen !== loadGen) return;
       if (err) {
-        toast.error(extractError(err));
-        // A failed refresh keeps the list it showed.
-        if (!view.refreshing) { logs = []; }
+        notRead(err);
       } else {
+        error = '';
         logs = pager.absorbOffset(data);
       }
     } catch (e) {
-      toast.error(extractError(e));
-      if (gen === loadGen && !view.refreshing) { logs = []; }
+      if (gen === loadGen) notRead(e);
     } finally {
       if (gen === loadGen) loading = false;
     }
@@ -208,7 +216,7 @@
   // until Enter reloads the list.
   const EXACT_FILTERS = [
     'app', 'model_used', 'model_requested', 'host', 'web_query', 'resource', 'cache', 'cache_mode',
-    'upstream_server_id', 'methods', 'run_id', 'has_blocked', 'key_id',
+    'upstream_server_id', 'methods', 'run_id', 'session_id', 'has_blocked', 'key_id',
   ] as const;
   const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
   let exactShown = $state<string[]>(exactSet());
@@ -259,7 +267,14 @@
 
   // What the rows shown were asked with, whatever stands in the fields now.
   let asked = $state.raw<{ sent: Record<string, unknown>; kind: AuditKind; surfaces: readonly BadgeSurface[] }>({ sent: {}, kind: 'all', surfaces: [] });
-  const chips = $derived(filterChips(asked.sent, options, asked.kind, asked.surfaces));
+  const chips = $derived(filterChips(asked.sent, { ...options, keys }, asked.kind, asked.surfaces));
+
+  const keyShown = $derived(!p.portal && !!filters.values.key_id);
+  $effect(() => {
+    if (keyShown && untrack(() => keys.length === 0)) {
+      void p.keys().then((read) => (keys = read), (e: unknown) => toast.error(m.browse_filters_err_load(), { body: extractError(e) }));
+    }
+  });
 
   /** What the bar itself holds, besides the kind and the period. */
   const BAR = ['search', 'user_email', 'workspace_ids'] as const;
@@ -343,6 +358,19 @@
         <TextInput bind:value={filters.values.run_id} onkeydown={handleFilterKeydown} mono data-testid="filter-run" />
       </FilterField>
     {/if}
+    <!-- One session, set by its page's link: shown only while set. -->
+    {#if exactShown.includes('session_id')}
+      <FilterField label={m.browse_filter_session()} class="min-w-40">
+        <TextInput bind:value={filters.values.session_id} onkeydown={handleFilterKeydown} mono data-testid="filter-session" />
+      </FilterField>
+    {/if}
+    <!-- The end client an inline gateway forwarded, on every arm. -->
+    <FilterField label={m.audit_detail_end_user()} class="min-w-35">
+      <TextInput bind:value={filters.values.end_user} onkeydown={handleFilterKeydown} data-testid="filter-end-user" />
+    </FilterField>
+    <FilterField label={m.audit_detail_client_ip()} class="min-w-35">
+      <TextInput bind:value={filters.values.client_ip} onkeydown={handleFilterKeydown} mono data-testid="filter-client-ip" />
+    </FilterField>
     <!-- A gateway column: narrows every arm of the interleaved view. -->
     <FilterField label={m.browse_filter_error()} class="min-w-32.5">
       <SelectInput bind:value={filters.values.error_category} onchange={applyFilters}>
@@ -380,10 +408,10 @@
       <FilterField label={m.browse_filter_key()} class="min-w-40">
         <SelectInput bind:value={filters.values.key_id} onchange={applyFilters}>
           <option value="">{m.browse_filter_key_all()}</option>
-          {#if filters.values.key_id && !options.keys.some((k) => k.id === filters.values.key_id)}
+          {#if filters.values.key_id && !keys.some((k) => k.id === filters.values.key_id)}
             <option value={filters.values.key_id}>{filters.values.key_id}</option>
           {/if}
-          {#each options.keys as key (key.id)}
+          {#each keys as key (key.id)}
             <option value={key.id}>{key.name}</option>
           {/each}
         </SelectInput>
@@ -586,6 +614,9 @@
   {#if shortSearch}
     <p class="-mt-3 text-xs text-(--warning)">{m.browse_search_too_short({ min: MIN_SEARCH_CHARS })}</p>
   {/if}
+  {#if badAddress}
+    <p class="-mt-3 text-xs text-(--warning)" data-testid="client-ip-invalid">{m.browse_client_ip_invalid()}</p>
+  {/if}
   {#if contentHidden}
     <p class="-mt-3 text-xs text-(--text-secondary)" data-testid="content-hidden-note">{m.browse_content_hidden()}</p>
   {/if}
@@ -594,6 +625,8 @@
     <div class="card p-4">
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
+  {:else if error}
+    <ReadFailure title={m.browse_audit_err_load()} {error} onretry={() => void loadLogs()} />
   {:else}
     <!-- One card per row, every kind; the kind chip only when kinds mix. -->
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -613,8 +646,9 @@
         <EmptyState title={filters.values.detector_id || filters.values.detector_result ? m.browse_detector_empty_title() : m.browse_audit_empty_title()} body={m.browse_audit_empty_body()}>
           {#snippet action()}
             <button
+              type="button"
               onclick={clearFilters}
-              class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+              class="btn-secondary"
             >
               {m.browse_clear_filters()}
             </button>

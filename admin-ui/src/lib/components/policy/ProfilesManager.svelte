@@ -1,27 +1,30 @@
 <script lang="ts">
-  import Skeleton from '#lib/components/Skeleton.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import ProfileKindBadge from './ProfileKindBadge.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
   import { m } from '#lib/paraglide/messages.js';
   import RichText from '#lib/components/RichText.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
+  import { readSwitches } from '#lib/profileContent.svelte.js';
+  import { promotionDiff } from '#lib/profileSwitches.js';
   import { profileLists, profileLite, type ProfileListKind } from '#lib/scope.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { toast } from '#lib/toast.svelte.js';
-  import Modal from '#lib/components/Modal.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { Popover } from 'bits-ui';
   import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import { scopeHref } from '#lib/tenant.js';
-  import { fetchAllPages } from '#lib/api-helpers.js';
-  import { profileUsage, usedByLabel } from '#lib/profileUsage.js';
+  import { usedByLabel } from '#lib/profileUsage.js';
   import { PROFILE_KINDS, profileCount } from '#lib/profileKinds.js';
   import type { ToolEnforcementChoice } from '#lib/toolEnforcement.js';
 
@@ -42,52 +45,25 @@
    *  every profile card (and the shared-baseline card) links into. */
   const basePath = $derived(`${info.root}/profiles`);
   let profiles = $state<Profile[]>([]);
-  let loading = $state(true);
+  /** The first read has ended: a later one keeps the rows on screen. */
   let loaded = $state(false);
   let loadError = $state('');
 
-  // A kind whose profiles each own their whole content (Portal & clients):
+  // A kind whose profiles each own their whole content:
   // always Standalone, a copy of another or the seed, never Off for a workspace.
-  const isClientAccess = $derived(info.standaloneOnly);
+  const copiesOnly = $derived(info.standaloneOnly);
   const noun = $derived(info.noun);
 
-  // The workspaces each profile applies to — shown for Portal & clients, whose
-  // Default switch reaches developers at their next provision, sync or run. `null` until read (and when the
-  // read failed): the line is then left out, never shown as "no workspace".
-  let usage = $state<Map<string, string[]> | null>(null);
-  // Only the latest read lands: a slower one never overwrites it.
-  let usageRead = 0;
-
-  /** Read in the background: the list and its actions never wait for it. */
-  async function loadUsage(list: Profile[]) {
-    const read = ++usageRead;
-    let next: Map<string, string[]> | null = null;
-    try {
-      const workspaces = await fetchAllPages((offset, limit) =>
-        adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }));
-      next = profileUsage(kind, list, workspaces);
-    } catch {
-      next = null;
-    }
-    if (read === usageRead) usage = next;
-  }
-
   async function load() {
-    loading = true;
     loadError = '';
     const read = profileLists.begin(kind);
-    const { data, error } = await adminApi.GET('/api/v1/admin/profiles', {
-      params: { query: { kind, offset: 0, limit: 200 } },
-    });
-    if (error) {
-      loadError = extractError(error, m.profile_load_failed({ nouns: info.nouns }));
-    } else {
-      profiles = data?.items ?? [];
+    try {
+      profiles = await fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind, offset, limit } } }));
       // Keep the shared profile list (drives the workspace pickers) in sync.
       profileLists.land(read, profiles.map(profileLite));
-      if (isClientAccess) void loadUsage(profiles);
+    } catch (e) {
+      loadError = extractError(e, m.profile_load_failed({ nouns: info.nouns }));
     }
-    loading = false;
     loaded = true;
   }
 
@@ -97,6 +73,10 @@
   });
 
   // ── Create ──
+  const createForm = useDirtyForm();
+  const editForm = useDirtyForm();
+  /** Why the open dialog was refused. */
+  let formError = $state('');
   let showCreate = $state(false);
   let newName = $state('');
   let newDescription = $state('');
@@ -132,7 +112,7 @@
 
   function openCreate() {
     newName = ''; newDescription = '';
-    if (isClientAccess) {
+    if (copiesOnly) {
       // A copy of the Default unless the admin picks another start.
       newMode = 'standalone';
       startSource = profiles.find((p) => p.is_default)?.id ?? 'seed';
@@ -141,12 +121,14 @@
     }
     newEnforcement = 'follow';
     enforcementForced = false;
+    formError = '';
+    createForm.markClean();
     showCreate = true;
   }
 
   async function create() {
-    if (!newName.trim()) return;
     creating = true;
+    formError = '';
     const content =
       startSource === 'blank'
         ? ({ kind: 'blank' } as const)
@@ -168,15 +150,11 @@
     });
     creating = false;
     if (error) {
-      const code = extractErrorCode(error);
-      if (code === 'profile_name_taken') {
-        toast.error(m.profile_name_taken(), { body: m.profile_name_taken_body() });
-      } else {
-        toast.error(m.profile_create_failed(), { body: extractError(error), code: code ?? undefined });
-      }
+      formError = extractErrorCode(error) === 'profile_name_taken' ? m.profile_name_taken() : extractError(error, m.profile_create_failed());
       return;
     }
     toast.success(m.profile_created());
+    createForm.markClean();
     showCreate = false;
     await load();
   }
@@ -186,28 +164,37 @@
   let editId = $state('');
   let editName = $state('');
   let editDescription = $state('');
+  let saving = $state(false);
 
   function openEdit(p: Profile) {
     editId = p.id; editName = p.name; editDescription = p.description ?? '';
+    formError = '';
+    editForm.markClean();
     showEdit = true;
   }
 
   async function saveEdit() {
-    if (!editName.trim()) return;
+    saving = true;
+    formError = '';
     const { error } = await adminApi.PATCH('/api/v1/admin/profiles/{id}', {
       params: { path: { id: editId } },
       body: { name: editName.trim(), description: editDescription.trim() || null },
     });
-    if (error) { toast.error(m.common_save_failed(), { body: extractError(error) }); return; }
+    saving = false;
+    if (error) {
+      formError = extractErrorCode(error) === 'profile_name_taken' ? m.profile_name_taken() : extractError(error, m.common_save_failed());
+      return;
+    }
     toast.success(m.profile_updated());
+    editForm.markClean();
     showEdit = false;
     await load();
   }
 
   // ── Set as default ──
-  // Portal & clients asks first: the switch reaches every developer of the
-  // workspaces on the Default at their next provision, sync or run.
-  let confirmDefault = $state<Profile | null>(null);
+  // It asks first where the workspaces that follow the Default get something else:
+  // the clients or skills of their developers, or what runs on their requests.
+  let confirmDefault = $state<{ profile: Profile; message: string } | null>(null);
   /** Tool policy: the mode the promoted profile's own workspaces move to —
    *  the new Default runs in the old Default's mode — when it differs from the
    *  one they run in now. */
@@ -217,15 +204,44 @@
     if (!base || base === p.effective_tool_enforcement) return null;
     return base;
   }
-  const promotionMode = $derived(confirmDefault ? modeChangeOnPromotion(confirmDefault) : null);
-  const promotionMessage = $derived.by(() => {
-    const name = confirmDefault?.name ?? m.profile_this();
-    if (isClientAccess) return m.profile_promote_clients({ name });
-    return promotionMode === 'observe' ? m.profile_promote_observe({ name }) : m.profile_promote_block({ name });
-  });
-  function askDefault(p: Profile) {
-    if (isClientAccess || modeChangeOnPromotion(p)) confirmDefault = p;
-    else void setDefault(p);
+  /** What the promotion changes, or `null` when it changes nothing. */
+  async function promotionMessage(p: Profile): Promise<string | null> {
+    const { name } = p;
+    if (kind === 'client_access') return m.profile_promote_clients({ name });
+    if (kind === 'skills_mcp') return m.profile_promote_skills({ name });
+    if (kind === 'transform' || kind === 'expert') {
+      const base = profiles.find((d) => d.is_default);
+      if (!base) return null;
+      const [before, after] = await Promise.all([readSwitches(kind, base.id), readSwitches(kind, p.id)]);
+      if (!before.data || !after.data) throw new Error(extractError(before.error ?? after.error));
+      const { starts, stops } = promotionDiff(before.data, after.data);
+      if (starts.length + stops.length === 0) return null;
+      return [
+        m.profile_promote_catalog({ name }),
+        starts.length > 0 && m.profile_promote_starts({ names: starts.join(', ') }),
+        stops.length > 0 && m.profile_promote_stops({ names: stops.join(', ') }),
+      ].filter(Boolean).join(' ');
+    }
+    const mode = modeChangeOnPromotion(p);
+    const old = profiles.find((d) => d.is_default)?.name;
+    // A Layered profile takes the rules of the Default along; one that stands alone does not.
+    const leaves = old && p.standalone && (kind === 'tools' || kind === 'export');
+    return [
+      m.profile_promote_followers({ name }),
+      leaves && m.profile_promote_without({ old }),
+      mode && (mode === 'observe' ? m.profile_promote_observe({ name }) : m.profile_promote_block({ name })),
+    ].filter(Boolean).join(' ');
+  }
+  async function askDefault(p: Profile) {
+    let message: string | null;
+    try {
+      message = await promotionMessage(p);
+    } catch (e: unknown) {
+      toast.error(m.profile_set_default_failed(), { body: extractError(e) });
+      return;
+    }
+    if (message) confirmDefault = { profile: p, message };
+    else await setDefault(p);
   }
   async function setDefault(p: Profile) {
     confirmDefault = null;
@@ -238,13 +254,11 @@
   }
 
   // ── Delete ──
-  let confirmId = $state('');
-  function askDelete(p: Profile) {
-    confirmId = p.id;
-  }
+  let deleting = $state<Profile | null>(null);
   async function doDelete() {
-    const idToDelete = confirmId;
-    confirmId = '';
+    if (!deleting) return;
+    const idToDelete = deleting.id;
+    deleting = null;
     const { error } = await adminApi.DELETE('/api/v1/admin/profiles/{id}', {
       params: { path: { id: idToDelete } },
     });
@@ -268,12 +282,12 @@
 
 <div class="mb-3 flex items-center justify-between gap-4">
   <p class="text-sm text-(--text-secondary)">
-    {isClientAccess ? m.profile_intro_short_copies() : m.profile_intro_short_layers()}
+    {copiesOnly ? m.profile_intro_short_copies() : m.profile_intro_short_layers()}
     <Popover.Root>
       <Popover.Trigger class="ml-1 text-(--accent) hover:underline">{m.profile_how()}</Popover.Trigger>
       <Popover.Portal>
         <Popover.Content align="start" sideOffset={6} aria-label={m.profile_how()} class="z-50 w-96 max-w-[calc(100vw-2rem)] rounded-xl border border-(--border) bg-(--bg-secondary) p-4 text-sm text-(--text-secondary) shadow-(--shadow-pop)">
-          <RichText text={isClientAccess ? m.profile_intro_copies({ distinct: info.distinct }) : m.profile_intro_layers({ nothing: info.offRuns })} />
+          <RichText text={copiesOnly ? m.profile_intro_copies({ distinct: info.distinct }) : m.profile_intro_layers({ nothing: info.offRuns })} />
           {info.openHint}
         </Popover.Content>
       </Popover.Portal>
@@ -282,63 +296,64 @@
   <button onclick={openCreate} class="btn-primary shrink-0">{m.profile_new_button()}</button>
 </div>
 
-{#if loading}
-  <Skeleton />
-{:else if loadError}
-  <FormError message={loadError} />
-{:else}
-  {#if profiles.length === 0}
-    <EmptyState title={m.profile_empty_title({ nouns: info.nouns })} body={m.profile_empty_body({ distinct: info.distinct })} />
-  {:else}
-    <div class="card divide-y divide-(--border)">
-      {#each profiles as p (p.id)}
-        <div class="px-4 py-2 flex items-center justify-between gap-4 hover:bg-(--bg-elevated)" data-testid="profile-row" data-profile={p.name}>
-          <a href={manageLink(p.id)} class="min-w-0 flex-1 group">
-            <div class="flex items-center gap-2">
-              <span class="text-sm text-(--text-primary) group-hover:text-(--accent) truncate">{p.name}</span>
-              {#if p.is_default}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--accent)/10 text-(--accent)">{m.common_default()}</span>
-              {:else if isClientAccess}
-                <!-- Every profile of the kind is an independent copy: no mode to tell apart. -->
-              {:else if p.standalone}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_standalone()}</span>
-              {:else}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--bg-secondary) text-(--text-secondary)">{m.profile_layered()}</span>
-              {/if}
-              {#if p.effective_tool_enforcement === 'observe'}
-                <span class="px-2 py-0.5 text-[10px] rounded-full bg-(--tag-blue-bg) text-(--tag-blue-text)" data-testid="profile-observe"
-                  title={m.tool_policy_observe_chip_hint()}>{!p.tool_enforcement && !p.is_default && !p.standalone ? m.tool_policy_observe_default() : m.common_observe()}</span>
-              {/if}
-            </div>
-            {#if p.description}<p class="text-xs text-(--text-secondary) truncate">{p.description}</p>{/if}
-            {#if isClientAccess && usage}
-              <p class="text-xs text-(--text-secondary) truncate" data-testid="profile-used-by" title={(usage.get(p.id) ?? []).join(', ')}>{usedByLabel(usage.get(p.id) ?? [])}</p>
-            {/if}
-          </a>
-          <div class="flex items-center gap-4 shrink-0">
-            {#if profileCount(info, p)}
-              {const count = $derived(profileCount(info, p))}
-              <span class="text-xs tabular-nums text-(--text-secondary)" title={count?.title}>{count?.text}</span>
-            {/if}
-            <RowMenu name={p.name} actions={[
-              { label: m.common_edit(), run: () => void goto(manageLink(p.id)) },
-              { label: m.profile_rename(), run: () => openEdit(p) },
-              p.is_default || p.ready_made ? null : { label: m.profile_set_default(), run: () => askDefault(p) },
-              p.is_default ? null : { label: m.common_delete(), run: () => askDelete(p), danger: true },
-            ]} />
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
-{/if}
+<ListCard
+  loading={!loaded}
+  error={loadError}
+  errorTitle={m.profile_load_failed({ nouns: info.nouns })}
+  onretry={load}
+  empty={profiles.length === 0}
+  emptyTitle={m.profile_empty_title({ nouns: info.nouns })}
+  emptyBody={m.profile_empty_body({ distinct: info.distinct })}
+  label={info.nouns}
+>
+  {#each profiles as p (p.id)}
+    {const count = $derived(profileCount(info, p))}
+    {const workspaces = $derived(p.used_by.map((w) => w.name))}
+    <ListRow testid="profile-row" name={p.name} href={manageLink(p.id)} description={p.description}>
+      {#snippet badges()}
+        <ProfileKindBadge isDefault={p.is_default} standalone={p.standalone} standaloneOnly={copiesOnly} />
+        {#if p.effective_tool_enforcement === 'observe'}
+          <span class="inline-flex" data-testid="profile-observe">
+            <TagBadge color="blue" title={m.tool_policy_observe_chip_hint()}>{!p.tool_enforcement && !p.is_default && !p.standalone ? m.tool_policy_observe_default() : m.common_observe()}</TagBadge>
+          </span>
+        {/if}
+      {/snippet}
+      {#snippet about()}
+        <p class="mt-0.5 truncate text-xs text-(--text-secondary)" data-testid="profile-used-by" title={workspaces.join(', ')}>{usedByLabel(workspaces)}</p>
+      {/snippet}
+      {#snippet figures()}
+        {#if count}<span title={count.title}>{count.text}</span>{/if}
+      {/snippet}
+      {#snippet actions()}
+        <RowMenu name={p.name} actions={[
+          { label: m.common_edit(), run: () => void goto(manageLink(p.id)) },
+          { label: m.profile_rename(), run: () => openEdit(p) },
+          p.is_default || p.ready_made ? null : { label: m.profile_set_default(), run: () => void askDefault(p) },
+          p.is_default ? null : { label: m.common_delete(), run: () => (deleting = p), danger: true },
+        ]} />
+      {/snippet}
+    </ListRow>
+  {/each}
+</ListCard>
 
 <!-- Create -->
-<Modal open={showCreate} title={m.profile_new_title({ noun })} onclose={() => (showCreate = false)} maxWidth="max-w-md">
-  <div class="space-y-4">
+<FormModal
+  open={showCreate}
+  title={m.profile_new_title({ noun })}
+  form={createForm}
+  saving={creating}
+  error={formError}
+  saveLabel={m.common_create()}
+  saveDisabled={!newName.trim()}
+  saveDisabledHint={m.form_name_required()}
+  maxWidth="max-w-md"
+  onclose={() => (showCreate = false)}
+  onsave={create}
+>
+  <div class="space-y-4" oninput={createForm.markDirty}>
     <FormField label={m.common_name()}><TextInput bind:value={newName} placeholder={info.placeholder} /></FormField>
     <FormField label={m.common_description()}><TextInput bind:value={newDescription} placeholder={m.common_optional()} /></FormField>
-    {#if isClientAccess}
+    {#if copiesOnly}
     <FormField label={m.profile_start_from()} help={m.profile_start_from_help()}>
       <SelectInput bind:value={startSource}>
         {#each profiles as p (p.id)}
@@ -358,7 +373,7 @@
     </FormField>
     <FormField label={m.profile_start_from()}>
       <SelectInput bind:value={startSource}>
-        {#if newMode === 'standalone'}
+        {#if newMode === 'standalone' && info.seedOption}
           <option value="seed">{info.seedOption}</option>
         {/if}
         <option value="blank">{info.blankOption ?? (newMode === 'layered' ? m.profile_blank_layered() : m.profile_blank_standalone())}</option>
@@ -379,40 +394,44 @@
     </FormField>
     {/if}
     {/if}
-    <div class="flex justify-end gap-2">
-      <button onclick={() => (showCreate = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">{m.common_cancel()}</button>
-      <button onclick={create} disabled={creating || !newName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{creating ? m.common_creating() : m.common_create()}</button>
-    </div>
   </div>
-</Modal>
+</FormModal>
 
 <!-- Rename -->
-<Modal open={showEdit} title={m.profile_edit_title({ noun })} onclose={() => (showEdit = false)} maxWidth="max-w-md">
-  <div class="space-y-4">
+<FormModal
+  open={showEdit}
+  title={m.profile_edit_title({ noun })}
+  form={editForm}
+  {saving}
+  error={formError}
+  saveLabel={m.common_save()}
+  saveDisabled={!editName.trim()}
+  saveDisabledHint={m.form_name_required()}
+  maxWidth="max-w-md"
+  onclose={() => (showEdit = false)}
+  onsave={saveEdit}
+>
+  <div class="space-y-4" oninput={editForm.markDirty}>
     <FormField label={m.common_name()}><TextInput bind:value={editName} /></FormField>
     <FormField label={m.common_description()}><TextInput bind:value={editDescription} placeholder={m.common_optional()} /></FormField>
-    <div class="flex justify-end gap-2">
-      <button onclick={() => (showEdit = false)} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary)">{m.common_cancel()}</button>
-      <button onclick={saveEdit} disabled={!editName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{m.common_save()}</button>
-    </div>
   </div>
-</Modal>
+</FormModal>
 
 <ConfirmDialog
-  open={!!confirmId}
+  open={!!deleting}
   title={m.profile_delete_title({ noun })}
-  message={m.profile_delete_body()}
+  message={[m.profile_delete_body(), deleting && info.deleteTells?.(deleting.rule_count)].filter(Boolean).join(' ')}
   confirmLabel={m.common_delete()}
   destructive
   onconfirm={doDelete}
-  oncancel={() => (confirmId = '')}
+  oncancel={() => (deleting = null)}
 />
 
 <ConfirmDialog
   open={!!confirmDefault}
   title={m.profile_set_default()}
-  message={promotionMessage}
+  message={confirmDefault?.message ?? ''}
   confirmLabel={m.profile_set_default()}
-  onconfirm={() => confirmDefault && setDefault(confirmDefault)}
+  onconfirm={() => confirmDefault && void setDefault(confirmDefault.profile)}
   oncancel={() => (confirmDefault = null)}
 />

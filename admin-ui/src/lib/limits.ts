@@ -1,68 +1,88 @@
 // Limit fields and the effective-limit stack: the decisions behind every limits
 // surface (workspace pool, member default, member exception, portal My limits).
-//
-// A stored limit column encodes several states in one nullable number, and the
-// encoding differs by field. The UI never shows an encoding — it shows the
-// state (Inherit / Unlimited / Value) — so the translation lives here, once.
+// The API says each limit in words: inherit, unlimited, or a value.
 
+import type { components } from './generated/api-types';
 import { m } from './paraglide/messages.js';
-import { formatKeyLabel } from './formatters.js';
+import { formatAmount, formatKeyLabel, formatNumber, formatTokens } from './formatters.js';
 
-/** What a limit field says, independent of how it is stored. */
-export type LimitState =
-  | { kind: 'inherit' }
-  | { kind: 'unlimited' }
-  | { kind: 'value'; value: number };
+/** What a limit says. */
+export type LimitState = components['schemas']['Limit_i32'];
 
-/**
- * How a stored field encodes its states.
- * - `exception`: a member exception — null inherits the workspace default,
- *   0 is explicitly unlimited, a positive value is the member's own.
- * - `pool_budget`: a workspace pool budget — null inherits the tenant default
- *   budget, 0 is explicitly unlimited, a positive value is the cap.
- * - `pool_rate`: a workspace pool rate — there is no tenant default rate, so
- *   null (or 0) is unlimited.
- * - `member_default`: the workspace's default member limit — null (or 0) is
- *   "no default", i.e. members are limited only by the pool.
- */
-export type LimitEncoding = 'exception' | 'pool_budget' | 'pool_rate' | 'member_default';
+/** The limits of a pool, a default or an exception, whole. */
+export type LimitSet = components['schemas']['LimitSet'];
 
-export function allowsInherit(enc: LimitEncoding): boolean {
-  return enc === 'exception' || enc === 'pool_budget';
+/** Whose limits a set is; it decides which of them can be inherited. */
+export type LimitScope = 'pool' | 'member_default' | 'exception';
+
+export type LimitField = Exclude<keyof LimitSet, 'budget_mode'>;
+
+interface LimitMetric {
+  field: LimitField;
+  budget: boolean;
+  label: (currency: string) => string;
+  short: () => string;
+  format: (n: number, currency?: string) => string;
 }
 
-export function decodeLimit(stored: number | null | undefined, enc: LimitEncoding): LimitState {
-  if (stored == null) return allowsInherit(enc) ? { kind: 'inherit' } : { kind: 'unlimited' };
-  if (stored <= 0) return { kind: 'unlimited' };
-  return { kind: 'value', value: stored };
+/** The six limits, in the order every form and table shows them. */
+export const LIMIT_METRICS: readonly LimitMetric[] = [
+  { field: 'requests_per_minute', budget: false, label: () => m.limits_rpm(), short: () => m.limits_rpm_short(), format: (n) => formatNumber(n) },
+  { field: 'requests_per_minute_mcp', budget: false, label: () => m.limits_rpm_mcp(), short: () => m.limits_rpm_mcp_short(), format: (n) => formatNumber(n) },
+  { field: 'requests_per_minute_a2a', budget: false, label: () => m.limits_rpm_a2a(), short: () => m.limits_rpm_a2a_short(), format: (n) => formatNumber(n) },
+  { field: 'tokens_per_minute', budget: false, label: () => m.limits_tpm(), short: () => m.limits_tpm_short(), format: (n) => formatTokens(n) },
+  { field: 'daily_budget', budget: true, label: (currency) => m.limits_daily({ currency }), short: () => m.limits_daily_short(), format: (n, currency) => formatAmount(n, currency) },
+  { field: 'monthly_budget', budget: true, label: (currency) => m.limits_monthly({ currency }), short: () => m.limits_monthly_short(), format: (n, currency) => formatAmount(n, currency) },
+];
+
+/** Whether something stands above the limit: the organisation's default budget
+ *  for a pool, the workspace's default for an exception. */
+export function allowsInherit(scope: LimitScope, metric: Pick<LimitMetric, 'budget'>): boolean {
+  return scope === 'exception' || (scope === 'pool' && metric.budget);
 }
 
-/** The stored encoding of a field. A `value` must be valid ([`isValidLimit`])
- *  — hosts gate Save on it — and an invalid one THROWS rather than encode:
- *  0 on an inheriting field means "unlimited", so quietly writing it for a
- *  half-typed field would lift the member's limit. */
-export function encodeLimit(state: LimitState, enc: LimitEncoding): number | null {
-  switch (state.kind) {
-    case 'inherit':
-      return null;
-    case 'unlimited':
-      return allowsInherit(enc) ? 0 : null;
-    case 'value':
-      if (!isValidLimit(state)) throw new Error(`invalid limit value: ${state.value}`); // i18n-ok: a programming error, never shown
-      return state.value;
-  }
+/** A set where every limit says the same. */
+export function everyLimit(state: LimitState): LimitSet {
+  return {
+    requests_per_minute: state,
+    requests_per_minute_mcp: state,
+    requests_per_minute_a2a: state,
+    tokens_per_minute: state,
+    daily_budget: state,
+    monthly_budget: state,
+    budget_mode: 'enforce',
+  };
 }
+
+/** What applies of each limit; null = no limit. */
+export type LimitCaps = Record<LimitField, number | null>;
+
+/** The caps of a set, given what an inherited limit takes. */
+export function capsOf(set: LimitSet, inherited: Partial<Record<LimitField, number | null>> = {}): LimitCaps {
+  const cap = (f: LimitField) => effectiveCap(set[f], inherited[f]);
+  return {
+    requests_per_minute: cap('requests_per_minute'),
+    requests_per_minute_mcp: cap('requests_per_minute_mcp'),
+    requests_per_minute_a2a: cap('requests_per_minute_a2a'),
+    tokens_per_minute: cap('tokens_per_minute'),
+    daily_budget: cap('daily_budget'),
+    monthly_budget: cap('monthly_budget'),
+  };
+}
+
+/** Whether a form over a set can be saved. */
+export const isValidSet = (set: LimitSet): boolean => LIMIT_METRICS.every(({ field }) => isValidLimit(set[field]));
 
 /** Whether a field can be saved: a value must be a positive number. A field
  *  showing "Set a limit" with an empty or zero input is NOT saved as unlimited
  *  or as its previous value — Save stays blocked until it says something. */
 export function isValidLimit(state: LimitState): boolean {
-  return state.kind !== 'value' || (Number.isFinite(state.value) && state.value > 0);
+  return state.mode !== 'value' || (Number.isFinite(state.value) && state.value > 0);
 }
 
 /** The cap that applies (null = unlimited), given what an `inherit` resolves to. */
 export function effectiveCap(state: LimitState, inherited: number | null | undefined): number | null {
-  switch (state.kind) {
+  switch (state.mode) {
     case 'inherit':
       return inherited != null && inherited > 0 ? inherited : null;
     case 'unlimited':
@@ -78,7 +98,7 @@ export function effectiveCap(state: LimitState, inherited: number | null | undef
  *  not this exception's, so it never warns; a half-typed value neither. */
 export function exceedsPool(state: LimitState, poolCap: number | null | undefined): boolean {
   if (poolCap == null || poolCap <= 0) return false;
-  switch (state.kind) {
+  switch (state.mode) {
     case 'inherit':
       return false;
     case 'unlimited':
@@ -92,33 +112,19 @@ export function exceedsPool(state: LimitState, poolCap: number | null | undefine
 export type Comparison = 'inherits' | 'raised' | 'lowered' | 'same';
 
 export function compareToDefault(exception: LimitState, defaultCap: number | null | undefined): Comparison {
-  if (exception.kind === 'inherit') return 'inherits';
+  if (exception.mode === 'inherit') return 'inherits';
   const def = defaultCap != null && defaultCap > 0 ? defaultCap : null;
-  const own = exception.kind === 'unlimited' ? null : exception.value;
+  const own = exception.mode === 'unlimited' ? null : exception.value;
   if (own === def) return 'same';
   if (own === null) return 'raised';
   if (def === null) return 'lowered';
   return own > def ? 'raised' : 'lowered';
 }
 
-/** The limit fields an exception and a default share. */
-const LIMIT_FIELDS = [
-  'requests_per_minute',
-  'requests_per_minute_mcp',
-  'requests_per_minute_a2a',
-  'tokens_per_minute',
-  'daily_budget',
-  'monthly_budget',
-] as const;
-export type LimitField = (typeof LIMIT_FIELDS)[number];
-
-/** Whether an exception raises and/or lowers ANY field against the workspace
+/** Whether an exception raises and/or lowers ANY limit against the workspace
  *  default — the ▲/▼ chips of an exception row (both can hold at once). */
-export function exceptionDirections(
-  exception: Partial<Record<LimitField, number | null>>,
-  defaults: Partial<Record<LimitField, number | null>>,
-): { raised: boolean; lowered: boolean } {
-  const rel = LIMIT_FIELDS.map((f) => compareToDefault(decodeLimit(exception[f], 'exception'), defaults[f]));
+export function exceptionDirections(exception: LimitSet, defaults: LimitCaps): { raised: boolean; lowered: boolean } {
+  const rel = LIMIT_METRICS.map(({ field }) => compareToDefault(exception[field], defaults[field]));
   return { raised: rel.includes('raised'), lowered: rel.includes('lowered') };
 }
 
@@ -128,11 +134,12 @@ export function meterRatio(used: number, cap: number | null | undefined): number
   return Math.max(0, used) / cap;
 }
 
-/** The meter's severity — the same bands the budget notifications use. */
-export function meterTone(ratio: number | null): 'ok' | 'warning' | 'error' {
+/** The meter's severity: a warning from `warnFrom` percent of the cap. For a
+ *  budget that is the organisation's alert level, as in its notifications. */
+export function meterTone(ratio: number | null, warnFrom = 80): 'ok' | 'warning' | 'error' {
   if (ratio == null) return 'ok';
   if (ratio >= 1) return 'error';
-  if (ratio >= 0.8) return 'warning';
+  if (ratio >= warnFrom / 100) return 'warning';
   return 'ok';
 }
 

@@ -76,7 +76,7 @@ export function draftOf(a: OidcApp): AppDraft {
  *  checks it can see, so Save is disabled with a reason instead of answering with
  *  a 400. `noPeople` is why no app for people can work yet, `null` when one can. */
 export function draftProblem(d: AppDraft, noPeople: string | null = null): string | null {
-  if (!d.name.trim()) return m.oidc_apps_need_name();
+  if (!d.name.trim()) return m.form_name_required();
   if (!d.client_id.trim()) return m.oidc_apps_need_client_id();
   if (d.workspace === 'existing' && !d.workspace_id) return m.oidc_apps_need_workspace();
   if (d.mode === 'each_user' && noPeople) return noPeople;
@@ -216,9 +216,12 @@ export function whoLabel(
 
 /** What a removal does when apps bring people back; `null` when none does. */
 export function comesBack(apps: readonly Pick<OidcApp, 'name' | 'mode' | 'add_people' | 'enabled'>[]): string | null {
-  const names = apps.filter((a) => a.enabled && a.mode === 'each_user' && a.add_people).map((a) => a.name);
-  if (names.length === 0) return null;
-  return m.oidc_apps_comes_back({ apps: names.join(` ${m.oidc_apps_or()} `) });
+  return broughtBackBy(apps.filter((a) => a.enabled && a.mode === 'each_user' && a.add_people).map((a) => a.name));
+}
+
+/** The same, of the apps the API named. */
+export function broughtBackBy(names: readonly string[]): string | null {
+  return names.length === 0 ? null : m.oidc_apps_comes_back({ apps: names.join(` ${m.oidc_apps_or()} `) });
 }
 
 // ---------------------------------------------------------------------------

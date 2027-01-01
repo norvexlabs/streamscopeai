@@ -17,6 +17,7 @@
   import CopyButton from '#lib/components/CopyButton.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
+  import TagBadge from '#lib/components/TagBadge.svelte';
 
   interface Props {
     diff: DiffDetail | null;
@@ -41,7 +42,7 @@
       <div class="flex items-center gap-3">
         <span class="text-sm font-semibold text-(--text-primary)">{diff.title}</span>
         {#if diff.transform}
-          <span class="px-2 py-0.5 text-[10px] font-medium rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{diff.transform}</span>
+          <TagBadge color="teal">{diff.transform}</TagBadge>
         {/if}
       </div>
       <button aria-label={m.browse_close()} onclick={onclose} class="p-1.5 rounded-sm hover:bg-(--bg-elevated) text-(--text-secondary)">
@@ -51,14 +52,14 @@
     <div class="grid grid-cols-2 divide-x divide-(--border)">
       <div class="p-4 relative group">
         <div class="flex items-center justify-between mb-2">
-          <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.browse_diff_original()}</span>
+          <span class="text-xs font-semibold text-(--text-secondary)">{m.browse_diff_original()}</span>
           <span class="opacity-0 group-hover:opacity-100 transition-opacity"><CopyButton text={diff.original} /></span>
         </div>
         <pre class="text-xs font-mono whitespace-pre-wrap text-(--text-secondary)">{diff.original}</pre>
       </div>
       <div class="p-4 relative group">
         <div class="flex items-center justify-between mb-2">
-          <span class="text-[10px] font-semibold uppercase tracking-wider text-(--success)">{m.browse_diff_effective()}</span>
+          <span class="text-xs font-semibold text-(--success)">{m.browse_diff_effective()}</span>
           <span class="opacity-0 group-hover:opacity-100 transition-opacity"><CopyButton text={diff.effective} /></span>
         </div>
         <pre class="text-xs font-mono whitespace-pre-wrap text-(--text-primary)">{diff.effective}</pre>

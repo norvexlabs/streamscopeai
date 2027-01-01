@@ -3,7 +3,6 @@
 # phase = "request"
 # scope = "system_prompt"
 # priority = 10
-# enabled = false
 # app_filter = "!streamscope-agent"
 
 RULES = '''

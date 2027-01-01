@@ -657,6 +657,82 @@ mod reasoning_tests {
         }
     }
 
+    /// How the source `parent` declares the module file `file`, found by its
+    /// `#[path]`, or by its name where `by_name`: `Some(true)` under
+    /// `#[cfg(test)]`, `Some(false)` as product code, `None` not at all.
+    fn declared_for_tests(parent: &str, file: &str, by_name: bool) -> Option<bool> {
+        let mut attributes: Vec<&str> = Vec::new();
+        let mut declared = None;
+        for line in parent.lines().map(str::trim) {
+            if line.starts_with("#[") {
+                attributes.push(line);
+                continue;
+            }
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            if let Some((_, name)) = line.strip_suffix(';').and_then(|l| l.rsplit_once("mod ")) {
+                let path = attributes
+                    .iter()
+                    .find_map(|a| a.strip_prefix("#[path = \"").and_then(|a| a.strip_suffix("\"]")));
+                let names_it = match path {
+                    Some(path) => path == file,
+                    None => by_name && file.strip_suffix(".rs") == Some(name),
+                };
+                if names_it {
+                    if !attributes.contains(&"#[cfg(test)]") {
+                        return Some(false);
+                    }
+                    declared = Some(true);
+                }
+            }
+            attributes.clear();
+        }
+        declared
+    }
+
+    /// Whether `path` is a test file: a module declared under `#[cfg(test)]`,
+    /// and nowhere as product code. Never decided by the file's name: a product
+    /// module may be called `…_test`.
+    fn is_test_file(path: &std::path::Path) -> bool {
+        let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
+            return false;
+        };
+        let beside = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let mut declared = None;
+        for parent in beside.chain([dir.with_extension("rs")]) {
+            if parent == path || parent.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(&parent) else {
+                continue;
+            };
+            let above = parent.parent() != Some(dir);
+            let by_name = above
+                || matches!(parent.file_name().and_then(|f| f.to_str()), Some("mod.rs" | "lib.rs" | "main.rs"));
+            match declared_for_tests(&src, file, by_name) {
+                Some(false) => return false,
+                Some(true) => declared = Some(true),
+                None => {}
+            }
+        }
+        declared == Some(true)
+    }
+
+    #[test]
+    fn a_test_file_is_one_declared_under_cfg_test() {
+        let by_path = "#[cfg(test)]\n#[path = \"a_tests.rs\"]\nmod tests;\n";
+        assert_eq!(declared_for_tests(by_path, "a_tests.rs", false), Some(true));
+        assert_eq!(declared_for_tests(by_path, "tests.rs", true), None);
+        let by_name = "#[cfg(test)]\npub(crate) mod tests;\npub mod x_test;\n";
+        assert_eq!(declared_for_tests(by_name, "tests.rs", true), Some(true));
+        assert_eq!(declared_for_tests(by_name, "tests.rs", false), None);
+        assert_eq!(declared_for_tests(by_name, "x_test.rs", true), Some(false));
+        let both = "#[cfg(test)]\nmod a;\n#[path = \"a.rs\"]\nmod b;\n";
+        assert_eq!(declared_for_tests(both, "a.rs", true), Some(false));
+        assert_eq!(declared_for_tests("// #[cfg(test)]\nmod a;\n", "a.rs", true), Some(false));
+    }
+
     /// Every site that reads Chat Completions reasoning must go through
     /// [`message_reasoning`].
     ///
@@ -752,11 +828,15 @@ mod reasoning_tests {
                     }
                     _ => &src,
                 };
+                let mut found = Vec::new();
                 for (i, line) in production.lines().enumerate() {
                     let code = line.split("//").next().unwrap_or(line);
                     if needles.iter().any(|n| code.contains(n)) {
-                        offenders.push(format!("{rel}:{}", i + 1));
+                        found.push(format!("{rel}:{}", i + 1));
                     }
+                }
+                if !found.is_empty() && !is_test_file(&path) {
+                    offenders.extend(found);
                 }
             }
         }

@@ -123,35 +123,6 @@ export function remoteFillers(remote: Remote): Record<string, Filler> {
   return remote._meta?.[INPUTS_META_KEY]?.fillers ?? {};
 }
 
-const URL_HINT = /url|host|endpoint|domain|base|site|instance|region/i;
-
-/** The filler an adopt or a new header starts with: an input that names a
- *  place to connect to (a URL, a host…) is the administrator's — a user-filled
- *  one would let a user point the gateway at a host its egress guard never
- *  vets — and everything else the user's. */
-export function defaultFiller(d: Pick<DeclaredInput, 'id' | 'input'>): Filler {
-  const text = [d.id, d.input.description ?? '', d.input.placeholder ?? ''].join(' ');
-  const looksLikeUrl =
-    URL_HINT.test(text) ||
-    /^https?:\/\//i.test(d.input.default ?? '') ||
-    /^https?:\/\//i.test(d.input.placeholder ?? '');
-  return looksLikeUrl ? 'admin' : 'user';
-}
-
-/** The starting fillers of an adopt, one per header: a template whose
- *  variables would default differently goes to the administrator (the server
- *  refuses a template with mixed fillers, and a URL-looking variable must not
- *  be the user's). */
-export function defaultFillers(inputs: DeclaredInput[]): Record<string, Filler> {
-  const perHeader = new Map<string, Filler>();
-  for (const d of inputs) {
-    const f = defaultFiller(d);
-    const prev = perHeader.get(d.header);
-    perHeader.set(d.header, prev === undefined || prev === f ? f : 'admin');
-  }
-  return Object.fromEntries(inputs.map((d) => [d.id, perHeader.get(d.header) ?? 'user']));
-}
-
 /** Set one header's filler on every input it declares. */
 export function withHeaderFiller(
   inputs: DeclaredInput[],
@@ -350,19 +321,6 @@ export function rowWarnings(row: HeaderRow): string[] {
       if (!tokens.includes(v)) out.push(m.mcp_header_warn_unused({ name: v }));
     }
     if (!tokens.some((t) => declared.has(t))) out.push(m.mcp_header_warn_fixed());
-  }
-  return out;
-}
-
-/** The lowercase header names a client must send for a remote. */
-export function clientHeaderNames(remote: Remote): string[] {
-  const fillers = remoteFillers(remote);
-  const out: string[] = [];
-  for (const d of declaredInputs(remote)) {
-    if (fillers[d.id] === 'client') {
-      const n = d.header.toLowerCase();
-      if (!out.includes(n)) out.push(n);
-    }
   }
   return out;
 }

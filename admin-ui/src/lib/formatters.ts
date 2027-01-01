@@ -106,7 +106,7 @@ const SYMBOL_CACHE = new Map<string, string>();
 /** Narrow currency symbol for an ISO 4217 code in the active locale: `$`, `€`,
  *  `£`. Falls back to the code itself (`CHF`) both for currencies the runtime
  *  spells out and for codes it doesn't recognise at all. */
-function currencySymbol(code: string | null | undefined): string {
+export function currencySymbol(code: string | null | undefined): string {
   const cur = (code || accountingCurrency()).toUpperCase();
   const cacheKey = `${localeTag()}|${cur}`;
   const hit = SYMBOL_CACHE.get(cacheKey);
@@ -449,4 +449,15 @@ const TASK_STATE_LABELS = new Map<string, () => string>([
 export function formatTaskState(state: string | null | undefined): string {
   if (!state) return '';
   return TASK_STATE_LABELS.get(state)?.() ?? state.replace(/^TASK_STATE_/, '').toLowerCase().replace(/_/g, ' ');
+}
+
+/** How long ago, in the few characters of a feed's column: "5m ago", then the day. */
+export function formatShortAgo(iso: string): string {
+  const at = new Date(iso);
+  const minutes = Math.floor((Date.now() - at.getTime()) / 60_000);
+  if (minutes < 1) return m.dash_ago_now();
+  if (minutes < 60) return m.dash_ago_minutes({ count: minutes });
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return m.dash_ago_hours({ count: hours });
+  return at.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
 }

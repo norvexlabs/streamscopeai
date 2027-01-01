@@ -426,7 +426,7 @@ pub(crate) async fn mcp_dashboard_panel(
     // For the user pivot, render the email / display name instead of the raw
     // UUID — same convention as `/analytics/breakdown?group_by=user`. Other
     // pivots already produce human-readable strings (tool_id, prompt_id,
-    // resource_uri) or are resolved client-side (virtual_server_id,
+    // resource_uri) or are named after the read (virtual_server_id,
     // upstream_server_id).
     let is_user_pivot = pivot_column == "g.user_id";
     let (key_select, user_join, group_by_clause) = if is_user_pivot {
@@ -496,6 +496,11 @@ pub(crate) async fn mcp_dashboard_panel(
     // Empty result → no rows match the filter, so the total is 0.
     let total_calls = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let drill = drill_scope(query, start, end);
+    let mut names = match pivot_column {
+        "m.virtual_server_id" => row_names(conn, "SELECT id::TEXT, name FROM mcp_virtual_servers WHERE id::TEXT = ANY($1)", &rows).await?,
+        "m.upstream_server_id" => row_names(conn, "SELECT id::TEXT, name FROM mcp_upstream_servers WHERE id::TEXT = ANY($1)", &rows).await?,
+        _ => HashMap::new(),
+    };
     let items = rows
         .into_iter()
         .map(|r| {
@@ -503,6 +508,7 @@ pub(crate) async fn mcp_dashboard_panel(
             McpInvocationCount {
                 errors_drill_down: calls.as_ref().and_then(|d| d.failed(r.error_count)),
                 drill_down: calls,
+                name: names.remove(&r.key),
                 key: r.key,
                 call_count: r.call_count,
                 virtual_server_count: r.virtual_server_count,
@@ -526,6 +532,20 @@ pub(crate) async fn mcp_dashboard_panel(
         total_calls,
         drill_down,
     })
+}
+
+/// The names of the servers a panel's rows are keyed by. A deleted one has none.
+async fn row_names(
+    conn: &mut Scoped,
+    sql: &'static str,
+    rows: &[McpInvocationCountRow],
+) -> Result<HashMap<String, String>, ApiError> {
+    let ids: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    let named: Vec<(String, String)> = sqlx::query_as(sql).bind(&ids).fetch_all(conn).await.map_err(|e| {
+        tracing::error!("mcp dashboard panel names: {e}");
+        ApiError::internal("failed to query MCP dashboard panel")
+    })?;
+    Ok(named.into_iter().collect())
 }
 
 /// Internal row shape for `mcp_dashboard_panel` — adds `panel_total` carried

@@ -137,7 +137,6 @@
     conversing ? (nodes.get(sessionNode(session))?.label ?? m.activity_session_id({ id: session?.slice(0, 8) ?? '' })) : [current?.title, current?.what].filter(Boolean).join(' · '),
   );
   const requests = $derived(totals.requests === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: formatNumber(totals.requests) }));
-  const btn = 'rounded-lg border border-(--border) px-2 py-0.5 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors';
   const chip = 'inline-flex max-w-96 items-center gap-1.5 rounded-full border border-(--accent) px-2 py-0.5';
 </script>
 
@@ -180,7 +179,7 @@
       </span>
     {/if}
     {#if session && !open}
-      <button type="button" class="ml-auto {btn}" data-testid="activity-conversation" onclick={() => (side = 'conversation')}>{m.activity_show_conversation()}</button>
+      <button type="button" class="btn-secondary ml-auto" data-testid="activity-conversation" onclick={() => (side = 'conversation')}>{m.activity_show_conversation()}</button>
     {/if}
   </div>
 
@@ -251,7 +250,7 @@
             <SegmentedControl bind:value={side} label={m.activity_detail()} options={[{ value: 'request', label: m.activity_detail_request() }, { value: 'conversation', label: m.activity_detail_conversation() }]} />
           {/if}
           <span class="truncate font-medium" title={heading}>{heading}</span>
-          {#if linked}<button type="button" class="shrink-0 {btn}" onclick={() => (linked = null)}>{m.activity_detail_back()}</button>{/if}
+          {#if linked}<button type="button" class="btn-secondary shrink-0" onclick={() => (linked = null)}>{m.activity_detail_back()}</button>{/if}
           <span class="ml-auto flex shrink-0 items-center gap-1">
             {#if current && sorted.length > 0 && !linked}
               {@render go(m.activity_previous(), 'chevronLeft', place < 0 ? null : step(-1))}

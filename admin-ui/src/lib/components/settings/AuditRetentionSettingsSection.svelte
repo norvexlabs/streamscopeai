@@ -3,7 +3,8 @@
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import { ask } from '#lib/ask.svelte.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import SaveBar from '#lib/components/forms/SaveBar.svelte';
@@ -16,29 +17,26 @@
   import { toast } from '#lib/toast.svelte.js';
   import { onMount } from 'svelte';
 
-  const form = useSettingsForm(m.settings_audit_name(), {
-    audit_enabled: true,
-    content_logging_enabled: false,
-    media_blob_storage_enabled: false,
-    retention_days: 30,
-    media_blob_max_size_mb: 10,
-  });
-  const daysError = $derived(form.range('retention_days', { min: 1, max: 36_500 }));
-  const sizeError = $derived(form.range('media_blob_max_size_mb', { min: 1 }));
+  const form = useSettingsForm(m.settings_audit_name(), [
+    'audit_enabled',
+    'content_logging_enabled',
+    'media_blob_storage_enabled',
+    'retention_days',
+    'media_blob_max_size_mb',
+  ]);
+  const daysError = $derived(form.range('retention_days'));
+  const sizeError = $derived(form.range('media_blob_max_size_mb'));
   let purging = $state(false);
   let wiping = $state(false);
-  let confirmWipe = $state(false);
   let dbStats = $state<DbStatsResponse | null>(null);
   let dbStatsLoading = $state(false);
+  let dbStatsFailure = $state('');
 
   async function loadDbStats() {
     dbStatsLoading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings/db-stats');
-    if (err) {
-      console.warn('Failed to load DB stats:', err);
-    } else if (data) {
-      dbStats = data;
-    }
+    dbStatsFailure = err ? extractError(err) : '';
+    if (data) dbStats = data;
     dbStatsLoading = false;
   }
 
@@ -64,7 +62,13 @@
   }
 
   async function wipeAll() {
-    confirmWipe = false;
+    if (!(await ask({
+      title: m.settings_audit_wipe_title(),
+      message: m.settings_audit_wipe_body(),
+      confirmLabel: m.settings_audit_wipe_confirm(),
+      destructive: true,
+      requireText: 'WIPE',
+    }))) return;
     wiping = true;
     const { error: err } = await adminApi.POST('/api/v1/admin/maintenance/wipe-sessions', {});
     if (err) {
@@ -118,10 +122,10 @@
       <p class="text-xs text-(--text-secondary) mt-0.5 mb-4">{m.settings_audit_policy_help()}</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <FormField label={m.settings_audit_keep()} for="retention-days" help={m.settings_audit_keep_help()} error={daysError}>
-          <NumberInput id="retention-days" bind:value={form.value.retention_days} min="1" max="36500" />
+          <NumberInput id="retention-days" bind:value={form.value.retention_days} {...form.ranges?.retention_days} />
         </FormField>
         <FormField label={m.settings_audit_max_media()} for="media-blob-max-size" help={m.settings_audit_max_media_help()} error={sizeError}>
-          <NumberInput id="media-blob-max-size" bind:value={form.value.media_blob_max_size_mb} min="1" />
+          <NumberInput id="media-blob-max-size" bind:value={form.value.media_blob_max_size_mb} {...form.ranges?.media_blob_max_size_mb} />
         </FormField>
       </div>
     </div>
@@ -136,11 +140,14 @@
         <button
           onclick={loadDbStats}
           disabled={dbStatsLoading}
-          class="px-3 py-1.5 border border-(--border) rounded-lg text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
+          class="btn-secondary shrink-0"
         >{dbStatsLoading ? m.common_loading() : m.settings_refresh()}</button>
       </div>
+      {#if dbStatsFailure}
+        <div class="mb-3"><ReadFailure title={m.settings_storage_failed()} error={dbStatsFailure} onretry={() => void loadDbStats()} /></div>
+      {/if}
       {#if dbStats}
-        <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mb-2">{m.settings_audit_once()}</h4>
+        <h4 class="mb-2 text-sm font-medium text-(--text-primary)">{m.settings_audit_once()}</h4>
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
           {#if dbStats.content_dedup}
             {const d = $derived(dbStats.content_dedup)}
@@ -164,8 +171,6 @@
 
       {:else if dbStatsLoading}
         <Skeleton />
-      {:else}
-        <p class="text-sm text-(--text-secondary)">{m.settings_stats_failed()}</p>
       {/if}
     </div>
 
@@ -177,11 +182,11 @@
           type="button"
           onclick={runPurge}
           disabled={purging}
-          class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors disabled:opacity-50"
+          class="btn-secondary"
         >{purging ? m.settings_audit_purging() : m.settings_audit_purge()}</button>
         <button
           type="button"
-          onclick={() => (confirmWipe = true)}
+          onclick={() => void wipeAll()}
           disabled={wiping}
           class="px-4 py-2 border border-(--error)/30 rounded-lg text-sm text-(--error) hover:bg-(--error-bg) hover:border-(--error)/50 transition-colors disabled:opacity-50"
         >{wiping ? m.settings_audit_wiping() : m.settings_audit_wipe()}</button>
@@ -193,14 +198,3 @@
     {/if}
   </section>
 </div>
-
-<ConfirmDialog
-  open={confirmWipe}
-  title={m.settings_audit_wipe_title()}
-  message={m.settings_audit_wipe_body()}
-  confirmLabel={m.settings_audit_wipe_confirm()}
-  destructive
-  requireText="WIPE"
-  onconfirm={wipeAll}
-  oncancel={() => (confirmWipe = false)}
-/>

@@ -2,65 +2,57 @@
   import type { UserResponse } from '#lib/api-types.js';
 
   /** A key owner — a human user, a service account, or the built-in agent. */
-  export interface KeyOwner extends UserResponse {
+  export interface KeyOwner extends Pick<UserResponse, 'id' | 'email' | 'display_name' | 'is_active'> {
     owner_kind: 'user' | 'service' | 'agent';
   }
 </script>
 
 <script lang="ts">
-  import type { KeyListItem, UsersKeysDashboardResponse } from '#lib/api-types.js';
-  import type { Spend } from '#lib/formatters.js';
-  import { toast } from '#lib/toast.svelte.js';
-  import { extractError } from '#lib/api-helpers.js';
+  // The key inventory: its filters, and one row per owner that opens on the keys.
   import { page } from '$app/state';
-  import { thref } from '#lib/tenant.js';
-  import UserCard from '#lib/components/UserCard.svelte';
-
-  let slug = $derived(page.params.slug ?? '');
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-  import Icon from '#lib/components/Icon.svelte';
-  import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import type { KeyListItem } from '#lib/api-types.js';
+  import { ask } from '#lib/ask.svelte.js';
   import type { FilterChip } from '#lib/browse/filterChips.js';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
+  import FilterInput from '#lib/components/FilterInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import RichText from '#lib/components/RichText.svelte';
+  import UserCard from '#lib/components/UserCard.svelte';
+  import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
   import { UrlFilters } from '#lib/hooks.svelte.js';
   import { keyKindLabel } from '#lib/keyScopes.js';
-  import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
-  import { isExpiring } from '#lib/keyComingDue.js';
-  import RichText from '#lib/components/RichText.svelte';
+  import { totalTraffic } from '#lib/keyTraffic.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { thref } from '#lib/tenant.js';
 
   interface Props {
     owners: KeyOwner[];
     keys: KeyListItem[];
-    dashboardData: UsersKeysDashboardResponse | null;
-    onUserUpdate: (id: string, data: { email?: string; display_name?: string }) => Promise<void>;
-    onKeyCreate: (result: { key: string; id: string; name: string | null }) => void;
+    /** The first read is under way. */
+    loading: boolean;
+    /** Why the owners or the keys were not read. */
+    error: string;
+    onretry: () => void;
+    onRename: (id: string, name: string | null) => Promise<void>;
+    onKeysChanged: () => void;
+    /** Each reports its own failure. */
     onKeyRevoke: (key: KeyListItem) => Promise<void>;
-    onKeyUpdate?: () => void;
-    onKeyRotate?: (key: KeyListItem) => void;
+    onKeyRotate: (key: KeyListItem) => Promise<void>;
   }
 
-  let {
-    owners,
-    keys,
-    dashboardData,
-    onUserUpdate,
-    onKeyCreate,
-    onKeyRevoke,
-    onKeyUpdate,
-    onKeyRotate,
-  }: Props = $props();
+  let { owners, keys, loading, error, onretry, onRename, onKeysChanged, onKeyRevoke, onKeyRotate }: Props = $props();
+
+  const slug = $derived(page.params.slug ?? '');
 
   // URL-bound filters — refresh / copy-paste preserves the view, and the
   // Service Accounts tab deep-links here with ?owner=<id>.
   const filters = new UrlFilters(['q', 'status', 'kind', 'owner', 'workspace'] as const);
   filters.arm();
 
-  let expandedOwnerId = $state<string | null>(null);
-
-  // Revoke confirmation
-  let revokeTarget = $state<KeyListItem | null>(null);
+  /** The rows opened or closed by hand; the others follow the filters. */
+  let toggled = $state<Partial<Record<string, boolean>>>({});
 
   // Group keys by owner id
   let keysByOwner = $derived.by(() => {
@@ -82,42 +74,17 @@
     return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
   });
 
-  // Usage lookups from dashboardData
-  let userUsageMap = $derived.by(() => {
-    const map = new Map<string, { request_count: number; spend: Spend | null }>();
-    if (dashboardData?.top_users_by_cost) {
-      for (const u of dashboardData.top_users_by_cost) {
-        map.set(u.user_id, { request_count: u.request_count ?? 0, spend: u.spend ?? null });
-      }
-    }
-    return map;
-  });
-
-  let keyUsageLookup = $derived.by(() => {
-    const map: Record<string, { total_requests: number; spend: Spend | null; last_used_at: string | null }> = {};
-    if (dashboardData?.top_keys_by_requests) {
-      for (const k of dashboardData.top_keys_by_requests) {
-        map[k.key_id] = { total_requests: k.request_count ?? 0, spend: k.spend ?? null, last_used_at: k.last_used_at ?? null };
-      }
-    }
-    return map;
-  });
-
-  function getKeyStatus(key: KeyListItem): 'active' | 'expired' | 'revoked' {
-    if (key.revoked_at) return 'revoked';
-    if (key.expires_at && new Date(key.expires_at) < new Date()) return 'expired';
-    return 'active';
-  }
-
   /** Filters apply PER KEY: a key matches every active key-level criterion or
    *  it is hidden inside its owner group — never "owner matched, show all". */
   function keyMatches(key: KeyListItem, q: string): boolean {
     const status = filters.get('status');
     if (status === 'expiring') {
-      if (!isExpiring(key, Date.now())) return false;
+      if (!key.due_for_renewal) return false;
     } else if (status === 'maker_left') {
       if (!key.maker_left) return false;
-    } else if (status && ['active', 'expired', 'revoked'].includes(status) && getKeyStatus(key) !== status) {
+    } else if (status === 'active') {
+      if (key.status !== 'active' && key.status !== 'expiring') return false;
+    } else if ((status === 'expired' || status === 'revoked') && key.status !== status) {
       return false;
     }
     const kind = filters.get('kind');
@@ -176,7 +143,7 @@
   });
 
   function isExpanded(ownerId: string): boolean {
-    return expandedOwnerId === ownerId || autoExpandedIds.has(ownerId);
+    return toggled[ownerId] ?? autoExpandedIds.has(ownerId);
   }
 
   /** Keys handed to a card: narrowed when any key-level filter or search is
@@ -186,10 +153,6 @@
     if (keyFilterActive || q) return visibleKeysByOwner.get(ownerId) ?? [];
     return keysByOwner.get(ownerId) ?? [];
   }
-
-  const anyFilterActive = $derived(
-    !!(filters.get('q') || filters.get('status') || filters.get('kind') || filters.get('owner') || filters.get('workspace')),
-  );
 
   // The search and the status stand in the bar.
   type KeyFilter = 'q' | 'status' | 'kind' | 'owner' | 'workspace';
@@ -203,31 +166,31 @@
     ];
   });
 
-  function confirmRevoke(key: KeyListItem) {
-    revokeTarget = key;
+  const keyLabel = (key: KeyListItem) => `${key.key_prefix}...${key.name ? ` (${key.name})` : ''}`;
+
+  async function revoke(key: KeyListItem) {
+    if (await ask({
+      title: m.keys_page_revoke_title(),
+      message: m.keys_page_revoke_body({ key: keyLabel(key) }),
+      confirmLabel: m.common_revoke(),
+      destructive: true,
+    })) await onKeyRevoke(key);
   }
 
-  async function handleRevoke() {
-    if (!revokeTarget) return;
-    try {
-      await onKeyRevoke(revokeTarget);
-    } catch (e) {
-      toast.error(extractError(e));
-    } finally {
-      revokeTarget = null;
-    }
+  /** Rotate stops the old key at once, so it asks as Revoke does. */
+  async function rotate(key: KeyListItem) {
+    if (await ask({
+      title: m.svc_acct_rotate_key(),
+      message: m.keys_page_rotate_body({ key: keyLabel(key) }),
+      confirmLabel: m.svc_acct_rotate(),
+      destructive: true,
+    })) await onKeyRotate(key);
   }
-
 </script>
 
-<FilterBar class="mb-5" active={chips} onremove={(chip) => { for (const k of chip.keys) filters.values[k as KeyFilter] = ''; }} onclear={() => filters.clear()} dirty={!!(filters.values.q || filters.values.status)}>
+<FilterBar active={chips} onremove={(chip) => { for (const k of chip.keys) filters.values[k as KeyFilter] = ''; }} onclear={() => filters.clear()} dirty={!!(filters.values.q || filters.values.status)}>
   <FilterField label={m.browse_filter_search()} class="flex-1 min-w-50">
-    <input
-      type="text"
-      bind:value={filters.values.q}
-      placeholder={m.keys_page_search()}
-      class="w-full px-3 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) placeholder:text-(--text-secondary)"
-    />
+    <FilterInput bind:value={filters.values.q} placeholder={m.keys_page_search()} />
   </FilterField>
   <FilterField label={m.common_status()} class="min-w-32.5">
     <SelectInput bind:value={filters.values.status}>
@@ -269,54 +232,37 @@
   {/snippet}
 </FilterBar>
 
-<!-- Owner card list -->
-{#if filteredOwners.length > 0}
-  <div class="card divide-y divide-(--border) overflow-hidden">
-    {#each filteredOwners as owner (owner.id)}
-      <UserCard
-        user={owner}
-        ownerKind={owner.owner_kind}
-        userKeys={cardKeys(owner.id)}
-        usageData={userUsageMap.get(owner.id) ?? null}
-        keyUsageMap={keyUsageLookup}
-        expanded={isExpanded(owner.id)}
-        onToggleExpand={() => expandedOwnerId = expandedOwnerId === owner.id ? null : owner.id}
-        onUserUpdate={onUserUpdate}
-        onKeyCreate={onKeyCreate}
-        onKeyRevoke={confirmRevoke}
-        {onKeyUpdate}
-        {onKeyRotate}
-      />
-    {/each}
-  </div>
-{:else}
-  <div class="card p-12 text-center">
-    <div class="mx-auto mb-3 inline-block">
-      <Icon name="users" size="lg" tone="neutral" />
-    </div>
-    {#if anyFilterActive}
-      <p class="text-sm text-(--text-secondary)">{m.keys_page_no_match()}</p>
-    {:else}
-      <p class="text-sm text-(--text-secondary)">
-        <RichText
-          text={m.keys_page_empty()}
-          links={{ accounts: thref(slug, '/auth?tab=accounts'), service: thref(slug, '/auth?tab=service-accounts') }}
-          linkClass="text-(--accent) hover:underline"
-        />
-      </p>
-    {/if}
-  </div>
-{/if}
+{#snippet firstSteps()}
+  <p class="text-sm text-(--text-secondary)">
+    <RichText
+      text={m.keys_page_none_next()}
+      links={{ accounts: thref(slug, '/auth?tab=accounts'), service: thref(slug, '/auth?tab=service-accounts') }}
+    />
+  </p>
+{/snippet}
 
-<!-- Revoke confirmation -->
-<ConfirmDialog
-  open={revokeTarget !== null}
-  title={m.keys_page_revoke_title()}
-  message={revokeTarget
-    ? m.keys_page_revoke_body({ key: `${revokeTarget.key_prefix}...${revokeTarget.name ? ` (${revokeTarget.name})` : ''}` })
-    : ''}
-  confirmLabel={m.common_revoke()}
-  destructive
-  onconfirm={handleRevoke}
-  oncancel={() => revokeTarget = null}
-/>
+<ListCard
+  label={m.keys_page_owner()}
+  {loading}
+  {error}
+  errorTitle={m.keys_page_load_failed()}
+  {onretry}
+  empty={filteredOwners.length === 0}
+  emptyTitle={owners.length === 0 ? m.keys_page_none() : m.keys_page_no_match()}
+  emptyAction={owners.length === 0 ? firstSteps : undefined}
+>
+  {#each filteredOwners as owner (owner.id)}
+    <UserCard
+      user={owner}
+      ownerKind={owner.owner_kind}
+      userKeys={cardKeys(owner.id)}
+      usage={totalTraffic(keysByOwner.get(owner.id) ?? [])}
+      expanded={isExpanded(owner.id)}
+      onToggleExpand={() => (toggled[owner.id] = !isExpanded(owner.id))}
+      {onRename}
+      {onKeysChanged}
+      onKeyRevoke={(key) => void revoke(key)}
+      onKeyRotate={(key) => void rotate(key)}
+    />
+  {/each}
+</ListCard>

@@ -12,10 +12,12 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::{ApiError, ApiErrorResponse};
 use crate::AdminState;
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 // The internal proxy↔admin config-sync channel uses an untyped HashMap in
 // `ConfigResponse.settings` — that's a separate WS protocol.
@@ -24,85 +26,101 @@ use crate::db::tenant::{Scoped, TenantConn};
 // TenantSettings — typed wire shape for GET/PATCH /api/v1/admin/settings
 // ---------------------------------------------------------------------------
 
-/// Typed per-tenant settings surface. Every field is `Option<T>` with `#[serde(default)]`
-/// so PATCH requests can carry partial updates and GET responses remain stable when new
-/// fields land.
-///
-/// Wire shape for both `GET /api/v1/admin/settings` and `PATCH /api/v1/admin/settings`.
-/// Partial updates are the norm — send only the fields you want to change.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+/// What a failing transform script does to the request it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptFailMode {
+    /// The request goes on without the script's change.
+    Open,
+    /// The request is refused.
+    Closed,
+}
+
+/// The tenant's settings as they apply: what it stored, over the built-in
+/// defaults. The wire shape of `GET /api/v1/admin/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TenantSettings {
     // --- Core feature flags ---
-    pub healing_enabled: Option<bool>,
-    pub debug_mode: Option<bool>,
-    pub audit_enabled: Option<bool>,
-    pub content_logging_enabled: Option<bool>,
-    pub sanitize_tool_names: Option<bool>,
+    pub healing_enabled: bool,
+    pub debug_mode: bool,
+    pub audit_enabled: bool,
+    pub content_logging_enabled: bool,
+    pub sanitize_tool_names: bool,
 
     // --- Runtime tuning ---
-    /// One of "error", "warn", "info", "debug".
-    pub log_level: Option<String>,
-    /// One of "open", "closed".
-    pub script_fail_mode: Option<String>,
-    pub stream_idle_timeout_secs: Option<u64>,
-    pub retention_days: Option<i64>,
+    pub log_level: LogLevel,
+    pub script_fail_mode: ScriptFailMode,
+    pub stream_idle_timeout_secs: u64,
+    pub retention_days: i64,
 
     // --- Agent configuration ---
-    pub agent_enabled: Option<bool>,
-    pub agent_interval_secs: Option<u64>,
-    pub agent_session_cooldown_mins: Option<i64>,
+    pub agent_enabled: bool,
+    pub agent_interval_secs: u64,
+    pub agent_session_cooldown_mins: i64,
     /// When true, the agent only runs analysis cycles whose current UTC
     /// hour falls inside `[agent_run_window_start_hour_utc,
     /// agent_run_window_end_hour_utc)`. Outside the window, cycles are
     /// skipped with a log line. Lets operators reserve agent load for
     /// off-hours on shared on-premise LLMs.
-    pub agent_run_window_enabled: Option<bool>,
+    pub agent_run_window_enabled: bool,
     /// Window start hour in UTC (0..=23 inclusive). When `start < end` the
     /// window is `[start, end)`; when `start > end` it wraps past midnight
     /// (`[start, 24) ∪ [0, end)`). `start == end` disables the window
     /// (treated as empty).
-    pub agent_run_window_start_hour_utc: Option<i32>,
+    pub agent_run_window_start_hour_utc: i32,
     /// Window end hour in UTC (0..=23 inclusive, exclusive bound). See
     /// `agent_run_window_start_hour_utc` for wrap-around semantics.
-    pub agent_run_window_end_hour_utc: Option<i32>,
+    pub agent_run_window_end_hour_utc: i32,
 
     // --- Default per-key budgets (RPM/TPM have no tenant default — unset = unlimited) ---
-    pub default_daily_budget: Option<f64>,
-    pub default_monthly_budget: Option<f64>,
+    pub default_daily_budget: f64,
+    pub default_monthly_budget: f64,
 
     // --- Org-total ceiling (the tenant's OWN cap, not a workspace default) ---
     /// Daily ceiling across every workspace in the tenant, in the tenant's
     /// accounting currency. `0` = uncapped.
     /// Distinct from `default_daily_budget`, which is only the value a
     /// workspace inherits when it sets none: this one caps the organisation.
-    pub tenant_daily_budget: Option<f64>,
+    pub tenant_daily_budget: f64,
     /// Monthly ceiling across every workspace in the tenant, in the tenant's
     /// accounting currency. `0` = uncapped.
-    pub tenant_monthly_budget: Option<f64>,
+    pub tenant_monthly_budget: f64,
     /// `"enforce"` (default) rejects a request once the org total is over cap;
     /// `"alert_only"` keeps accruing and still fires the crossing notification,
     /// without blocking.
-    pub tenant_budget_mode: Option<String>,
+    pub tenant_budget_mode: crate::limits::BudgetMode,
+    /// The percent of a budget (the organisation's, a workspace's, a member's,
+    /// a key's) from which it is "approaching": the notification, the
+    /// Dashboard's tile and the meters.
+    pub budget_alert_percent: u32,
 
     // --- Agent loop guard (the tenant default; a workspace may set its own) ---
     /// What the gateway does when a request's history repeats a tool-call
     /// cycle: `off`, `observe` (badge only), `nudge` (add a note to the
     /// request), `stop` (nudge, then refuse tool calls at
     /// `loop_guard_stop_at`).
-    pub loop_guard_mode: Option<streamscope_core::config::loop_guard::LoopGuardMode>,
+    pub loop_guard_mode: streamscope_core::config::loop_guard::LoopGuardMode,
     /// Repetitions of the cycle at which the note is added (≥ 2).
-    pub loop_guard_nudge_at: Option<u32>,
+    pub loop_guard_nudge_at: u32,
     /// Repetitions at which tool calls are refused (≥ `loop_guard_nudge_at` +
     /// 2, ≤ 50).
-    pub loop_guard_stop_at: Option<u32>,
+    pub loop_guard_stop_at: u32,
 
     // --- Media blob storage ---
-    pub media_blob_storage_enabled: Option<bool>,
-    pub media_blob_max_size_mb: Option<u64>,
+    pub media_blob_storage_enabled: bool,
+    pub media_blob_max_size_mb: u64,
 
     // --- Access ---
-    pub admin_group: Option<String>,
+    pub admin_group: String,
 
     // --- Public URLs (per-tenant override; SYSTEM-tenant row is the default) ---
     /// Public URL of the proxy gateway (scheme + host[:port], no trailing
@@ -124,14 +142,118 @@ pub struct TenantSettings {
     /// SvelteKit proxy at `admin_public_url`. Same layering rules as
     /// `proxy_public_url` (per-tenant override over SYSTEM default).
     pub api_public_url: Option<String>,
+}
 
-    // --- Structured sub-objects ---
-    /// Tool risk classification rules — stored as `{ rules: [ToolRule...] }`.
-    pub tool_rules: Option<ToolRulesConfig>,
+/// Body of `PATCH /api/v1/admin/settings`: each setting to change, under the
+/// name [`TenantSettings`] gives it. An absent one stays as it is; an explicit
+/// `null` clears the tenant's own value, back to the default.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTenantSettings {
+    // --- Core feature flags ---
+    pub healing_enabled: Option<bool>,
+    pub debug_mode: Option<bool>,
+    pub audit_enabled: Option<bool>,
+    pub content_logging_enabled: Option<bool>,
+    pub sanitize_tool_names: Option<bool>,
 
-    /// App registry — client detection patterns for incoming requests. The only
-    /// apps-edit surface: a full-array replace written to the `apps` table.
-    pub app_registry: Option<Vec<crate::routes::analytics::AppInfo>>,
+    // --- Runtime tuning ---
+    pub log_level: Option<LogLevel>,
+    pub script_fail_mode: Option<ScriptFailMode>,
+    pub stream_idle_timeout_secs: Option<u64>,
+    pub retention_days: Option<i64>,
+
+    // --- Agent configuration ---
+    pub agent_enabled: Option<bool>,
+    pub agent_interval_secs: Option<u64>,
+    pub agent_session_cooldown_mins: Option<i64>,
+    pub agent_run_window_enabled: Option<bool>,
+    pub agent_run_window_start_hour_utc: Option<i32>,
+    pub agent_run_window_end_hour_utc: Option<i32>,
+
+    // --- Default per-key budgets (RPM/TPM have no tenant default — unset = unlimited) ---
+    pub default_daily_budget: Option<f64>,
+    pub default_monthly_budget: Option<f64>,
+
+    // --- Org-total ceiling (the tenant's OWN cap, not a workspace default) ---
+    pub tenant_daily_budget: Option<f64>,
+    pub tenant_monthly_budget: Option<f64>,
+    pub tenant_budget_mode: Option<crate::limits::BudgetMode>,
+    pub budget_alert_percent: Option<u32>,
+
+    // --- Agent loop guard (the tenant default; a workspace may set its own) ---
+    pub loop_guard_mode: Option<streamscope_core::config::loop_guard::LoopGuardMode>,
+    pub loop_guard_nudge_at: Option<u32>,
+    pub loop_guard_stop_at: Option<u32>,
+
+    // --- Media blob storage ---
+    pub media_blob_storage_enabled: Option<bool>,
+    pub media_blob_max_size_mb: Option<u64>,
+
+    // --- Access ---
+    pub admin_group: Option<String>,
+
+    // --- Public URLs (per-tenant override; SYSTEM-tenant row is the default) ---
+    pub proxy_public_url: Option<String>,
+    pub admin_public_url: Option<String>,
+    pub api_public_url: Option<String>,
+}
+
+/// The numbers a setting accepts, both ends included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NumberRange {
+    pub min: i64,
+    pub max: i64,
+}
+
+impl NumberRange {
+    const fn new(min: i64, max: i64) -> Self {
+        Self { min, max }
+    }
+}
+
+macro_rules! setting_ranges {
+    ($($key:ident: $min:expr, $max:expr;)+) => {
+        /// What each bounded setting accepts, as the save checks it.
+        #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+        pub struct SettingRanges {
+            $(pub $key: NumberRange,)+
+        }
+
+        /// The one table of the bounds: the save refuses by it, the answer states it.
+        pub const SETTING_RANGES: SettingRanges = SettingRanges {
+            $($key: NumberRange::new($min, $max),)+
+        };
+
+        /// The first setting of a save outside its bounds.
+        fn out_of_range(payload: &UpdateTenantSettings) -> Option<String> {
+            $(
+                if let Some(value) = payload.$key {
+                    let range = SETTING_RANGES.$key;
+                    if !i64::try_from(value).is_ok_and(|v| (range.min..=range.max).contains(&v)) {
+                        return Some(format!(
+                            "{} must be between {} and {} (got {value})",
+                            stringify!($key), range.min, range.max
+                        ));
+                    }
+                }
+            )+
+            None
+        }
+    };
+}
+
+setting_ranges! {
+    // A gateway takes the stored value as it is, and 0 would cut every stream.
+    stream_idle_timeout_secs: 1, 86_400;
+    // Fewer days than one would purge everything; more overflow the purge's cutoff.
+    retention_days: 1, crate::retention::RETENTION_DAYS_MAX;
+    agent_interval_secs: 60, 2_592_000;
+    agent_session_cooldown_mins: 0, 525_600;
+    agent_run_window_start_hour_utc: 0, 23;
+    agent_run_window_end_hour_utc: 0, 23;
+    media_blob_max_size_mb: 1, 10_240;
+    budget_alert_percent: *crate::limits::BUDGET_ALERT_PERCENTS.start() as i64, *crate::limits::BUDGET_ALERT_PERCENTS.end() as i64;
 }
 
 /// Read-only effective values after layering tenant override over the SYSTEM
@@ -168,17 +290,11 @@ impl InheritedDefaults {
 pub struct GetSettingsResponse {
     #[serde(flatten)]
     pub settings: TenantSettings,
+    /// What each bounded number may be.
+    pub ranges: SettingRanges,
     pub inherited: InheritedDefaults,
     /// Read-only derived value — see [`InheritedDefaults::mcp_oauth_redirect_uri`].
     pub mcp_oauth_redirect_uri: Option<String>,
-}
-
-/// Container for the `tool_rules` setting — wraps the array of rules so
-/// future per-tenant knobs (e.g. rule ordering, disabled flags) have a place.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(default)]
-pub struct ToolRulesConfig {
-    pub rules: Vec<crate::routes::analytics::ToolRule>,
 }
 
 impl TenantSettings {
@@ -186,56 +302,49 @@ impl TenantSettings {
     /// `get_settings` so empty DB rows still yield a complete response.
     pub fn from_tenant_config(cfg: &streamscope_core::config::TenantConfig) -> Self {
         Self {
-            healing_enabled: Some(cfg.healing_enabled),
-            debug_mode: Some(cfg.debug_mode),
-            audit_enabled: Some(cfg.audit_enabled),
-            content_logging_enabled: Some(cfg.content_logging_enabled),
-            sanitize_tool_names: Some(cfg.sanitize_tool_names),
-            log_level: Some(cfg.log_level.clone()),
-            script_fail_mode: Some(cfg.script_fail_mode.clone()),
-            stream_idle_timeout_secs: Some(cfg.stream_idle_timeout_secs),
-            retention_days: Some(crate::retention::DEFAULT_RETENTION_DAYS),
-            agent_enabled: Some(false),
-            agent_interval_secs: Some(crate::agent::DEFAULT_AGENT_INTERVAL_SECS),
-            agent_session_cooldown_mins: Some(crate::agent::DEFAULT_AGENT_SESSION_COOLDOWN_MINS),
-            agent_run_window_enabled: Some(false),
-            agent_run_window_start_hour_utc: Some(22),
-            agent_run_window_end_hour_utc: Some(6),
-            default_daily_budget: Some(0.0),
-            default_monthly_budget: Some(0.0),
-            tenant_daily_budget: Some(0.0),
-            tenant_monthly_budget: Some(0.0),
-            tenant_budget_mode: Some("enforce".to_string()),
-            loop_guard_mode: Some(cfg.loop_guard.mode),
-            loop_guard_nudge_at: Some(cfg.loop_guard.nudge_at),
-            loop_guard_stop_at: Some(cfg.loop_guard.stop_at),
-            media_blob_storage_enabled: Some(cfg.media_blob_storage_enabled),
-            media_blob_max_size_mb: Some(cfg.media_blob_max_size_mb),
-            admin_group: Some(String::new()),
+            healing_enabled: cfg.healing_enabled,
+            debug_mode: cfg.debug_mode,
+            audit_enabled: cfg.audit_enabled,
+            content_logging_enabled: cfg.content_logging_enabled,
+            sanitize_tool_names: cfg.sanitize_tool_names,
+            log_level: LogLevel::Info,
+            script_fail_mode: match cfg.script_fail_mode() {
+                streamscope_core::scripting::ScriptFailMode::Open => ScriptFailMode::Open,
+                streamscope_core::scripting::ScriptFailMode::Closed => ScriptFailMode::Closed,
+            },
+            stream_idle_timeout_secs: cfg.stream_idle_timeout_secs,
+            retention_days: crate::retention::DEFAULT_RETENTION_DAYS,
+            agent_enabled: false,
+            agent_interval_secs: crate::agent::DEFAULT_AGENT_INTERVAL_SECS,
+            agent_session_cooldown_mins: crate::agent::DEFAULT_AGENT_SESSION_COOLDOWN_MINS,
+            agent_run_window_enabled: false,
+            agent_run_window_start_hour_utc: 22,
+            agent_run_window_end_hour_utc: 6,
+            default_daily_budget: 0.0,
+            default_monthly_budget: 0.0,
+            tenant_daily_budget: 0.0,
+            tenant_monthly_budget: 0.0,
+            tenant_budget_mode: crate::limits::BudgetMode::Enforce,
+            budget_alert_percent: crate::limits::DEFAULT_BUDGET_ALERT_PERCENT,
+            loop_guard_mode: cfg.loop_guard.mode,
+            loop_guard_nudge_at: cfg.loop_guard.nudge_at,
+            loop_guard_stop_at: cfg.loop_guard.stop_at,
+            media_blob_storage_enabled: cfg.media_blob_storage_enabled,
+            media_blob_max_size_mb: cfg.media_blob_max_size_mb,
+            admin_group: String::new(),
             proxy_public_url: None,
             admin_public_url: None,
             api_public_url: None,
-            // Defaults leave rules empty — the tenant seeder populates them
-            // from `seeds/tool-policy/rules.json` on first startup.
-            tool_rules: Some(ToolRulesConfig::default()),
-            app_registry: None,
         }
     }
 }
 
-/// The two collection settings: edited wholesale, with no override row to delete.
-const COLLECTION_SETTINGS: [&str; 2] = ["app_registry", "tool_rules"];
-
-/// The settings keys an explicit `null` clears: every scalar field of
-/// [`TenantSettings`], read from its serialized form (every field serializes,
-/// `null` included), minus the two collections that have no override row.
+/// The settings keys an explicit `null` clears: every field of
+/// [`UpdateTenantSettings`], read from its serialized form (every field
+/// serializes, `null` included).
 static CLEARABLE_SETTING_KEYS: std::sync::LazyLock<std::collections::HashSet<String>> =
-    std::sync::LazyLock::new(|| match serde_json::to_value(TenantSettings::default()) {
-        Ok(serde_json::Value::Object(m)) => m
-            .into_iter()
-            .map(|(k, _)| k)
-            .filter(|k| !COLLECTION_SETTINGS.contains(&k.as_str()))
-            .collect(),
+    std::sync::LazyLock::new(|| match serde_json::to_value(UpdateTenantSettings::default()) {
+        Ok(serde_json::Value::Object(m)) => m.into_iter().map(|(k, _)| k).collect(),
         _ => std::collections::HashSet::new(),
     });
 
@@ -243,7 +352,7 @@ static CLEARABLE_SETTING_KEYS: std::sync::LazyLock<std::collections::HashSet<Str
 /// none of its keys, or all three — set and valid together, or all `null`.
 fn loop_guard_save(
     raw: &serde_json::Map<String, serde_json::Value>,
-    payload: &TenantSettings,
+    payload: &UpdateTenantSettings,
 ) -> Result<(), &'static str> {
     let named = crate::limits::LOOP_GUARD_KEYS.iter().filter(|k| raw.contains_key(**k)).count();
     if named == 0 {
@@ -259,6 +368,16 @@ fn loop_guard_save(
         }
         _ => Err("its mode and two thresholds are all set, or all null"),
     }
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_settings, update_settings))
+        .routes(routes!(get_db_stats))
+        // Maintenance — housekeeping verbs
+        .routes(routes!(trigger_purge))
+        .routes(routes!(wipe_audit_sessions))
 }
 
 #[cfg(test)]
@@ -279,25 +398,58 @@ mod db_stats_tests {
 mod tenant_settings_tests {
     use super::*;
 
-    /// Every field the published schema names is clearable or one of the two
-    /// collections. A field hidden from the serialized form (a
-    /// `skip_serializing_if`) would otherwise make its `null` a silent no-op.
+    /// The write names every setting the answer has, and each can be cleared. A
+    /// field hidden from the serialized form (a `skip_serializing_if`) would
+    /// otherwise make its `null` a silent no-op.
     #[test]
-    fn every_scalar_setting_in_the_schema_can_be_cleared() {
+    fn every_setting_answered_can_be_written_and_cleared() {
         use utoipa::PartialSchema;
-        let schema = serde_json::to_value(TenantSettings::schema()).expect("schema serialises");
-        let mut documented: Vec<String> = schema["properties"]
-            .as_object()
-            .expect("TenantSettings has properties")
-            .keys()
-            .filter(|k| !COLLECTION_SETTINGS.contains(&k.as_str()))
-            .cloned()
-            .collect();
+        let names = |schema: serde_json::Value| {
+            let mut names: Vec<String> = schema["properties"].as_object().expect("properties").keys().cloned().collect();
+            names.sort();
+            names
+        };
+        let answered = names(serde_json::to_value(TenantSettings::schema()).expect("schema serialises"));
         let mut clearable: Vec<String> = CLEARABLE_SETTING_KEYS.iter().cloned().collect();
-        documented.sort();
         clearable.sort();
         assert!(clearable.len() > 20, "only {} clearable keys", clearable.len());
-        assert_eq!(documented, clearable);
+        assert_eq!(answered, clearable);
+    }
+
+    /// Both ends of every bound, and one past each.
+    #[test]
+    fn a_number_outside_its_bounds_is_refused() {
+        let ranges = serde_json::to_value(SETTING_RANGES).expect("serialises");
+        for (key, range) in ranges.as_object().expect("an object") {
+            let (min, max) = (range["min"].as_i64().expect("min"), range["max"].as_i64().expect("max"));
+            let refused = |v: i64| match serde_json::from_value::<UpdateTenantSettings>(serde_json::json!({ key: v })) {
+                Ok(payload) => out_of_range(&payload),
+                // An unsigned setting does not even read a negative number.
+                Err(e) => Some(e.to_string()),
+            };
+            assert_eq!(refused(min), None, "{key}");
+            assert_eq!(refused(max), None, "{key}");
+            assert!(refused(min - 1).is_some(), "{key} accepts {}", min - 1);
+            assert!(refused(max + 1).is_some_and(|m| m.contains(key.as_str())), "{key} accepts {}", max + 1);
+        }
+        assert_eq!(out_of_range(&UpdateTenantSettings::default()), None);
+    }
+
+    /// The defaults a tenant starts with are values it could save.
+    #[test]
+    fn the_defaults_are_inside_their_bounds() {
+        let defaults = TenantSettings::from_tenant_config(&streamscope_core::config::TenantConfig::default());
+        let save: UpdateTenantSettings =
+            serde_json::from_value(serde_json::to_value(defaults).expect("serialises")).expect("a save");
+        assert_eq!(out_of_range(&save), None);
+    }
+
+    /// A name that is no setting is refused, never dropped without a word.
+    #[test]
+    fn an_unknown_setting_is_refused() {
+        for body in [serde_json::json!({ "app_registry": [] }), serde_json::json!({ "log_level": "spam" })] {
+            assert!(serde_json::from_value::<UpdateTenantSettings>(body.clone()).is_err(), "{body}");
+        }
     }
 
     /// Ensure TenantSettings round-trips: default TenantConfig → TenantSettings →
@@ -314,17 +466,16 @@ mod tenant_settings_tests {
         assert_eq!(json, json_again, "round-trip drift detected in TenantSettings");
     }
 
-    /// An empty JSON object must deserialize successfully thanks to `#[serde(default)]`
-    /// — critical so PATCH requests can carry partial updates.
+    /// A save names only what it changes: an empty one is valid.
     #[test]
     fn partial_update_deserializes() {
         let empty = serde_json::json!({});
-        let partial: TenantSettings = serde_json::from_value(empty).expect("empty payload ok");
+        let partial: UpdateTenantSettings = serde_json::from_value(empty).expect("empty payload ok");
         assert!(partial.healing_enabled.is_none());
         let some = serde_json::json!({ "healing_enabled": true, "log_level": "debug" });
-        let partial: TenantSettings = serde_json::from_value(some).expect("partial payload ok");
+        let partial: UpdateTenantSettings = serde_json::from_value(some).expect("partial payload ok");
         assert_eq!(partial.healing_enabled, Some(true));
-        assert_eq!(partial.log_level.as_deref(), Some("debug"));
+        assert_eq!(partial.log_level, Some(LogLevel::Debug));
         assert!(partial.debug_mode.is_none());
     }
 
@@ -332,7 +483,7 @@ mod tenant_settings_tests {
     #[test]
     fn a_loop_guard_save_names_all_three_keys_or_none() {
         let save = |body: serde_json::Value| {
-            let payload: TenantSettings = serde_json::from_value(body.clone()).expect("body");
+            let payload: UpdateTenantSettings = serde_json::from_value(body.clone()).expect("body");
             loop_guard_save(body.as_object().expect("object"), &payload)
         };
         assert_eq!(save(serde_json::json!({})), Ok(()));
@@ -365,7 +516,7 @@ mod tenant_settings_tests {
             "admin_public_url": "https://admin.example.com",
             "api_public_url": "https://api.example.com",
         });
-        let parsed: TenantSettings = serde_json::from_value(payload).expect("deserialize");
+        let parsed: UpdateTenantSettings = serde_json::from_value(payload).expect("deserialize");
         assert_eq!(parsed.proxy_public_url.as_deref(), Some("https://gw.example.com"));
         assert_eq!(parsed.admin_public_url.as_deref(), Some("https://admin.example.com"));
         assert_eq!(parsed.api_public_url.as_deref(), Some("https://api.example.com"));
@@ -457,7 +608,7 @@ pub struct DbStatsResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings",
+    path = "/settings",
     tag = "Settings",
     responses(
         (status = 200, description = "Current tenant settings", body = GetSettingsResponse),
@@ -470,12 +621,12 @@ pub async fn get_settings(
     State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
 ) -> Result<Json<GetSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let settings = load_merged_settings(db.conn(), tenant_id).await?;
     drop(db);
     let inherited = load_inherited_defaults(&state.db, tenant_id).await?;
     let mcp_oauth_redirect_uri = inherited.mcp_oauth_redirect_uri();
-    Ok(Json(GetSettingsResponse { settings, inherited, mcp_oauth_redirect_uri }))
+    Ok(Json(GetSettingsResponse { settings, ranges: SETTING_RANGES, inherited, mcp_oauth_redirect_uri }))
 }
 
 /// Build the read-only `inherited` block on the settings GET. Each field is
@@ -483,7 +634,7 @@ pub async fn get_settings(
 /// `system_settings` key. `None` means *neither* layer is configured.
 pub(crate) async fn load_inherited_defaults(
     pool: &crate::db::Db,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<InheritedDefaults, ApiError> {
     use crate::tenant_public_url::{try_resolve_public_url, PublicUrlKey};
     Ok(InheritedDefaults {
@@ -505,7 +656,7 @@ pub(crate) async fn load_inherited_defaults(
 /// settings page offline.
 async fn load_merged_settings(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
 ) -> Result<TenantSettings, ApiError> {
     let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
         // Admin-only keys (internal bookkeeping, secrets) never round-trip
@@ -513,7 +664,7 @@ async fn load_merged_settings(
         "SELECT key, value FROM system_settings \
           WHERE tenant_id = $1 AND NOT config_admin_only_setting(key) ORDER BY key",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
@@ -550,29 +701,26 @@ async fn load_merged_settings(
             tracing::error!("failed to project TenantSettings from defaults: {e}");
             ApiError::internal("internal error")
         })?;
-    // The app registry lives in the `apps` table now, not a `system_settings`
-    // row; surface the live (non-suppressed) set so the GET reflects current
-    // state (the PATCH round-trips through it).
-    settings.app_registry = Some(crate::routes::analytics::load_apps_snapshot(conn, tenant_id).await);
     // The agent loop guard as the gateways run it: a stored combination that
     // fails validation runs the built-in default whole, and is shown so.
     let guard = crate::limits::load_tenant_loop_guard(conn).await.map_err(|e| {
         tracing::error!("failed to load the agent loop guard: {e}");
         ApiError::internal("internal error")
     })?;
-    settings.loop_guard_mode = Some(guard.mode);
-    settings.loop_guard_nudge_at = Some(guard.nudge_at);
-    settings.loop_guard_stop_at = Some(guard.stop_at);
+    settings.loop_guard_mode = guard.mode;
+    settings.loop_guard_nudge_at = guard.nudge_at;
+    settings.loop_guard_stop_at = guard.stop_at;
     Ok(settings)
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/settings",
+    path = "/settings",
     tag = "Settings",
-    request_body = TenantSettings,
+    request_body = UpdateTenantSettings,
     responses(
         (status = 200, description = "Settings updated", body = GetSettingsResponse),
+        (status = 400, description = "An unknown setting, or a value it does not accept", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -584,107 +732,48 @@ pub async fn update_settings(
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<GetSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // Effective settings before the write, for the audit before/after diff
     // (secret-shaped fields are scrubbed centrally by the audit middleware).
     let before_settings = load_merged_settings(db.conn(), tenant_id).await.ok();
 
-    // Validate the body against the typed shape — keep the raw JSON map
-    // around afterwards so we can distinguish "key absent" (no-op) from
-    // "key explicitly null" (DELETE the override row, fall back to the
-    // SYSTEM default). The serde-derived `Option<T>` projection collapses
-    // both into `None`.
-    let payload: TenantSettings = serde_json::from_value(raw.clone())
-        .map_err(|e| ApiError::bad_request(format!("invalid settings body: {e}")))?;
+    // The raw JSON map is kept beside the typed body: it tells "key absent"
+    // (no-op) from "key explicitly null" (the stored value is deleted, and the
+    // default applies again). `Option<T>` reads both as `None`.
     let raw_map: &serde_json::Map<String, serde_json::Value> = match &raw {
         serde_json::Value::Object(m) => m,
         _ => return Err(ApiError::bad_request("settings body must be a JSON object")),
     };
-
-    // tool_rules has a dedicated CRUD surface at /api/v1/admin/tool-rules.
-    // Accepting it here would create two write paths over the same storage — reject
-    // with a code the UI can branch on.
-    if payload.tool_rules.is_some() {
+    // The rules are a collection of their own, not a setting: two write paths
+    // over the same rows would each miss what the other wrote.
+    if raw_map.contains_key("tool_rules") {
         return Err(ApiError::bad_request(
             "tool_rules is managed at /api/v1/admin/tool-rules — per-rule CRUD only",
         )
         .code(super::ApiErrorCode::ToolRiskConfigReadOnly));
     }
-
-    // Constrained-enum settings: reject unknown values up-front so a typo
-    // never makes it into `system_settings`. The pipeline still falls back
-    // safely (unknown fail-mode → Open, unknown log-level → ignored), but
-    // surfacing the error to the UI is strictly better than silent fallback.
-    if let Some(v) = raw_map.get("script_fail_mode")
-        && !v.is_null()
-    {
-        let s = v.as_str().ok_or_else(|| {
-            ApiError::bad_request("script_fail_mode must be a string")
-                .code(super::ApiErrorCode::SettingInvalid)
-        })?;
-        if !matches!(s, "open" | "closed") {
-            return Err(ApiError::bad_request(format!(
-                "script_fail_mode must be 'open' or 'closed' (got '{s}')"
-            ))
-            .code(super::ApiErrorCode::SettingInvalid));
-        }
+    let payload: UpdateTenantSettings = serde_json::from_value(raw.clone()).map_err(|e| {
+        ApiError::bad_request(format!("invalid settings body: {e}")).code(super::ApiErrorCode::SettingInvalid)
+    })?;
+    if let Some(reason) = out_of_range(&payload) {
+        return Err(ApiError::bad_request(reason).code(super::ApiErrorCode::SettingInvalid));
     }
-    if let Some(v) = raw_map.get("log_level")
-        && !v.is_null()
-    {
-        let s = v.as_str().ok_or_else(|| {
-            ApiError::bad_request("log_level must be a string")
-                .code(super::ApiErrorCode::SettingInvalid)
-        })?;
-        if !matches!(s, "error" | "warn" | "info" | "debug") {
-            return Err(ApiError::bad_request(format!(
-                "log_level must be one of 'error', 'warn', 'info', 'debug' (got '{s}')"
-            ))
-            .code(super::ApiErrorCode::SettingInvalid));
-        }
-    }
-
-    if let Some(v) = raw_map.get("tenant_budget_mode")
-        && !v.is_null()
-    {
-        let s = v.as_str().ok_or_else(|| {
-            ApiError::bad_request("tenant_budget_mode must be a string")
-                .code(super::ApiErrorCode::SettingInvalid)
-        })?;
-        if !matches!(s, "enforce" | "alert_only") {
-            return Err(ApiError::bad_request(format!(
-                "tenant_budget_mode must be 'enforce' or 'alert_only' (got '{s}')"
-            ))
-            .code(super::ApiErrorCode::SettingInvalid));
-        }
-    }
-    // A negative ceiling would read as "uncapped" (enforcement gates on
+    // A negative budget would read as "uncapped" (enforcement gates on
     // `> 0`), which is not what an operator typing one means.
-    for key in ["tenant_daily_budget", "tenant_monthly_budget"] {
-        if let Some(v) = raw_map.get(key)
-            && !v.is_null()
-            && v.as_f64().is_none_or(|n| n < 0.0)
-        {
+    for (key, budget) in [
+        ("tenant_daily_budget", payload.tenant_daily_budget),
+        ("tenant_monthly_budget", payload.tenant_monthly_budget),
+        ("default_daily_budget", payload.default_daily_budget),
+        ("default_monthly_budget", payload.default_monthly_budget),
+    ] {
+        if budget.is_some_and(|n| n < 0.0) {
             return Err(ApiError::bad_request(format!(
-                "{key} must be a non-negative number of USD (0 = uncapped)"
+                "{key} must not be negative (0 = uncapped)"
             ))
             .code(super::ApiErrorCode::SettingInvalid));
         }
     }
-    // A window of zero or fewer days would purge everything (the retention read
-    // ignores one, so storing it would show a value that does not apply), and
-    // one past `RETENTION_DAYS_MAX` overflows the purge's cutoff date.
-    if let Some(days) = payload.retention_days
-        && !(1..=crate::retention::RETENTION_DAYS_MAX).contains(&days)
-    {
-        return Err(ApiError::bad_request(format!(
-            "retention_days must be between 1 and {} (got {days})",
-            crate::retention::RETENTION_DAYS_MAX
-        ))
-        .code(super::ApiErrorCode::SettingInvalid));
-    }
-
     // The agent loop guard's three keys are one setting, saved whole: all
     // three set (validated together) or all three `null` (cleared together,
     // back to the built-in default). A save never merges over what is stored,
@@ -696,9 +785,8 @@ pub async fn update_settings(
     // SYSTEM-tenant write guard: SYSTEM never proxies traffic, so most
     // per-tenant settings are no-ops there. Reject any key outside the
     // SYSTEM-meaningful allowlist (platform-default URLs + log_level).
-    // Runs after enum validation so a SYSTEM admin sending a malformed
-    // enum still gets the specific `SettingInvalid` code.
-    if tenant_id == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
+    // Runs after the value checks, so a malformed value gets its own code.
+    if tenant_id == TenantId::SYSTEM {
         const SYSTEM_ALLOWED: &[&str] = &[
             "proxy_public_url",
             "admin_public_url",
@@ -718,8 +806,7 @@ pub async fn update_settings(
 
     // Explicit `null` on a scalar key clears the tenant's override (deletes the
     // row), so the setting reads its built-in default again — the public URLs
-    // inherit the SYSTEM tenant's. Only keys of the typed shape qualify, never
-    // the two collections, which have no override row.
+    // inherit the SYSTEM tenant's.
     let clears: Vec<&String> = raw_map
         .iter()
         .filter(|(k, v)| v.is_null() && CLEARABLE_SETTING_KEYS.contains(k.as_str()))
@@ -753,19 +840,16 @@ pub async fn update_settings(
     // Project the partial struct to a flat key → value map. Skip None — that's
     // how PATCH-style partial updates thread through. (Clears are handled
     // separately via DELETE below.)
-    let mut payload_map: serde_json::Map<String, serde_json::Value> = match serde_json::to_value(&payload) {
+    let payload_map: serde_json::Map<String, serde_json::Value> = match serde_json::to_value(&payload) {
         Ok(serde_json::Value::Object(map)) => map.into_iter()
             .filter(|(_, v)| !v.is_null())
             .collect(),
         _ => serde_json::Map::new(),
     };
 
-    // Apply the writes in one transaction. Most keys are replaced wholesale from
-    // the typed payload (last-write-wins is correct PATCH semantics) into their
-    // `system_settings` row. The `app_registry` payload is the one collection
-    // still edited through this surface — a full-array replace written to the
-    // per-row `apps` table (suppressed-aware), so it is pulled out of the generic
-    // key loop. No blob lock is needed: per-row tables don't share a JSON row.
+    // Apply the writes in one transaction. Each key is replaced wholesale from
+    // the typed payload (last-write-wins is correct PATCH semantics) into its
+    // `system_settings` row.
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("begin settings tx: {e}");
         ApiError::internal("failed to update settings")
@@ -791,14 +875,6 @@ pub async fn update_settings(
         None
     };
 
-    // Route the app registry to the `apps` table, then drop it from the generic
-    // key loop below so no stale `system_settings` blob row is written.
-    if let Some(apps_value) = payload_map.remove("app_registry") {
-        let apps: Vec<crate::routes::analytics::AppInfo> = serde_json::from_value(apps_value)
-            .map_err(|e| ApiError::bad_request(format!("invalid app_registry: {e}")))?;
-        crate::routes::analytics::replace_apps(&mut tx, tenant_id, &apps).await?;
-    }
-
     // Clears: delete the override row, so the next read falls back to the
     // default.
     for key in &clears {
@@ -806,7 +882,7 @@ pub async fn update_settings(
             "DELETE FROM system_settings WHERE key = $1 AND tenant_id = $2",
         )
         .bind(key)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -819,16 +895,14 @@ pub async fn update_settings(
     // (log_level, *_budget, *_public_url, feature flags, …) replaced wholesale
     // from the typed payload — last-write-wins PATCH semantics, never a
     // read-modify-write of a shared document, so a full replace cannot lose an
-    // update. The collection settings that used to ride this loop (app_registry,
-    // expert_prompt_snippets) are per-row tables now (app_registry is pulled out
-    // above).
+    // update. A collection is a table of its own, with its own routes.
     for (key, value) in &payload_map {
         sqlx::query(
             "INSERT INTO system_settings (key, tenant_id, value, updated_at) VALUES ($1, $2, $3, now())
              ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
         )
         .bind(key)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(value)
         .execute(&mut *tx)
         .await
@@ -859,12 +933,12 @@ pub async fn update_settings(
     audit_sink.record(before_settings.as_ref(), Some(&settings));
 
     let mcp_oauth_redirect_uri = inherited.mcp_oauth_redirect_uri();
-    Ok(Json(GetSettingsResponse { settings, inherited, mcp_oauth_redirect_uri }))
+    Ok(Json(GetSettingsResponse { settings, ranges: SETTING_RANGES, inherited, mcp_oauth_redirect_uri }))
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/maintenance/purge-audit",
+    path = "/maintenance/purge-audit",
     tag = "Settings",
     responses(
         (status = 200, description = "Purge completed", body = PurgeResponse),
@@ -896,7 +970,7 @@ pub struct PurgeResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/db-stats",
+    path = "/settings/db-stats",
     tag = "Settings",
     responses(
         (status = 200, description = "Database statistics: this organisation's deduplication, and for the platform (the SYSTEM organisation) the whole database's storage", body = DbStatsResponse),
@@ -1089,7 +1163,7 @@ async fn platform_storage(state: &AdminState) -> Result<PlatformStorage, ApiErro
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/maintenance/wipe-sessions",
+    path = "/maintenance/wipe-sessions",
     tag = "Settings",
     responses(
         (status = 200, description = "Audit and session data wiped", body = WipeResponse),
@@ -1115,7 +1189,8 @@ pub async fn wipe_audit_sessions(
     // Every content store (messages, tool sets, system prompts, history chunks,
     // media blobs), then the notifications, which quote what was found in a
     // session, and the sessions — a session's message membership goes with its
-    // session.
+    // session. Whose each A2A task and context is stays (`a2a_owned_ids`): it holds no
+    // content, and without it what an agent still keeps would be free to take.
     crate::content_store::purge::wipe(&mut tx).await.map_err(db_err)?;
     for sql in [
         "DELETE FROM notifications",

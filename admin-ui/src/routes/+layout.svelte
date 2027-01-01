@@ -5,6 +5,7 @@
   import ToastHost from '#lib/components/ToastHost.svelte';
   import NavigationProgress from '#lib/components/NavigationProgress.svelte';
   import HydrationGate from '#lib/components/HydrationGate.svelte';
+  import AskHost from '#lib/components/AskHost.svelte';
   import UnsavedGuard from '#lib/components/UnsavedGuard.svelte';
 
   let { children } = $props();
@@ -13,6 +14,7 @@
 <ToastHost />
 <NavigationProgress />
 <UnsavedGuard />
+<AskHost />
 
 <!-- Top-level shell: global toast host + page background. Authenticated chrome
      (sidebar/header) lives in the per-tenant layouts (t/[slug], portal/t/[slug]);

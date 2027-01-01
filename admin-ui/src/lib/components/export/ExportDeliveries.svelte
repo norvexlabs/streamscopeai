@@ -1,7 +1,6 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   /** What was sent, what waits, and what failed. */
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -11,8 +10,12 @@
   import { formatDateTime, formatTimeAgo } from '#lib/formatters.js';
   import { LEVELS, TRIGGERS } from '#lib/exportRules.js';
   import Pagination from '#lib/components/Pagination.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import FilterField from '#lib/components/filter/FilterField.svelte';
+  import type { IconName, Tone } from '#lib/icons.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import type { components } from '#lib/generated/api-types.js';
 
@@ -29,13 +32,12 @@
 
   async function load() {
     const gen = ++loadGen;
-    loading = true;
     const { data, error: err } = await adminApi.GET('/api/v1/admin/export/deliveries', {
       params: { query: { state: state_ || undefined, limit: pager.limit, offset: pager.offset } },
     });
     if (gen !== loadGen) return;
     loading = false;
-    error = err ? extractError(err, m.export_deliveries_failed()) : '';
+    error = err ? extractError(err) : '';
     if (data) {
       list = data.items;
       pager.absorbOffset(data);
@@ -45,6 +47,9 @@
 
   function filter() {
     pager.reset();
+    list = [];
+    loading = true;
+    error = '';
     void load();
   }
 
@@ -55,15 +60,10 @@
     await load();
   }
 
-  const colour: Record<State, string> = {
-    waiting: 'bg-(--info-bg) text-(--info-text) border-(--info-border)',
-    sent: 'bg-(--success-bg) text-(--tag-teal-text) border-(--success-border)',
-    failed: 'bg-(--error-bg) text-(--error-text) border-(--error-border)',
-  };
-  const STATE_TEXT: Record<State, () => string> = {
-    waiting: m.export_state_waiting,
-    sent: m.export_state_sent,
-    failed: m.export_state_failed,
+  const STATE: Record<State, { label: string; icon: IconName; tone: Tone }> = {
+    waiting: { label: m.export_state_waiting(), icon: 'clock', tone: 'info' },
+    sent: { label: m.export_state_sent(), icon: 'checkCircle', tone: 'success' },
+    failed: { label: m.export_state_failed(), icon: 'blocked', tone: 'error' },
   };
   function sentText(d: Delivery): string {
     const when = formatTimeAgo(d.sent_at);
@@ -79,44 +79,41 @@
     d.event_trigger ? m.export_delivery_event({ trigger: TRIGGERS.find((t) => t.value === d.event_trigger)?.label.toLowerCase() ?? d.event_trigger }) : m.common_session();
 </script>
 
-<div class="mb-4">
-  <SelectInput bind:value={state_} onchange={filter} fluid={false} aria-label={m.export_state()}>
-    <option value="">{m.export_state_every()}</option>
-    <option value="waiting">{m.export_state_waiting_cap()}</option>
-    <option value="sent">{m.export_state_sent_cap()}</option>
-    <option value="failed">{m.common_failed()}</option>
-  </SelectInput>
-</div>
+<FilterBar class="mb-3">
+  <FilterField label={m.export_state()} class="min-w-36">
+    <SelectInput bind:value={state_} onchange={filter}>
+      <option value="">{m.export_state_every()}</option>
+      <option value="waiting">{m.export_state_waiting_cap()}</option>
+      <option value="sent">{m.export_state_sent_cap()}</option>
+      <option value="failed">{m.common_failed()}</option>
+    </SelectInput>
+  </FilterField>
+</FilterBar>
 
-<div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
-  {#if loading && list.length === 0}
-    <div class="px-4 py-3"><Skeleton variant="row" /></div>
-  {:else if error}
-    <FormError message={error} class="mx-4 my-3" />
-  {:else if list.length === 0}
-    <EmptyState title={m.export_deliveries_empty()} body={m.export_deliveries_empty_body()} />
-  {:else}
-    <div class="divide-y divide-(--border)">
-      {#each list as d (d.id)}
-        <div class="px-4 py-3 flex items-center justify-between gap-4" data-testid="export-delivery-row">
-          <div class="min-w-0 text-xs text-(--text-secondary)">
-            <p class="text-sm text-(--text-primary)">
-              <span class="px-1.5 py-0.5 mr-1 text-[10px] rounded-sm border {colour[d.state]}">{STATE_TEXT[d.state]()}</span>
-              {what(d)} → {d.destination_name}
-            </p>
-            <p>
-              <a href={thref(slug, `/sessions/${d.session_id}`)} class="text-(--accent) hover:underline font-mono">{d.session_id.slice(0, 8)}</a>
-              {#if d.sent_at}· {sentText(d)}{/if}
-              {#if d.state === 'waiting' && d.due_at}· {dueText(d)}{/if}
-            </p>
-            {#if d.last_error}<p class="text-(--error)">{d.last_error}{#if d.attempts > 1}&nbsp;{m.export_tries({ count: d.attempts })}{/if}</p>{/if}
-          </div>
-          {#if d.state === 'failed'}
-            <button onclick={() => retry(d)} class="text-xs text-(--accent) hover:underline shrink-0">{m.export_retry()}</button>
-          {/if}
-        </div>
-      {/each}
-    </div>
-  {/if}
-</div>
-<Pagination state={pager} onchange={load} itemsShown={list.length} />
+<ListCard
+  {loading}
+  {error}
+  errorTitle={m.export_deliveries_failed()}
+  onretry={() => void load()}
+  empty={list.length === 0}
+  emptyTitle={m.export_deliveries_empty()}
+  emptyBody={m.export_deliveries_empty_body()}
+>
+  {#each list as d (d.id)}
+    <ListRow testid="export-delivery-row" name={`${what(d)} → ${d.destination_name}`}>
+      {#snippet badges()}<StatusChip {...STATE[d.state]} status={d.state} />{/snippet}
+      {#snippet about()}
+        <p class="mt-0.5 text-xs text-(--text-secondary)">
+          <a href={thref(slug, `/sessions/${d.session_id}`)} class="text-(--accent) hover:underline font-mono">{d.session_id.slice(0, 8)}</a>
+          {#if d.sent_at}· {sentText(d)}{/if}
+          {#if d.state === 'waiting' && d.due_at}· {dueText(d)}{/if}
+        </p>
+        {#if d.last_error}<p class="mt-0.5 text-xs wrap-break-word text-(--error-text)">{d.last_error}{#if d.attempts > 1}&nbsp;{m.export_tries({ count: d.attempts })}{/if}</p>{/if}
+      {/snippet}
+      {#snippet actions()}
+        {#if d.state === 'failed'}<button type="button" onclick={() => void retry(d)} class="text-xs text-(--accent) hover:underline">{m.export_retry()}</button>{/if}
+      {/snippet}
+    </ListRow>
+  {/each}
+</ListCard>
+{#if !error}<Pagination state={pager} onchange={load} itemsShown={list.length} />{/if}

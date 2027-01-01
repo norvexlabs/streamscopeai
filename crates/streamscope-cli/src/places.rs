@@ -36,7 +36,7 @@ impl Place {
 fn with_global(scope: ManifestScope) -> Vec<ManifestScope> {
     match scope {
         ManifestScope::Global => vec![ManifestScope::Global],
-        project => vec![project, ManifestScope::Global],
+        project @ ManifestScope::Project(_) => vec![project, ManifestScope::Global],
     }
 }
 

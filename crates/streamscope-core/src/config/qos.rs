@@ -16,6 +16,8 @@ use std::collections::{BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ids::{QosClassId, WorkspaceId};
+
 /// How an upstream engine expresses a class, if it can.
 ///
 /// An explicit opt-in per server, because it must match how the engine was
@@ -78,6 +80,12 @@ pub struct QosClass {
     pub queue_ttl_ms: Option<u32>,
 }
 
+impl QosClass {
+    pub fn typed_id(&self) -> QosClassId {
+        QosClassId::new(self.id)
+    }
+}
+
 /// A tenant's classes and the per-workspace choices that select them.
 ///
 /// Every field defaults: an empty table means no request has a class and the
@@ -123,12 +131,12 @@ impl QosTable {
     /// falls back to the workspace, then the tenant default.
     pub fn effective_class(
         &self,
-        workspace_id: Uuid,
-        key_class: Option<Uuid>,
+        workspace_id: WorkspaceId,
+        key_class: Option<QosClassId>,
         elevated: bool,
     ) -> Option<&QosClass> {
-        let workspace = self.workspace_class(workspace_id);
-        let Some(key_class) = key_class.and_then(|id| self.classes.get(&id)) else {
+        let workspace = self.workspace_class(workspace_id.uuid());
+        let Some(key_class) = key_class.and_then(|id| self.classes.get(&id.uuid())) else {
             return workspace;
         };
         match workspace {
@@ -158,9 +166,9 @@ impl QosTable {
 
     /// Whether a route target may serve this class. A target that names no
     /// class accepts all of them.
-    pub fn route_accepts(&self, route_id: Uuid, class_id: Uuid) -> bool {
+    pub fn route_accepts(&self, route_id: Uuid, class_id: QosClassId) -> bool {
         match self.route_classes.get(&route_id) {
-            Some(allowed) => allowed.contains(&class_id),
+            Some(allowed) => allowed.contains(&class_id.uuid()),
             None => true,
         }
     }
@@ -223,7 +231,7 @@ mod tests {
         t.classes.insert(sibling_id, sibling);
         let ws = Uuid::new_v4();
         t.workspace_class.insert(ws, s);
-        assert_eq!(t.effective_class(ws, Some(sibling_id), false).map(|c| c.id), Some(sibling_id));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(sibling_id)), false).map(|c| c.id), Some(sibling_id));
     }
 
     #[test]
@@ -256,7 +264,7 @@ mod tests {
         let (mut t, i, _, b) = table();
         let ws = Uuid::new_v4();
         t.workspace_class.insert(ws, i);
-        assert_eq!(t.effective_class(ws, Some(b), false).map(|c| c.id), Some(b));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(b)), false).map(|c| c.id), Some(b));
     }
 
     #[test]
@@ -266,7 +274,7 @@ mod tests {
         t.workspace_class.insert(ws, s);
         // The key names the more important class; without the elevation bit the
         // workspace's class is what the request runs as.
-        assert_eq!(t.effective_class(ws, Some(i), false).map(|c| c.id), Some(s));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(i)), false).map(|c| c.id), Some(s));
     }
 
     #[test]
@@ -274,7 +282,7 @@ mod tests {
         let (mut t, i, s, _) = table();
         let ws = Uuid::new_v4();
         t.workspace_class.insert(ws, s);
-        assert_eq!(t.effective_class(ws, Some(i), true).map(|c| c.id), Some(i));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(i)), true).map(|c| c.id), Some(i));
     }
 
     #[test]
@@ -283,13 +291,13 @@ mod tests {
         let ws = Uuid::new_v4();
         t.workspace_class.insert(ws, b);
         t.classes.remove(&s);
-        assert_eq!(t.effective_class(ws, Some(s), true).map(|c| c.id), Some(b));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(s)), true).map(|c| c.id), Some(b));
     }
 
     #[test]
     fn an_empty_table_gives_no_request_a_class() {
         let t = QosTable::default();
-        assert_eq!(t.effective_class(Uuid::new_v4(), None, false), None);
+        assert_eq!(t.effective_class(WorkspaceId::new(Uuid::new_v4()), None, false), None);
     }
 
     #[test]
@@ -298,17 +306,17 @@ mod tests {
         // the tenant default — not "unranked", which would let any key through.
         let (t, i, s, _) = table();
         let ws = Uuid::new_v4();
-        assert_eq!(t.effective_class(ws, Some(i), false).map(|c| c.id), Some(s));
+        assert_eq!(t.effective_class(WorkspaceId::new(ws), Some(QosClassId::new(i)), false).map(|c| c.id), Some(s));
     }
 
     #[test]
     fn a_route_target_accepts_every_class_until_it_names_one() {
         let (mut t, i, s, _) = table();
         let route = Uuid::new_v4();
-        assert!(t.route_accepts(route, i));
+        assert!(t.route_accepts(route, QosClassId::new(i)));
         t.route_classes.insert(route, vec![i]);
-        assert!(t.route_accepts(route, i));
-        assert!(!t.route_accepts(route, s));
+        assert!(t.route_accepts(route, QosClassId::new(i)));
+        assert!(!t.route_accepts(route, QosClassId::new(s)));
     }
 
     #[test]

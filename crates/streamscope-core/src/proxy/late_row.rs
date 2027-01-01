@@ -134,7 +134,7 @@ mod tests {
     fn record(parent: Option<uuid::Uuid>) -> AuditRecord {
         let id = uuid::Uuid::new_v4();
         let error = crate::error::AppError::Internal("x".to_string());
-        let mut record = AuditRecord::error_record(id, id, id, id, None, crate::pricing::Currency::USD, &error);
+        let mut record = AuditRecord::error_record(id, crate::ids::UserId::new(id), crate::config::TenantId::from_credential(id), crate::ids::WorkspaceId::new(id), None, crate::pricing::Currency::USD, &error);
         record.badges.clear();
         record.parent_request_id = parent;
         record
@@ -197,7 +197,7 @@ mod tests {
         let check: CallCheck = fixture::only(&fixture::at("http://m.test"), &on).tool_calls().unwrap();
         // The model says nothing for a while, then that it had no time.
         let model = Scripted::after(std::time::Duration::from_millis(700), |_, _, _| Err(Undecided::NoAnswer(NoReading::Late)));
-        let reader = model.reader(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let reader = model.reader(crate::config::TenantId::from_credential(uuid::Uuid::new_v4()), crate::ids::UserId::new(uuid::Uuid::new_v4()));
         let room = crate::memory_budget::MemoryBudget::exactly(1 << 20);
         let start = |budget: &crate::memory_budget::MemoryBudget| {
             let call = ProposedCall { index: 0, id: "c".into(), tool: "bash".into(), arguments: "{}".into(), incomplete: false };

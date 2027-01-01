@@ -224,6 +224,16 @@ pub(crate) fn events() -> Vec<ConversationEvent> {
             badges: Vec::new(),
             turn: 2,
         },
+        ConversationEvent::UnansweredRequest {
+            request_ids: vec![Uuid::nil()],
+            timestamp: "2026-12-01T00:00:04Z".into(),
+            until: None,
+            error_category: "budget_exceeded".into(),
+            status_code: Some(429),
+            error_detail: Some(said()),
+            model_requested: Some("model-x".into()),
+            turn: Some(2),
+        },
     ]
 }
 

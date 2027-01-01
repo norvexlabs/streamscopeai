@@ -42,11 +42,10 @@
   // Local selection mirrors the current state; falls back to 'inherit'. A
   // kind with no Off reads a stored "off" as the Default, as the server does.
   let sel = $derived(!current || (current === 'off' && !allowOff) ? 'inherit' : current);
-  let saving = $state(false);
   /** The profile that applies: the Default for a workspace with none of its own. */
   const applied = $derived(sel === 'off' ? undefined : sel === 'inherit' ? profiles.find((p) => p.is_default)?.id : sel);
 
-  async function assign(value: string) {
+  async function assign(value: string): Promise<boolean> {
     // Map the picker value to the tagged ProfileAssignmentChoice.
     const choice =
       value === 'inherit'
@@ -54,29 +53,24 @@
         : value === 'off'
           ? ({ mode: 'off' } as const)
           : ({ mode: 'profile', id: value } as const);
-    saving = true;
     const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
       params: { path: { id: workspaceId } },
       body: { profiles: { [kind]: choice } },
     });
-    saving = false;
     if (error) {
       toast.error(m.ws_profile_set_failed({ kind: label }), { body: extractError(error) });
-      return;
+      return false;
     }
     toast.success(m.ws_profile_updated({ kind: label }));
     onchanged?.();
+    return true;
   }
 </script>
 
 <section class="space-y-2 max-w-xl">
   <h3 class="text-sm font-semibold text-(--text-primary)">{label}</h3>
   <FormField label={m.common_profile()} help={help ?? m.ws_profile_help({ kind: label.toLowerCase() })}>
-    <SelectInput
-      value={sel}
-      disabled={saving}
-      onchange={(e) => assign((e.currentTarget as HTMLSelectElement).value)}
-    >
+    <SelectInput value={sel} save={assign}>
       <option value="inherit">{m.ws_profile_default()}{profiles.find((p) => p.is_default)?.observing ? ` — ${m.sandbox_req_observe()}` : ''}</option>
       {#if allowOff}<option value="off" disabled={!!offRefused && sel !== 'off'}>{offRefused && sel === 'off' ? m.ws_profile_off_except_locked() : m.ws_profile_off()}</option>{/if}
       {#each profiles as p (p.id)}

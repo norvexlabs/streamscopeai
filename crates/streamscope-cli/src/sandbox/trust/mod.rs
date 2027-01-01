@@ -24,7 +24,7 @@ use streamscope_client_templates::trust::{BlockedSkill, LocalMcpTrust, SkillTrus
 #[cfg(target_os = "linux")]
 pub use launcher::InContainer;
 pub use launcher::{Here, Rules};
-pub use local_mcp::{never_approved, Difference, FoundServer, Starts};
+pub use local_mcp::{is_gateways, never_approved, Difference, FoundServer, Starts};
 pub use skills::{FoundSkill, Skills};
 pub use store::OwnTrust;
 

@@ -28,12 +28,12 @@
           <button
             type="button"
             onclick={() => location.reload()}
-            class="px-4 py-2 bg-(--accent) text-(--accent-fg) text-sm rounded-lg hover:bg-(--accent-hover) transition-colors"
+            class="btn-primary"
           >{m.error_page_retry()}</button>
         {/if}
         <a
           href={home}
-          class="px-4 py-2 text-sm border border-(--border) rounded-lg text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+          class="btn-secondary"
         >{m.error_page_home()}</a>
       </div>
       <p class="mt-4 text-xs font-mono text-(--text-tertiary)">{page.status}{page.error?.code ? ` · ${page.error.code}` : ''}</p>

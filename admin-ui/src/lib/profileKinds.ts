@@ -23,8 +23,12 @@ export type ProfileKindInfo = {
 	openHint: string;
 	/** A sample name for a new profile. */
 	placeholder: string;
-	/** The "seed" start in the create form. */
-	seedOption: string;
+	/** The "seed" start in the create form; `null` where it is the blank one. */
+	seedOption: string | null;
+	/** What a reset does to a profile of this kind, asked before it. */
+	resetAsk: (isDefault: boolean) => string;
+	/** What a delete does to what the profile holds, besides the workspaces' fallback. */
+	deleteTells: ((count: number) => string) | null;
 	/** The "blank" start; `null` where it reads by the mode chosen. */
 	blankOption: string | null;
 	/** What a profile's content count counts; `null` for a kind with none. */
@@ -53,6 +57,8 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		count: { text: items, get title() { return m.profile_items_title(); } },
 		countsOwnAdditions: true,
 		standaloneOnly: false,
+		resetAsk: m.profile_reset_tools,
+		deleteTells: (count) => (count === 0 ? '' : count === 1 ? m.profile_delete_rules_one() : m.profile_delete_rules_other({ count })),
 	},
 	guardrail: {
 		root: '/guardrail',
@@ -68,6 +74,8 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		count: null,
 		countsOwnAdditions: false,
 		standaloneOnly: false,
+		resetAsk: (isDefault) => (isDefault ? m.profile_reset_default_locks() : m.profile_reset_copy()),
+		deleteTells: null,
 	},
 	transform: {
 		root: '/transforms',
@@ -78,11 +86,13 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		get offRuns() { return m.profile_transform_off(); },
 		get openHint() { return m.profile_transform_open(); },
 		get placeholder() { return m.profile_transform_placeholder(); },
-		get seedOption() { return m.profile_seed_builtin(); },
+		seedOption: null,
 		blankOption: null,
-		count: { text: items, get title() { return m.profile_items_title(); } },
-		countsOwnAdditions: true,
+		count: { text: (n) => (n === 1 ? m.profile_count_program_one() : m.profile_count_program_other({ count: n })), get title() { return m.profile_programs_title(); } },
+		countsOwnAdditions: false,
 		standaloneOnly: false,
+		resetAsk: m.profile_reset_programs,
+		deleteTells: m.profile_delete_programs,
 	},
 	expert: {
 		root: '/experts',
@@ -94,10 +104,12 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		get openHint() { return m.profile_expert_open(); },
 		get placeholder() { return m.profile_expert_placeholder(); },
 		get seedOption() { return m.profile_seed_expert(); },
-		get blankOption() { return m.profile_blank_expert(); },
+		blankOption: null,
 		count: { text: (n) => (n === 1 ? m.profile_count_expert_one() : m.profile_count_expert_other({ count: n })), get title() { return m.profile_experts_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: false,
+		resetAsk: m.profile_reset_experts,
+		deleteTells: m.profile_delete_experts,
 	},
 	client_access: {
 		root: '/client-access',
@@ -113,6 +125,8 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		count: { text: (n) => (n === 1 ? m.profile_count_client_one() : m.profile_count_client_other({ count: n })), get title() { return m.profile_clients_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: true,
+		resetAsk: m.profile_reset_clients,
+		deleteTells: null,
 	},
 	export: {
 		root: '/export',
@@ -128,6 +142,8 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		count: { text: (n) => (n === 1 ? m.profile_count_rule_one() : m.profile_count_rule_other({ count: n })), get title() { return m.profile_rules_title(); } },
 		countsOwnAdditions: true,
 		standaloneOnly: false,
+		resetAsk: (isDefault) => (isDefault ? m.profile_reset_default() : m.profile_reset_copy()),
+		deleteTells: (count) => (count === 0 ? '' : count === 1 ? m.profile_delete_rules_one() : m.profile_delete_rules_other({ count })),
 	},
 	skills_mcp: {
 		root: '/skills',
@@ -143,6 +159,8 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		count: { text: (n) => (n === 1 ? m.profile_count_approved_one() : m.profile_count_approved_other({ count: n })), get title() { return m.profile_skills_title(); } },
 		countsOwnAdditions: false,
 		standaloneOnly: true,
+		resetAsk: m.profile_reset_skills,
+		deleteTells: null,
 	},
 };
 

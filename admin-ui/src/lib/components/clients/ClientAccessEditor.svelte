@@ -5,17 +5,18 @@
    * offer the workspaces on this profile, and what their developers' sandbox
    * may reach besides the gateway. Every change saves at once.
    */
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
   import { toast } from '#lib/toast.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { useTabState } from '#lib/hooks.svelte.js';
   import { KeyedContent } from '#lib/keyedContent.svelte.js';
   import Tabs from '#lib/components/Tabs.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import PersonalKeys from '#lib/components/clients/PersonalKeys.svelte';
   import SandboxRequirementEditor from '#lib/components/clients/SandboxRequirementEditor.svelte';
   import SettingRows from '#lib/components/forms/SettingRows.svelte';
@@ -80,7 +81,9 @@
   // profile's list and written to another.
   const shown = new KeyedContent<Content>();
   const content = $derived(shown.value);
-  let lists = $state<DestinationList[]>([]);
+  let failure = $state('');
+  let lists = $state<DestinationList[] | null>(null);
+  let listsFailure = $state('');
   let loading = $state(true);
   let saving = $state(false);
 
@@ -92,18 +95,32 @@
   async function load(id: string) {
     const visit = shown.show(id);
     loading = true;
-    const [access, all] = await Promise.all([
-      adminApi.GET('/api/v1/admin/profiles/{id}/client-access', { params: { path: { id } } }),
-      adminApi.GET('/api/v1/admin/destination-lists', { params: { query: { limit: 500 } } }),
-    ]);
-    // Another profile was opened, or this one again, while it loaded.
-    if (!shown.land(visit, access.data ?? null)) return;
-    loading = false;
-    if (access.error) {
-      toast.error(m.client_access_err_load(), { body: extractError(access.error), code: extractErrorCode(access.error) ?? undefined });
-    }
-    lists = all.data?.items ?? [];
+    await read(id, visit);
+    if (shown.isCurrent(visit)) loading = false;
   }
+
+  /** Reads the profile again under the visit it is shown in: what is typed and
+   *  not saved stays. */
+  async function read(id: string, visit: number) {
+    const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}/client-access', { params: { path: { id } } });
+    // Another profile was opened, or this one again, while it loaded.
+    if (!shown.isCurrent(visit)) return;
+    failure = error ? extractError(error) : '';
+    if (data) shown.land(visit, data);
+    else if (content) toast.error(m.client_access_err_load(), { body: failure });
+  }
+
+  /** The organization's lists, the same for every profile. */
+  async function loadLists() {
+    try {
+      lists = await fetchAllPages<DestinationList>((offset, limit) =>
+        adminApi.GET('/api/v1/admin/destination-lists', { params: { query: { offset, limit } } }));
+      listsFailure = '';
+    } catch (e: unknown) {
+      listsFailure = extractError(e);
+    }
+  }
+  onMount(() => void loadLists());
 
   /** Saves one change; whether it was saved. */
   async function update(body: Body, done: string): Promise<boolean> {
@@ -129,16 +146,13 @@
 
   function setOffered(id: string, on: boolean): Promise<boolean> {
     if (!content) return Promise.resolve(false);
-    const ids = content.clients.filter((c) => (c.id === id ? on : c.offered)).map((c) => c.id);
-    return update({ clients: ids }, on ? m.client_access_client_on() : m.client_access_client_off());
+    return update({ clients: { [id]: on } }, on ? m.client_access_client_on() : m.client_access_client_off());
   }
 
   /** Hide or show one page; the others stay as they are. */
   function setHidden(page: PortalPage, hide: boolean): Promise<boolean> {
     if (!content) return Promise.resolve(false);
-    const pages = content.hidden_pages.filter((p) => p !== page);
-    if (hide) pages.push(page);
-    return update({ hidden_pages: pages }, hide ? m.client_access_hidden() : m.client_access_shown());
+    return update({ hidden_pages: { [page]: hide } }, hide ? m.client_access_hidden() : m.client_access_shown());
   }
 
   /** Show or hide the experts' alerts on this profile's workspaces' sessions. */
@@ -177,7 +191,7 @@
   /** Offer every client, or none, in one save. */
   function setAll(on: boolean) {
     if (!content) return;
-    void update({ clients: on ? content.clients.map((c) => c.id) : [] }, on ? m.client_access_all_offered() : m.client_access_none_offered());
+    void update({ clients: Object.fromEntries(content.clients.map((c) => [c.id, on])) }, on ? m.client_access_all_offered() : m.client_access_none_offered());
   }
 
   async function developerDefaults() {
@@ -195,7 +209,7 @@
       return;
     }
     toast.success(m.client_access_defaults_attached());
-    await load(id);
+    await read(id, visit);
   }
 
   // The profile shown is the only thing that reloads it.
@@ -217,22 +231,24 @@
 
 <div class="mt-4 space-y-4 max-w-4xl">
   {#if loading}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card) p-4"><Skeleton variant="row" /></div>
+    <Skeleton variant="row" count={4} />
   {:else if !content}
-    <EmptyState title={m.client_access_not_loaded()} body={m.client_access_not_loaded_body()} />
+    <ReadFailure title={m.client_access_err_load()} error={failure} onretry={() => void load(profileId)} />
   {:else if tab.current === 'clients'}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card)">
+    <div class="card">
       <div class="px-5 py-3 flex items-start justify-between gap-4 text-xs text-(--text-secondary) border-b border-(--border)">
         <span>
           <RichText text={m.client_access_offered({ offered, total: content.clients.length })} />
         </span>
         <span class="shrink-0 flex items-center gap-3">
           <button
+            type="button"
             onclick={() => setAll(true)}
             disabled={saving || offered === content.clients.length}
             class="text-(--accent) hover:underline disabled:opacity-50 disabled:no-underline"
           >{m.client_access_offer_all()}</button>
           <button
+            type="button"
             onclick={() => setAll(false)}
             disabled={saving || offered === 0}
             class="text-(--accent) hover:underline disabled:opacity-50 disabled:no-underline"
@@ -251,7 +267,7 @@
             >
               {#snippet labelSuffix()}
                 {#if c.is_new}
-                  <span class="ml-2 px-1.5 py-0.5 text-[10px] rounded-sm bg-(--info-bg) text-(--info-text) border border-(--info-border)">{m.client_access_new()}</span>
+                  <TagBadge color="blue">{m.client_access_new()}</TagBadge>
                 {/if}
               {/snippet}
             </ToggleSetting>
@@ -260,7 +276,7 @@
       </SettingRows>
     </div>
   {:else if tab.current === 'pages'}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card)" data-testid="client-access-pages">
+    <div class="card" data-testid="client-access-pages">
       <div class="px-5 py-3 text-xs text-(--text-secondary) border-b border-(--border)">
         <RichText text={m.client_access_pages_intro()} />
       </div>
@@ -321,7 +337,7 @@
       </SettingRows>
     </div>
   {:else}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card) p-5 space-y-3">
+    <div class="card p-5 space-y-3">
       <div class="flex items-start justify-between gap-3">
         <div>
           <h3 class="text-sm font-semibold text-(--text-primary)">{m.client_access_network()}</h3>
@@ -330,18 +346,25 @@
           </p>
         </div>
         <button
+          type="button"
           onclick={developerDefaults}
           disabled={saving}
-          class="shrink-0 px-3 py-1.5 text-xs border border-(--border) text-(--text-secondary) hover:text-(--text-primary) rounded-lg transition-colors disabled:opacity-50"
+          class="btn-secondary shrink-0"
         >{m.client_access_use_defaults()}</button>
       </div>
-      <AttachmentsEditor
-        {lists}
-        value={attachments}
-        disabled={saving}
-        emptyText={m.client_access_nothing_attached()}
-        onchange={(next: Attachment[]) => update({ destinations: next }, m.client_access_destinations_saved())}
-      />
+      {#if listsFailure}
+        <ReadFailure title={m.destinations_load_failed()} error={listsFailure} onretry={() => void loadLists()} />
+      {:else if !lists}
+        <Skeleton variant="row" />
+      {:else}
+        <AttachmentsEditor
+          {lists}
+          value={attachments}
+          disabled={saving}
+          emptyText={m.client_access_nothing_attached()}
+          onchange={(next: Attachment[]) => update({ destinations: next }, m.client_access_destinations_saved())}
+        />
+      {/if}
     </div>
     {#key `${shown.key}:${JSON.stringify(content.presets)}`}
       <PresetsEditor
@@ -357,7 +380,7 @@
         onsave={(settings) => update({ settings }, m.client_access_sandbox_saved())}
       />
     {/key}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card)">
+    <div class="card">
       <SettingRows>
         <ToggleSetting
           label={m.client_access_own_profiles()}
@@ -398,7 +421,7 @@
         />
       </SettingRows>
     </div>
-    <div class="rounded-lg border border-(--border) bg-(--bg-card)">
+    <div class="card">
       <SettingRows>
         <ToggleSetting
           label={m.client_access_no_keys()}

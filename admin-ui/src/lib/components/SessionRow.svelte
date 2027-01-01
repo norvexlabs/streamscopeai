@@ -86,5 +86,5 @@
 </div>
 
 {#snippet link(id: string, text: string)}
-  <a href={hrefOf(id)} class="relative z-10 rounded-sm bg-(--accent)/10 px-1.5 py-0.5 text-[10px] text-(--accent) hover:underline">{text}</a>
+  <a href={hrefOf(id)} class="relative z-10 rounded-sm bg-(--accent)/10 px-1.5 py-0.5 text-xs text-(--accent) hover:underline">{text}</a>
 {/snippet}

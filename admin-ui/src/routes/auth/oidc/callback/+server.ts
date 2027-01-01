@@ -11,12 +11,8 @@ import {
   idTokenChunks,
   idTokenCookieName,
   idTokenCookiePath,
-  sessionCookieName,
-  sessionCookiePath,
+  openSession,
 } from '#lib/server/session-cookies.js';
-
-const EIGHT_HOURS = 60 * 60 * 8;
-const NINETY_DAYS = 60 * 60 * 24 * 90;
 
 /**
  * GET /auth/oidc/callback — where the provider sends the browser back.
@@ -120,15 +116,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
   // for. Narrowed rather than cast: the wire type is a string.
   const authenticatedPlane: Plane = result.plane === 'portal' ? 'portal' : 'admin';
 
-  // Path-scoped to this tenant's prefix so several tenants' sessions coexist in
-  // one browser jar.
-  cookies.set(sessionCookieName(authenticatedPlane), result.token, {
-    path: sessionCookiePath(authenticatedPlane, result.tenant_slug),
-    httpOnly: true,
-    sameSite: 'lax',
-    secure,
-    maxAge: EIGHT_HOURS,
-  });
+  openSession(cookies, authenticatedPlane, result.tenant_slug, result);
   // Kept for RP-initiated logout, so signing out here can end the provider's
   // session too. Named per plane+tenant and scoped to the logout endpoint —
   // see `session-cookies.ts` for why neither is incidental.
@@ -138,20 +126,11 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
   for (let index = 0; index < MAX_ID_TOKEN_CHUNKS; index++) {
     const name = idTokenChunkName(idTokenName, index);
     if (index < chunks.length) {
-      cookies.set(name, chunks[index], { path: idTokenPath, httpOnly: true, sameSite: 'lax', secure, maxAge: EIGHT_HOURS });
+      cookies.set(name, chunks[index], { path: idTokenPath, httpOnly: true, sameSite: 'lax', secure, maxAge: result.expires_in });
     } else {
       // A previous, longer token's tail must not be read onto this one.
       cookies.delete(name, { path: idTokenPath });
     }
   }
-  // Remembers which tenant to re-authenticate against.
-  cookies.set(authenticatedPlane === 'portal' ? 'portal_tenant' : 'admin_tenant', result.tenant_slug, {
-    path: '/',
-    httpOnly: true,
-    sameSite: 'lax',
-    secure,
-    maxAge: NINETY_DAYS,
-  });
-
   redirect(303, result.redirect_to);
 };

@@ -38,12 +38,14 @@ use streamscope_client_templates::network_profile::{
 use streamscope_client_templates::sandbox_image::DefaultImage;
 use streamscope_client_templates::trust::{LocalMcpTrust, SkillTrust};
 use streamscope_core::config::ProfileKind;
+use streamscope_core::ids::{ProfileId, WorkspaceId};
 use super::portal_auth::PortalUser;
 use super::portal_manager::MemberOf;
 use streamscope_core::auth::provenance::SandboxRequirement;
 use super::portal_pages::{HiddenPages, PortalPage};
+use super::profiles::FromTo;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::middleware::AuditDiffSink;
 use crate::seed_loader::SeedLoader;
 
@@ -178,13 +180,26 @@ pub struct ClientAccessResponse {
     pub names_shown: bool,
 }
 
+/// The portal pages to hide (`true`) or show again (`false`); one left out is
+/// unchanged. A name that is not a portal page is refused (422) and nothing is
+/// written.
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenPagesPatch {
+    pub sessions: Option<bool>,
+    pub requests: Option<bool>,
+    pub activity: Option<bool>,
+}
+
 /// `PATCH /api/v1/admin/profiles/{id}/client-access`. Each section absent =
-/// unchanged; a section present replaces it whole.
+/// unchanged. `clients` and `hidden_pages` change what they name; any other
+/// section present replaces it whole.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct UpdateClientAccessRequest {
-    /// The ids of the client profiles offered.
+    /// Client profiles by id: `true` offers one, `false` stops offering it; one
+    /// left out is unchanged.
     #[serde(default)]
-    pub clients: Option<Vec<String>>,
+    pub clients: Option<std::collections::BTreeMap<String, bool>>,
     /// The destination lists the sandbox attaches, each once.
     #[serde(default)]
     pub destinations: Option<Vec<DestinationAttachment>>,
@@ -195,11 +210,9 @@ pub struct UpdateClientAccessRequest {
     pub presets: Option<Vec<Preset>>,
     #[serde(default)]
     pub settings: Option<SandboxSettingsPatch>,
-    /// What the portal hides for the profile's workspaces: the whole set — a
-    /// key left out is shown again. A key that is not a portal page is refused
-    /// (422) and nothing is written.
+    /// What the portal hides for the profile's workspaces.
     #[serde(default)]
-    pub hidden_pages: Option<Vec<PortalPage>>,
+    pub hidden_pages: Option<HiddenPagesPatch>,
     /// Whether the portal shows the experts' alerts on the sessions of the
     /// profile's workspaces.
     #[serde(default)]
@@ -314,7 +327,7 @@ pub(crate) fn client_disabled(client_id: &str) -> ApiError {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/profiles/{id}/client-access",
+    path = "/{id}/client-access",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Client-access profile id")),
     responses(
@@ -328,13 +341,14 @@ pub async fn get_profile_client_access(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ClientAccessResponse>, ApiError> {
+    let id = ProfileId::new(id);
     let is_default = ensure_client_access_profile(db.conn(), id).await?;
     Ok(Json(load_content(db.conn(), id, is_default).await?))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/profiles/{id}/client-access",
+    path = "/{id}/client-access",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Client-access profile id")),
     request_body = UpdateClientAccessRequest,
@@ -343,12 +357,12 @@ pub async fn get_profile_client_access(
         (status = 400, description = "Unknown client or list, a list attached twice, or a preset refused (`network_preset_invalid`)", body = ApiErrorResponse),
         (status = 409, description = "Two presets share a name (`network_preset_name_taken`), or no personal keys without the sandbox at `enforce` (`personal_keys_need_enforce`); nothing is written", body = ApiErrorResponse),
         (status = 404, description = "Profile not found / not a client-access profile", body = ApiErrorResponse),
-        (status = 422, description = "The body does not parse — a `hidden_pages` key that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written", body = ApiErrorResponse),
+        (status = 422, description = "The body does not parse — a `hidden_pages` name that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-/// Replace the sections sent — the clients offered, the destination lists, the
+/// Change what is sent — the clients offered, the destination lists, the
 /// network presets, the sandbox settings, the hidden portal pages, whether the
 /// portal shows expert alerts — and leave the others as they are.
 pub async fn update_profile_client_access(
@@ -357,7 +371,8 @@ pub async fn update_profile_client_access(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateClientAccessRequest>,
 ) -> Result<Json<ClientAccessResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
 
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("update client access (begin): {e}");
@@ -369,21 +384,22 @@ pub async fn update_profile_client_access(
     let is_default = ensure_client_access_profile(&mut tx, id).await?;
     let before = load_content(&mut tx, id, is_default).await?;
     if let Some(clients) = &body.clients {
-        let mut keys = clients.clone();
-        keys.sort_unstable();
-        keys.dedup();
-        let ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM client_profiles WHERE profile_key = ANY($1) AND NOT suppressed")
+        let keys: Vec<&str> = clients.keys().map(String::as_str).collect();
+        let known: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id, profile_key FROM client_profiles WHERE profile_key = ANY($1) AND NOT suppressed")
                 .bind(&keys)
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(write_failed("validate clients"))?;
-        if ids.len() != keys.len() {
+        if known.len() != keys.len() {
             return Err(ApiError::bad_request("one or more client ids do not exist")
                 .code(ApiErrorCode::ClientProfileNotFound));
         }
-        sqlx::query("DELETE FROM client_access_members WHERE profile_id = $1")
-            .bind(id)
+        let (on, off): (Vec<_>, Vec<_>) = known.into_iter().partition(|(_, key)| clients.get(key) == Some(&true));
+        let ids = |of: Vec<(Uuid, String)>| of.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        sqlx::query("DELETE FROM client_access_members WHERE profile_id = $1 AND client_profile_id = ANY($2)")
+            .bind(id.uuid())
+            .bind(ids(off))
             .execute(&mut *tx)
             .await
             .map_err(write_failed("clear clients"))?;
@@ -392,9 +408,9 @@ pub async fn update_profile_client_access(
              SELECT $1, $2, c FROM unnest($3::uuid[]) AS c \
              ON CONFLICT DO NOTHING",
         )
-        .bind(tenant_id)
-        .bind(id)
-        .bind(&ids)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
+        .bind(ids(on))
         .execute(&mut *tx)
         .await
         .map_err(write_failed("write clients"))?;
@@ -404,7 +420,7 @@ pub async fn update_profile_client_access(
     if let Some(destinations) = &body.destinations {
         super::destination_lists::validate_attachments(&mut tx, destinations).await?;
         sqlx::query("DELETE FROM client_access_destinations WHERE profile_id = $1")
-            .bind(id)
+            .bind(id.uuid())
             .execute(&mut *tx)
             .await
             .map_err(write_failed("clear destinations"))?;
@@ -414,8 +430,8 @@ pub async fn update_profile_client_access(
             "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) \
              SELECT $1, $2, l, m FROM unnest($3::uuid[], $4::text[]) AS a(l, m)",
         )
-        .bind(tenant_id)
-        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
         .bind(&ids)
         .bind(&modes)
         .execute(&mut *tx)
@@ -428,23 +444,21 @@ pub async fn update_profile_client_access(
     if let Some(settings) = &body.settings {
         write_settings(&mut tx, tenant_id, id, &before.settings, settings).await?;
     }
-    // One row, written whole by one statement: of two concurrent saves the
-    // later one stands — never a mix of the two.
     if let Some(pages) = &body.hidden_pages {
-        let hidden = HiddenPages::from_pages(pages);
         sqlx::query(
             "INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_activity) \
-             VALUES ($1, $2, $3, $4, $5) \
+             VALUES ($1, $2, COALESCE($3, false), COALESCE($4, false), COALESCE($5, false)) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
-               hide_sessions = EXCLUDED.hide_sessions, hide_requests = EXCLUDED.hide_requests, \
-               hide_activity = EXCLUDED.hide_activity, \
+               hide_sessions = COALESCE($3, client_access_portal.hide_sessions), \
+               hide_requests = COALESCE($4, client_access_portal.hide_requests), \
+               hide_activity = COALESCE($5, client_access_portal.hide_activity), \
                updated_at = now()",
         )
-        .bind(tenant_id)
-        .bind(id)
-        .bind(hidden.hides(PortalPage::Sessions))
-        .bind(hidden.hides(PortalPage::Requests))
-        .bind(hidden.activity_switch())
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
+        .bind(pages.sessions)
+        .bind(pages.requests)
+        .bind(pages.activity)
         .execute(&mut *tx)
         .await
         .map_err(write_failed("write hidden pages"))?;
@@ -456,8 +470,8 @@ pub async fn update_profile_client_access(
             "INSERT INTO client_access_portal (tenant_id, profile_id, hide_alerts) VALUES ($1, $2, $3) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET hide_alerts = EXCLUDED.hide_alerts, updated_at = now()",
         )
-        .bind(tenant_id)
-        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
         .bind(!shown)
         .execute(&mut *tx)
         .await
@@ -469,8 +483,8 @@ pub async fn update_profile_client_access(
             "INSERT INTO client_access_portal (tenant_id, profile_id, allow_session_export) VALUES ($1, $2, $3) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET allow_session_export = EXCLUDED.allow_session_export, updated_at = now()",
         )
-        .bind(tenant_id)
-        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
         .bind(allowed)
         .execute(&mut *tx)
         .await
@@ -482,8 +496,8 @@ pub async fn update_profile_client_access(
             "INSERT INTO client_access_portal (tenant_id, profile_id, cli_auto_update) VALUES ($1, $2, $3) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET cli_auto_update = EXCLUDED.cli_auto_update, updated_at = now()",
         )
-        .bind(tenant_id)
-        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
         .bind(auto)
         .execute(&mut *tx)
         .await
@@ -494,8 +508,8 @@ pub async fn update_profile_client_access(
             "INSERT INTO client_access_portal (tenant_id, profile_id, names_shown) VALUES ($1, $2, $3) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET names_shown = EXCLUDED.names_shown, updated_at = now()",
         )
-        .bind(tenant_id)
-        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(id.uuid())
         .bind(shown)
         .execute(&mut *tx)
         .await
@@ -512,7 +526,7 @@ pub async fn update_profile_client_access(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/profiles/{id}/actions/attach-developer-defaults",
+    path = "/{id}/actions/attach-developer-defaults",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Client-access profile id")),
     responses(
@@ -531,7 +545,8 @@ pub async fn attach_developer_defaults(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let id = ProfileId::new(id);
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("attach developer defaults (begin): {e}");
         ApiError::internal("failed to update client access")
@@ -550,8 +565,8 @@ pub async fn attach_developer_defaults(
          JOIN (SELECT id, seed_key FROM destination_lists WHERE NOT suppressed FOR SHARE) l ON l.seed_key = d.key \
          ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(id)
+    .bind(tenant_id.as_uuid())
+    .bind(id.uuid())
     .bind(&keys)
     .bind(&modes)
     .execute(&mut *tx)
@@ -704,7 +719,7 @@ pub(crate) async fn hidden_pages(conn: &mut Scoped, user: &PortalUser) -> Result
 
 /// Whether My access names what the member's workspace does not have.
 pub(crate) async fn names_shown(conn: &mut Scoped, member: MemberOf) -> Result<bool, ApiError> {
-    match resolve_profile(conn, member.workspace_id()).await? {
+    match resolve_profile(conn, WorkspaceId::new(member.workspace_id())).await? {
         Some(profile) => Ok(load_portal(conn, profile).await?.names_shown),
         None => Ok(false),
     }
@@ -712,9 +727,9 @@ pub(crate) async fn names_shown(conn: &mut Scoped, member: MemberOf) -> Result<b
 
 /// The one resolution behind [`offered_clients`] and
 /// [`effective_client_access`]; `None` for a tenant without a Default.
-async fn resolve_profile(conn: &mut Scoped, workspace_id: Uuid) -> Result<Option<Uuid>, ApiError> {
+async fn resolve_profile(conn: &mut Scoped, workspace_id: WorkspaceId) -> Result<Option<ProfileId>, ApiError> {
     let profile: Option<Uuid> = sqlx::query_scalar(RESOLVE_PROFILE_SQL)
-        .bind(workspace_id)
+        .bind(workspace_id.uuid())
         .bind(ProfileKind::ClientAccess.as_str())
         .fetch_one(&mut *conn)
         .await
@@ -722,28 +737,29 @@ async fn resolve_profile(conn: &mut Scoped, workspace_id: Uuid) -> Result<Option
     if profile.is_none() {
         tracing::warn!("no Default client-access profile: no client is offered");
     }
-    Ok(profile)
+    Ok(profile.map(ProfileId::new))
 }
 
 /// The skills and local MCP profile of `member`'s workspace. `None` for a
 /// tenant without a Default: nothing is approved, and both modes are Guided.
-pub(crate) async fn resolve_skills_mcp_profile(conn: &mut Scoped, member: MemberOf) -> Result<Option<Uuid>, ApiError> {
-    sqlx::query_scalar(RESOLVE_PROFILE_SQL)
+pub(crate) async fn resolve_skills_mcp_profile(conn: &mut Scoped, member: MemberOf) -> Result<Option<ProfileId>, ApiError> {
+    let profile: Option<Uuid> = sqlx::query_scalar(RESOLVE_PROFILE_SQL)
         .bind(member.workspace_id())
         .bind(ProfileKind::SkillsMcp.as_str())
         .fetch_one(&mut *conn)
         .await
-        .map_err(read_failed("resolve skills and local MCP profile"))
+        .map_err(read_failed("resolve skills and local MCP profile"))?;
+    Ok(profile.map(ProfileId::new))
 }
 
 /// The ids of the live clients `profile_id` offers.
-async fn profile_clients(conn: &mut Scoped, profile_id: Uuid) -> Result<std::collections::BTreeSet<String>, ApiError> {
+async fn profile_clients(conn: &mut Scoped, profile_id: ProfileId) -> Result<std::collections::BTreeSet<String>, ApiError> {
     let clients: Vec<String> = sqlx::query_scalar(
         "SELECT c.profile_key FROM client_access_members m \
          JOIN client_profiles c ON c.id = m.client_profile_id AND NOT c.suppressed \
          WHERE m.profile_id = $1",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(read_failed("load offered clients"))?;
@@ -758,7 +774,7 @@ pub(crate) async fn offered_clients(
     conn: &mut Scoped,
     member: MemberOf,
 ) -> Result<std::collections::BTreeSet<String>, ApiError> {
-    match resolve_profile(conn, member.workspace_id()).await? {
+    match resolve_profile(conn, WorkspaceId::new(member.workspace_id())).await? {
         Some(profile) => profile_clients(conn, profile).await,
         None => Ok(Default::default()),
     }
@@ -769,7 +785,7 @@ pub(crate) async fn offered_clients(
 /// Default is offered nothing. It takes a [`MemberOf`], so it answers only a
 /// caller that passed the membership gate for that workspace.
 pub(crate) async fn effective_client_access(conn: &mut Scoped, member: MemberOf) -> Result<ClientAccess, ApiError> {
-    let Some(profile) = resolve_profile(conn, member.workspace_id()).await? else {
+    let Some(profile) = resolve_profile(conn, WorkspaceId::new(member.workspace_id())).await? else {
         let sandbox = SandboxPolicy {
             groups: Vec::new(),
             workspace: WorkspaceLists::default(),
@@ -803,14 +819,15 @@ pub(crate) async fn effective_client_access(conn: &mut Scoped, member: MemberOf)
 /// `workspace_id` resolves to, for an administrator who answers its developers'
 /// requests: which profile it is, never what it offers
 /// ([`effective_client_access`]).
-pub(super) async fn profile_of_workspace(conn: &mut Scoped, workspace_id: Uuid, kind: ProfileKind) -> Result<Uuid, ApiError> {
+pub(super) async fn profile_of_workspace(conn: &mut Scoped, workspace_id: WorkspaceId, kind: ProfileKind) -> Result<ProfileId, ApiError> {
     let profile: Option<Uuid> = sqlx::query_scalar(RESOLVE_PROFILE_SQL)
-        .bind(workspace_id)
+        .bind(workspace_id.uuid())
         .bind(kind.as_str())
         .fetch_one(&mut *conn)
         .await
         .map_err(read_failed("resolve the workspace's profile"))?;
     profile
+        .map(ProfileId::new)
         .ok_or_else(|| ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound))
 }
 
@@ -818,9 +835,9 @@ pub(super) async fn profile_of_workspace(conn: &mut Scoped, workspace_id: Uuid, 
 /// `except`.
 pub(super) async fn workspaces_on(
     conn: &mut Scoped,
-    profile_id: Uuid,
+    profile_id: ProfileId,
     kind: ProfileKind,
-    except: Uuid,
+    except: WorkspaceId,
 ) -> Result<Vec<super::access_requests::ReachedWorkspace>, ApiError> {
     sqlx::query_as(concat!(
         "SELECT ws.id, ws.name FROM workspaces ws \
@@ -828,8 +845,8 @@ pub(super) async fn workspaces_on(
         resolved_profile_sql!("ws.id", "$3"),
         " = $1 ORDER BY lower(ws.name), ws.id"
     ))
-    .bind(profile_id)
-    .bind(except)
+    .bind(profile_id.uuid())
+    .bind(except.uuid())
     .bind(kind.as_str())
     .fetch_all(&mut *conn)
     .await
@@ -866,8 +883,8 @@ const REQUESTED: &str = "Requested: ";
 /// who renames or detaches it keeps it as it is.
 pub(super) async fn allow_requested(
     tx: &mut crate::db::tenant::TenantTx<'_>,
-    tenant_id: Uuid,
-    profile_id: Uuid,
+    tenant_id: TenantId,
+    profile_id: ProfileId,
     entries: &[String],
 ) -> Result<Applied, ApiError> {
     lock_profile(tx, profile_id).await?;
@@ -878,7 +895,7 @@ pub(super) async fn allow_requested(
             AND NOT EXISTS (SELECT 1 FROM client_access_destinations o WHERE o.list_id = l.id AND o.profile_id <> $1) \
           ORDER BY l.created_at, l.id LIMIT 1",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .bind(REQUESTED)
     .fetch_optional(&mut **tx)
     .await
@@ -888,7 +905,7 @@ pub(super) async fn allow_requested(
         return Ok(Applied { list_id: Some(list_id), before: serde_json::json!(before), after: serde_json::json!(after) });
     }
     let profile: String = sqlx::query_scalar("SELECT name FROM profiles WHERE id = $1")
-        .bind(profile_id)
+        .bind(profile_id.uuid())
         .fetch_one(&mut **tx)
         .await
         .map_err(write_failed("read the profile's name"))?;
@@ -911,8 +928,8 @@ pub(super) async fn allow_requested(
 /// A list the profile blocks is refused: adding to it would block them.
 pub(super) async fn allow_in_list(
     tx: &mut crate::db::tenant::TenantTx<'_>,
-    tenant_id: Uuid,
-    profile_id: Uuid,
+    tenant_id: TenantId,
+    profile_id: ProfileId,
     list_id: Uuid,
     entries: &[String],
 ) -> Result<Applied, ApiError> {
@@ -922,19 +939,19 @@ pub(super) async fn allow_in_list(
     Ok(Applied { list_id: Some(list_id), before: serde_json::json!(before), after: serde_json::json!(after) })
 }
 
-async fn attach_allowed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid, list_id: Uuid) -> Result<(), ApiError> {
+async fn attach_allowed(conn: &mut Scoped, tenant_id: TenantId, profile_id: ProfileId, list_id: Uuid) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) VALUES ($1, $2, $3, 'allow') \
          ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(profile_id)
+    .bind(tenant_id.as_uuid())
+    .bind(profile_id.uuid())
     .bind(list_id)
     .execute(&mut *conn)
     .await
     .map_err(write_failed("attach the list"))?;
     let mode: String = sqlx::query_scalar("SELECT mode FROM client_access_destinations WHERE profile_id = $1 AND list_id = $2")
-        .bind(profile_id)
+        .bind(profile_id.uuid())
         .bind(list_id)
         .fetch_one(&mut *conn)
         .await
@@ -960,8 +977,8 @@ pub(super) fn on_top_of_the_workspace(entries: &[String]) -> ProfileDocument {
 /// Offer `document` as a preset named `name`.
 pub(super) async fn offer_preset(
     tx: &mut crate::db::tenant::TenantTx<'_>,
-    tenant_id: Uuid,
-    profile_id: Uuid,
+    tenant_id: TenantId,
+    profile_id: ProfileId,
     name: &str,
     document: ProfileDocument,
 ) -> Result<Applied, ApiError> {
@@ -977,7 +994,7 @@ pub(super) async fn offer_preset(
 /// could not be one under a free name.
 pub(super) async fn judge_preset(
     conn: &mut Scoped,
-    profile_id: Uuid,
+    profile_id: ProfileId,
     name: &str,
     document: &ProfileDocument,
 ) -> Result<(bool, Option<String>), ApiError> {
@@ -993,8 +1010,8 @@ pub(super) async fn judge_preset(
 /// Offer one more client in the profile, the others kept.
 pub(super) async fn offer_client(
     tx: &mut crate::db::tenant::TenantTx<'_>,
-    tenant_id: Uuid,
-    profile_id: Uuid,
+    tenant_id: TenantId,
+    profile_id: ProfileId,
     client_id: Uuid,
 ) -> Result<Applied, ApiError> {
     lock_for_write(tx, profile_id).await?;
@@ -1010,8 +1027,8 @@ pub(super) async fn offer_client(
     sqlx::query(
         "INSERT INTO client_access_members (tenant_id, profile_id, client_profile_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(profile_id)
+    .bind(tenant_id.as_uuid())
+    .bind(profile_id.uuid())
     .bind(client_id)
     .execute(&mut **tx)
     .await
@@ -1046,13 +1063,13 @@ async fn load_groups(conn: &mut Scoped, lock: bool) -> Result<Vec<Group>, ApiErr
 
 /// The workspace profile of `profile_id`: the live lists it attaches, by
 /// handle.
-async fn workspace_lists(conn: &mut Scoped, profile_id: Uuid) -> Result<WorkspaceLists, ApiError> {
+async fn workspace_lists(conn: &mut Scoped, profile_id: ProfileId) -> Result<WorkspaceLists, ApiError> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT l.handle, d.mode FROM client_access_destinations d \
          JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed AND l.handle IS NOT NULL \
          WHERE d.profile_id = $1 ORDER BY l.handle",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(read_failed("load sandbox destinations"))?;
@@ -1068,10 +1085,10 @@ async fn workspace_lists(conn: &mut Scoped, profile_id: Uuid) -> Result<Workspac
 }
 
 /// The presets `profile_id` offers, by name.
-async fn load_presets(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Preset>, ApiError> {
+async fn load_presets(conn: &mut Scoped, profile_id: ProfileId) -> Result<Vec<Preset>, ApiError> {
     let rows: Vec<(String, serde_json::Value)> =
         sqlx::query_as("SELECT name, document FROM client_access_presets WHERE profile_id = $1 ORDER BY name")
-            .bind(profile_id)
+            .bind(profile_id.uuid())
             .fetch_all(&mut *conn)
             .await
             .map_err(read_failed("load network presets"))?;
@@ -1094,16 +1111,16 @@ async fn load_presets(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Preset>
 /// locks in the same order. The console's save, the developer-defaults action
 /// and seeding (a reset to the seed, a profile made from the seed) take it,
 /// before they read the profile. Returns those lists.
-pub(super) async fn lock_for_write(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Group>, ApiError> {
+pub(super) async fn lock_for_write(conn: &mut Scoped, profile_id: ProfileId) -> Result<Vec<Group>, ApiError> {
     lock_profile(conn, profile_id).await?;
     load_groups(conn, true).await
 }
 
 /// The first of those locks alone, for a write that then locks the one list it
 /// changes: with every list share-locked, two of them would deadlock.
-async fn lock_profile(conn: &mut Scoped, profile_id: Uuid) -> Result<(), ApiError> {
+async fn lock_profile(conn: &mut Scoped, profile_id: ProfileId) -> Result<(), ApiError> {
     sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(profile_id)
+        .bind(profile_id.uuid())
         .execute(&mut *conn)
         .await
         .map(drop)
@@ -1116,8 +1133,8 @@ async fn lock_profile(conn: &mut Scoped, profile_id: Uuid) -> Result<(), ApiErro
 /// all NULL when it is removed.
 async fn write_settings(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    id: Uuid,
+    tenant_id: TenantId,
+    id: ProfileId,
     before: &SandboxSettings,
     settings: &SandboxSettingsPatch,
 ) -> Result<(), ApiError> {
@@ -1169,8 +1186,8 @@ async fn write_settings(
            own_profiles_shown = CASE WHEN $15::boolean IS NULL THEN client_access_sandbox.own_profiles_shown ELSE $15 END, \
            updated_at = now()",
     )
-    .bind(tenant_id)
-    .bind(id)
+    .bind(tenant_id.as_uuid())
+    .bind(id.uuid())
     .bind(settings.require_sandbox)
     .bind(settings.docker_tier)
     .bind(settings.local_profiles)
@@ -1198,15 +1215,15 @@ async fn write_settings(
 /// profile's presets with them.
 async fn write_presets(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    profile_id: Uuid,
+    tenant_id: TenantId,
+    profile_id: ProfileId,
     groups: &[Group],
     presets: &[Preset],
 ) -> Result<(), ApiError> {
     let workspace = workspace_lists(conn, profile_id).await?;
     check_presets(groups, &workspace, presets)?;
     sqlx::query("DELETE FROM client_access_presets WHERE profile_id = $1")
-        .bind(profile_id)
+        .bind(profile_id.uuid())
         .execute(&mut *conn)
         .await
         .map_err(write_failed("clear network presets"))?;
@@ -1216,8 +1233,8 @@ async fn write_presets(
             ApiError::internal("failed to update client access")
         })?;
         sqlx::query("INSERT INTO client_access_presets (tenant_id, profile_id, name, document) VALUES ($1, $2, $3, $4)")
-            .bind(tenant_id)
-            .bind(profile_id)
+            .bind(tenant_id.as_uuid())
+            .bind(profile_id.uuid())
             .bind(&p.name)
             .bind(document)
             .execute(&mut *conn)
@@ -1264,9 +1281,9 @@ fn check_presets(groups: &[Group], workspace: &WorkspaceLists, presets: &[Preset
 
 /// Validate that `id` is a client-access profile of the current tenant;
 /// returns whether it is the Default.
-pub(super) async fn ensure_client_access_profile(conn: &mut Scoped, id: Uuid) -> Result<bool, ApiError> {
+pub(super) async fn ensure_client_access_profile(conn: &mut Scoped, id: ProfileId) -> Result<bool, ApiError> {
     let row: Option<(String, bool)> = sqlx::query_as("SELECT kind, is_default FROM profiles WHERE id = $1")
-        .bind(id)
+        .bind(id.uuid())
         .fetch_optional(&mut *conn)
         .await
         .map_err(read_failed("validate client-access profile"))?;
@@ -1292,13 +1309,13 @@ struct SettingsRow {
     default_cpus: Option<f64>,
 }
 
-pub(super) async fn load_settings(conn: &mut Scoped, profile_id: Uuid) -> Result<SandboxSettings, ApiError> {
+pub(super) async fn load_settings(conn: &mut Scoped, profile_id: ProfileId) -> Result<SandboxSettings, ApiError> {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT require_sandbox, requirement, run_key_hours, sign_in_hours, docker_tier, local_profiles, \
                 own_profiles_shown, no_personal_keys, default_image, default_docker, default_memory, default_cpus \
          FROM client_access_sandbox WHERE profile_id = $1",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load sandbox settings"))?;
@@ -1384,13 +1401,13 @@ pub(crate) async fn effective_sandbox_settings(
     conn: &mut Scoped,
     member: MemberOf,
 ) -> Result<SandboxSettings, ApiError> {
-    match resolve_profile(conn, member.workspace_id()).await? {
+    match resolve_profile(conn, WorkspaceId::new(member.workspace_id())).await? {
         Some(profile) => load_settings(conn, profile).await,
         None => Ok(SandboxSettings::default()),
     }
 }
 
-async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<ClientAccessResponse, ApiError> {
+async fn load_content(conn: &mut Scoped, id: ProfileId, is_default: bool) -> Result<ClientAccessResponse, ApiError> {
     let clients: Vec<(String, String, bool, bool)> = sqlx::query_as(
         "SELECT c.profile_key, c.label, m.client_profile_id IS NOT NULL, \
                 m.client_profile_id IS NULL AND c.created_at > p.created_at \
@@ -1399,7 +1416,7 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
          LEFT JOIN client_access_members m ON m.profile_id = p.id AND m.client_profile_id = c.id \
          WHERE NOT c.suppressed ORDER BY c.label, c.profile_key",
     )
-    .bind(id)
+    .bind(id.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(read_failed("load client-access clients"))?;
@@ -1408,7 +1425,7 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
          JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed \
          WHERE d.profile_id = $1 ORDER BY l.name, l.id",
     )
-    .bind(id)
+    .bind(id.uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(read_failed("load client-access destinations"))?;
@@ -1440,12 +1457,12 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
 /// whether the CLI updates itself. A profile without a row hides nothing,
 /// allows no export, leaves the update to the developer and names what can be
 /// asked for.
-async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitches, ApiError> {
+async fn load_portal(conn: &mut Scoped, profile_id: ProfileId) -> Result<PortalSwitches, ApiError> {
     let row: Option<(bool, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update, names_shown \
          FROM client_access_portal WHERE profile_id = $1",
     )
-    .bind(profile_id)
+    .bind(profile_id.uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load hidden portal pages"))?;
@@ -1469,12 +1486,12 @@ struct PortalSwitches {
     names_shown: bool,
 }
 
-/// Seed a profile's content: every live client offered, the sandbox allowing
-/// the Internet list (nothing when the tenant has none), no preset, the other
-/// settings at their defaults, no portal page hidden, the CLI kept current (the seed adapter —
-/// create-from-seed and reset-to-seed).
+/// Seed a profile's content, as a new organization's Default has it: the clients that
+/// `ssai run` starts ([`seed_members`]), the sandbox ([`seed_sandbox`]), no preset, no
+/// portal page hidden, the CLI kept current (the seed adapter — create-from-seed and
+/// reset-to-seed).
 /// Returns the number of clients offered.
-pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<i64, ApiError> {
+pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: TenantId, profile_id: ProfileId) -> Result<i64, ApiError> {
     lock_for_write(conn, profile_id).await?;
     for clear in [
         "DELETE FROM client_access_members WHERE profile_id = $1",
@@ -1483,30 +1500,11 @@ pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: U
         "DELETE FROM client_access_portal WHERE profile_id = $1",
         "DELETE FROM client_access_presets WHERE profile_id = $1",
     ] {
-        sqlx::query(clear).bind(profile_id).execute(&mut *conn).await.map_err(write_failed("clear for seed"))?;
+        sqlx::query(clear).bind(profile_id.uuid()).execute(&mut *conn).await.map_err(write_failed("clear for seed"))?;
     }
-    seed_sandbox(conn, tenant_id, profile_id).await.map_err(write_failed("seed the sandbox"))?;
+    crate::safe_start::seed_sandbox(conn, tenant_id, profile_id).await.map_err(write_failed("seed the sandbox"))?;
     seed_portal(conn, tenant_id, profile_id).await.map_err(write_failed("seed the portal switches"))?;
     seed_members(conn, tenant_id, profile_id).await.map_err(write_failed("seed clients"))
-}
-
-/// A seeded profile's sandbox: the Internet list attached as allow — every
-/// public address, nothing private. A tenant without it (deleted, or its seed
-/// did not load) gets nothing attached: the gateway only.
-async fn seed_sandbox(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) \
-         SELECT $1, $2, l.id, 'allow' FROM ( \
-           SELECT id FROM destination_lists \
-           WHERE tenant_id = $1 AND seed_key = $3 AND NOT suppressed FOR SHARE) l \
-         ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
-    )
-    .bind(tenant_id)
-    .bind(profile_id)
-    .bind(INTERNET_SEED)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// Turn each sandbox posture an earlier release stored into attachments,
@@ -1521,12 +1519,12 @@ async fn seed_sandbox(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> R
 /// - `gateway` (nothing): the lists it allowed move to a standalone preset,
 ///   [`GATEWAY_PRESET`], beside its blocks, and are detached;
 /// - `listed`: already what an attachment means.
-pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, internet_read: bool) -> Result<(), sqlx::Error> {
+pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: TenantId, internet_read: bool) -> Result<(), sqlx::Error> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT profile_id, network_posture FROM client_access_sandbox \
          WHERE tenant_id = $1 AND network_posture IS NOT NULL FOR UPDATE",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
@@ -1540,11 +1538,12 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
     let internet: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, suppressed FROM destination_lists WHERE tenant_id = $1 AND seed_key = $2 FOR SHARE",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(INTERNET_SEED)
     .fetch_optional(&mut *conn)
     .await?;
     for (profile_id, posture) in rows {
+        let profile_id = ProfileId::new(profile_id);
         match (posture.as_str(), internet) {
             ("open", None) if !internet_read => {
                 tracing::warn!(%tenant_id, %profile_id,
@@ -1560,8 +1559,8 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
                     "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) \
                      VALUES ($1, $2, $3, 'allow') ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
                 )
-                .bind(tenant_id)
-                .bind(profile_id)
+                .bind(tenant_id.as_uuid())
+                .bind(profile_id.uuid())
                 .bind(list_id)
                 .execute(&mut *conn)
                 .await?;
@@ -1577,8 +1576,8 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
                        AND NOT l.suppressed AND l.handle IS NOT NULL \
                      WHERE d.tenant_id = $1 AND d.profile_id = $2 ORDER BY l.handle",
                 )
-                .bind(tenant_id)
-                .bind(profile_id)
+                .bind(tenant_id.as_uuid())
+                .bind(profile_id.uuid())
                 .fetch_all(&mut *conn)
                 .await?;
                 let (allow, block): (Vec<_>, Vec<_>) = lists.into_iter().partition(|(_, mode)| mode == "allow");
@@ -1593,8 +1592,8 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
                         "INSERT INTO client_access_presets (tenant_id, profile_id, name, document) VALUES ($1, $2, $3, $4) \
                          ON CONFLICT (tenant_id, profile_id, name) DO NOTHING",
                     )
-                    .bind(tenant_id)
-                    .bind(profile_id)
+                    .bind(tenant_id.as_uuid())
+                    .bind(profile_id.uuid())
                     .bind(GATEWAY_PRESET)
                     .bind(sqlx::types::Json(&document))
                     .execute(&mut *conn)
@@ -1602,8 +1601,8 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
                     sqlx::query(
                         "DELETE FROM client_access_destinations WHERE tenant_id = $1 AND profile_id = $2 AND mode = 'allow'",
                     )
-                    .bind(tenant_id)
-                    .bind(profile_id)
+                    .bind(tenant_id.as_uuid())
+                    .bind(profile_id.uuid())
                     .execute(&mut *conn)
                     .await?;
                 }
@@ -1611,15 +1610,15 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
             _ => {}
         }
         sqlx::query("UPDATE client_access_sandbox SET network_posture = NULL WHERE tenant_id = $1 AND profile_id = $2")
-            .bind(tenant_id)
-            .bind(profile_id)
+            .bind(tenant_id.as_uuid())
+            .bind(profile_id.uuid())
             .execute(&mut *conn)
             .await?;
     }
     Ok(())
 }
 
-/// Copy `source_id`'s whole content onto `dest_id`, a profile with none yet
+/// Copy `copy.from`'s whole content onto `copy.to`, a profile with none yet
 /// (the copy adapter — create-from-copy): the clients offered, the attached
 /// destination lists with their modes, the presets, the hidden portal pages,
 /// and the sandbox settings as stored (an unset one stays unset). Returns the
@@ -1632,9 +1631,8 @@ pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, interne
 /// nothing.
 pub(crate) async fn copy_content(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    source_id: Uuid,
-    dest_id: Uuid,
+    tenant_id: TenantId,
+    copy: FromTo,
 ) -> Result<i64, ApiError> {
     // The presets name lists by handle, with no key a delete would wait on:
     // the live lists are share-locked first, so a list delete in flight
@@ -1642,7 +1640,7 @@ pub(crate) async fn copy_content(
     // presets is what is copied) or waits for the copy to commit (and strips
     // the copy too).
     sqlx::query("SELECT 1 FROM destination_lists WHERE tenant_id = $1 AND NOT suppressed FOR SHARE")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await
         .map_err(write_failed("lock the destination lists for the copy"))?;
@@ -1676,70 +1674,27 @@ pub(crate) async fn copy_content(
          FROM client_access_sandbox \
          WHERE tenant_id = $1 AND profile_id = $2",
     )
-    .bind(tenant_id)
-    .bind(source_id)
-    .bind(dest_id)
+    .bind(tenant_id.as_uuid())
+    .bind(copy.from.uuid())
+    .bind(copy.to.uuid())
     .execute(&mut *conn)
     .await
     .map_err(write_failed("copy profile content"))?;
-    member_count(conn, dest_id).await
+    member_count(conn, copy.to).await
 }
 
-/// Whether `profile_id` is the tenant's Default profile of `kind`, one of
-/// [`ProfileKind::always_one_whole_profile`], read for a workspace assignment
-/// about to be written in the caller's transaction; 404 when it is no such
-/// profile of this tenant.
-///
-/// INVARIANT: no assignment row of such a kind names the Default profile — the
-/// assignment stores "the Default" as no row, and a promotion deletes the rows
-/// naming the profile it promotes ([`release_assignments`]). The read is
-/// `FOR SHARE` so the two cannot cross: the assignment takes its share lock
-/// before it writes its row, and the promotion, which updates that profile row
-/// before it deletes, takes no workspace or share lock of its own.
-pub(crate) async fn is_default_for_assignment(conn: &mut Scoped, kind: ProfileKind, profile_id: Uuid) -> Result<bool, ApiError> {
-    let is_default: Option<bool> =
-        sqlx::query_scalar("SELECT is_default FROM profiles WHERE id = $1 AND kind = $2 FOR SHARE")
-            .bind(profile_id)
-            .bind(kind.as_str())
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(read_failed("read the profile to assign"))?;
-    is_default.ok_or_else(|| ApiError::not_found("profile not found", ApiErrorCode::ProfileNotFound))
-}
-
-/// Remove the assignments naming `profile_id`, the profile just promoted to
-/// Default: its workspaces now reach it by inheriting. Left in place, a row
-/// would pin its workspace to this profile after a later promotion of another,
-/// with no matching choice in the workspace's picker. Runs after the
-/// promotion's update of the profile row ([`is_default_for_assignment`]).
-pub(crate) async fn release_assignments(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    kind: ProfileKind,
-    profile_id: Uuid,
-) -> Result<(), ApiError> {
-    sqlx::query(
-        "DELETE FROM workspace_profile_assignments \
-         WHERE tenant_id = $1 AND kind = $3 AND profile_id = $2",
-    )
-    .bind(tenant_id)
-    .bind(profile_id)
-    .bind(kind.as_str())
-    .execute(&mut *conn)
-    .await
-    .map_err(write_failed("release assignments of the promoted profile"))?;
-    Ok(())
-}
-
-/// Offer every live client on `profile_id`. Returns the number added.
-pub(crate) async fn seed_members(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<i64, sqlx::Error> {
+/// Offer on `profile_id`, a seeded profile, every live client that `ssai run` can start.
+/// Its work runs in the sandbox alone, so an editor or a desktop app, which has no
+/// command to start, would be set up and then refused at each request: an administrator
+/// who lets work run outside the sandbox offers it. Returns the number added.
+pub(crate) async fn seed_members(conn: &mut Scoped, tenant_id: TenantId, profile_id: ProfileId) -> Result<i64, sqlx::Error> {
     let res = sqlx::query(
         "INSERT INTO client_access_members (tenant_id, profile_id, client_profile_id) \
-         SELECT $1, $2, c.id FROM client_profiles c WHERE c.tenant_id = $1 AND NOT c.suppressed \
+         SELECT $1, $2, c.id FROM client_profiles c WHERE c.tenant_id = $1 AND NOT c.suppressed AND c.launch_command IS NOT NULL \
          ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(profile_id)
+    .bind(tenant_id.as_uuid())
+    .bind(profile_id.uuid())
     .execute(&mut *conn)
     .await?;
     Ok(res.rows_affected() as i64)
@@ -1749,7 +1704,7 @@ pub(crate) async fn seed_members(conn: &mut Scoped, tenant_id: Uuid, profile_id:
 /// the client is created. Every other profile — one promoted to Default at
 /// that moment included — shows it as new, not offered, for its admin to
 /// enable.
-pub(crate) async fn offer_on_default(conn: &mut Scoped, tenant_id: Uuid, profile_key: &str) -> Result<(), ApiError> {
+pub(crate) async fn offer_on_default(conn: &mut Scoped, tenant_id: TenantId, profile_key: &str) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO client_access_members (tenant_id, profile_id, client_profile_id) \
          SELECT $1, p.id, c.id FROM profiles p, client_profiles c \
@@ -1757,7 +1712,7 @@ pub(crate) async fn offer_on_default(conn: &mut Scoped, tenant_id: Uuid, profile
            AND c.tenant_id = $1 AND c.profile_key = $2 \
          ON CONFLICT DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(profile_key)
     .execute(&mut *conn)
     .await
@@ -1766,22 +1721,22 @@ pub(crate) async fn offer_on_default(conn: &mut Scoped, tenant_id: Uuid, profile
 }
 
 /// The number of clients a profile offers — for list/detail `rule_count`.
-pub(crate) async fn member_count(conn: &mut Scoped, id: Uuid) -> Result<i64, ApiError> {
+pub(crate) async fn member_count(conn: &mut Scoped, id: ProfileId) -> Result<i64, ApiError> {
     sqlx::query_scalar(
         "SELECT count(*) FROM client_access_members m \
          JOIN client_profiles c ON c.id = m.client_profile_id AND NOT c.suppressed \
          WHERE m.profile_id = $1",
     )
-    .bind(id)
+    .bind(id.uuid())
     .fetch_one(&mut *conn)
     .await
     .map_err(read_failed("count offered clients"))
 }
 
-/// Create the tenant's Default client-access profile, offering every live
-/// client. Runs once, inside the tenant's creation transaction; a client added
+/// Create the tenant's Default client-access profile, offering every client that
+/// `ssai run` starts. Runs once, inside the tenant's creation transaction; a client added
 /// by a later release is never added to an existing Default.
-pub(crate) async fn create_default_profile(conn: &mut Scoped, tenant_id: Uuid) -> Result<(), sqlx::Error> {
+pub(crate) async fn create_default_profile(conn: &mut Scoped, tenant_id: TenantId) -> Result<(), sqlx::Error> {
     let profile_id: Uuid = sqlx::query_scalar(
         "INSERT INTO profiles (tenant_id, kind, name, description, is_default, standalone) \
          VALUES ($1, 'client_access', 'Default', \
@@ -1789,10 +1744,11 @@ pub(crate) async fn create_default_profile(conn: &mut Scoped, tenant_id: Uuid) -
                  true, true) \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *conn)
     .await?;
-    seed_sandbox(conn, tenant_id, profile_id).await?;
+    let profile_id = ProfileId::new(profile_id);
+    crate::safe_start::seed_sandbox(conn, tenant_id, profile_id).await?;
     seed_portal(conn, tenant_id, profile_id).await?;
     seed_members(conn, tenant_id, profile_id).await.map(drop)
 }
@@ -1802,10 +1758,10 @@ pub(crate) async fn create_default_profile(conn: &mut Scoped, tenant_id: Uuid) -
 /// seeded (an organization's creation, create-from-seed, reset-to-seed): an
 /// existing profile keeps the switch its administrator left — no row reads
 /// as off.
-async fn seed_portal(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), sqlx::Error> {
+async fn seed_portal(conn: &mut Scoped, tenant_id: TenantId, profile_id: ProfileId) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO client_access_portal (tenant_id, profile_id, cli_auto_update) VALUES ($1, $2, true)")
-        .bind(tenant_id)
-        .bind(profile_id)
+        .bind(tenant_id.as_uuid())
+        .bind(profile_id.uuid())
         .execute(&mut *conn)
         .await
         .map(drop)

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::tenant::{IngestConn, Scoped};
+use crate::db::tenant::{IngestConn, Scoped, TenantId};
 
 /// Insert content-addressed conversation messages (`{tenant_id, hash, message,
 /// content_size}` elements, any tenants); a message already stored is left as
@@ -40,7 +40,7 @@ pub(crate) async fn insert_messages_jsonb(
 /// rendered twice.
 pub(crate) async fn get_many(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     hashes: &[String],
 ) -> sqlx::Result<HashMap<String, serde_json::Value>> {
     if hashes.is_empty() {
@@ -49,7 +49,7 @@ pub(crate) async fn get_many(
     let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT hash, message FROM conversation_messages WHERE tenant_id = $1 AND hash = ANY($2::text[])",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(hashes)
     .fetch_all(&mut *conn)
     .await?;

@@ -4,7 +4,7 @@
 </script>
 
 <ProfileDetailShell kind="export">
-  {#snippet children({ id, isDefault, standalone })}
-    <ExportProfileEditor profileId={id} {isDefault} {standalone} />
+  {#snippet children({ id })}
+    <ExportProfileEditor profileId={id} />
   {/snippet}
 </ProfileDetailShell>

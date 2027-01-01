@@ -1,15 +1,16 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { useDirtyForm } from '#lib/hooks.svelte.js';
-  import type { A2aAgentRow } from '#lib/api-types.js';
-  import Modal from '#lib/components/Modal.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import type { components } from '#lib/generated/api-types.js';
   import FormField from '#lib/components/forms/FormField.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import { untrack } from 'svelte';
+
+  type A2aAgentRow = components['schemas']['A2aAgentRow'];
 
   interface Props {
     open: boolean;
@@ -32,64 +33,35 @@
   let formError = $state('');
   let saving = $state(false);
 
-  const dirty = useDirtyForm();
-  let snapshot = $state<string | null>(null);
-  function fieldSignature() {
-    return JSON.stringify([
-      form.name,
-      form.slug,
-      form.card_url,
-      form.description,
-      form.auth_mode,
-      form.credential,
-      form.credential_header,
-    ]);
-  }
+  const uid = $props.id();
+  const complete = $derived(form.name.trim() !== '' && form.slug.trim() !== '' && form.card_url.trim() !== '');
 
-  $effect(() => {
-    if (!open) {
-      snapshot = null;
-      return;
-    }
-    formError = '';
-    if (editing) {
+  const dirty = useDirtyForm();
+
+  // Before the fields render: each binds to a key this sets.
+  $effect.pre(() => {
+    if (!open) return;
+    const row = editing;
+    untrack(() => {
+      formError = '';
       form = {
-        name: editing.name,
-        slug: editing.slug,
-        card_url: editing.card_url,
-        description: editing.description ?? '',
-        auth_mode: editing.auth_mode,
+        name: row?.name ?? '',
+        slug: row?.slug ?? '',
+        card_url: row?.card_url ?? '',
+        description: row?.description ?? '',
+        auth_mode: row?.auth_mode ?? 'no_auth',
         credential: '',
-        credential_header: editing.credential_header ?? '',
+        credential_header: row?.credential_header ?? '',
       };
-    } else {
-      form = {
-        name: '',
-        slug: '',
-        card_url: '',
-        description: '',
-        auth_mode: 'no_auth',
-        credential: '',
-        credential_header: '',
-      };
-    }
-    queueMicrotask(() => {
-      snapshot = fieldSignature();
       dirty.markClean();
     });
-  });
-
-  $effect(() => {
-    if (!open || snapshot === null) return;
-    if (fieldSignature() !== snapshot) dirty.markDirty();
-    else dirty.markClean();
   });
 
   async function save() {
     saving = true;
     formError = '';
     const shared = {
-      name: form.name,
+      name: form.name.trim(),
       description: form.description || null,
       auth_mode: form.auth_mode,
       credential: form.credential || null,
@@ -117,70 +89,51 @@
   }
 </script>
 
-<Modal {open} title={editing ? m.a2a_edit_title() : m.a2a_new_title()} {onclose} onCloseRequest={dirty.confirmDiscard}>
-  <FormError message={formError} class="mb-3" />
-  <div class="space-y-4">
-    <FormField label={m.common_name()}>
-      <TextInput bind:value={form.name} placeholder={m.a2a_name_placeholder()} />
+<FormModal
+  {open}
+  title={editing ? m.a2a_edit_title() : m.a2a_new_title()}
+  form={dirty}
+  {saving}
+  error={formError}
+  saveLabel={editing ? m.common_save() : m.a2a_register()}
+  saveDisabled={!complete}
+  saveDisabledHint={m.a2a_required()}
+  {onclose}
+  onsave={save}
+>
+  <!-- Every field reports here that something was typed. -->
+  <div class="space-y-4" oninput={dirty.markDirty} onchange={dirty.markDirty}>
+    <FormField label={m.common_name()} for="{uid}-name">
+      <TextInput id="{uid}-name" bind:value={form.name} placeholder={m.a2a_name_placeholder()} />
     </FormField>
-    <FormField label={m.a2a_slug()} help={m.a2a_slug_help()}>
-      <TextInput bind:value={form.slug} placeholder={'recipes' /* i18n-ok: an example slug */} mono />
+    <FormField label={m.a2a_slug()} for="{uid}-slug" help={m.a2a_slug_help()}>
+      <TextInput id="{uid}-slug" bind:value={form.slug} placeholder={'recipes' /* i18n-ok: an example slug */} mono />
     </FormField>
-    <FormField
-      label={m.a2a_card_url()}
-      help={m.a2a_card_url_help()}
-    >
-      <TextInput bind:value={form.card_url} placeholder="https://agent.example.com/.well-known/agent-card.json" mono />
+    <FormField label={m.a2a_card_url()} for="{uid}-card" help={m.a2a_card_url_help()}>
+      <TextInput id="{uid}-card" bind:value={form.card_url} placeholder="https://agent.example.com/.well-known/agent-card.json" mono />
     </FormField>
-    <FormField label={m.common_description()}>
-      <TextInput bind:value={form.description} placeholder={m.common_optional()} />
+    <FormField label={m.common_description()} for="{uid}-description">
+      <TextInput id="{uid}-description" bind:value={form.description} placeholder={m.common_optional()} />
     </FormField>
-    <FormField label={m.a2a_auth()}>
-      <SelectInput bind:value={form.auth_mode}>
+    <FormField label={m.a2a_auth()} for="{uid}-auth">
+      <SelectInput id="{uid}-auth" bind:value={form.auth_mode}>
         <option value="no_auth">{m.mcp_auth_none()}</option>
         <option value="service_account">{m.a2a_auth_service()}</option>
       </SelectInput>
     </FormField>
     {#if form.auth_mode === 'service_account'}
-      <FormField
-        label={m.mcp_web_credential()}
-        help={editing?.has_credential
-          ? m.a2a_credential_keep()
-          : m.a2a_credential_help()}
-      >
-        <TextInput bind:value={form.credential} type="password" placeholder={editing?.has_credential ? m.a2a_credential_unchanged() : ''} mono />
+      <FormField label={m.mcp_web_credential()} for="{uid}-credential" help={editing?.has_credential ? m.a2a_credential_keep() : m.a2a_credential_help()}>
+        <TextInput
+          id="{uid}-credential"
+          bind:value={form.credential}
+          type="password"
+          autocomplete="new-password"
+          placeholder={editing?.has_credential ? m.a2a_credential_unchanged() : ''}
+          mono />
       </FormField>
-      <FormField label={m.a2a_credential_header()} help={m.a2a_credential_header_help()}>
-        <TextInput bind:value={form.credential_header} placeholder={m.a2a_credential_header_default()} mono />
+      <FormField label={m.a2a_credential_header()} for="{uid}-header" help={m.a2a_credential_header_help()}>
+        <TextInput id="{uid}-header" bind:value={form.credential_header} placeholder={m.a2a_credential_header_default()} mono />
       </FormField>
     {/if}
   </div>
-
-  {#snippet footer()}
-    <div class="flex justify-end gap-2">
-      <button
-        onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}
-        class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-primary) hover:bg-(--bg-primary)"
-      >{m.common_cancel()}</button>
-      <button
-        onclick={save}
-        disabled={saving || !form.name || !form.slug || !form.card_url}
-        class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
-      >{saving ? m.common_saving() : editing ? m.common_save() : m.a2a_register()}</button>
-    </div>
-  {/snippet}
-</Modal>
-
-<!-- Wired to the dirty-form discard prompt: without it every close path
-     (Escape / backdrop / X / Cancel) awaits a promise that never resolves once
-     the form is dirty, trapping the operator in the modal. -->
-<ConfirmDialog
-  open={dirty.confirmOpen}
-  title={m.common_discard_title()}
-  message={m.common_discard_body()}
-  confirmLabel={m.common_discard()}
-  cancelLabel={m.common_keep_editing()}
-  destructive
-  onconfirm={dirty.acceptDiscard}
-  oncancel={dirty.rejectDiscard}
-/>
+</FormModal>

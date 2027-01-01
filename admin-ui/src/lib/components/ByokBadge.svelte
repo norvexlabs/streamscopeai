@@ -1,11 +1,13 @@
 <!--
-  BYOK pass-through marker. Single source of truth for the amber "BYOK" pill
+  BYOK pass-through marker. Single source of truth for the amber "BYOK" tag
   shown wherever a bring-your-own-key downstream/server/key appears (LLM gateway
   server + downstream panes, workspace access grants, portal keys). The badge
   reflects a `byok = true` downstream; the provider's brand identity (name/icon)
   comes from the canonical provider catalog separately.
 -->
 <script lang="ts">
+  import TagBadge from './TagBadge.svelte';
+
   interface Props {
     /** Hover tooltip. Left undefined by default so portal call sites don't
      *  render untranslated text; admin surfaces pass explicit copy. */
@@ -19,8 +21,4 @@
   let { title, class: extra = '', testid }: Props = $props();
 </script>
 
-<span
-  class="inline-flex items-center px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--warning-bg) text-(--warning) {extra}"
-  {title}
-  data-testid={testid}
->BYOK</span>
+<span class="inline-flex {extra}" data-testid={testid}><TagBadge color="amber" {title}>BYOK</TagBadge></span>

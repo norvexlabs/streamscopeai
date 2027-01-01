@@ -17,7 +17,7 @@ use super::admin_auth::{decode_session_jwt, keyring, session_verification_key};
 use super::oauth_error::OauthErrorCode;
 use super::portal_auth::{PortalClaims, PortalUser, SCOPE_PORTAL};
 use super::{ApiError, ApiErrorCode};
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Locked, Scoped, TenantId};
 
 // ---------------------------------------------------------------------------
 // Token lifetimes (shared across surfaces)
@@ -198,7 +198,7 @@ impl OauthSurface {
 /// split-vhost fallback), never the browser-facing admin origin.
 pub async fn surface_issuer(
     db: &crate::db::Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     tenant_slug: &str,
     surface: OauthSurface,
 ) -> Result<String, ApiError> {
@@ -428,7 +428,7 @@ pub async fn require_portal_session(
         session_iat: Some(claims.iat),
         cli_login: None,
         email: claims.email,
-        tenant_id: user_tenant,
+        tenant_id: TenantId::from_credential(user_tenant),
         key_id: None,
         key_workspace_id: None,
     })
@@ -463,7 +463,7 @@ pub async fn require_tenant_portal_session(
     pool: &crate::db::Db,
     tenant_slug: &str,
     headers: &axum::http::HeaderMap,
-) -> Result<(PortalUser, Uuid), ApiError> {
+) -> Result<(PortalUser, TenantId), ApiError> {
     let portal = require_portal_session(headers).await?;
     let tenant_id = resolve_tenant_id(pool, tenant_slug).await?;
     if portal.tenant_id != tenant_id {
@@ -481,7 +481,7 @@ pub async fn require_tenant_portal_session(
     // handlers, so a new one cannot forget.
     let mut db = crate::db::tenant::TenantConn::acquire(
         pool,
-        crate::db::tenant::TenantId::from_credential(tenant_id),
+        tenant_id,
     )
     .await
     .map_err(|e| {
@@ -514,7 +514,7 @@ pub async fn require_tenant_portal_session(
     Ok((portal, tenant_id))
 }
 
-pub async fn resolve_tenant_id(pool: &crate::db::Db, tenant_slug: &str) -> Result<Uuid, ApiError> {
+pub async fn resolve_tenant_id(pool: &crate::db::Db, tenant_slug: &str) -> Result<TenantId, ApiError> {
     // A lookup the database could not answer is a 503, never "no such tenant".
     let Some((id, is_active)) = super::admin_auth::lookup_tenant_slug(pool, tenant_slug).await? else {
         return Err(ApiError::not_found("tenant not found", ApiErrorCode::TenantNotFound));
@@ -596,91 +596,96 @@ pub fn decode_refresh_jwt<T: serde::de::DeserializeOwned + RefreshClaims>(
     Ok(data.claims)
 }
 
-/// Handle a refresh token presented after it already rotated — RFC 9700 §4.14.2.
-///
-/// Rotation makes a refresh token single-use, so a second presentation is only
-/// possible when two parties hold the same token: whoever rotated it, and
-/// whoever is presenting it now. Refusing this one request is not enough. The
-/// party that rotated first keeps a live, still-rotating descendant; the loser's
-/// client sees `invalid_grant`, re-authenticates onto a *fresh* chain, and
-/// reports itself perfectly healthy. The theft resolves in the attacker's
-/// favour and nobody is told.
-///
-/// Retiring the lineage is what makes the outcome symmetric: both parties lose
-/// the credential, and the legitimate one notices, because it has to consent
-/// again.
-///
-/// **An expired token is not reuse.** Both surfaces rotate with an atomic
-/// `UPDATE … WHERE revoked_at IS NULL AND expires_at > NOW()`, which declines an
-/// expired token and a replayed one identically. Only the still-live,
-/// already-revoked case is evidence a copy exists, and this probes for exactly
-/// that — so a client that comes back after a month's idle is not treated as an
-/// attacker and does not lose a chain it is the sole holder of.
-///
-/// Returns whether a chain was retired. On a surface the **proxy** verifies
-/// (MCP) the revoked jtis reach it in the tenant's config body (the change
-/// triggers on `oauth_issued_tokens`); callers holding an open transaction must
-/// commit it, or the retirement rolls back and the replay is refused without
-/// being acted on.
-pub async fn retire_chain_on_reuse(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    presented_jti: Uuid,
-    surface: &'static str,
-) -> Result<bool, ApiError> {
-    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        r#"SELECT login_chain, user_id
-             FROM oauth_issued_tokens
-            WHERE tenant_id = $1
-              AND jti = $2
-              AND surface = $3
-              AND revoked_at IS NOT NULL
-              AND expires_at > NOW()"#,
-    )
-    .bind(tenant_id)
-    .bind(presented_jti)
-    .bind(surface)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("refresh reuse probe: {e}");
-        ApiError::internal("failed to check refresh token")
-    })?;
+impl Locked<'_, super::cli_oauth::LoginChain> {
+    /// Handle a refresh token presented after it already rotated — RFC 9700 §4.14.2.
+    ///
+    /// Rotation makes a refresh token single-use, so a second presentation is only
+    /// possible when two parties hold the same token: whoever rotated it, and
+    /// whoever is presenting it now. Refusing this one request is not enough. The
+    /// party that rotated first keeps a live, still-rotating descendant; the loser's
+    /// client sees `invalid_grant`, re-authenticates onto a *fresh* chain, and
+    /// reports itself perfectly healthy. The theft resolves in the attacker's
+    /// favour and nobody is told.
+    ///
+    /// Retiring the lineage is what makes the outcome symmetric: both parties lose
+    /// the credential, and the legitimate one notices, because it has to consent
+    /// again.
+    ///
+    /// **An expired token is not reuse.** Both surfaces rotate with an atomic
+    /// `UPDATE … WHERE revoked_at IS NULL AND expires_at > NOW()`, which declines an
+    /// expired token and a replayed one identically. Only the still-live,
+    /// already-revoked case is evidence a copy exists, and this probes for exactly
+    /// that — so a client that comes back after a month's idle is not treated as an
+    /// attacker and does not lose a chain it is the sole holder of.
+    ///
+    /// Returns whether a chain was retired. On a surface the **proxy** verifies
+    /// (MCP) the revoked jtis reach it in the tenant's config body (the change
+    /// triggers on `oauth_issued_tokens`); callers holding an open transaction must
+    /// commit it, or the retirement rolls back and the replay is refused without
+    /// being acted on.
+    pub async fn retire_on_reuse(
+        &mut self,
+        tenant_id: TenantId,
+        presented_jti: Uuid,
+        surface: &'static str,
+    ) -> Result<bool, ApiError> {
+        let chain = self.held().id;
+        let row: Option<(Option<Uuid>,)> = sqlx::query_as(
+            r#"SELECT user_id
+                 FROM oauth_issued_tokens
+                WHERE tenant_id = $1
+                  AND jti = $2
+                  AND login_chain = $4
+                  AND surface = $3
+                  AND revoked_at IS NOT NULL
+                  AND expires_at > NOW()"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(presented_jti)
+        .bind(surface)
+        .bind(chain)
+        .fetch_optional(&mut **self)
+        .await
+        .map_err(|e| {
+            tracing::error!("refresh reuse probe: {e}");
+            ApiError::internal("failed to check refresh token")
+        })?;
 
-    // Unknown to us, or expired on its own. Nothing to conclude either way.
-    let Some((chain, user_id)) = row else {
-        return Ok(false);
-    };
+        // Unknown to us, or expired on its own. Nothing to conclude either way.
+        let Some((user_id,)) = row else {
+            return Ok(false);
+        };
 
-    let retired = sqlx::query(
-        r#"UPDATE oauth_issued_tokens
-              SET revoked_at = NOW()
-            WHERE tenant_id = $1
-              AND login_chain = $2
-              AND revoked_at IS NULL"#,
-    )
-    .bind(tenant_id)
-    .bind(chain)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("refresh reuse retire chain: {e}");
-        ApiError::internal("failed to revoke refresh token")
-    })?
-    .rows_affected();
+        let retired = sqlx::query(
+            r#"UPDATE oauth_issued_tokens
+                  SET revoked_at = NOW()
+                WHERE tenant_id = $1
+                  AND login_chain = $2
+                  AND revoked_at IS NULL"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(chain)
+        .execute(&mut **self)
+        .await
+        .map_err(|e| {
+            tracing::error!("refresh reuse retire chain: {e}");
+            ApiError::internal("failed to revoke refresh token")
+        })?
+        .rows_affected();
 
-    tracing::warn!(
-        surface,
-        user_id = ?user_id,
-        login_chain = %chain,
-        retired,
-        "refresh token replayed after rotation — retiring the whole login chain"
-    );
-    // `retired == 0` when a concurrent revoke got there first. The chain is
-    // still gone, and the caller's follow-up (pushing the revoked set to the
-    // proxy) is what makes that visible — so this reports the chain's fate, not
-    // this statement's row count.
-    Ok(true)
+        tracing::warn!(
+            surface,
+            user_id = ?user_id,
+            login_chain = %chain,
+            retired,
+            "refresh token replayed after rotation — retiring the whole login chain"
+        );
+        // `retired == 0` when a concurrent revoke got there first. The chain is
+        // still gone, and the caller's follow-up (pushing the revoked set to the
+        // proxy) is what makes that visible — so this reports the chain's fate, not
+        // this statement's row count.
+        Ok(true)
+    }
 }
 
 /// End the MCP access tokens of a person whose account is being disabled, and

@@ -14,11 +14,14 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::AdminState;
 use crate::db::Db;
-use crate::db::tenant::{Scoped, TenantConn};
-use streamscope_core::config::model_map::{DECISION_FORMAT, ModelKind, Provider};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use streamscope_core::api::sse::ApiVersion;
+use streamscope_core::config::model_map::{ModelKind, Provider, UpstreamFormat};
 use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
 use streamscope_core::credential_header::CredentialHeader;
 use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
@@ -30,12 +33,6 @@ use super::model_sync::AutoSyncStatus;
 use super::key_lifecycle::DryRunQuery;
 
 // ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-const VALID_API_FORMATS: &[&str] = &["chat_completions", "responses", "anthropic_messages", "google_gemini", DECISION_FORMAT];
-
-// ---------------------------------------------------------------------------
 // Server types
 // ---------------------------------------------------------------------------
 
@@ -44,6 +41,10 @@ pub struct CreateServerRequest {
     pub name: String,
     pub provider: String,
     pub api_key: Option<String>,
+    /// When `api_key` stops working, if the provider gave it an end: the
+    /// organisation is notified before. Refused with no `api_key`.
+    #[serde(default)]
+    pub credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The server's URL, stored as its first (primary) endpoint. Omitted = the
     /// provider seed's endpoint; a provider without one requires it.
     pub upstream_url: Option<String>,
@@ -88,6 +89,11 @@ pub struct CreateServerRequest {
     pub byok: Option<bool>,
     #[serde(default)]
     pub force: bool,
+    /// The workspaces that can use the server's provider from the start. Left out:
+    /// none. Refused for a server whose models are added by name, which has no
+    /// provider yet. **Create-only** — ignored on update.
+    #[serde(default)]
+    pub workspace_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -96,6 +102,8 @@ pub struct ServerResponse {
     pub name: String,
     pub provider: String,
     pub has_credential: bool,
+    /// When the credential stops working, as an administrator stated it.
+    pub credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// True when a `byok = true` pass-through downstream is linked to this
     /// keyless upstream. Set-once at create — an update derives it solely
     /// from the linked downstream and never flips it.
@@ -187,6 +195,7 @@ struct ServerRow {
     name: String,
     provider: String,
     encrypted_key: Option<String>,
+    credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     upstream_url: Option<String>,
     upstream_api_format: String,
     #[sqlx(default)]
@@ -299,6 +308,7 @@ impl From<ServerRow> for ServerResponse {
             name: row.name,
             provider: row.provider,
             has_credential: row.encrypted_key.is_some(),
+            credential_expires_at: row.credential_expires_at,
             byok: row.byok,
             upstream_url: row.upstream_url,
             upstream_api_format: row.upstream_api_format,
@@ -356,18 +366,20 @@ impl ServerResponse {
 }
 
 /// Fill a response built from a write's `RETURNING` row — which carries no
-/// URL and no endpoint summary — with the server's primary URL, endpoints,
-/// health and gating as they stand now, read by the same columns the listing
-/// uses. Without it a write's answer would state the defaults: no URL and no
-/// endpoint, so a new server reads as down.
+/// URL, no count and no endpoint summary — with the server's primary URL,
+/// models, endpoints, health and gating as they stand now, read by the same
+/// columns the listing uses. Without it a write's answer would state the
+/// defaults: no URL, no model and no endpoint, so a server reads as down.
 async fn with_endpoint_summary(
     conn: &mut Scoped,
     mut resp: ServerResponse,
 ) -> Result<ServerResponse, ApiError> {
     #[allow(clippy::type_complexity)]
-    let (upstream_url, endpoint_count, endpoints_enabled, endpoints_down, endpoints_out, engines_silent, gated): (Option<String>, i64, i64, i64, i64, i64, bool) =
+    let (upstream_url, model_count, endpoint_count, endpoints_enabled, endpoints_down, endpoints_out, engines_silent, gated): (Option<String>, i64, i64, i64, i64, i64, i64, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "WITH {} SELECT {url} AS upstream_url, {} FROM upstream_servers s WHERE s.id = $1",
+            "WITH {} SELECT {url} AS upstream_url, \
+             (SELECT COUNT(*) FROM upstream_models m WHERE m.server_id = s.id AND m.tenant_id = s.tenant_id) AS model_count, \
+             {} FROM upstream_servers s WHERE s.id = $1",
             server_health_sources_sql(),
             endpoint_summary_columns(),
             url = server_url_sql!("s"),
@@ -380,6 +392,7 @@ async fn with_endpoint_summary(
             ApiError::internal("failed to read the server")
         })?;
     resp.upstream_url = upstream_url;
+    resp.model_count = model_count;
     resp.endpoint_count = endpoint_count;
     resp.endpoints_down = endpoints_down;
     resp.engines_silent = engines_silent;
@@ -392,13 +405,41 @@ async fn with_endpoint_summary(
 // Model types
 // ---------------------------------------------------------------------------
 
+/// What a model puts out. `text` covers every chat model, whatever it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelType {
+    Text,
+    Embedding,
+    Audio,
+    Image,
+    Video,
+    Rerank,
+}
+
+impl ModelType {
+    /// The column's spelling.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Embedding => "embedding",
+            Self::Audio => "audio",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Rerank => "rerank",
+        }
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateModelRequest {
     pub upstream_model: String,
     pub context_window: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub upstream_api_format: Option<String>,
-    pub model_type: Option<String>,
+    /// Absent = the catalog's type for this name, else `text`.
+    pub model_type: Option<ModelType>,
     /// Explicit catalog entry to inherit from. NULL = auto-match by canonical name.
     #[serde(default)]
     pub catalog_model_id: Option<Uuid>,
@@ -435,19 +476,9 @@ pub struct CreateModelRequest {
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BatchCreateModelsRequest {
     pub models: Vec<CreateModelRequest>,
-    /// True when these values were read from the provider's own discovery (the
-    /// sync-review apply), false when an operator typed them (the default).
-    ///
-    /// It decides whether the inheritable fields are **pinned**: a value the
-    /// operator supplied is theirs and must survive every later refresh, while a
-    /// discovered one must keep tracking the provider. Both meanings arrive on
-    /// this one endpoint, and they are indistinguishable from the payload alone.
-    /// The default is the safe direction — an unmarked caller pins, which
-    /// preserves a value rather than silently overwriting it later.
-    #[serde(default)]
-    pub from_discovery: bool,
 }
 
 /// The inheritable fields — the ones that resolve `model → catalog → default`
@@ -460,37 +491,48 @@ pub struct BatchCreateModelsRequest {
 /// the same price typed on the other was not. Add a field here and both paths
 /// get it.
 macro_rules! inheritable_field_presence {
-    ($req:expr) => {
+    ($req:expr, $is:path) => {
         [
-            ("context_window", $req.context_window.is_some()),
-            ("max_output_tokens", $req.max_output_tokens.is_some()),
-            ("supports_vision", $req.supports_vision.is_some()),
-            ("supports_reasoning", $req.supports_reasoning.is_some()),
-            ("supports_function_calling", $req.supports_function_calling.is_some()),
-            ("supports_caching", $req.supports_caching.is_some()),
-            ("supports_audio_input", $req.supports_audio_input.is_some()),
-            ("supports_audio_output", $req.supports_audio_output.is_some()),
-            ("supports_video_input", $req.supports_video_input.is_some()),
-            ("supports_pdf_input", $req.supports_pdf_input.is_some()),
-            ("supports_response_schema", $req.supports_response_schema.is_some()),
-            ("supports_system_messages", $req.supports_system_messages.is_some()),
-            ("healing_enabled", $req.healing_enabled.is_some()),
+            ("context_window", $is(&$req.context_window)),
+            ("max_output_tokens", $is(&$req.max_output_tokens)),
+            ("supports_vision", $is(&$req.supports_vision)),
+            ("supports_reasoning", $is(&$req.supports_reasoning)),
+            ("supports_function_calling", $is(&$req.supports_function_calling)),
+            ("supports_caching", $is(&$req.supports_caching)),
+            ("supports_audio_input", $is(&$req.supports_audio_input)),
+            ("supports_audio_output", $is(&$req.supports_audio_output)),
+            ("supports_video_input", $is(&$req.supports_video_input)),
+            ("supports_pdf_input", $is(&$req.supports_pdf_input)),
+            ("supports_response_schema", $is(&$req.supports_response_schema)),
+            ("supports_system_messages", $is(&$req.supports_system_messages)),
+            ("healing_enabled", $is(&$req.healing_enabled)),
             // Pricing is ONE pinnable field: the rate map is inherited whole, so
             // it is pinned whole.
-            ("rates", $req.rates.is_some()),
+            ("rates", $is(&$req.rates)),
         ]
     };
 }
 
-/// The names of the inheritable fields the caller actually set — what gets
-/// recorded in `user_overridden_caps` so a later catalog change or autosync
-/// refresh cannot rewrite them.
-fn pinned_field_names<const N: usize>(presence: [(&'static str, bool); N]) -> Vec<String> {
+/// The names of the fields a presence list marks.
+///
+/// A field an operator set is recorded in `user_overridden_caps`, so a later
+/// catalog change or autosync refresh cannot rewrite it.
+fn marked_field_names<const N: usize>(presence: [(&'static str, bool); N]) -> Vec<String> {
     presence
         .into_iter()
         .filter(|(_, set)| *set)
         .map(|(name, _)| name.to_string())
         .collect()
+}
+
+/// A `PATCH` gave the field a value.
+fn is_set<T>(field: &Option<Option<T>>) -> bool {
+    matches!(field, Some(Some(_)))
+}
+
+/// A `PATCH` gave the field back to what it inherits.
+fn is_cleared<T>(field: &Option<Option<T>>) -> bool {
+    matches!(field, Some(None))
 }
 
 /// Where a resolved field value comes from, for the model editor's per-field
@@ -925,7 +967,7 @@ pub struct ProviderMeta {
 /// glyphs that aren't selectable providers) are excluded.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/servers/provider-defaults",
+    path = "/servers/provider-defaults",
     tag = "Servers",
     responses(
         (status = 200, description = "Provider metadata (from the provider seed)", body = TotalPage<ProviderMeta>),
@@ -956,7 +998,7 @@ pub async fn list_provider_defaults() -> Json<TotalPage<ProviderMeta>> {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers",
+    path = "/servers",
     tag = "Servers",
     request_body = CreateServerRequest,
     responses(
@@ -970,10 +1012,11 @@ pub async fn list_provider_defaults() -> Json<TotalPage<ProviderMeta>> {
 pub async fn create_server(
     State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
-    Json(req): Json<CreateServerRequest>,
+    Json(mut req): Json<CreateServerRequest>,
 ) -> Result<(StatusCode, Json<ServerResponse>), ApiError> {
+    req.name = super::given_name(&req.name)?.to_string();
     if let Some(fmt) = &req.upstream_api_format
-        && !VALID_API_FORMATS.contains(&fmt.as_str())
+        && !UpstreamFormat::parse(fmt).is_known()
     {
         return Err(ApiError::bad_request("invalid upstream_api_format").code(ApiErrorCode::ApiFormatInvalid));
     }
@@ -995,7 +1038,7 @@ pub async fn create_server(
         None => crate::seed_loader::provider_chat_endpoint_path(&req.provider),
     };
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // A BYOK provider is keyless (the client forwards its own credential) and has
     // no discovery/mirror — its downstream is empty (pure pass-through). Force
     // autosync off and drop any supplied key.
@@ -1024,6 +1067,9 @@ pub async fn create_server(
         req.auto_sync_enabled.unwrap_or(true)
     };
 
+    super::first_access::refuse_no_provider(&req.workspace_ids, auto_sync || byok)?;
+    super::first_access::require_workspaces(db.conn(), tenant_id, &req.workspace_ids).await?;
+
     if !req.force {
         // Refresh the trusted-CA cache from the DB so a just-imported custom CA
         // applies to this request's probe + discovery on any replica.
@@ -1037,7 +1083,7 @@ pub async fn create_server(
             let name_taken: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM downstream_providers WHERE tenant_id = $1 AND name = $2",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(&req.name)
             .fetch_optional(db.conn())
             .await
@@ -1066,6 +1112,9 @@ pub async fn create_server(
     // BYOK upstreams store no credential — the client forwards its own.
     let (encrypted_key, credential_nonce) =
         encrypt_api_key(if byok { None } else { req.api_key.as_deref() })?;
+    if req.credential_expires_at.is_some() && encrypted_key.is_none() {
+        return Err(expiry_of_no_credential());
+    }
 
     // The server row, its primary endpoint and (for BYOK) its pass-through
     // downstream land together or not at all.
@@ -1074,10 +1123,10 @@ pub async fn create_server(
         ApiError::internal("failed to create server")
     })?;
     let mut row = sqlx::query_as::<_, ServerRow>(
-        r#"INSERT INTO upstream_servers (name, provider, encrypted_key, credential_nonce, upstream_api_format, chat_endpoint_path, tenant_id, auto_sync_enabled, transport, engine_metrics)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, true), $10, $11)
+        r#"INSERT INTO upstream_servers (name, provider, encrypted_key, credential_nonce, upstream_api_format, chat_endpoint_path, tenant_id, auto_sync_enabled, transport, engine_metrics, credential_expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, true), $10, $11, $12)
            RETURNING id, name, provider, encrypted_key, NULL::text AS upstream_url, upstream_api_format, chat_endpoint_path, transport, enabled, is_builtin, created_at, 0::bigint as model_count,
-                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode,
+                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode, credential_expires_at,
                      auto_sync_enabled, last_auto_sync_at, last_auto_sync_status, $9::bool AS byok"#,
     )
     .bind(&req.name)
@@ -1086,7 +1135,7 @@ pub async fn create_server(
     .bind(&credential_nonce)
     .bind(&upstream_api_format)
     .bind(&chat_endpoint_path)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     // Persist the COMPUTED autosync (forced off for BYOK) — not the raw request
     // field, which would COALESCE to true and have the worker run unauthenticated
     // discovery against the keyless upstream.
@@ -1096,6 +1145,7 @@ pub async fn create_server(
     .bind(byok)
     .bind(&transport)
     .bind(engine_metrics_by_default(&req.provider))
+    .bind(req.credential_expires_at)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -1119,26 +1169,8 @@ pub async fn create_server(
             })?,
     );
 
-    if byok {
-        // Create the empty BYOK downstream (pure pass-through) linked to this
-        // keyless upstream. No discovery/mirror — routes added later override
-        // individual models; everything else passes through.
-        if let Err(e) = sqlx::query(
-            "INSERT INTO downstream_providers (tenant_id, name, description, icon, upstream_server_id, is_builtin, byok) \
-             VALUES ($1, $2, $3, $4, $5, false, true)",
-        )
-        .bind(tenant_id)
-        .bind(&row.name)
-        .bind("Bring-your-own-key pass-through. Empty by default: every model passes through to the provider with the client's own credential. Add a route to override a specific model.")
-        .bind(&req.provider)
-        .bind(row.id)
-        .execute(&mut *tx)
-        .await
-        {
-            tracing::error!("create BYOK downstream: {e}");
-            return Err(ApiError::internal("failed to create BYOK downstream"));
-        }
-    }
+    let new = super::first_access::NewServer { id: row.id, name: &row.name, provider: &req.provider, byok };
+    super::first_access::open_server(&mut tx, tenant_id, new, &req.workspace_ids).await?;
     tx.commit().await.map_err(|e| {
         tracing::error!("create server commit: {e}");
         ApiError::internal("failed to create server")
@@ -1192,7 +1224,7 @@ pub async fn create_server(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/servers",
+    path = "/servers",
     tag = "Servers",
     params(PageQuery),
     responses(
@@ -1219,7 +1251,7 @@ pub async fn list_servers(
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,
-                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode,
+                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode, s.credential_expires_at,
                   EXISTS(SELECT 1 FROM downstream_providers d WHERE d.upstream_server_id = s.id AND d.byok = true) AS byok,
                   {summary}
            FROM upstream_servers s
@@ -1243,7 +1275,7 @@ pub async fn list_servers(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/servers/{id}",
+    path = "/servers/{id}",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -1263,7 +1295,7 @@ pub async fn get_server(
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,
-                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode,
+                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode, s.credential_expires_at,
                   EXISTS(SELECT 1 FROM downstream_providers d WHERE d.upstream_server_id = s.id AND d.byok = true) AS byok,
                   {summary}
            FROM upstream_servers s
@@ -1338,9 +1370,10 @@ async fn apply_server_update(
     // transaction when a provider change would otherwise reset it, so the
     // provider change and the caller's choice land together.
     engine_metrics: Option<bool>,
+    expires: Option<Option<chrono::DateTime<chrono::Utc>>>,
 ) -> Result<(TenantConn, Json<ServerResponse>), ApiError> {
     if let Some(fmt) = &req.upstream_api_format
-        && !VALID_API_FORMATS.contains(&fmt.as_str())
+        && !UpstreamFormat::parse(fmt).is_known()
     {
         return Err(ApiError::bad_request("invalid upstream_api_format").code(ApiErrorCode::ApiFormatInvalid));
     }
@@ -1539,7 +1572,7 @@ async fn apply_server_update(
     };
 
     // The server row and its primary endpoint change together.
-    let db_tenant = db.tenant_uuid();
+    let db_tenant = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("update server begin: {e}");
         ApiError::internal("failed to update server")
@@ -1556,7 +1589,7 @@ async fn apply_server_update(
                       transport = CASE WHEN $12 THEN $7 ELSE transport END
                WHERE id = $1
                RETURNING id, name, provider, encrypted_key, NULL::text AS upstream_url, upstream_api_format, chat_endpoint_path, transport, enabled, is_builtin, created_at, 0::bigint as model_count,
-                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode,
+                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode, credential_expires_at,
                          auto_sync_enabled, last_auto_sync_at, last_auto_sync_status, $6::bool AS byok"#,
         )
         .bind(id)
@@ -1587,7 +1620,7 @@ async fn apply_server_update(
                       transport = CASE WHEN $15 THEN $10 ELSE transport END
                WHERE id = $1
                RETURNING id, name, provider, encrypted_key, NULL::text AS upstream_url, upstream_api_format, chat_endpoint_path, transport, enabled, is_builtin, created_at, 0::bigint as model_count,
-                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode,
+                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode, credential_expires_at,
                          auto_sync_enabled, last_auto_sync_at, last_auto_sync_status, $9::bool AS byok"#,
         )
         .bind(id)
@@ -1617,7 +1650,7 @@ async fn apply_server_update(
                       transport = CASE WHEN $13 THEN $8 ELSE transport END
                WHERE id = $1
                RETURNING id, name, provider, encrypted_key, NULL::text AS upstream_url, upstream_api_format, chat_endpoint_path, transport, enabled, is_builtin, created_at, 0::bigint as model_count,
-                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode,
+                         scheduling_dialect, max_in_flight, waiting_threshold, engine_metrics, adaptive_concurrency, adaptive_itl_target_ms, adaptive_itl_target_mode, credential_expires_at,
                          auto_sync_enabled, last_auto_sync_at, last_auto_sync_status, $7::bool AS byok"#,
         )
         .bind(id)
@@ -1678,6 +1711,24 @@ async fn apply_server_update(
             })?;
     }
 
+    // A date belongs to the credential it was stated for: a new one drops it,
+    // and a server that holds none has no date.
+    if let Some(at) = expires.or(brings_key.then_some(None)).or(is_byok.then_some(None)) {
+        if at.is_some() && row.encrypted_key.is_none() {
+            return Err(expiry_of_no_credential());
+        }
+        sqlx::query("UPDATE upstream_servers SET credential_expires_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("update server credential expiry: {e}");
+                ApiError::internal("failed to update server")
+            })?;
+        row.credential_expires_at = at;
+    }
+
     // The server's `upstream_url` is its primary endpoint's URL; the response
     // reads it back below.
     if mask.upstream_url {
@@ -1703,6 +1754,10 @@ async fn apply_server_update(
 
     let updated = with_endpoint_summary(db.conn(), row.into()).await?;
     Ok((db, Json(updated)))
+}
+
+fn expiry_of_no_credential() -> ApiError {
+    ApiError::bad_request("the server has no credential, so none can expire").code(ApiErrorCode::ValidationFailed)
 }
 
 /// The replaceable columns of a stored server, read so a partial update can
@@ -1788,20 +1843,33 @@ struct WriteMask {
     transport: bool,
 }
 
-impl WriteMask {
-    /// Whether this patch writes none of the connection columns. A patch that
-    /// does that and turns the server on or off changes nothing about the
-    /// connection, so it skips the liveness probe — a dead server must stay
-    /// switchable off.
-    fn writes_nothing(&self) -> bool {
-        !(self.name
-            || self.provider
-            || self.upstream_url
-            || self.upstream_api_format
-            || self.chat_endpoint_path
-            || self.transport)
-    }
+/// A nullable connection field takes `null`, or a blank text, to mean "back to
+/// the provider's default". Every other field has no such meaning, so a blank
+/// one is refused ([`require_non_blank`]) rather than silently re-derived.
+fn blank_is_clear(value: Option<Option<String>>) -> Option<Option<String>> {
+    value.map(|inner| inner.filter(|u| !u.trim().is_empty()))
+}
 
+impl PatchServerRequest {
+    /// Whether the server is reached or authenticated in another way than it is
+    /// now: the only change its answer can vouch for. A rename, a switch or a
+    /// scheduling edit must also work while the server is down, and so must a
+    /// form that sends back the values it read.
+    fn reaches_otherwise(&self, stored: &StoredServerFields) -> bool {
+        let differs = |new: &Option<String>, old: &str| new.as_deref().is_some_and(|v| v != old);
+        let moved = |new: &Option<Option<String>>, old: &Option<String>| {
+            blank_is_clear(new.clone()).is_some_and(|v| v != *old)
+        };
+        self.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || differs(&self.provider, &stored.provider)
+            || differs(&self.upstream_api_format, &stored.upstream_api_format)
+            || differs(&self.transport, &stored.transport)
+            || moved(&self.upstream_url, &stored.upstream_url)
+            || moved(&self.chat_endpoint_path, &stored.chat_endpoint_path)
+    }
+}
+
+impl WriteMask {
     /// What a `PATCH` may write.
     ///
     /// A field the caller named is written. Two couplings mean that is not the
@@ -1885,6 +1953,11 @@ pub struct PatchServerRequest {
     /// read a credential back, so it can never be round-tripped by a caller
     /// echoing the current server.
     pub api_key: Option<String>,
+    /// When the credential stops working. `null` clears it, and so does a new
+    /// `api_key` sent without it: the date was the old key's.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<chrono::DateTime<chrono::Utc>>)]
+    pub credential_expires_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
     /// New URL of the primary endpoint. Explicit `null` clears it back to the
     /// provider default.
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
@@ -1934,14 +2007,16 @@ pub struct PatchServerRequest {
     /// linked to it reaches nothing. The built-in pass-through servers are
     /// seeded off.
     pub enabled: Option<bool>,
-    /// Skip the write-time liveness probe. Absent = probe, as on create.
+    /// Save although the server does not answer. The gateway asks it only when
+    /// the change is one the answer speaks about: the provider, URL, protocol,
+    /// path, transport or key.
     #[serde(default)]
     pub force: Option<bool>,
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/servers/{id}",
+    path = "/servers/{id}",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = PatchServerRequest,
@@ -1980,18 +2055,14 @@ pub async fn patch_server(
     })?
     .ok_or_else(|| ApiError::not_found("server not found", ApiErrorCode::ServerNotFound))?;
 
-    // A nullable field takes `null` — or, equivalently, an empty string — to mean
-    // "clear it back to the provider default". Every other field has no such
-    // meaning, so a blank one is refused above rather than silently re-derived.
-    let blank_is_clear = |v: Option<Option<String>>| {
-        v.map(|inner| inner.filter(|u: &String| !u.trim().is_empty()))
-    };
+    let reached_otherwise = patch.reaches_otherwise(&stored);
 
     // What this request is allowed to write. A field the caller did not name
     // is not written at all, so a concurrent edit to it survives.
     let mask = WriteMask::for_patch(&patch);
 
     let engine_metrics = patch.engine_metrics;
+    let expires = patch.credential_expires_at;
     let scheduling = patch.scheduling_dialect.is_some()
         || patch.max_in_flight.is_some()
         || patch.waiting_threshold.is_some()
@@ -2005,9 +2076,10 @@ pub async fn patch_server(
         !engine_metrics_by_default(p) && engine_metrics_by_default(&stored.provider)
     });
     let merged = CreateServerRequest {
-        name: require_non_blank("name", patch.name)?.unwrap_or(stored.name),
+        name: patch.name.as_deref().map(super::given_name).transpose()?.map_or(stored.name, str::to_string),
         provider: require_non_blank("provider", patch.provider)?.unwrap_or(stored.provider),
         api_key: patch.api_key,
+        credential_expires_at: None,
         upstream_url: blank_is_clear(patch.upstream_url).unwrap_or(stored.upstream_url),
         upstream_api_format: Some(
             require_non_blank("upstream_api_format", patch.upstream_api_format)?
@@ -2022,11 +2094,8 @@ pub async fn patch_server(
         // BYOK is set-once at create and derived from the linked downstream on
         // every update, so there is nothing for a patch to say about it.
         byok: None,
-        // On/off, scheduling and the engine-metrics switch change nothing a
-        // liveness probe could vouch for, so a patch naming only those is not
-        // refused by one: turning metrics off for an engine that is down must
-        // work while it is down. Anything else still probes.
-        force: patch.force.unwrap_or(false) || (mask.writes_nothing() && (scheduling || patch.enabled.is_some())),
+        workspace_ids: Vec::new(),
+        force: patch.force.unwrap_or(false) || !reached_otherwise,
     };
 
     // Scheduling and capacity name no secret and no URL, so they are written
@@ -2100,7 +2169,7 @@ pub async fn patch_server(
         }
     }
 
-    let (mut db, mut updated) = apply_server_update(db, &state.db, id, merged, mask, engine_metrics).await?;
+    let (mut db, mut updated) = apply_server_update(db, &state.db, id, merged, mask, engine_metrics, expires).await?;
     if !scheduling && patch.enabled.is_none() {
         return Ok(updated);
     }
@@ -2195,7 +2264,7 @@ pub async fn patch_server(
                   s.enabled, s.is_builtin, s.created_at,
                   COUNT(m.id)::bigint as model_count,
                   s.auto_sync_enabled, s.last_auto_sync_at, s.last_auto_sync_status,
-                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode,
+                  s.scheduling_dialect, s.max_in_flight, s.waiting_threshold, s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode, s.credential_expires_at,
                   EXISTS(SELECT 1 FROM downstream_providers d WHERE d.upstream_server_id = s.id AND d.byok = true) AS byok,
                   {summary}
            FROM upstream_servers s
@@ -2214,7 +2283,7 @@ pub async fn patch_server(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/servers/{id}",
+    path = "/servers/{id}",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID"), DryRunQuery),
     responses(
@@ -2231,7 +2300,7 @@ pub async fn delete_server(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // The preview IS the deletion, rolled back — so what it reports cannot
     // drift from what the deletion does.
     let mut tx = db.conn().begin().await.map_err(|e| {
@@ -2300,7 +2369,7 @@ impl ServerDeletion {
 /// re-create it — and an unknown server (404).
 pub(super) async fn delete_server_with_passthrough(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     id: Uuid,
 ) -> Result<ServerDeletion, ApiError> {
     let failed = |what: &'static str| {
@@ -2322,7 +2391,7 @@ pub(super) async fn delete_server_with_passthrough(
         "SELECT is_builtin FROM upstream_servers WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await
     .map_err(failed("lock"))?;
@@ -2342,7 +2411,7 @@ pub(super) async fn delete_server_with_passthrough(
     }
     sqlx::query("SELECT id FROM model_catalog WHERE server_id = $1 AND tenant_id = $2 ORDER BY id FOR UPDATE")
         .bind(id)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_all(&mut *conn)
         .await
         .map_err(failed("lock catalog entries"))?;
@@ -2362,7 +2431,7 @@ pub(super) async fn delete_server_with_passthrough(
         "SELECT id, byok FROM downstream_providers WHERE upstream_server_id = $1 AND tenant_id = $2 ORDER BY id",
     )
     .bind(id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await
     .map_err(failed("find linked providers"))?;
@@ -2397,7 +2466,7 @@ pub(super) async fn delete_server_with_passthrough(
         done.workspaces_ungranted += grants;
         sqlx::query("DELETE FROM downstream_providers WHERE id = $1 AND tenant_id = $2")
             .bind(pid)
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .execute(&mut *conn)
             .await
             .map_err(failed("pass-through provider"))?;
@@ -2431,7 +2500,7 @@ pub(super) async fn delete_server_with_passthrough(
         if curated == 0 {
             sqlx::query("DELETE FROM downstream_providers WHERE id = $1 AND tenant_id = $2")
                 .bind(mid)
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .execute(&mut *conn)
                 .await
                 .map_err(failed("mirror"))?;
@@ -2440,7 +2509,7 @@ pub(super) async fn delete_server_with_passthrough(
 
     sqlx::query("DELETE FROM upstream_servers WHERE id = $1 AND tenant_id = $2")
         .bind(id)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await
         .map_err(failed("delete"))?;
@@ -2474,16 +2543,9 @@ pub struct CreatedModels {
     pub models: Vec<ModelResponse>,
 }
 
-// Model creation serves two callers with opposite intent about the values in the
-// body: an operator adding a model by hand, and the sync-review screen importing
-// what discovery just read. `BatchCreateModelsRequest::from_discovery` tells them
-// apart, and decides whether the inheritable fields are pinned into
-// `user_overridden_caps` — see that field's own note. (Kept as a plain comment:
-// a doc comment here would become the endpoint's OpenAPI description, and the
-// field's own doc is where an API consumer needs this.)
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/models",
+    path = "/servers/{id}/models",
     tag = "Models",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = BatchCreateModelsRequest,
@@ -2507,7 +2569,7 @@ pub async fn create_server_models(
     for rates in req.models.iter().filter_map(|m| m.rates.as_ref()) {
         super::catalog::validate_rates(rates)?;
     }
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // One transaction over the insert loop + mirror sync so a mid-sequence
     // failure rolls back fully — never a partial set of models with a
     // half-built mirror provider.
@@ -2529,7 +2591,7 @@ pub async fn create_server_models(
     super::catalog::require_live_entries(&mut tx, &links).await?;
     for m in &req.models {
         if let Some(fmt) = &m.upstream_api_format {
-            if !VALID_API_FORMATS.contains(&fmt.as_str()) {
+            if !UpstreamFormat::parse(fmt).is_known() {
                 return Err(ApiError::bad_request("invalid upstream_api_format").code(ApiErrorCode::ApiFormatInvalid));
             }
             // The per-model override WINS over the server's protocol on the wire,
@@ -2624,8 +2686,8 @@ pub async fn create_server_models(
         .bind(m.context_window)
         .bind(m.max_output_tokens)
         .bind(&m.upstream_api_format)
-        .bind(&m.model_type)
-        .bind(tenant_id)
+        .bind(m.model_type.map(ModelType::as_str))
+        .bind(tenant_id.as_uuid())
         .bind(m.supports_vision)
         .bind(m.supports_reasoning)
         .bind(m.supports_function_calling)
@@ -2641,13 +2703,8 @@ pub async fn create_server_models(
         // catalog — a JSON `null` would be a stored value and would not.
         .bind(m.rates.as_ref().map(sqlx::types::Json))
         .bind(m.healing_enabled) // $20
-        // $21: pin what the operator typed. A discovery-sourced batch pins
-        // nothing, so its values keep tracking the provider on later refreshes.
-        .bind(if req.from_discovery {
-            Vec::new()
-        } else {
-            pinned_field_names(inheritable_field_presence!(m))
-        })
+        // $21: pin what the operator typed.
+        .bind(marked_field_names(inheritable_field_presence!(m, Option::is_some)))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
@@ -2664,7 +2721,7 @@ pub async fn create_server_models(
                     tracing::error!("ensure default preset: {e}");
                     ApiError::internal("failed to create model")
                 })?;
-            super::upstream_endpoints::assume_on_listed_endpoints(&mut tx, tenant_id, server_id, row.id)
+            super::upstream_endpoints::assume_on_listed_endpoints(&mut tx, tenant_id, streamscope_core::ids::ServerId::new(server_id), row.id)
                 .await
                 .map_err(|e| {
                     tracing::error!("model endpoint membership: {e}");
@@ -2722,7 +2779,7 @@ pub struct ModelListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/models",
+    path = "/models",
     tag = "Models",
     params(ModelListQuery),
     responses(
@@ -2776,57 +2833,73 @@ pub async fn list_models(
     Ok(Json(TotalPage::new(items, limit, offset, total)))
 }
 
+/// A change of a model. Absent leaves a field as stored. `null` gives it back
+/// to what it inherits: the catalog entry's value, or the server's protocol.
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateModelRequest {
     pub upstream_model: Option<String>,
-    pub context_window: Option<i32>,
-    pub max_output_tokens: Option<i32>,
-    pub upstream_api_format: Option<String>,
-    pub model_type: Option<String>,
+    pub model_type: Option<ModelType>,
     pub enabled: Option<bool>,
-    #[serde(default)]
-    pub supports_vision: Option<bool>,
-    #[serde(default)]
-    pub supports_reasoning: Option<bool>,
-    #[serde(default)]
-    pub supports_function_calling: Option<bool>,
-    #[serde(default)]
-    pub supports_caching: Option<bool>,
-    #[serde(default)]
-    pub supports_audio_input: Option<bool>,
-    #[serde(default)]
-    pub supports_audio_output: Option<bool>,
-    #[serde(default)]
-    pub supports_video_input: Option<bool>,
-    #[serde(default)]
-    pub supports_pdf_input: Option<bool>,
-    #[serde(default)]
-    pub supports_response_schema: Option<bool>,
-    #[serde(default)]
-    pub supports_system_messages: Option<bool>,
-    /// Per-model self-healing override. NULL = inherit the tenant `healing_enabled`.
-    #[serde(default)]
-    pub healing_enabled: Option<bool>,
-    /// Price override, replacing the catalog's map WHOLE (omitted = leave the
-    /// stored value alone; name `rates` in `reset_fields` to go back to
-    /// inheriting). An empty map is an operator saying "no price", which does
-    /// not fall through to the catalog.
-    #[serde(default)]
-    pub rates: Option<Rates>,
-    /// The explicit catalog link (inherit from this entry): absent leaves it,
-    /// `null` clears it so the model auto-matches by name again.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<i32>)]
+    pub context_window: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<i32>)]
+    pub max_output_tokens: Option<Option<i32>>,
+    /// The model's own protocol; `null` follows the server's.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<String>)]
+    pub upstream_api_format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_vision: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_reasoning: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_function_calling: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_caching: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_audio_input: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_audio_output: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_video_input: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_pdf_input: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_response_schema: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub supports_system_messages: Option<Option<bool>>,
+    /// Self-healing for this model; `null` follows the organisation's setting.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<bool>)]
+    pub healing_enabled: Option<Option<bool>>,
+    /// The price list, replacing the catalog's WHOLE. An empty map is an operator
+    /// saying "no price", which does not fall through to the catalog.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<Rates>)]
+    pub rates: Option<Option<Rates>>,
+    /// The explicit catalog link (inherit from this entry); `null` clears it, so
+    /// the model auto-matches by name again.
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<Uuid>)]
     pub catalog_model_id: Option<Option<Uuid>>,
-    /// Fields to reset to inherited — clears the stored override (column → NULL)
-    /// and drops the field from `user_overridden_fields`.
-    #[serde(default)]
-    pub reset_fields: Vec<String>,
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/models/{id}",
+    path = "/models/{id}",
     tag = "Models",
     params(("id" = Uuid, Path, description = "Model ID")),
     request_body = UpdateModelRequest,
@@ -2843,14 +2916,11 @@ pub async fn update_model(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateModelRequest>,
 ) -> Result<Json<ModelResponse>, ApiError> {
-    if let Some(rates) = &req.rates {
+    if let Some(Some(rates)) = &req.rates {
         super::catalog::validate_rates(rates)?;
     }
-    // Validate non-empty upstream_api_format values (empty string = clear to NULL/inherit).
-    if let Some(fmt) = &req.upstream_api_format
-        && !fmt.is_empty()
-    {
-        if !VALID_API_FORMATS.contains(&fmt.as_str()) {
+    if let Some(Some(fmt)) = &req.upstream_api_format {
+        if !UpstreamFormat::parse(fmt).is_known() {
             return Err(ApiError::bad_request("invalid upstream_api_format").code(ApiErrorCode::ApiFormatInvalid));
         }
         // The override wins over the server's protocol on the wire, so it faces
@@ -2877,9 +2947,10 @@ pub async fn update_model(
     // Each inheritable field the caller explicitly set is recorded in
     // `user_overridden_fields` so a later catalog change or autosync refresh
     // cannot silently rewrite it. Covers caps, pricing, and token limits.
-    let touched_fields = pinned_field_names(inheritable_field_presence!(req));
+    let touched_fields = marked_field_names(inheritable_field_presence!(req, is_set));
+    let cleared_fields = marked_field_names(inheritable_field_presence!(req, is_cleared));
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("update model begin: {e}");
         ApiError::internal("failed to update model")
@@ -2922,17 +2993,13 @@ pub async fn update_model(
     let row = sqlx::query_as::<_, ModelRow>(sqlx::AssertSqlSafe(
         &*crate::routes::with_catalog_join(
         concat!(r#"WITH updated AS (
-               -- Reset wins: a field named in $22 is cleared to NULL (re-inherit);
-               -- otherwise COALESCE keeps the prior value when the caller omits it.
+               -- A field named in $22 is cleared to NULL (it inherits again);
+               -- otherwise COALESCE keeps the stored value when the caller omits it.
                UPDATE upstream_models SET
                    upstream_model = COALESCE($2, upstream_model),
                    context_window = CASE WHEN 'context_window' = ANY($22::text[]) THEN NULL ELSE COALESCE($3, context_window) END,
                    max_output_tokens = CASE WHEN 'max_output_tokens' = ANY($22::text[]) THEN NULL ELSE COALESCE($4, max_output_tokens) END,
-                   upstream_api_format = CASE
-                       WHEN $5::text IS NULL THEN upstream_api_format
-                       WHEN $5::text = '' THEN NULL
-                       ELSE $5
-                   END,
+                   upstream_api_format = CASE WHEN $24 THEN $5 ELSE upstream_api_format END,
                    model_type = COALESCE($6, model_type),
                    enabled = COALESCE($7, enabled),
                    supports_vision = CASE WHEN 'supports_vision' = ANY($22::text[]) THEN NULL ELSE COALESCE($8, supports_vision) END,
@@ -2999,29 +3066,30 @@ pub async fn update_model(
     ))
     .bind(id)
     .bind(&req.upstream_model)
-    .bind(req.context_window)
-    .bind(req.max_output_tokens)
-    .bind(&req.upstream_api_format)
-    .bind(&req.model_type)
+    .bind(req.context_window.flatten())
+    .bind(req.max_output_tokens.flatten())
+    .bind(req.upstream_api_format.as_ref().and_then(|f| f.as_deref()))
+    .bind(req.model_type.map(ModelType::as_str))
     .bind(req.enabled)
-    .bind(req.supports_vision)
-    .bind(req.supports_reasoning)
-    .bind(req.supports_function_calling)
-    .bind(req.supports_caching)
-    .bind(req.supports_audio_input)
-    .bind(req.supports_audio_output)
-    .bind(req.supports_video_input)
-    .bind(req.supports_pdf_input)
-    .bind(req.supports_response_schema)
-    .bind(req.supports_system_messages)
+    .bind(req.supports_vision.flatten())
+    .bind(req.supports_reasoning.flatten())
+    .bind(req.supports_function_calling.flatten())
+    .bind(req.supports_caching.flatten())
+    .bind(req.supports_audio_input.flatten())
+    .bind(req.supports_audio_output.flatten())
+    .bind(req.supports_video_input.flatten())
+    .bind(req.supports_pdf_input.flatten())
+    .bind(req.supports_response_schema.flatten())
+    .bind(req.supports_system_messages.flatten())
     // $18: NULL (no map supplied) keeps the stored one — a JSON `null` would
     // overwrite it with a value that inherits nothing.
-    .bind(req.rates.as_ref().map(sqlx::types::Json))
+    .bind(req.rates.as_ref().and_then(|r| r.as_ref()).map(sqlx::types::Json))
     .bind(&touched_fields) // $19
     .bind(req.catalog_model_id.flatten()) // $20
     .bind(req.catalog_model_id.is_some()) // $21: the link was named (a value, or null to clear)
-    .bind(&req.reset_fields) // $22
-    .bind(req.healing_enabled) // $23
+    .bind(&cleared_fields) // $22
+    .bind(req.healing_enabled.flatten()) // $23
+    .bind(req.upstream_api_format.is_some()) // $24
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
@@ -3049,7 +3117,7 @@ pub async fn update_model(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/models/{id}",
+    path = "/models/{id}",
     tag = "Models",
     params(("id" = Uuid, Path, description = "Model ID")),
     responses(
@@ -3067,23 +3135,10 @@ pub async fn delete_model(
         ApiError::internal("failed to delete model")
     })?;
 
-    // Orphan (never destroy) any curated downstream routes to this model, then
-    // delete the model row; the FK nulls the flagged routes' `model_id`.
-    let impact = super::downstream::orphan_model_routes(&mut tx, std::slice::from_ref(&id))
-        .await
-        .map_err(|e| {
-            tracing::error!("delete model orphan routes: {e}");
-            ApiError::internal("failed to delete model")
-        })?;
-
-    sqlx::query("DELETE FROM upstream_models WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("delete model: {e}");
-            ApiError::internal("failed to delete model")
-        })?;
+    let impact = delete_models(&mut tx, std::slice::from_ref(&id)).await.map_err(|e| {
+        tracing::error!("delete model: {e}");
+        ApiError::internal("failed to delete model")
+    })?;
 
     tx.commit().await.map_err(|e| {
         tracing::error!("delete model commit: {e}");
@@ -3100,7 +3155,7 @@ pub struct BatchDeleteRequest {
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/servers/{id}/models",
+    path = "/servers/{id}/models",
     tag = "Models",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = BatchDeleteRequest,
@@ -3122,8 +3177,7 @@ pub async fn batch_delete_models(
         ApiError::internal("failed to delete models")
     })?;
 
-    // Scope the delete set to this server's models, then orphan any curated routes
-    // to them before deleting (the FK nulls the flagged routes' `model_id`).
+    // Only this server's models.
     let model_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM upstream_models WHERE id = ANY($1) AND server_id = $2",
     )
@@ -3136,22 +3190,10 @@ pub async fn batch_delete_models(
         ApiError::internal("failed to delete models")
     })?;
 
-    let impact = super::downstream::orphan_model_routes(&mut tx, &model_ids)
-        .await
-        .map_err(|e| {
-            tracing::error!("batch delete models orphan routes: {e}");
-            ApiError::internal("failed to delete models")
-        })?;
-
-    sqlx::query("DELETE FROM upstream_models WHERE id = ANY($1) AND server_id = $2")
-        .bind(&model_ids)
-        .bind(server_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("batch delete models: {e}");
-            ApiError::internal("failed to delete models")
-        })?;
+    let impact = delete_models(&mut tx, &model_ids).await.map_err(|e| {
+        tracing::error!("batch delete models: {e}");
+        ApiError::internal("failed to delete models")
+    })?;
 
     tx.commit().await.map_err(|e| {
         tracing::error!("batch delete models commit: {e}");
@@ -3159,246 +3201,6 @@ pub async fn batch_delete_models(
     })?;
 
     Ok(Json(orphan_action_response("Models deleted", impact)))
-}
-
-// ---------------------------------------------------------------------------
-// Bulk model update (enable/disable all)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize, ToSchema)]
-pub struct BulkUpdateModelsRequest {
-    /// Scope to a single server. If omitted, applies to ALL servers.
-    pub server_id: Option<Uuid>,
-    /// If provided, only update these model IDs (overrides server_id).
-    pub ids: Option<Vec<Uuid>>,
-    pub enabled: bool,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct BulkUpdateModelsResponse {
-    pub models_updated: i64,
-    pub routes_deleted: i64,
-    pub routes_disabled: i64,
-    pub routes_enabled: i64,
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/models/actions/bulk-update",
-    tag = "Models",
-    request_body = BulkUpdateModelsRequest,
-    responses(
-        (status = 200, description = "Models updated", body = BulkUpdateModelsResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn bulk_update_models(
-    mut db: TenantConn,
-    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
-    Json(req): Json<BulkUpdateModelsRequest>,
-) -> Result<Json<BulkUpdateModelsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
-    // One transaction over the model UPDATE + every route cascade + mirror
-    // re-sync so a mid-sequence failure rolls back fully — never a state where
-    // auto_synced routes are deleted but the models stayed enabled.
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("bulk update models begin: {e}");
-        ApiError::internal("failed to bulk update models")
-    })?;
-    // Re-enabling writes endpoint memberships: take the rows of the servers it
-    // touches first (in id order), the lock order every endpoint write follows
-    // (`upstream_endpoints::lock_server`). `None` = every server of the tenant.
-    let touched: Option<Vec<Uuid>> = match (&req.ids, req.server_id) {
-        (Some(ids), _) => Some(
-            sqlx::query_scalar("SELECT DISTINCT server_id FROM upstream_models WHERE id = ANY($1)")
-                .bind(ids)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| {
-                    tracing::error!("bulk update models servers: {e}");
-                    ApiError::internal("failed to bulk update models")
-                })?,
-        ),
-        (None, Some(server_id)) => Some(vec![server_id]),
-        (None, None) => None,
-    };
-    if req.enabled {
-        sqlx::query("SELECT 1 FROM upstream_servers WHERE $1::uuid[] IS NULL OR id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-            .bind(&touched)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("bulk update models server lock: {e}");
-                ApiError::internal("failed to bulk update models")
-            })?;
-    }
-
-    // 1. Update upstream models
-    let model_rows = if let Some(ids) = &req.ids {
-        sqlx::query("UPDATE upstream_models SET enabled = $1 WHERE id = ANY($2)")
-            .bind(req.enabled)
-            .bind(ids)
-            .execute(&mut *tx)
-            .await
-    } else if let Some(server_id) = req.server_id {
-        sqlx::query("UPDATE upstream_models SET enabled = $1 WHERE server_id = $2")
-            .bind(req.enabled)
-            .bind(server_id)
-            .execute(&mut *tx)
-            .await
-    } else {
-        sqlx::query("UPDATE upstream_models SET enabled = $1")
-            .bind(req.enabled)
-            .execute(&mut *tx)
-            .await
-    }
-    .map_err(|e| {
-        tracing::error!("bulk update models: {e}");
-        ApiError::internal("failed to bulk update models")
-    })?;
-
-    // 2. Cascade to downstream routes using parameterized queries.
-    let (mut routes_deleted, mut routes_disabled, mut routes_enabled) = (0i64, 0i64, 0i64);
-
-    if model_rows.rows_affected() > 0 {
-        // Collect affected model IDs so cascade queries use ANY($1) with binds.
-        let affected_ids: Vec<Uuid> = if let Some(ids) = &req.ids {
-            ids.clone()
-        } else if let Some(server_id) = req.server_id {
-            sqlx::query_scalar("SELECT id FROM upstream_models WHERE server_id = $1")
-                .bind(server_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| {
-                    tracing::error!("fetch affected model ids: {e}");
-                    ApiError::internal("failed to resolve affected models")
-                })?
-        } else {
-            sqlx::query_scalar("SELECT id FROM upstream_models")
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| {
-                    tracing::error!("fetch affected model ids: {e}");
-                    ApiError::internal("failed to resolve affected models")
-                })?
-        };
-
-        if !req.enabled {
-            // DISABLE cascade:
-            // - auto_synced routes → DELETE (ephemeral, will be re-created on sync)
-            // - manual routes → disable (preserve user config)
-            let del = sqlx::query(
-                "DELETE FROM downstream_routes WHERE model_id = ANY($1) AND auto_synced = true",
-            )
-            .bind(&affected_ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("cascade delete auto_synced routes: {e}");
-                ApiError::internal("failed to update the downstream routes of this model")
-            })?;
-            routes_deleted = del.rows_affected() as i64;
-
-            let dis = sqlx::query(
-                "UPDATE downstream_routes SET enabled = false WHERE model_id = ANY($1) AND auto_synced = false AND enabled = true",
-            )
-            .bind(&affected_ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("cascade disable manual routes: {e}");
-                ApiError::internal("failed to update the downstream routes of this model")
-            })?;
-            routes_disabled = dis.rows_affected() as i64;
-        } else {
-            // ENABLE cascade:
-            // - manual routes that were disabled → re-enable
-            // - auto_synced routes were deleted → re-create via mirror sync
-            let en = sqlx::query(
-                "UPDATE downstream_routes SET enabled = true WHERE model_id = ANY($1) AND auto_synced = false AND enabled = false",
-            )
-            .bind(&affected_ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("cascade enable manual routes: {e}");
-                ApiError::internal("failed to update the downstream routes of this model")
-            })?;
-            routes_enabled = en.rows_affected() as i64;
-
-            // Re-create auto_synced routes by calling mirror sync for affected servers.
-            let affected_servers: Vec<(Uuid, String)> = if let Some(server_id) = req.server_id {
-                sqlx::query_as("SELECT id, name FROM upstream_servers WHERE id = $1")
-                    .bind(server_id)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!("cascade enable: read servers: {e}");
-                        ApiError::internal("failed to update the downstream routes of this model")
-                    })?
-            } else if !affected_ids.is_empty() {
-                sqlx::query_as(
-                    "SELECT DISTINCT s.id, s.name FROM upstream_servers s \
-                     JOIN upstream_models m ON m.server_id = s.id WHERE m.id = ANY($1)",
-                )
-                .bind(&affected_ids)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| {
-                    tracing::error!("cascade enable: read servers: {e}");
-                    ApiError::internal("failed to update the downstream routes of this model")
-                })?
-            } else {
-                Vec::new()
-            };
-            for (sid, sname) in &affected_servers {
-                mirror_sync_best_effort(&mut tx, *sid, sname, tenant_id).await.map_err(|e| {
-                    tracing::error!("cascade enable: mirror savepoint: {e}");
-                    ApiError::internal("failed to update the downstream routes of this model")
-                })?;
-            }
-        }
-    }
-
-    // A model re-enabled after a sync retired it has no endpoint to serve it.
-    if req.enabled {
-        let servers: Vec<Option<Uuid>> = match &touched {
-            Some(ids) => ids.iter().copied().map(Some).collect(),
-            None => vec![None],
-        };
-        for server in servers {
-            super::upstream_endpoints::assume_unserved_models(&mut tx, tenant_id, server)
-                .await
-                .map_err(|e| {
-                    tracing::error!("bulk update models endpoint membership: {e}");
-                    ApiError::internal("failed to bulk update models")
-                })?;
-        }
-    }
-    tx.commit().await.map_err(|e| {
-        tracing::error!("bulk update models commit: {e}");
-        ApiError::internal("failed to bulk update models")
-    })?;
-
-    let resp = BulkUpdateModelsResponse {
-        models_updated: model_rows.rows_affected() as i64,
-        routes_deleted,
-        routes_disabled,
-        routes_enabled,
-    };
-    audit_sink.set(
-        serde_json::Value::Null,
-        serde_json::json!({
-            "enabled": req.enabled,
-            "models_updated": resp.models_updated,
-            "routes_deleted": resp.routes_deleted,
-            "routes_disabled": resp.routes_disabled,
-            "routes_enabled": resp.routes_enabled,
-        }),
-    );
-    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -3486,7 +3288,7 @@ pub struct ModelSyncResponse {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/actions/sync",
+    path = "/servers/{id}/actions/sync",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -3504,7 +3306,7 @@ pub async fn sync_server_models(
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<ModelSyncResponse>, ApiError> {
     use super::model_sync::{apply_sync, discover_all, load_sync_server, nobody_answered, sync_error_to_api, SyncMode};
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let server = load_sync_server(db.conn(), server_id)
         .await
         .map_err(sync_error_to_api)?
@@ -3514,8 +3316,8 @@ pub async fn sync_server_models(
     // discovery on any replica.
     crate::custom_ca::refresh_from_conn(db.conn()).await;
 
-    // Manual sync = read-only diff the operator reviews; the UI applies it
-    // through the model create and delete endpoints. The pipeline computes the
+    // Manual sync = read-only diff the operator reviews; `apply-sync` applies
+    // what they accept. The pipeline computes the
     // worker's diff (real removed-route counts included) but judges no
     // answer's length, so it also offers removals the worker refuses as
     // implausible — `unattended_refuses` says when.
@@ -3564,6 +3366,137 @@ pub async fn sync_server_models(
     }))
 }
 
+/// What the reviewer of a model sync accepted.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplySyncRequest {
+    /// Models to add, by the name the server gives them.
+    #[serde(default)]
+    pub add: Vec<String>,
+    /// Models to delete, by id.
+    #[serde(default)]
+    pub remove: Vec<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApplySyncResponse {
+    pub added: u32,
+    pub models_removed: u32,
+    /// Asked for but no longer so: the server does not offer the model to add
+    /// any more, or offers again the one to delete. Nothing was done for them.
+    pub no_longer_so: Vec<String>,
+    /// The routes the deleted models leave without a target.
+    pub impact: super::ActionImpact,
+}
+
+/// Apply what a reviewer accepted of a model sync, in one transaction. The
+/// server is asked again, and the values stored are the ones it answers now:
+/// they are the provider's, so a later sync keeps them up to date.
+#[utoipa::path(
+    post,
+    path = "/servers/{id}/actions/apply-sync",
+    tag = "Servers",
+    params(("id" = Uuid, Path, description = "Server ID")),
+    request_body = ApplySyncRequest,
+    responses(
+        (status = 200, description = "The accepted changes were made", body = ApplySyncResponse),
+        (status = 404, description = "Server not found", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 502, description = "The server did not answer; nothing was changed", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn apply_sync_review(
+    State(state): State<Arc<AdminState>>,
+    mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
+    Path(server_id): Path<Uuid>,
+    Json(req): Json<ApplySyncRequest>,
+) -> Result<Json<ApplySyncResponse>, ApiError> {
+    use super::model_sync::{
+        apply_sync, discover_all, import_discovered, load_sync_server, nobody_answered, revalidate_answers,
+        sync_error_to_api, SyncMode,
+    };
+    let failed = |e: sqlx::Error| {
+        tracing::error!("apply sync review: {e}");
+        ApiError::internal("failed to apply the changes")
+    };
+    let tenant_id = db.tenant_id();
+    let server = load_sync_server(db.conn(), server_id)
+        .await
+        .map_err(sync_error_to_api)?
+        .ok_or_else(|| ApiError::not_found("server not found", ApiErrorCode::ServerNotFound))?;
+    crate::custom_ca::refresh_from_conn(db.conn()).await;
+    let (mut db, answers) = db.released_for(&state.db, discover_all(&server)).await?;
+    if let Some(e) = nobody_answered(&answers) {
+        return Err(sync_error_to_api(e));
+    }
+
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    super::upstream_endpoints::lock_server(&mut tx, server_id).await.map_err(failed)?;
+    let answers = revalidate_answers(&mut tx, server_id, answers).await.map_err(sync_error_to_api)?;
+    // The same reading of the answers as the review made: it decides what is
+    // offered, and the request only chooses among that.
+    let offer = apply_sync(&mut tx, tenant_id, &server, &answers, SyncMode::Manual)
+        .await
+        .map_err(sync_error_to_api)?;
+
+    let accepted: Vec<&DiscoveredModel> = offer.new_models.iter().filter(|m| req.add.contains(&m.id)).collect();
+    for model in &accepted {
+        import_discovered(&mut tx, tenant_id, server_id, model).await.map_err(sync_error_to_api)?;
+    }
+    let removable: Vec<Uuid> = offer.removed.iter().map(|m| m.id).filter(|id| req.remove.contains(id)).collect();
+    let orphans = delete_models(&mut tx, &removable).await.map_err(failed)?;
+    if !accepted.is_empty() {
+        mirror_sync_best_effort(&mut tx, server_id, &server.name, tenant_id).await.map_err(failed)?;
+    }
+
+    let mut no_longer_so: Vec<String> = req
+        .add
+        .iter()
+        .filter(|name| !accepted.iter().any(|m| m.id == **name))
+        .cloned()
+        .collect();
+    let kept: Vec<Uuid> = req.remove.iter().copied().filter(|id| !removable.contains(id)).collect();
+    if !kept.is_empty() {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT upstream_model FROM upstream_models WHERE server_id = $1 AND id = ANY($2) ORDER BY upstream_model",
+        )
+        .bind(server_id)
+        .bind(&kept)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(failed)?;
+        no_longer_so.extend(names);
+    }
+    tx.commit().await.map_err(failed)?;
+
+    let resp = ApplySyncResponse {
+        added: accepted.len() as u32,
+        models_removed: removable.len() as u32,
+        no_longer_so,
+        impact: orphans.into(),
+    };
+    audit_sink.set(
+        serde_json::Value::Null,
+        serde_json::json!({
+            "added": accepted.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            "removed": offer.removed.iter().filter(|m| removable.contains(&m.id)).map(|m| &m.upstream_model).collect::<Vec<_>>(),
+            "no_longer_so": resp.no_longer_so,
+        }),
+    );
+    Ok(Json(resp))
+}
+
+/// Delete models and leave the curated routes to them flagged, without a
+/// target: the one delete behind the single, the batch and the review's.
+async fn delete_models(conn: &mut Scoped, ids: &[Uuid]) -> Result<super::downstream::OrphanImpact, sqlx::Error> {
+    // First the routes: the foreign key clears their `model_id` with the row.
+    let impact = super::downstream::orphan_model_routes(conn, ids).await?;
+    sqlx::query("DELETE FROM upstream_models WHERE id = ANY($1)").bind(ids).execute(&mut *conn).await?;
+    Ok(impact)
+}
+
 /// Decrypt an upstream server's stored API key (None when the server has no
 /// credential). Shared by the manual sync, the sync-now action, and the worker.
 pub(crate) fn decrypt_server_key(encrypted_key: Option<String>) -> Result<Option<String>, ApiError> {
@@ -3601,7 +3534,7 @@ pub struct SyncNowResponse {
 /// transaction, gated by the plausibility check.
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/actions/sync-now",
+    path = "/servers/{id}/actions/sync-now",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -4173,13 +4106,14 @@ fn credential_hint(e: &streamscope_core::error::AppError) -> String {
 /// `chat_endpoint_path` override is set (its list is co-located with the
 /// overridden chat path), else the canonical `{base}/v1/models`.
 fn liveness_probe_path(upstream_api_format: &str, chat_endpoint_path: Option<&str>) -> &'static str {
-    match upstream_api_format {
-        "google_gemini" => "/v1beta/models",
+    match UpstreamFormat::parse(upstream_api_format).protocol() {
+        ApiVersion::GoogleGemini => "/v1beta/models",
         // A chat-completions server carrying a `chat_endpoint_path` override lists
         // its models at `{base}/models` (co-located with the overridden chat path,
         // which the base already includes up to), not `{base}/v1/models`.
-        _ if chat_endpoint_path.is_some() => "/models",
-        _ => "/v1/models",
+        ApiVersion::ChatCompletions | ApiVersion::Responses | ApiVersion::AnthropicMessages => {
+            if chat_endpoint_path.is_some() { "/models" } else { "/v1/models" }
+        }
     }
 }
 
@@ -4199,8 +4133,8 @@ pub(crate) fn upstream_probe_client() -> Result<reqwest::Client, reqwest::Error>
 
 /// What a provider refused by the egress policy is told, for an address the
 /// `llm` list does not list.
-pub(crate) const PROVIDER_NOT_LISTED: &str = "This address is private and is not on the platform's llm egress list. A platform administrator \
-    can add it under Settings → Egress (SYSTEM). The cloud metadata address is never allowed.";
+pub(crate) const PROVIDER_NOT_LISTED: &str = "This address is private, and the platform does not allow it yet. A platform administrator can \
+    add it under Settings → Egress → LLM providers. The cloud metadata address is never allowed.";
 
 /// The same, for a redirect from https down to plain http.
 pub(crate) const PROVIDER_DOWNGRADED: &str =
@@ -4270,16 +4204,16 @@ pub(crate) fn provider_url_refusal(url: &str) -> Result<(), ApiError> {
 /// provider and format name different wires — a configuration whose real
 /// traffic would fail the same way this check now does.
 fn protocol_credential_headers(api_key: &str, upstream_api_format: &str) -> Vec<(&'static str, String)> {
-    match upstream_api_format {
-        "anthropic_messages" => vec![
+    match UpstreamFormat::parse(upstream_api_format).protocol() {
+        ApiVersion::AnthropicMessages => vec![
             ("x-api-key", api_key.to_string()),
             (
                 "anthropic-version",
                 streamscope_core::proxy::client::ANTHROPIC_API_VERSION.to_string(),
             ),
         ],
-        "google_gemini" => vec![("x-goog-api-key", api_key.to_string())],
-        _ => vec![("Authorization", format!("Bearer {api_key}"))],
+        ApiVersion::GoogleGemini => vec![("x-goog-api-key", api_key.to_string())],
+        ApiVersion::ChatCompletions | ApiVersion::Responses => vec![("Authorization", format!("Bearer {api_key}"))],
     }
 }
 
@@ -5663,495 +5597,25 @@ fn parse_deepinfra_models(body: &serde_json::Value) -> Vec<DiscoveredModel> {
         .collect()
 }
 
-#[cfg(test)]
-mod openrouter_parser_tests {
-    use super::*;
-
-    // Verbatim entries from a live `https://openrouter.ai/api/v1/models` response,
-    // trimmed to the fields the parser reads. Locks the parser against the real
-    // OpenRouter schema (modalities, supported_parameters, per-token pricing).
-    fn body() -> serde_json::Value {
-        serde_json::json!({ "data": [
-            {
-                "id": "anthropic/claude-opus-4.8-fast",
-                "context_length": 1000000,
-                "top_provider": { "context_length": 1000000, "max_completion_tokens": 128000, "is_moderated": true },
-                "architecture": { "input_modalities": ["text", "image", "file"], "output_modalities": ["text"] },
-                "supported_parameters": ["include_reasoning","max_tokens","reasoning","response_format","stop","structured_outputs","tool_choice","tools","verbosity"],
-                "pricing": { "prompt": "0.00001", "completion": "0.00005", "web_search": "0.01", "input_cache_read": "0.000001", "input_cache_write": "0.0000125" }
-            },
-            {
-                "id": "qwen/qwen3.7-max",
-                "context_length": 1000000,
-                "top_provider": { "context_length": 1000000, "max_completion_tokens": 65536, "is_moderated": false },
-                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
-                "supported_parameters": ["include_reasoning","logprobs","max_tokens","reasoning","response_format","structured_outputs","tool_choice","tools","top_p"],
-                "pricing": { "prompt": "0.00000125", "completion": "0.00000375", "input_cache_read": "0.00000025", "input_cache_write": "0.0000015625" }
-            },
-            {
-                "id": "google/gemini-3.5-flash",
-                "context_length": 1048576,
-                "top_provider": { "context_length": 1048576, "max_completion_tokens": 65536, "is_moderated": false },
-                "architecture": { "input_modalities": ["text", "image", "video", "file", "audio"], "output_modalities": ["text"] },
-                "supported_parameters": ["include_reasoning","max_tokens","reasoning","response_format","stop","structured_outputs","tool_choice","tools","top_p"],
-                "pricing": { "prompt": "0.0000015", "completion": "0.000009", "image": "0.0000015", "audio": "0.000003", "web_search": "0.014", "internal_reasoning": "0.000009", "input_cache_read": "0.00000015", "input_cache_write": "0.00000008333333333333334" }
-            }
-        ]})
-    }
-
-    fn approx(a: Option<f64>, b: f64) {
-        let v = a.expect("price present");
-        assert!((v - b).abs() < 1e-6, "expected ~{b}, got {v}");
-    }
-
-    /// The rate the parser recorded for one billing unit, or `None` when it
-    /// recorded none.
-    fn rate(m: &DiscoveredModel, unit: Unit) -> Option<f64> {
-        match m.rates.as_ref()?.units.get(&unit)? {
-            Rate::Flat(v) => Some(*v),
-            Rate::Tiered { rate, .. } => Some(*rate),
-        }
-    }
-
-    /// One entry per spelling, each read on its own — the OpenAI model object
-    /// declares no context field, so every compatible server named it itself and
-    /// a spelling we do not read imports as "no window".
-    #[test]
-    fn every_known_context_window_spelling_is_read() {
-        for key in ["context_window", "context_length", "max_model_len", "max_input_tokens", "max_context_length"] {
-            let body = serde_json::json!({
-                "data": [{ "id": "m", key: 64_000 }]
-            });
-            let models = parse_generic_models(&body);
-            assert_eq!(models[0].context_window, Some(64_000), "spelling `{key}`");
-        }
-        // llama.cpp nests the SERVED window; read after the top-level names.
-        let body = serde_json::json!({
-            "data": [{ "id": "m", "meta": { "n_ctx": 32_768 } }]
-        });
-        assert_eq!(parse_generic_models(&body)[0].context_window, Some(32_768));
-        // Negative control: an entry declaring none stays unknown rather than
-        // acquiring a number from somewhere.
-        let bare = serde_json::json!({ "data": [{ "id": "m" }] });
-        assert_eq!(parse_generic_models(&bare)[0].context_window, None);
-    }
-
-    /// vLLM's `/v1/models` card (`ModelCard`, vLLM main 2026-09): a base model
-    /// carries `root` = the weights path and `max_model_len`; a LoRA adapter
-    /// carries `root` = the adapter path, `parent` = its base, and no window.
-    #[test]
-    fn a_vllm_card_carries_its_root_and_an_adapter_its_parent() {
-        let body = serde_json::json!({
-            "object": "list",
-            "data": [
-                { "id": "llama-70b", "object": "model", "owned_by": "vllm",
-                  "root": "/models/llama-3.3-70b", "parent": null, "max_model_len": 32768 },
-                { "id": "sql-lora", "object": "model", "owned_by": "vllm",
-                  "root": "/adapters/sql", "parent": "llama-70b" },
-            ]
-        });
-        let models = parse_generic_models(&body);
-        assert_eq!(models[0].root.as_deref(), Some("/models/llama-3.3-70b"));
-        assert_eq!(models[0].parent, None);
-        assert_eq!(models[0].context_window, Some(32_768));
-        assert_eq!(models[1].root.as_deref(), Some("/adapters/sql"));
-        assert_eq!(models[1].parent.as_deref(), Some("llama-70b"));
-        assert_eq!(models[1].context_window, None);
-    }
-
-    /// A top-level declaration outranks llama.cpp's served `meta.n_ctx`, and an
-    /// explicit `null` is a PRESENT key — chaining on `.get()` alone would stop
-    /// at it and report no window at all.
-    #[test]
-    fn a_null_spelling_falls_through_to_the_next_candidate() {
-        let body = serde_json::json!({
-            "data": [{
-                "id": "m",
-                "context_window": serde_json::Value::Null,
-                "context_length": 48_000,
-                "meta": { "n_ctx": 8_000 },
-            }]
-        });
-        assert_eq!(parse_generic_models(&body)[0].context_window, Some(48_000));
-    }
-
-    /// `max_tokens` is the OUTPUT ceiling on Anthropic's list but has meant the
-    /// CONTEXT length on older OpenAI-compat shims, so it is read only beside
-    /// `max_input_tokens` — the field that identifies the Anthropic shape.
-    #[test]
-    fn a_bare_max_tokens_is_never_read_as_the_output_cap() {
-        let ambiguous = serde_json::json!({
-            "data": [{ "id": "m", "context_length": 32_000, "max_tokens": 32_000 }]
-        });
-        assert_eq!(parse_generic_models(&ambiguous)[0].max_output_tokens, None);
-
-        // Positive control: beside `max_input_tokens` it is unambiguous, so the
-        // gate cannot pass by never reading `max_tokens` at all.
-        let anthropic = serde_json::json!({
-            "data": [{ "id": "m", "max_input_tokens": 200_000, "max_tokens": 64_000 }]
-        });
-        let m = &parse_generic_models(&anthropic)[0];
-        assert_eq!(m.context_window, Some(200_000));
-        assert_eq!(m.max_output_tokens, Some(64_000));
-    }
-
-    /// Anthropic publishes a capability tree; each leaf is a `{supported: bool}`
-    /// wrapper, never a bare bool. Only what it actually states is claimed —
-    /// everything else stays `None` and inherits.
-    #[test]
-    fn anthropic_capabilities_claim_only_what_is_published() {
-        let body = serde_json::json!({
-            "data": [{
-                "id": "claude-opus-5",
-                "max_input_tokens": 200_000,
-                "capabilities": {
-                    "image_input": { "supported": true },
-                    "pdf_input": { "supported": true },
-                    "structured_outputs": { "supported": false },
-                    "thinking": { "supported": true, "types": { "enabled": { "supported": true } } },
-                    "context_management": { "supported": true },
-                    "citations": { "supported": true },
-                }
-            }]
-        });
-        let m = &parse_generic_models(&body)[0];
-        assert_eq!(m.supports_vision, Some(true));
-        assert_eq!(m.supports_pdf_input, Some(true));
-        // A published `false` is a real claim and must be carried as one.
-        assert_eq!(m.supports_response_schema, Some(false));
-        assert_eq!(m.supports_reasoning, Some(true));
-        // `context_management` is server-side context editing, NOT prompt
-        // caching — reading one as the other would advertise cache support off
-        // an unrelated feature.
-        assert_eq!(m.supports_caching, None);
-        // Absent from the tree entirely ⇒ inherit, never assert false.
-        assert_eq!(m.supports_function_calling, None);
-        assert_eq!(m.supports_audio_input, None);
-        assert_eq!(m.supports_system_messages, None);
-    }
-
-    /// Every other server reaching this parser publishes no tree, and an absent
-    /// key must leave every flag inheriting rather than asserting `false`.
-    #[test]
-    fn a_server_with_no_capability_tree_claims_nothing() {
-        let body = serde_json::json!({ "data": [{ "id": "m", "context_window": 8_000 }] });
-        let m = &parse_generic_models(&body)[0];
-        assert_eq!(m.supports_vision, None);
-        assert_eq!(m.supports_reasoning, None);
-        assert_eq!(m.supports_pdf_input, None);
-        assert_eq!(m.supports_response_schema, None);
-    }
-
-    /// A llama-swap entry, verbatim from a live `/v1/models` (llama-swap in
-    /// front of llama.cpp, model LOADED). It speaks three grammars at once — its
-    /// own true-only capability map, OpenRouter's `architecture`, and a PARTIAL
-    /// `supported_parameters` — under whatever provider key the operator chose.
-    #[test]
-    fn a_llama_swap_entry_reads_every_grammar_it_publishes() {
-        let body = serde_json::json!({ "object": "list", "data": [{
-            "id": "bonsai2-unlocked", "object": "model", "created": 1_790_432_630u64,
-            "owned_by": "llama-swap", "name": "Bonsai 2 27B + vision",
-            "architecture": {
-                "input_modalities": ["text", "image", "video"],
-                "modality": "text+image+video->text",
-                "output_modalities": ["text"]
-            },
-            "capabilities": { "function_calling": true, "vision": true },
-            "supported_parameters": ["tools", "tool_choice"],
-            "context_length": 131_072, "context_window": 131_072,
-            "meta": { "llamaswap": { "type": "model" }, "n_ctx": 131_072 },
-            "status": { "value": "loaded" }
-        }]});
-        let m = &parse_generic_models(&body)[0];
-        assert_eq!(m.context_window, Some(131_072));
-        assert_eq!(m.supports_vision, Some(true));
-        assert_eq!(m.supports_function_calling, Some(true));
-        assert_eq!(m.supports_video_input, Some(true));
-        // A non-empty modality list is complete: what it leaves out is a "no".
-        assert_eq!(m.supports_audio_input, Some(false));
-        assert_eq!(m.supports_pdf_input, Some(false));
-        assert_eq!(m.supports_audio_output, Some(false));
-        // `supported_parameters` here is a PARTIAL list, so what it omits proves
-        // nothing: reasoning and structured output stay inheriting.
-        assert_eq!(m.supports_reasoning, None);
-        assert_eq!(m.supports_response_schema, None);
-    }
-
-    /// What each server really answers for a decision model, and what it is read
-    /// as. Only a server known to answer at `/v1/systemone` is believed.
-    #[test]
-    fn a_decision_model_is_known_only_from_a_server_that_answers_systemone() {
-        let read = |entry: serde_json::Value| parse_generic_models(&serde_json::json!({ "data": [entry] }))[0].decision_model;
-        let swap = |kind: &str, output: serde_json::Value| {
-            serde_json::json!({
-                "id": "pplx-decider-flash-v1.3", "owned_by": "llama-swap",
-                "architecture": {
-                    "input_modalities": ["text", "image", "video"],
-                    "modality": "text+image+video->decisions",
-                    "output_modalities": output
-                },
-                "capabilities": { "decisions": true, "vision": true },
-                "meta": { "llamaswap": { "type": kind, "upstream": "llama-server" }, "n_ctx": 8192 }
-            })
-        };
-        let decisions = || serde_json::json!(["decisions"]);
-        assert_eq!(read(swap("model", decisions())), Some(true));
-        assert_eq!(read(swap("alias", decisions())), Some(true));
-        // Relayed from another server, whose address for decisions is not said.
-        assert_eq!(read(swap("peer", decisions())), Some(false));
-        // It also writes text: one protocol would take its chat away.
-        assert_eq!(read(swap("model", serde_json::json!(["text", "decisions"]))), Some(false));
-        assert_eq!(read(swap("model", serde_json::json!(["text"]))), Some(false));
-        assert_eq!(read(swap("model", serde_json::json!([]))), None);
-
-        let llama_cpp = serde_json::json!({
-            "id": "Clef-Flash-Q8_0", "aliases": ["Clef-Flash-Q8_0"], "object": "model", "owned_by": "llamacpp",
-            "architecture": { "input_modalities": ["text", "image", "video"], "output_modalities": ["decisions"] },
-            "meta": { "n_ctx": 16384 }
-        });
-        assert_eq!(read(llama_cpp), Some(true));
-
-        // OpenRouter's entry: the same word, served at `/api/v1/decisions`.
-        let open_router = serde_json::json!({
-            "id": "perplexity/pplx-decider-flash-v1.3:free", "context_length": 262_144,
-            "architecture": {
-                "modality": "text+image->decisions",
-                "input_modalities": ["text", "image"], "output_modalities": ["decisions"]
-            },
-            "supported_parameters": [], "endpoints": ["/api/v1/decisions", "/api/alpha/extractions"]
-        });
-        assert_eq!(read(open_router.clone()), Some(false));
-        let listed = parse_openrouter_models(&serde_json::json!({ "data": [open_router] }));
-        assert_eq!(listed.len(), 1);
-        assert_ne!(listed[0].decision_model, Some(true));
-
-        // vLLM's card says nothing about what the model puts out.
-        assert_eq!(read(serde_json::json!({ "id": "m", "owned_by": "vllm", "root": "/w", "max_model_len": 8192 })), None);
-    }
-
-    #[test]
-    fn a_question_reaches_systemone_only_at_the_root_of_a_plain_server() {
-        let root = |url, path, transport| asks_decisions_at_the_root(url, path, transport);
-        assert!(root("http://llm.example.com:8080", None, UpstreamTransport::Default));
-        assert!(root("http://llm.example.com/proxy/", None, UpstreamTransport::Default));
-        assert!(!root("http://llm.example.com/v1", None, UpstreamTransport::Default));
-        assert!(!root("http://llm.example.com/v1/", None, UpstreamTransport::Default));
-        assert!(!root("http://llm.example.com", Some("/chat/completions"), UpstreamTransport::Default));
-        assert!(!root("http://llm.example.com", None, UpstreamTransport::AzureOpenAi));
-    }
-
-    /// Mistral's `/v1/models` entries (spec `BaseModelCard`, shape as the
-    /// published example): a flat capability map of `true` AND `false`, and the
-    /// window under `max_context_length`. A published `false` is carried as
-    /// one; a key the entry leaves out stays inheriting.
-    #[test]
-    fn a_mistral_entry_carries_every_published_capability_true_or_false() {
-        let body = serde_json::json!({ "object": "list", "data": [
-            {
-                "id": "magistral-medium-latest", "object": "model", "owned_by": "mistralai",
-                "type": "base", "max_context_length": 131_072,
-                "capabilities": {
-                    "completion_chat": true, "function_calling": true, "reasoning": true,
-                    "completion_fim": false, "fine_tuning": false, "vision": true,
-                    "classification": false, "audio": false
-                }
-            },
-            {
-                "id": "voxtral-mini-latest", "object": "model", "type": "base",
-                "max_context_length": 32_768,
-                "capabilities": {
-                    "completion_chat": false, "audio": false, "audio_transcription": true,
-                    "audio_speech": false, "vision": false
-                }
-            },
-            {
-                "id": "open-mistral-7b", "object": "model", "type": "base",
-                "max_context_length": 32_768,
-                "capabilities": { "completion_chat": true, "function_calling": false }
-            }
-        ]});
-        let models = parse_generic_models(&body);
-        let (magistral, voxtral, seven) = (&models[0], &models[1], &models[2]);
-
-        assert_eq!(magistral.context_window, Some(131_072));
-        assert_eq!(magistral.supports_reasoning, Some(true));
-        assert_eq!(magistral.supports_function_calling, Some(true));
-        assert_eq!(magistral.supports_vision, Some(true));
-        assert_eq!(magistral.supports_audio_input, Some(false));
-        assert_eq!(magistral.supports_audio_output, None, "audio_speech absent ⇒ inherit");
-
-        // A transcription model takes audio even though its chat `audio` is off.
-        assert_eq!(voxtral.supports_audio_input, Some(true));
-        assert_eq!(voxtral.supports_audio_output, Some(false));
-        assert_eq!(voxtral.supports_vision, Some(false));
-
-        // Positive control for "absent is not false": a key the entry never
-        // published must not be read as a denial.
-        assert_eq!(seven.supports_function_calling, Some(false));
-        assert_eq!(seven.supports_reasoning, None);
-        assert_eq!(seven.supports_vision, None);
-        assert_eq!(seven.supports_audio_input, None);
-    }
-
-    /// llama-swap publishes metadata only for a model it has loaded; an unloaded
-    /// one is a bare id and must claim nothing at all.
-    #[test]
-    fn an_unloaded_llama_swap_entry_claims_nothing() {
-        let body = serde_json::json!({ "data": [{
-            "id": "bonsai2-1bit", "object": "model", "owned_by": "llama-swap",
-            "status": { "value": "unloaded" }
-        }]});
-        let m = &parse_generic_models(&body)[0];
-        assert_eq!(m.context_window, None);
-        assert_eq!(m.supports_vision, None);
-        assert_eq!(m.supports_function_calling, None);
-        assert_eq!(m.supports_video_input, None);
-    }
-
-    /// A bare-boolean leaf is llama-swap's TRUE-only grammar: it claims support
-    /// and nothing else. An Anthropic-style leaf still carries its `false`.
-    #[test]
-    fn a_bare_leaf_only_ever_claims_support() {
-        let bare_false = serde_json::json!({ "data": [{
-            "id": "m", "capabilities": { "vision": false, "function_calling": false }
-        }]});
-        let m = &parse_generic_models(&bare_false)[0];
-        assert_eq!(m.supports_vision, None);
-        assert_eq!(m.supports_function_calling, None);
-
-        let wrapped_false = serde_json::json!({ "data": [{
-            "id": "m", "capabilities": { "image_input": { "supported": false } }
-        }]});
-        assert_eq!(parse_generic_models(&wrapped_false)[0].supports_vision, Some(false));
-    }
-
-    /// Outside the OpenRouter parser a parameter list is read positively only;
-    /// a listed entry is a claim, a missing one proves nothing.
-    #[test]
-    fn a_partial_parameter_list_claims_only_what_it_lists() {
-        let body = serde_json::json!({ "data": [{
-            "id": "m", "supported_parameters": ["response_format", "reasoning_effort"]
-        }]});
-        let m = &parse_generic_models(&body)[0];
-        assert_eq!(m.supports_response_schema, Some(true));
-        assert_eq!(m.supports_reasoning, Some(true));
-        assert_eq!(m.supports_function_calling, None);
-    }
-
-    /// The first grammar to answer a flag keeps it: a published capability map
-    /// is not overwritten by what a modality list implies.
-    #[test]
-    fn the_first_published_grammar_keeps_the_flag() {
-        let body = serde_json::json!({ "data": [{
-            "id": "m",
-            "capabilities": { "image_input": { "supported": false } },
-            "architecture": { "input_modalities": ["text", "image"] }
-        }]});
-        assert_eq!(parse_generic_models(&body)[0].supports_vision, Some(false));
-    }
-
-    /// Ollama's native list (source `api/types.go`): capabilities from
-    /// `/api/tags`, the SERVED window from `/api/ps` for a loaded model only.
-    /// The trained `details.context_length` is never the window — Ollama serves
-    /// `num_ctx`, which is usually far smaller.
-    #[test]
-    fn ollama_native_reads_capabilities_and_only_the_served_window() {
-        let tags = serde_json::json!({ "models": [
-            { "name": "llama3.2-vision:latest", "model": "llama3.2-vision:latest",
-              "details": { "family": "mllama", "context_length": 131_072 },
-              "capabilities": ["completion", "vision"] },
-            { "name": "qwen3:8b", "model": "qwen3:8b",
-              "details": { "family": "qwen3", "context_length": 40_960 },
-              "capabilities": ["completion", "tools", "thinking"] },
-            { "name": "gemma3n:e4b", "model": "gemma3n:e4b",
-              "capabilities": ["completion", "audio"] },
-            { "name": "legacy:latest", "model": "legacy:latest" },
-        ]});
-        let ps = serde_json::json!({ "models": [
-            { "name": "qwen3:8b", "model": "qwen3:8b", "context_length": 8_192 }
-        ]});
-        let models = parse_ollama_models(&tags, Some(&ps));
-        let by = |id: &str| models.iter().find(|m| m.id == id).unwrap();
-
-        let vision = by("llama3.2-vision:latest");
-        assert_eq!(vision.context_window, None, "not loaded ⇒ no served window; the trained one is never read");
-        assert_eq!(vision.supports_vision, Some(true));
-        assert_eq!(vision.supports_function_calling, Some(false));
-        assert_eq!(vision.supports_reasoning, Some(false));
-
-        let qwen = by("qwen3:8b");
-        assert_eq!(qwen.context_window, Some(8_192), "the served num_ctx, not the trained 40960");
-        assert_eq!(qwen.supports_function_calling, Some(true));
-        assert_eq!(qwen.supports_reasoning, Some(true));
-        assert_eq!(qwen.supports_vision, Some(false));
-        assert_eq!(qwen.supports_audio_input, Some(false));
-
-        // `audio` is Ollama's `CapabilityAudio` (`types/model/capability.go`).
-        assert_eq!(by("gemma3n:e4b").supports_audio_input, Some(true));
-
-        // An Ollama too old to report capabilities claims nothing.
-        let legacy = by("legacy:latest");
-        assert_eq!(legacy.supports_vision, None);
-        assert_eq!(legacy.supports_function_calling, None);
-
-        // Without `/api/ps` the capabilities still arrive, and no window does.
-        let no_ps = parse_ollama_models(&tags, None);
-        assert!(no_ps.iter().all(|m| m.context_window.is_none()));
-        assert_eq!(no_ps.iter().find(|m| m.id == "qwen3:8b").unwrap().supports_function_calling, Some(true));
-    }
-
-    #[test]
-    fn parses_live_openrouter_caps_and_pricing() {
-        let models = parse_openrouter_models(&body());
-        assert_eq!(models.len(), 3);
-        let by = |id: &str| models.iter().find(|m| m.id == id).unwrap().clone();
-
-        // Multimodal (text+image+file) reasoning model with prompt caching.
-        let claude = by("anthropic/claude-opus-4.8-fast");
-        assert_eq!(claude.context_window, Some(1_000_000));
-        assert_eq!(claude.max_output_tokens, Some(128_000));
-        assert_eq!(claude.supports_vision, Some(true));      // image
-        assert_eq!(claude.supports_pdf_input, Some(true));    // file
-        assert_eq!(claude.supports_audio_input, Some(false));
-        assert_eq!(claude.supports_video_input, Some(false));
-        assert_eq!(claude.supports_audio_output, Some(false));
-        assert_eq!(claude.supports_function_calling, Some(true));
-        assert_eq!(claude.supports_reasoning, Some(true));
-        assert_eq!(claude.supports_response_schema, Some(true));
-        assert_eq!(claude.supports_caching, Some(true));      // input_cache_read present
-        approx(rate(&claude, Unit::InputToken), 10.0);        // 0.00001 * 1e6
-        approx(rate(&claude, Unit::OutputToken), 50.0);       // 0.00005 * 1e6
-        approx(rate(&claude, Unit::CacheReadToken), 1.0);     // 0.000001 * 1e6
-        approx(rate(&claude, Unit::CacheWriteToken), 12.5);   // 0.0000125 * 1e6
-        assert_eq!(rate(&claude, Unit::ImageOutput), None);   // no image price → no unit
-
-        // Text-only model: every multimodal flag false, tools/reasoning/schema true.
-        let qwen = by("qwen/qwen3.7-max");
-        assert_eq!(qwen.supports_vision, Some(false));
-        assert_eq!(qwen.supports_pdf_input, Some(false));
-        assert_eq!(qwen.supports_audio_input, Some(false));
-        assert_eq!(qwen.supports_video_input, Some(false));
-        assert_eq!(qwen.supports_function_calling, Some(true));
-        assert_eq!(qwen.supports_reasoning, Some(true));
-        assert_eq!(qwen.supports_response_schema, Some(true));
-        assert_eq!(qwen.supports_caching, Some(true));
-        approx(rate(&qwen, Unit::InputToken), 1.25);
-        approx(rate(&qwen, Unit::OutputToken), 3.75);
-
-        // Full multimodal input (image+video+file+audio) with a per-image price.
-        let gemini = by("google/gemini-3.5-flash");
-        assert_eq!(gemini.supports_vision, Some(true));
-        assert_eq!(gemini.supports_video_input, Some(true));
-        assert_eq!(gemini.supports_pdf_input, Some(true));
-        assert_eq!(gemini.supports_audio_input, Some(true));
-        assert_eq!(gemini.supports_audio_output, Some(false)); // audio not in output_modalities
-        approx(rate(&gemini, Unit::InputToken), 1.5);
-        approx(rate(&gemini, Unit::OutputToken), 9.0);
-        // Per-image price is an absolute USD figure — NOT scaled by 1e6.
-        approx(rate(&gemini, Unit::ImageOutput), 0.0000015);
-        approx(rate(&gemini, Unit::CacheReadToken), 0.15);
-    }
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Servers
+        .routes(routes!(create_server, list_servers))
+        .routes(routes!(list_provider_defaults))
+        .routes(routes!(get_server, patch_server, delete_server))
+        .routes(routes!(sync_server_models))
+        .routes(routes!(apply_sync_review))
+        .routes(routes!(sync_now))
+        .routes(routes!(create_server_models, batch_delete_models))
+        // Models
+        .routes(routes!(list_models))
+        .routes(routes!(update_model, delete_model))
 }
+
+#[cfg(test)]
+#[path = "upstreams_openrouter_parser_tests.rs"]
+mod openrouter_parser_tests;
 
 /// Every vendor that publishes a price publishes it in its own unit, and a wrong
 /// scale is invisible: the value still parses, still looks like money, and simply
@@ -6773,7 +6237,7 @@ mod itl_target_tests {
 
 #[cfg(test)]
 mod write_mask_tests {
-    use super::{url_for_write, PatchServerRequest, WriteMask};
+    use super::{url_for_write, PatchServerRequest, StoredServerFields, WriteMask};
     use crate::routes::ApiErrorCode;
 
     /// A write that sets the URL must carry one (or the provider's default);
@@ -6804,6 +6268,7 @@ mod write_mask_tests {
             name: None,
             provider: None,
             api_key: None,
+            credential_expires_at: None,
             upstream_url: None,
             upstream_api_format: None,
             chat_endpoint_path: None,
@@ -6814,12 +6279,47 @@ mod write_mask_tests {
         }
     }
 
+    fn stored() -> StoredServerFields {
+        StoredServerFields {
+            name: "vllm".into(),
+            provider: "custom".into(),
+            upstream_url: Some("http://vllm:8000".into()),
+            upstream_api_format: "chat_completions".into(),
+            chat_endpoint_path: None,
+            transport: "default".into(),
+        }
+    }
+
+    /// Each field the server is reached by asks for its answer once it differs,
+    /// and only then; every other field never does.
     #[test]
-    fn switching_on_or_off_writes_no_column_so_nothing_is_probed() {
-        assert!(WriteMask::for_patch(&PatchServerRequest { enabled: Some(false), ..patch() }).writes_nothing());
-        // Any column write still counts, so it keeps its probe.
-        assert!(!WriteMask::for_patch(&PatchServerRequest { name: Some("n".into()), ..patch() }).writes_nothing());
-        assert!(!WriteMask::for_patch(&PatchServerRequest { api_key: Some("sk-x".into()), ..patch() }).writes_nothing());
+    fn only_another_way_to_reach_the_server_asks_it() {
+        let asks = |p: PatchServerRequest| p.reaches_otherwise(&stored());
+        assert!(!asks(patch()));
+        assert!(!asks(PatchServerRequest { name: Some("n".into()), ..patch() }));
+        assert!(!asks(PatchServerRequest { enabled: Some(true), auto_sync_enabled: Some(true), ..patch() }));
+        assert!(!asks(PatchServerRequest { max_in_flight: Some(Some(4)), ..patch() }));
+
+        assert!(asks(PatchServerRequest { api_key: Some("sk-x".into()), ..patch() }));
+        assert!(!asks(PatchServerRequest { api_key: Some(String::new()), ..patch() }));
+        for (value, expected) in [("custom", false), ("openai", true)] {
+            assert_eq!(asks(PatchServerRequest { provider: Some(value.into()), ..patch() }), expected, "{value}");
+        }
+        for (value, expected) in [("chat_completions", false), ("responses", true)] {
+            assert_eq!(asks(PatchServerRequest { upstream_api_format: Some(value.into()), ..patch() }), expected, "{value}");
+        }
+        for (value, expected) in [("default", false), ("azure_openai", true)] {
+            assert_eq!(asks(PatchServerRequest { transport: Some(value.into()), ..patch() }), expected, "{value}");
+        }
+        for (value, expected) in [(Some("http://vllm:8000"), false), (Some("http://b:8000"), true), (None, true)] {
+            let url = Some(value.map(String::from));
+            assert_eq!(asks(PatchServerRequest { upstream_url: url, ..patch() }), expected, "{value:?}");
+        }
+        // No path stored: `null` and a blank text both say what is stored.
+        for (value, expected) in [(None, false), (Some(" "), false), (Some("/chat"), true)] {
+            let path = Some(value.map(String::from));
+            assert_eq!(asks(PatchServerRequest { chat_endpoint_path: path, ..patch() }), expected, "{value:?}");
+        }
     }
 
     #[test]
@@ -6980,11 +6480,11 @@ mod probe_verdict_tests {
 /// mirror's own writes and is logged, so the caller's writes still commit.
 /// Without the savepoint a failed statement would abort `tx`, and its COMMIT
 /// would roll back everything. `Ok(None)` is a logged failure.
-async fn mirror_sync_best_effort(
+pub(super) async fn mirror_sync_best_effort(
     tx: &mut Scoped,
     server_id: Uuid,
     server_name: &str,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
 ) -> Result<Option<super::downstream::MirrorSyncResult>, sqlx::Error> {
     let mut sp = tx.begin().await?;
     match super::downstream::mirror_sync_downstream(&mut sp, server_id, server_name, tenant_id).await {

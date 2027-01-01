@@ -17,6 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::api::sse::ApiVersion;
+use crate::config::TenantId;
+use crate::ids::{CredentialId, UserId, WorkspaceId};
 use crate::proxy::fingerprint::TurnFingerprints;
 use crate::settings::core_settings;
 
@@ -931,10 +933,10 @@ impl AuditRecord {
     /// request's failure must carry its key's workspace. Nil only before auth.
     pub fn error_record(
         request_id: uuid::Uuid,
-        user_id: uuid::Uuid,
-        tenant_id: uuid::Uuid,
-        workspace_id: uuid::Uuid,
-        key_id: Option<uuid::Uuid>,
+        user_id: UserId,
+        tenant_id: TenantId,
+        workspace_id: WorkspaceId,
+        credential: Option<CredentialId>,
         currency: crate::pricing::Currency,
         error: &crate::error::AppError,
     ) -> Self {
@@ -942,10 +944,10 @@ impl AuditRecord {
         Self {
             request_id,
             timestamp: chrono::Utc::now(),
-            user_id,
-            tenant_id,
-            workspace_id,
-            key_id,
+            user_id: user_id.uuid(),
+            tenant_id: tenant_id.uuid(),
+            workspace_id: workspace_id.uuid(),
+            key_id: credential.map(CredentialId::uuid),
             cost_currency: currency,
             finish_reason: "error".to_string(),
             status_code: Some(status),
@@ -1404,9 +1406,9 @@ mod tests {
         };
         let row = AuditRecord::error_record(
             uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            workspace,
+            UserId::new(uuid::Uuid::new_v4()),
+            TenantId::from_credential(uuid::Uuid::new_v4()),
+            WorkspaceId::new(workspace),
             None,
             eur,
             &refusal,
@@ -1420,9 +1422,9 @@ mod tests {
         // Any other failure carries none.
         let other = AuditRecord::error_record(
             uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            workspace,
+            UserId::new(uuid::Uuid::new_v4()),
+            TenantId::from_credential(uuid::Uuid::new_v4()),
+            WorkspaceId::new(workspace),
             None,
             eur,
             &crate::error::AppError::BadRequest("no".into()),

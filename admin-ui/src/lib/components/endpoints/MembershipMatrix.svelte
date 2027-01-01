@@ -16,7 +16,7 @@
   const GLYPH: Record<CellGlyph, { mark: string; label: string; classes: string }> = {
     listed: { mark: '●', label: m.llm_matrix_listed(), classes: 'text-(--success-text)' },
     assumed: { mark: '◌', label: m.llm_matrix_assumed(), classes: 'text-(--text-secondary)' },
-    not_served: { mark: '—', label: m.llm_matrix_not_served(), classes: 'text-(--text-tertiary)' },
+    not_served: { mark: '--', label: m.llm_matrix_not_served(), classes: 'text-(--text-tertiary)' },
     missing: { mark: '⚠', label: m.llm_matrix_model_missing(), classes: 'text-(--warning-text)' },
   };
 
@@ -41,12 +41,12 @@
   <table class="w-full text-sm" data-testid="membership-matrix">
     <thead>
       <tr class="border-b border-(--border) bg-(--bg-primary)/50">
-        <th class="px-4 py-2 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">{m.common_model()}</th>
-        <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium whitespace-nowrap">
+        <th class="px-4 py-2 text-left text-xs text-(--text-secondary) font-medium">{m.common_model()}</th>
+        <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium whitespace-nowrap">
           {m.llm_matrix_window()}
           <HelpTooltip body={m.llm_matrix_window_help()} />
         </th>
-        <th class="px-3 py-2 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium whitespace-nowrap">{m.llm_matrix_served_by()}</th>
+        <th class="px-3 py-2 text-right text-xs text-(--text-secondary) font-medium whitespace-nowrap">{m.llm_matrix_served_by()}</th>
         {#each membership.endpoints as ep, i (ep.id)}
           <th class="px-3 py-2 text-center text-xs text-(--text-secondary) font-medium whitespace-nowrap" title={ep.url}>
             <!-- i18n-ok: the endpoint's short name -->
@@ -61,7 +61,7 @@
         <tr class="border-b border-(--border)">
           <td class="px-4 py-2">
             <span class="font-mono text-xs text-(--text-primary)">{row.upstream_model}</span>
-            {#if row.parent}<span class="text-[10px] text-(--text-secondary) ml-1">{m.llm_matrix_adapter_of({ parent: row.parent })}</span>{/if}
+            {#if row.parent}<span class="text-xs text-(--text-secondary) ml-1">{m.llm_matrix_adapter_of({ parent: row.parent })}</span>{/if}
             {#if !row.enabled}<TagBadge color="neutral" class="ml-1">{m.llm_matrix_retired()}</TagBadge>{/if}
             {#if row.window_mismatch}
               <TagBadge color="amber" class="ml-1" title={m.llm_matrix_window_differs_title()}>{m.llm_matrix_window_differs()}</TagBadge>
@@ -70,7 +70,7 @@
               <TagBadge color="rose" class="ml-1" title={m.llm_matrix_identity_differs_title()}>{m.llm_matrix_identity_differs()}</TagBadge>
             {/if}
           </td>
-          <td class="px-3 py-2 text-right font-mono text-xs text-(--text-secondary)">{row.context_window ? formatTokens(row.context_window) : '—'}</td>
+          <td class="px-3 py-2 text-right font-mono text-xs text-(--text-secondary)">{row.context_window ? formatTokens(row.context_window) : '--'}</td>
           <td class="px-3 py-2 text-right font-mono text-xs text-(--text-secondary)">{servedBy(row.cells)}/{row.cells.length}</td>
           {#each row.cells as c (c.endpoint_id)}
             {const g = $derived(GLYPH[cellGlyph(c)])}
@@ -82,7 +82,7 @@
       {/each}
     </tbody>
   </table>
-  <p class="px-4 py-2 text-[11px] text-(--text-secondary)">
+  <p class="px-4 py-2 text-xs text-(--text-secondary)">
     {m.llm_matrix_legend()}
   </p>
 </div>

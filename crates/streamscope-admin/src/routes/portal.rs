@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use streamscope_core::config::model_map::{DECISION_FORMAT, ModelKind};
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
+use streamscope_core::ids::{UserId, WorkspaceId};
 
 use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
@@ -94,7 +95,7 @@ pub struct PortalUserDetail {
 pub struct PortalWorkspaceInfo {
     pub id: Uuid,
     pub name: String,
-    pub role: String,
+    pub role: super::workspaces::MemberRole,
     /// True when this workspace shares members' usage, sessions and audit with
     /// one another. The portal offers the workspace-wide view only here — the
     /// server refuses to widen elsewhere regardless, so this is what the client
@@ -172,10 +173,11 @@ pub struct PortalKeyInfo {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub status: super::keys::KeyStatus,
     /// Per-key budget ceiling (read-only here; settable by admin/manager only).
     pub daily_budget: Option<f64>,
     pub monthly_budget: Option<f64>,
-    pub budget_mode: String,
+    pub budget_mode: crate::limits::BudgetMode,
     /// Current fleet-estimate spend, in the tenant's accounting currency,
     /// against this key's per-key budget in
     /// the active daily / monthly windows. Filled from `usage_counters`, not a
@@ -230,6 +232,7 @@ pub struct PortalKeyStats {
     pub prefix: String,
     pub name: Option<String>,
     pub workspace: String,
+    pub workspace_id: Uuid,
     pub requests: i64,
     pub tokens: i64,
     pub spend: Option<super::SpendTotal>,
@@ -296,7 +299,7 @@ pub async fn me(
 
     // Workspace memberships with role. A portal `ak-` key (`key_workspace_id`
     // Some) sees only its bound workspace; a human session (None) sees all.
-    let workspaces: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+    let workspaces: Vec<(Uuid, String, super::workspaces::MemberRole, super::workspaces::MemberVisibility)> = sqlx::query_as(
         r#"SELECT w.id, w.name, wm.role, w.member_visibility
            FROM workspaces w
            JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = $1
@@ -332,7 +335,10 @@ pub async fn me(
     // A workspace-bound `ak-` key's binding is authoritative; otherwise the
     // optional query param scopes the provider list to the selected workspace.
     let provider_scope = user.key_workspace_id.or(q.workspace_id);
-    let providers = accessible_providers(db.conn(), user_id, provider_scope).await?;
+    // A pass-through is used with a key of one's own: where a person makes none, it is
+    // not theirs to choose. A service account keeps its keys.
+    let without_byok: &[Uuid] = if KeyMaker::of(&user).is_some() { &without_keys } else { &[] };
+    let providers = accessible_providers(db.conn(), UserId::new(user_id), provider_scope.map(WorkspaceId::new), without_byok).await?;
     let accounting_currency = crate::routes::pricing::accounting_currency(db.conn()).await;
     let session_export_allowed = hidden.export_allowed();
     let cli_auto_update = hidden.cli_auto_update();
@@ -355,7 +361,7 @@ pub async fn me(
                 id,
                 name,
                 role,
-                shares_with_members: member_visibility == "members",
+                shares_with_members: member_visibility == super::workspaces::MemberVisibility::Members,
                 personal_keys: !without_keys.contains(&id),
             })
             .collect(),
@@ -369,12 +375,25 @@ pub async fn me(
 // GET /keys — list my keys
 // ---------------------------------------------------------------------------
 
+/// Query of `GET /keys`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PortalKeysQuery {
+    /// Only the keys of this workspace. Absent: every workspace's.
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/portal/keys",
     tag = "Portal",
     operation_id = "portal_list_keys",
-    params(PageQuery),
+    params(PortalKeysQuery),
     responses(
         (status = 200, description = "Paginated list of portal user's API keys", body = TotalPage<PortalKeyInfo>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -384,9 +403,9 @@ pub async fn me(
 pub async fn list_keys(
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
-    Query(page): Query<PageQuery>,
+    Query(query): Query<PortalKeysQuery>,
 ) -> Result<Json<TotalPage<PortalKeyInfo>>, ApiError> {
-    let (limit, offset) = page.resolve();
+    let (limit, offset) = PageQuery { limit: query.limit, offset: query.offset }.resolve();
     // `ssai` reads its own.
     let without_keys = workspaces_with_keys_left_out(&mut db, &user).await?;
     // A portal `ak-` key (`key_workspace_id` Some) lists only keys in its bound
@@ -395,11 +414,13 @@ pub async fn list_keys(
         concat!(
             "SELECT COUNT(*) FROM api_keys k WHERE k.user_id = $1 AND ($2::uuid IS NULL OR k.workspace_id = $2) AND ",
             listed_key_sql!("$3"),
+            " AND ($4::uuid IS NULL OR k.workspace_id = $4)",
         ),
     )
     .bind(user.user_id)
     .bind(user.key_workspace_id)
     .bind(&without_keys)
+    .bind(query.workspace_id)
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -407,25 +428,28 @@ pub async fn list_keys(
         ApiError::internal("internal error")
     })?;
 
-    let mut keys = sqlx::query_as::<_, PortalKeyInfo>(
+    let mut keys = sqlx::query_as::<_, PortalKeyInfo>(sqlx::AssertSqlSafe(format!(
         concat!(
             r#"SELECT k.id, k.name,
                   COALESCE(k.key_prefix, LEFT(k.key_hash, 8)) as key_prefix,
                   k.workspace_id, w.name as workspace_name, k.forward_auth,
-                  k.created_at, k.expires_at, k.revoked_at,
+                  k.created_at, k.expires_at, k.revoked_at, {} as status,
                   k.daily_budget, k.monthly_budget, k.budget_mode, k.qos_class_id
            FROM api_keys k
            JOIN workspaces w ON w.id = k.workspace_id
            WHERE k.user_id = $1 AND ($4::uuid IS NULL OR k.workspace_id = $4) AND "#,
             listed_key_sql!("$5"),
+            " AND ($6::uuid IS NULL OR k.workspace_id = $6)",
             " ORDER BY k.created_at DESC LIMIT $2 OFFSET $3"
         ),
-    )
+        super::keys::key_status_sql("k"),
+    )))
     .bind(user.user_id)
     .bind(limit)
     .bind(offset)
     .bind(user.key_workspace_id)
     .bind(&without_keys)
+    .bind(query.workspace_id)
     .fetch_all(db.conn())
     .await
     .map_err(|e| {
@@ -435,10 +459,8 @@ pub async fn list_keys(
 
     // Fill current per-key spend, in the tenant's accounting currency, so a
     // budgeted key shows spend-vs-cap.
-    let tenant = db.tenant_uuid();
-    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key")
-        .await
-        .unwrap_or_default();
+    let tenant = db.tenant_id();
+    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "key").await?;
     for k in &mut keys {
         if let Some((daily, monthly)) = spend.get(&k.id) {
             k.daily_spent = *daily;
@@ -509,7 +531,7 @@ pub async fn create_key(
     // at render time.
     let bound_downstream_id = if forward_auth { body.downstream_provider_id } else { None };
     if let Some(dp) = bound_downstream_id {
-        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, body.workspace_id)
+        let ok: bool = crate::routes::byok_downstream_bindable(db.conn(), dp, WorkspaceId::new(body.workspace_id))
         .await
         .map_err(|e| {
             tracing::error!("portal create key validate byok downstream: {e}");
@@ -536,7 +558,7 @@ pub async fn create_key(
         Some(_) => {
             crate::routes::qos_classes::resolve_key_class(
                 db.conn(),
-                body.workspace_id,
+                WorkspaceId::new(body.workspace_id),
                 body.qos_class_id,
                 crate::routes::qos_classes::ClassAuthority::Delegated,
             )
@@ -559,7 +581,7 @@ pub async fn create_key(
         ApiError::internal("internal error")
     })?;
     if let Some(login) = &user.cli_login {
-        super::cli_oauth::hold_live_login(&mut tx, login).await?;
+        tx.lock(super::cli_oauth::LiveLogin(login)).await?;
     }
     if let Some(maker) = KeyMaker::of(&user) {
         refuse_personal_key(&mut tx, body.workspace_id, maker, forward_auth).await?;
@@ -606,7 +628,7 @@ pub async fn create_key(
     // Every gateway key is exercised against the proxy origin — a standard key on
     // `/v1/...`, a BYOK key on `/fwd/{key}/v1/...`. Carry the configured public
     // URL so the reveal-card curl never falls back to the console origin.
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // The connection goes back first: the resolver takes its own, and a request that
     // held one while it waited for a second could stop the whole pool.
     drop(db);
@@ -699,13 +721,13 @@ pub async fn my_limits(
         tracing::error!("portal my limits: {e}");
         ApiError::internal("internal error")
     };
-    let Some(role) = crate::routes::workspaces::member_role(&mut db, workspace_id, user.user_id).await? else {
+    let Some(role) = crate::routes::workspaces::member_role(&mut db, WorkspaceId::new(workspace_id), UserId::new(user.user_id)).await? else {
         return Err(ApiError::forbidden("you are not a member of this workspace")
             .code(ApiErrorCode::WorkspaceMembershipRequired));
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let viewer = crate::limits::StackViewer::for_member_role(&role);
-    crate::limits::effective_stack(db.conn(), tenant_id, workspace_id, user.user_id, viewer)
+    crate::limits::effective_stack(db.conn(), tenant_id, WorkspaceId::new(workspace_id), UserId::new(user.user_id), viewer)
         .await
         .map(Json)
         .map_err(internal)
@@ -789,6 +811,7 @@ pub async fn my_stats(
                 prefix: k.key_prefix,
                 name: k.name,
                 workspace: k.workspace,
+                workspace_id: k.workspace_id,
                 requests: k.usage.requests,
                 tokens: k.usage.tokens,
                 spend: super::spend_total(k.usage.currency_count, k.usage.currency, k.usage.amount, fallback),
@@ -808,8 +831,10 @@ pub async fn my_stats(
 /// exception).
 async fn accessible_providers(
     conn: &mut Scoped,
-    user_id: Uuid,
-    key_workspace_id: Option<Uuid>,
+    user_id: UserId,
+    key_workspace_id: Option<WorkspaceId>,
+    // The workspaces whose pass-throughs are left out.
+    without_byok: &[Uuid],
 ) -> Result<Vec<PortalProviderInfo>, ApiError> {
     // A portal `ak-` key (`key_workspace_id` Some) resolves providers only from
     // its bound workspace; a human session (None) gets the union across all its
@@ -836,13 +861,15 @@ async fn accessible_providers(
                    JOIN workspace_members wm ON wm.workspace_id = wda.workspace_id
                    WHERE wm.user_id = $1
                      AND ($2::uuid IS NULL OR wm.workspace_id = $2)
+                     AND NOT (dp.byok AND wm.workspace_id = ANY($3))
                  )
            ORDER BY dp.name"#,
         )
     });
     let rows: Vec<ProviderRow> = sqlx::query_as(sqlx::AssertSqlSafe(SQL.as_str()))
-    .bind(user_id)
-    .bind(key_workspace_id)
+    .bind(user_id.uuid())
+    .bind(key_workspace_id.map(WorkspaceId::uuid))
+    .bind(without_byok)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
@@ -889,7 +916,7 @@ async fn accessible_providers(
 use super::audit::{
     get_session_conversation_impl, get_trace_impl, AuditCacheFilter, AuditCacheMode, AuditKind, AuditLogRow,
     AuditQuery, AuditSort, LinkedSessionsQuery, SessionLinkage, SessionSort, ConversationResponse, LinkedSessions, ResponseFormat,
-    SessionListQuery, SessionNotFound, SessionSummary, ToolDefinitionBlobResponse, ToolDefinitionQuery, TraceResponse,
+    FilterOption, SessionListQuery, SessionNotFound, SessionSummary, ToolDefinitionBlobResponse, ToolDefinitionQuery, TraceResponse,
     tool_definition_response,
 };
 use crate::audit_store::findings::{self, Finding};
@@ -941,8 +968,8 @@ pub struct PortalDataScope {
 impl PortalDataScope {
     /// A scope as `resolve` returns one to an `ak-` key, for tests of what
     /// consumes it.
-    pub(crate) fn for_test(user_id: Option<Uuid>, workspace_id: Option<Uuid>) -> Self {
-        Self { user_id, workspace_id, person: None }
+    pub(crate) fn for_test(user_id: Option<UserId>, workspace_id: Option<WorkspaceId>) -> Self {
+        Self { user_id: user_id.map(UserId::uuid), workspace_id: workspace_id.map(WorkspaceId::uuid), person: None }
     }
 
     /// The same scope, as `resolve` returns it to a signed-in `person`.
@@ -1174,6 +1201,16 @@ pub struct PortalAuditQuery {
     pub badges: Option<BadgeFilter>,
     /// The `ssai run` the request was sent from.
     pub run_id: Option<Uuid>,
+    /// Every request of one session, among those the caller may see: see the
+    /// console's `session_id`.
+    pub session_id: Option<Uuid>,
+    /// The end client's IP address, as an inline gateway forwarded it. A text that
+    /// is no IP address is a 400.
+    #[param(value_type = Option<String>)]
+    pub client_ip: Option<std::net::IpAddr>,
+    /// A piece of the end user's name, as an inline gateway forwarded it, case
+    /// ignored.
+    pub end_user: Option<String>,
     /// Order of the page. Default `newest`; see the console's `sort`.
     pub sort: Option<AuditSort>,
     pub limit: Option<i64>,
@@ -1272,11 +1309,12 @@ pub async fn my_session_conversation(
 ) -> Result<Json<ConversationResponse>, ApiError> {
     let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
     assert_session_owned(db.conn(), session_id, &scope).await?;
-    let tenant_id = db.tenant_uuid();
-    let conv = get_session_conversation_impl(db.conn(), tenant_id, session_id, ResponseFormat::Parsed, &AuditScope::portal(&scope))
+    let tenant_id = db.tenant_id();
+    let scope = AuditScope::portal(&scope);
+    let conv = get_session_conversation_impl(db.conn(), tenant_id, session_id, ResponseFormat::Parsed, &scope)
         .await
         .map_err(|e| SessionNotFound::into_api_error(e, "portal my_session_conversation"))?;
-    Ok(Json(conv.for_member()))
+    Ok(Json(conv.with_unanswered(db.conn(), &scope).await.for_member()))
 }
 
 /// What was found in a session of the caller's, the worst first: what the
@@ -1378,7 +1416,7 @@ pub async fn my_session_linked(
     params(PortalAuditQuery),
     responses(
         (status = 200, description = "The audit rows the caller may read, kind-discriminated", body = OffsetPage<AuditLogRow>),
-        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, or a `sort` the kind, a search term or the window cannot serve", body = ApiErrorResponse),
+        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, a `client_ip` that is no IP address, or a `sort` the kind, a search term or the window cannot serve", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 403, description = "The Requests page is hidden for the caller's workspaces (`portal_page_hidden`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -1456,21 +1494,18 @@ pub async fn my_audit(
     // metadata, applied whether or not content is withheld.
     query.badges = q.badges;
     query.run_id = q.run_id;
+    // Each row states these three, content withheld or not.
+    query.session_id = q.session_id;
+    query.client_ip = q.client_ip;
+    query.end_user = q.end_user;
     query.sort = q.sort;
 
-    let mut page = list_audit_rows(db.conn(), &query, &scope, limit, offset).await?;
+    let mut page = list_audit_rows(db.conn(), query, &scope, limit, offset).await?;
     page.items = page.items.for_member();
     if content_hidden {
         page.items = page.items.without_content();
     }
     Ok(Json(page))
-}
-
-/// One option of a member's audit filter: its id and display name.
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
-pub struct PortalFilterOption {
-    pub id: String,
-    pub name: String,
 }
 
 /// The audit filter options a member may pick from: configuration only, never
@@ -1480,15 +1515,15 @@ pub struct PortalFilterOption {
 #[derive(Serialize, ToSchema)]
 pub struct PortalAuditFilterOptions {
     /// Apps by `app_id` (the key an audit row records).
-    pub apps: Vec<PortalFilterOption>,
+    pub apps: Vec<FilterOption>,
     /// Virtual servers by id.
-    pub mcp_virtual_servers: Vec<PortalFilterOption>,
+    pub mcp_virtual_servers: Vec<FilterOption>,
     /// Upstream servers reachable through those virtual servers, by id.
-    pub mcp_upstream_servers: Vec<PortalFilterOption>,
+    pub mcp_upstream_servers: Vec<FilterOption>,
     /// A2A agents by slug (the filter's key).
-    pub a2a_agents: Vec<PortalFilterOption>,
+    pub a2a_agents: Vec<FilterOption>,
     /// QoS classes by id, to name the class an audit row records.
-    pub qos_classes: Vec<PortalFilterOption>,
+    pub qos_classes: Vec<FilterOption>,
 }
 
 #[utoipa::path(
@@ -1514,7 +1549,7 @@ pub async fn my_audit_filter_options(
     };
     // `$1` the caller, `$2` the portal key's bound workspace or NULL — the
     // binds `VISIBLE_VS` reads.
-    let granted = |sql: String| sqlx::query_as::<_, PortalFilterOption>(sqlx::AssertSqlSafe(sql));
+    let granted = |sql: String| sqlx::query_as::<_, FilterOption>(sqlx::AssertSqlSafe(sql));
     let mcp_virtual_servers = granted(format!(
         "SELECT vs.id::text AS id, vs.name FROM mcp_virtual_servers vs WHERE {VISIBLE_VS} ORDER BY vs.name"
     ))
@@ -1583,7 +1618,7 @@ pub async fn my_trace(
 ) -> Result<Json<TraceResponse>, ApiError> {
     let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
     assert_request_owned(db.conn(), request_id, &scope).await?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let Json(trace) = get_trace_impl(db.conn(), tenant_id, request_id, ResponseFormat::Parsed, &AuditScope::portal(&scope)).await?;
     Ok(Json(trace.for_member()))
 }
@@ -1684,7 +1719,7 @@ pub async fn my_media(
     let scope = PortalDataScope::resolve(db.conn(), &user, params.workspace_id).await?;
     assert_media_owned(db.conn(), params.request_id, &hash, &scope).await?;
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     super::audit::serve_media_blob(db.conn(), tenant_id, &hash, blob_type, headers.get(axum::http::header::RANGE)).await
 }
 
@@ -1723,7 +1758,7 @@ pub async fn my_tool_definition_blob(
     let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
     assert_tool_definition_owned(db.conn(), &hash, &scope).await?;
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let row = crate::content_store::tool_definitions::get(db.conn(), tenant_id, &hash)
         .await
         .map_err(|e| {

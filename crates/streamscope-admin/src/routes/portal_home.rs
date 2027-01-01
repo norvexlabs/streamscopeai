@@ -26,6 +26,7 @@ use super::{ApiError, ApiErrorCode, ApiErrorResponse, SpendTotal};
 use crate::audit_store::AuditScope;
 use crate::audit_store::sessions::list_sessions_impl;
 use crate::db::tenant::TenantConn;
+use streamscope_core::ids::{UserId, WorkspaceId};
 use crate::limits::{EffectiveLimitStack, LimitBucket, LimitMeter, StackViewer};
 
 const RECENT_SESSIONS: i64 = 5;
@@ -120,6 +121,8 @@ pub struct PortalHomeTeam {
     /// caps (`null` = no cap).
     pub daily: LimitMeter,
     pub monthly: LimitMeter,
+    /// The percent of a budget from which it is "approaching".
+    pub budget_alert_percent: u32,
     /// How many of its members' requests for a limit wait for the caller.
     pub waiting_requests: i64,
     /// The accounting currency the pool figures are in.
@@ -151,13 +154,13 @@ pub async fn home(
             ApiError::internal("internal error")
         }
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // The header workspace, when named: a member's own, never another's.
     let role = match q.workspace_id {
         Some(ws) => {
             confine_to_key_workspace(&user, ws)?;
-            match crate::routes::workspaces::member_role(&mut db, ws, user.user_id).await? {
+            match crate::routes::workspaces::member_role(&mut db, WorkspaceId::new(ws), UserId::new(user.user_id)).await? {
                 Some(role) => Some((ws, role)),
                 None => {
                     return Err(ApiError::forbidden("you are not a member of this workspace")
@@ -233,7 +236,7 @@ pub async fn home(
     if let Some((ws, role)) = &role {
         let viewer = StackViewer::for_member_role(role);
         let manager = viewer == StackViewer::Manager;
-        let stack = crate::limits::effective_stack(db.conn(), tenant_id, *ws, user.user_id, viewer)
+        let stack = crate::limits::effective_stack(db.conn(), tenant_id, WorkspaceId::new(*ws), UserId::new(user.user_id), viewer)
             .await
             .map_err(internal("limits"))?;
         if manager {
@@ -243,7 +246,7 @@ pub async fn home(
             let pool = stack.layers.iter().find(|l| l.bucket == LimitBucket::Workspace);
             let (daily_used, monthly_used) = match pool.and_then(|p| p.daily_budget.used.zip(p.monthly_budget.used)) {
                 Some(used) => used,
-                None => crate::limits::workspace_spend(db.conn(), tenant_id, *ws)
+                None => crate::limits::workspace_spend(db.conn(), tenant_id, WorkspaceId::new(*ws))
                     .await
                     .map_err(internal("team spend"))?,
             };
@@ -280,6 +283,7 @@ pub async fn home(
                 members,
                 daily: meter(pool.map(|p| &p.daily_budget), daily_used),
                 monthly: meter(pool.map(|p| &p.monthly_budget), monthly_used),
+                budget_alert_percent: stack.budget_alert_percent,
                 currency: stack.currency.clone(),
             });
         }

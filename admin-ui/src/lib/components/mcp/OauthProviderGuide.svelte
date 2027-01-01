@@ -2,14 +2,17 @@
   import { m } from '#lib/paraglide/messages.js';
   import RichText from '#lib/components/RichText.svelte';
   import { adminApi } from '#lib/api-client.js';
+  import { extractError } from '#lib/api-helpers.js';
   import Copyable from '#lib/components/Copyable.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import {
     detectProviderRecipe,
     genericRecipe,
     type OauthProviderRecipe,
   } from '#lib/mcp/oauthProviderRecipes.js';
+  import { onMount } from 'svelte';
 
   interface Props {
     /** Current upstream URL — drives provider auto-detection. */
@@ -30,19 +33,18 @@
 
   let { upstreamUrl, issuerUrl, redirectUri, homepage, onfillScopes }: Props = $props();
 
-  // Seed-backed recipes, fetched once. Empty until loaded → the guide renders
-  // nothing (the modal's manual OAuth fields still work). The `loaded` flag
-  // gates the fetch on "have we fetched", NOT on `recipes.length` — an empty
-  // seed (missing/malformed file) is a supported response, and re-checking the
-  // length would re-fire the effect on every empty assignment (fetch loop).
+  // Read once. With none (not read yet, or none shipped) there is no guide, and
+  // the OAuth fields are filled by hand.
   let recipes = $state<OauthProviderRecipe[]>([]);
-  let loaded = $state(false);
-  $effect(() => {
-    if (loaded) return;
-    loaded = true;
-    adminApi.GET('/api/v1/admin/mcp/oauth-provider-recipes').then(({ data }) => {
-      if (data) recipes = data.recipes;
-    });
+  let failure = $state('');
+  async function load() {
+    failure = '';
+    const { data, error } = await adminApi.GET('/api/v1/admin/mcp/oauth-provider-recipes');
+    if (data) recipes = data.recipes;
+    else failure = extractError(error);
+  }
+  onMount(() => {
+    void load();
   });
 
   // Collapsed by default: the guide is reference material, kept out of the way
@@ -72,7 +74,9 @@
   const selectValue = $derived(override ?? 'auto');
 </script>
 
-{#if recipe}
+{#if failure}
+  <ReadFailure title={m.mcp_guide_load_failed()} error={failure} onretry={() => void load()} />
+{:else if recipe}
   <div class="rounded-lg border border-(--border) bg-(--bg-primary)">
     <button
       type="button"
@@ -119,7 +123,7 @@
             href={recipe.console_url}
             target="_blank"
             rel="noopener noreferrer"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-3 py-1.5 text-sm text-(--text-primary) transition-colors hover:bg-(--bg-elevated)">
+            class="btn-secondary inline-flex items-center gap-1.5">
             {m.mcp_guide_open_console({ provider: recipe.label })}
             <Icon name="externalLink" size="sm" tone="neutral" />
           </a>
@@ -174,7 +178,7 @@
               <button
                 type="button"
                 onclick={() => onfillScopes?.(recipe?.suggested_scopes ?? [])}
-                class="rounded-sm border border-(--border) px-2 py-0.5 text-(--text-secondary) transition-colors hover:bg-(--bg-elevated) hover:text-(--text-primary)">
+                class="text-(--accent) hover:underline">
                 {m.mcp_guide_use()}
               </button>
             {/if}

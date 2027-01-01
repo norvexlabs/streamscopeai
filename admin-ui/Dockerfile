@@ -93,14 +93,15 @@ LABEL org.opencontainers.image.title="Streamscope AI console" \
 
 WORKDIR /app
 
-COPY --from=builder /app/build ./build
+# The owner is set by each copy: a recursive chown after them writes every file a second time.
+COPY --chown=65532:65532 --from=builder /app/build ./build
 # The entrypoint in front of SvelteKit's handler (OIDC form_post relay). Only the
 # runtime modules — the unit tests for them live under src/.
-COPY --from=builder /app/server/entry.js /app/server/form-post-relay.js /app/server/origin.js /app/server/log.js ./server/
-COPY --from=builder /app/package.json ./
-COPY --from=deps /app/node_modules ./node_modules
+COPY --chown=65532:65532 --from=builder /app/server/entry.js /app/server/form-post-relay.js /app/server/origin.js /app/server/log.js ./server/
+COPY --chown=65532:65532 --from=builder /app/package.json ./
+COPY --chown=65532:65532 --from=deps /app/node_modules ./node_modules
 
-RUN chown -R streamscope:streamscope /app
+RUN chown streamscope:streamscope /app
 
 USER 65532
 

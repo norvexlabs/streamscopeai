@@ -338,7 +338,7 @@ async fn build(db: &Db, r: ResourceName) -> Result<Built, sqlx::Error> {
                 .bind(t)
                 .fetch_one(&mut *conn)
                 .await?;
-            let body = crate::config_builder::build_tenant_body(conn, t, slug).await?;
+            let body = crate::config_builder::build_tenant_body(conn, tenant, slug).await?;
             let untracked = crate::config_builder::untracked_reads(conn, &scans_before, &["config_bumps"]).await?;
             if !untracked.is_empty() {
                 tracing::error!(tenant_id = %t, tables = ?untracked, "config build read tables missing from config_builder::BODY_TABLES");
@@ -586,7 +586,7 @@ pub async fn sync_handler(State(state): State<Arc<AdminState>>, request: axum::e
         Ok(r) => r,
         Err(_) => return ApiError::bad_request("Malformed sync request").into_response(),
     };
-    let instance = match super::auth::instance_id(db, node, req.instance).await {
+    let instance = match super::auth::instance_id(db, super::auth::Sender { node_id: node, instance: req.instance }).await {
         Ok(i) => i,
         Err(e) => return internal(e),
     };

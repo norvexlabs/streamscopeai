@@ -21,29 +21,12 @@ export const RESULT_IS: Record<Schemas['ExpertResultIs'], string> = {
 export const RESULT_FILTERS = Object.keys(RESULT_IS) as Schemas['ExpertResultIs'][];
 
 /** One expert on the dashboard, over the shown period. */
-export type ExpertFigures = {
-	id: string;
-	name: string;
-	/** No profile runs it. */
-	nowhere: boolean;
-	checked: number;
-	flagged: number;
-	not_checked: number;
-};
+export type ExpertFigures = Schemas['ExpertAnswers'];
 
 /** The share of what was read that is a problem; what could not be read says
  *  nothing of either. */
 export function flaggedShare(counts: { checked: number; flagged: number }): string {
 	return counts.checked === 0 ? '--' : formatPercent((counts.flagged / counts.checked) * 100, 0);
-}
-
-/** The figures of an expert over every wording it had. A session read in part and
- *  without a problem was checked; one that waits is not checked yet, as in the Sessions
- *  list. */
-export function sessionFigures(wordings: readonly Schemas['WordingSummary'][]): Pick<ExpertFigures, 'checked' | 'flagged' | 'not_checked'> {
-	const sum = (of: (row: Schemas['WordingSummary']) => number) => wordings.reduce((total, row) => total + of(row), 0);
-	const flagged = sum((w) => w.flagged);
-	return { checked: flagged + sum((w) => w.clean + w.partly_read), flagged, not_checked: sum((w) => w.not_judged + w.waiting) };
 }
 
 export const STATUSES: Record<AnswerStatus, ResultBadge> = {

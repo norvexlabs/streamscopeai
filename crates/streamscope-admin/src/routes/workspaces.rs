@@ -18,18 +18,22 @@ use axum::extract::{Path, Query};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
 use super::mcp_merged::McpAccessMode;
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId, TenantTx};
+use crate::limits::{BudgetMode, Limit, LimitColumns, LimitScope, LimitSet, LimitSetPatch};
 use crate::middleware::AuditDiffSink;
 use streamscope_core::config::loop_guard::LoopGuardSettings;
+use streamscope_core::ids::{ProfileId, UserId, VirtualServerId, WorkspaceId};
 use streamscope_core::middleware::rate_limit::to_budget_units;
 use crate::AdminState;
 
 /// The exception columns every read and `RETURNING` of an exception names, in
-/// [`UserRateLimitOverride`]'s order.
+/// [`ExceptionRow`]'s order.
 macro_rules! exception_columns {
     () => {
         "user_id, requests_per_minute, requests_per_minute_mcp, requests_per_minute_a2a, tokens_per_minute, \
@@ -155,7 +159,7 @@ pub struct Workspace {
     pub role: WorkspaceRole,
     /// `private` (default) — each member sees only their own usage, sessions and
     /// audit in the portal. `members` — any member sees the whole workspace's.
-    pub member_visibility: String,
+    pub member_visibility: MemberVisibility,
     /// Whether this workspace's spend rolls into the tenant's org-total budget.
     /// `false` takes it out of that bucket entirely — neither charged to the org
     /// ceiling nor blocked by it — for traffic the organisation does not fund.
@@ -202,8 +206,6 @@ pub struct WorkspaceDetail {
     /// their own; an administrator still can.
     pub no_personal_keys: bool,
     #[schema(inline)]
-    pub rate_limits: WorkspaceRateLimits,
-    #[schema(inline)]
     pub usage: WorkspaceBudgetUsage,
 }
 
@@ -241,7 +243,7 @@ pub struct UpdateWorkspaceRequest {
     /// `private` or `members` — how much of this workspace one member sees of
     /// another in the portal. Absent leaves it unchanged.
     #[serde(default)]
-    pub member_visibility: Option<String>,
+    pub member_visibility: Option<MemberVisibility>,
     /// Whether this workspace's spend rolls into the tenant's org-total budget.
     /// Absent leaves it unchanged.
     #[serde(default)]
@@ -292,40 +294,48 @@ pub enum ProfileAssignmentChoice {
     Profile { id: Uuid },
 }
 
+/// What a person is in a workspace. The console's own roles
+/// (`admin_accounts.role`) are another plane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum MemberRole {
+    #[default]
+    Member,
+    /// Runs the workspace on the portal: its members, their limits and its pool.
+    Manager,
+}
+
+/// What the members of a workspace see of one another's usage, sessions and requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum MemberVisibility {
+    /// Each member sees their own.
+    Private,
+    /// Every member sees the workspace's.
+    Members,
+}
+
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 pub struct MemberRow {
     pub user_id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
-    pub role: String,
+    pub role: MemberRole,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Deserialize, ToSchema)]
 pub struct AddMemberRequest {
     pub user_id: Uuid,
-    #[serde(default = "default_role")]
-    pub role: String,
+    #[serde(default)]
+    pub role: MemberRole,
 }
 
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateMemberRequest {
-    pub role: String,
-}
-
-fn default_role() -> String {
-    "member".to_string()
-}
-
-/// Validate a workspace member role. The workspace role plane is `member` /
-/// `manager` — distinct from the console `admin_accounts.role` plane; "admin"
-/// is never a workspace role.
-fn validate_member_role(role: &str) -> Result<(), ApiError> {
-    if role != "member" && role != "manager" {
-        return Err(ApiError::bad_request("role must be 'member' or 'manager'")
-            .code(ApiErrorCode::ValidationFailed));
-    }
-    Ok(())
+    pub role: MemberRole,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -361,6 +371,35 @@ pub struct WorkspaceMcpServer {
     pub oauth_enabled: bool,
     /// How the workspace's clients reach the server.
     pub mode: McpAccessMode,
+    /// Given to everyone: `ssai` writes it in each tool, and asks nobody.
+    pub installed: bool,
+    /// It routes a server people sign in to one by one whose OAuth client is not
+    /// complete: nobody can connect to it yet.
+    pub oauth_incomplete: bool,
+}
+
+/// One thing a workspace can still be given.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct GrantCandidate {
+    pub id: Uuid,
+    pub name: String,
+    /// The address name of an MCP server or an A2A agent.
+    pub slug: Option<String>,
+    /// A BYOK pass-through.
+    pub byok: bool,
+}
+
+/// What a workspace can still be given, and how many are left out because a grant
+/// of them would be refused.
+#[derive(Serialize, ToSchema)]
+pub struct WorkspaceGrantable {
+    pub providers: Vec<GrantCandidate>,
+    /// Pass-throughs whose server is off.
+    pub providers_off: i64,
+    pub mcp_servers: Vec<GrantCandidate>,
+    /// Servers whose OAuth client is not complete.
+    pub mcp_servers_oauth_incomplete: i64,
+    pub a2a_agents: Vec<GrantCandidate>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -370,7 +409,13 @@ pub struct AddMcpServerRequest {
 
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateMcpServerRequest {
-    pub mode: McpAccessMode,
+    /// Absent: as it is.
+    #[serde(default)]
+    pub mode: Option<McpAccessMode>,
+    /// Give the server to everyone: `ssai provision` and `ssai sync` write it in each
+    /// tool, and ask nobody. Absent: as it is.
+    #[serde(default)]
+    pub installed: Option<bool>,
 }
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -387,133 +432,62 @@ pub struct AddA2aAgentRequest {
     pub agent_id: Uuid,
 }
 
-/// Budget enforcement mode: block over-cap, or notify-without-blocking. Applies
-/// to a scope's daily + monthly budgets together.
-pub(crate) fn default_budget_mode() -> String {
-    "enforce".to_string()
-}
-
-/// Normalise an inbound budget-mode string to a known value, falling back to
-/// `enforce` for anything unrecognised (the DB column is plain TEXT).
-pub(crate) fn norm_budget_mode(s: &str) -> String {
-    if s == "alert_only" {
-        "alert_only".to_string()
-    } else {
-        "enforce".to_string()
-    }
-}
-
-#[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
-pub struct WorkspaceRateLimits {
-    /// LLM requests per minute (chat, media, `/v1/analyze`).
-    pub requests_per_minute: Option<i32>,
-    /// MCP requests per minute, the built-in Web server included.
-    pub requests_per_minute_mcp: Option<i32>,
-    /// A2A requests per minute.
-    pub requests_per_minute_a2a: Option<i32>,
-    pub tokens_per_minute: Option<i32>,
-    pub daily_budget: Option<f64>,
-    pub monthly_budget: Option<f64>,
-    /// `enforce` (block over-cap) | `alert_only` (notify but never block).
-    #[serde(default = "default_budget_mode")]
-    pub budget_mode: String,
-}
-
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
-pub struct UserRateLimitOverride {
+/// One member's limits, where they differ from the workspace's default member
+/// limit.
+#[derive(Serialize, ToSchema)]
+pub struct MemberException {
     pub user_id: Uuid,
-    /// LLM requests per minute (chat, media, `/v1/analyze`).
-    pub requests_per_minute: Option<i32>,
-    /// MCP requests per minute, the built-in Web server included.
-    pub requests_per_minute_mcp: Option<i32>,
-    /// A2A requests per minute.
-    pub requests_per_minute_a2a: Option<i32>,
-    pub tokens_per_minute: Option<i32>,
-    pub daily_budget: Option<f64>,
-    pub monthly_budget: Option<f64>,
-    /// `enforce` (block over-cap) | `alert_only` (notify but never block).
-    pub budget_mode: String,
+    pub limits: LimitSet,
     /// Who last set this exception: `admin` (the console) or `manager` (a
     /// workspace manager in the portal); `null` when unknown.
-    #[sqlx(default)]
     pub set_via: Option<String>,
     /// The email of whoever last set it — withheld from the portal when that
     /// was an administrator.
-    #[sqlx(default)]
     pub set_by_email: Option<String>,
-    /// Current fleet-estimate spend, in the tenant's accounting currency,
-    /// against this user's override caps in
-    /// the active daily / monthly windows. Filled from `usage_counters`, not a
-    /// stored column.
-    #[sqlx(default)]
-    #[serde(default)]
+    /// The member's spend in the current day and month, in the organisation's
+    /// accounting currency. Filled by the list.
     pub daily_spent: f64,
-    #[sqlx(default)]
-    #[serde(default)]
     pub monthly_spent: f64,
 }
 
-#[derive(Deserialize, ToSchema)]
-pub struct PutRateLimitOverrideRequest {
-    /// LLM requests per minute (chat, media, `/v1/analyze`).
-    #[serde(default)]
-    pub requests_per_minute: Option<i32>,
-    /// MCP requests per minute, the built-in Web server included.
-    #[serde(default)]
-    pub requests_per_minute_mcp: Option<i32>,
-    /// A2A requests per minute.
-    #[serde(default)]
-    pub requests_per_minute_a2a: Option<i32>,
-    #[serde(default)]
-    pub tokens_per_minute: Option<i32>,
-    #[serde(default)]
-    pub daily_budget: Option<f64>,
-    #[serde(default)]
-    pub monthly_budget: Option<f64>,
-    /// `enforce` (block over-cap) | `alert_only` (notify but never block).
-    /// Omitted ⇒ `enforce`.
-    #[serde(default = "default_budget_mode")]
-    pub budget_mode: String,
+#[derive(sqlx::FromRow)]
+struct ExceptionRow {
+    user_id: Uuid,
+    #[sqlx(flatten)]
+    limits: LimitColumns,
+    set_via: Option<String>,
+    set_by_email: Option<String>,
 }
 
-/// The default limit applied to every member of a workspace, one field per
-/// metric. `null` = no default for that metric (members are limited only by
-/// the workspace pool); a positive value applies to each member separately. A
-/// member exception replaces it per metric.
-#[derive(Serialize, Deserialize, ToSchema, Default, Clone, PartialEq, sqlx::FromRow)]
-pub struct MemberLimitDefaults {
-    /// LLM requests per minute (chat, media, `/v1/analyze`).
-    #[serde(default)]
-    pub requests_per_minute: Option<i32>,
-    /// MCP requests per minute, the built-in Web server included.
-    #[serde(default)]
-    pub requests_per_minute_mcp: Option<i32>,
-    /// A2A requests per minute.
-    #[serde(default)]
-    pub requests_per_minute_a2a: Option<i32>,
-    #[serde(default)]
-    pub tokens_per_minute: Option<i32>,
-    #[serde(default)]
-    pub daily_budget: Option<f64>,
-    #[serde(default)]
-    pub monthly_budget: Option<f64>,
-    /// `enforce` (block over-cap) | `alert_only` (notify but never block).
-    #[serde(default = "default_budget_mode")]
-    pub budget_mode: String,
+impl From<ExceptionRow> for MemberException {
+    fn from(r: ExceptionRow) -> Self {
+        Self {
+            user_id: r.user_id,
+            limits: LimitScope::Exception.read(&r.limits),
+            set_via: r.set_via,
+            set_by_email: r.set_by_email,
+            daily_spent: 0.0,
+            monthly_spent: 0.0,
+        }
+    }
 }
 
 /// Everything the workspace limits page needs to show what applies, not only
-/// what was typed: the pool as stored, the tenant default an unset pool budget
-/// inherits, and the member default.
+/// what was typed: the pool, the tenant default an inheriting pool budget takes,
+/// and the member default.
 #[derive(Serialize, ToSchema)]
 pub struct WorkspaceLimitsOverview {
-    /// The workspace pool as stored (`null` = unset).
-    pub pool: WorkspaceRateLimits,
-    /// The tenant default budget a pool budget left unset inherits, in the
+    /// Shared by the members. Its rates have no default to inherit.
+    pub pool: LimitSet,
+    /// The tenant default budget an inheriting pool budget takes, in the
     /// tenant's accounting currency (`0` = none).
     pub tenant_default_daily_budget: f64,
     pub tenant_default_monthly_budget: f64,
-    pub member_defaults: MemberLimitDefaults,
+    /// The percent of a budget from which it is "approaching".
+    pub budget_alert_percent: u32,
+    /// What each member gets, unless an exception says otherwise. It inherits
+    /// nothing.
+    pub member_defaults: LimitSet,
     /// False on the Agent and Inline-AI workspaces, which take no member
     /// default.
     pub member_defaults_allowed: bool,
@@ -533,44 +507,32 @@ pub struct WorkspaceLimitsOverview {
     pub spare_capacity_model_count: i64,
 }
 
-/// A workspace's agent loop guard: its own setting, and the tenant default it
-/// runs while it has none.
-#[derive(Serialize, ToSchema, PartialEq)]
-pub struct WorkspaceLoopGuard {
-    /// The workspace's own guard; `null` = it runs the tenant default.
-    pub loop_guard: Option<LoopGuardSettings>,
-    /// The tenant default an inheriting workspace runs.
-    pub tenant_default: LoopGuardSettings,
-    /// False on the Agent workspace, which is never guarded and takes no own
-    /// setting.
-    pub allowed: bool,
-}
-
-/// The change to a workspace's agent loop guard.
+/// A change to a workspace's limits: an absent part, and an absent field of a
+/// part, stays as it is.
 #[derive(Deserialize, ToSchema)]
-pub struct UpdateWorkspaceLoopGuard {
-    /// The workspace's own guard. Absent leaves it unchanged, `null` makes the
-    /// workspace run the tenant default again, a value is its own (validated:
-    /// `nudge_at` ≥ 2, `stop_at` ≥ `nudge_at` + 2, `stop_at` ≤ 50).
+pub struct UpdateWorkspaceLimits {
+    #[serde(default)]
+    pub pool: Option<LimitSetPatch>,
+    #[serde(default)]
+    pub member_defaults: Option<LimitSetPatch>,
+    /// The workspace's own agent loop guard; `null` makes it run the tenant
+    /// default again (validated: `nudge_at` ≥ 2, `stop_at` ≥ `nudge_at` + 2,
+    /// `stop_at` ≤ 50).
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     pub loop_guard: Option<Option<LoopGuardSettings>>,
 }
 
-/// Refuse a limit value no bucket can mean: a negative rate or budget, or a
-/// budget that is not a finite number. `0` is allowed where the field allows
-/// it (explicitly unlimited).
-pub(crate) fn validate_limit_values(
-    rates: &[Option<i32>],
-    daily: Option<f64>,
-    monthly: Option<f64>,
-) -> Result<(), ApiError> {
-    if rates.iter().flatten().any(|v| *v < 0) {
-        return Err(ApiError::bad_request("a rate limit cannot be negative").code(ApiErrorCode::ValidationFailed));
-    }
-    if [daily, monthly].into_iter().flatten().any(|v| !v.is_finite() || v < 0.0) {
-        return Err(ApiError::bad_request("a budget must be a non-negative number").code(ApiErrorCode::ValidationFailed));
-    }
-    Ok(())
+/// The limits stored for a workspace: what a write changes and its audit row
+/// records.
+#[derive(Serialize)]
+struct StoredLimits {
+    pool: LimitSet,
+    member_defaults: LimitSet,
+    loop_guard: Option<LoopGuardSettings>,
+}
+
+fn invalid_limit(why: &'static str) -> ApiError {
+    ApiError::bad_request(why).code(ApiErrorCode::ValidationFailed)
 }
 
 // ---------------------------------------------------------------------------
@@ -587,12 +549,12 @@ pub(crate) fn validate_limit_values(
 /// a member).
 pub(crate) async fn member_role(
     db: &mut TenantConn,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
 ) -> Result<Option<String>, ApiError> {
     sqlx::query_scalar("SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
-        .bind(workspace_id)
-        .bind(user_id)
+        .bind(workspace_id.uuid())
+        .bind(user_id.uuid())
         .fetch_optional(db.conn())
         .await
         .map_err(|e| {
@@ -602,12 +564,12 @@ pub(crate) async fn member_role(
 }
 
 /// Whether `user_id` is a member of `workspace_id`.
-pub(crate) async fn is_member(db: &mut TenantConn, workspace_id: Uuid, user_id: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn is_member(db: &mut TenantConn, workspace_id: WorkspaceId, user_id: UserId) -> Result<bool, ApiError> {
     Ok(member_role(db, workspace_id, user_id).await?.is_some())
 }
 
 /// [`is_member`] for a TARGET member: 404 when they are not one.
-pub(crate) async fn require_member(db: &mut TenantConn, workspace_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn require_member(db: &mut TenantConn, workspace_id: WorkspaceId, user_id: UserId) -> Result<(), ApiError> {
     if is_member(db, workspace_id, user_id).await? {
         Ok(())
     } else {
@@ -633,7 +595,7 @@ pub(crate) async fn workspace_role(db: &mut TenantConn, id: Uuid) -> Result<Work
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces",
+    path = "/",
     tag = "Workspaces",
     params(PageQuery),
     responses(
@@ -791,7 +753,7 @@ async fn check_oidc_pattern(conn: &mut Scoped, pattern: &str) -> Result<(), ApiE
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/workspaces",
+    path = "/",
     tag = "Workspaces",
     request_body = CreateWorkspaceRequest,
     responses(
@@ -805,9 +767,7 @@ pub async fn create_workspace(
     mut db: TenantConn,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(axum::http::StatusCode, Json<Workspace>), ApiError> {
-    if req.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name is required").code(ApiErrorCode::ValidationFailed));
-    }
+    let name = super::given_name(&req.name)?;
     let oidc_claim_name = oidc_rule_field(req.oidc_claim_name.as_deref(), "OIDC claim name")?;
     let oidc_claim_pattern = oidc_rule_field(req.oidc_claim_pattern.as_deref(), "OIDC claim pattern")?;
     check_oidc_rule_pair(oidc_claim_name.as_deref(), oidc_claim_pattern.as_deref())?;
@@ -815,7 +775,7 @@ pub async fn create_workspace(
         check_oidc_pattern(db.conn(), pattern).await?;
     }
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("create workspace ({what}): {e}");
@@ -824,7 +784,7 @@ pub async fn create_workspace(
     };
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
     let rule = oidc_claim_name.as_deref().zip(oidc_claim_pattern.as_deref());
-    let ws = insert_standard_workspace(&mut tx, tenant_id, req.name.trim(), req.description.as_deref(), rule)
+    let ws = insert_standard_workspace(&mut tx, tenant_id, name, req.description.as_deref(), rule)
         .await
         .map_err(failed("insert"))?;
     tx.commit().await.map_err(failed("commit"))?;
@@ -836,7 +796,7 @@ pub async fn create_workspace(
 /// commits. `rule` is its claim name and pattern, checked by the caller.
 pub(crate) async fn insert_standard_workspace(
     tx: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     name: &str,
     description: Option<&str>,
     rule: Option<(&str, &str)>,
@@ -848,20 +808,20 @@ pub(crate) async fn insert_standard_workspace(
                    member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, mcp_run_code, \
                    created_at, updated_at",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(name)
     .bind(description)
     .bind(rule.map(|(claim, _)| claim))
     .bind(rule.map(|(_, pattern)| pattern))
     .fetch_one(&mut *tx)
     .await?;
-    write_member_defaults(tx, tenant_id, ws.id, &new_workspace_member_defaults()).await?;
+    write_member_defaults(tx, tenant_id, WorkspaceId::new(ws.id), &new_workspace_member_defaults()).await?;
     Ok(ws)
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}",
+    path = "/{id}",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     responses(
@@ -899,7 +859,6 @@ pub async fn get_workspace(
     let providers = fetch_providers(&mut db, id, 0, 1000).await?;
     let mcp_servers = fetch_mcp_servers(&mut db, id, 0, 1000).await?;
     let a2a_agents = fetch_a2a_agents(&mut db, id, 0, 1000).await?;
-    let rate_limits = fetch_rate_limits(&mut db, id).await?;
     let usage = fetch_workspace_usage(&mut db, id).await;
     let assigned_profiles = load_assignments(db.conn(), &[id])
         .await?
@@ -916,9 +875,88 @@ pub async fn get_workspace(
         a2a_agents,
         assigned_profiles,
         no_personal_keys,
-        rate_limits,
         usage,
     }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/{id}/grantable",
+    tag = "Workspaces",
+    params(("id" = Uuid, Path, description = "Workspace id")),
+    responses(
+        (status = 200, description = "What the workspace can still be given", body = WorkspaceGrantable),
+        (status = 404, description = "Workspace not found", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_grantable(
+    mut db: TenantConn,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkspaceGrantable>, ApiError> {
+    workspace_role(&mut db, id).await?;
+    let failed = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!("grantable ({what}): {e}");
+            ApiError::internal("failed to read what the workspace can be given")
+        }
+    };
+    // Each statement answers the candidates and those a grant would refuse, by the
+    // predicate the grant itself uses: (candidate, refused).
+    type Row = (Uuid, String, Option<String>, bool, bool);
+    let split = |rows: Vec<Row>| {
+        let refused = rows.iter().filter(|r| r.4).count() as i64;
+        let open = rows
+            .into_iter()
+            .filter(|r| !r.4)
+            .map(|(id, name, slug, byok, _)| GrantCandidate { id, name, slug, byok })
+            .collect();
+        (open, refused)
+    };
+    let (providers, providers_off) = split(
+        sqlx::query_as(concat!(
+            "SELECT dp.id, dp.name, NULL::text, dp.byok, NOT ",
+            live_passthrough_sql!("dp.byok", "s.enabled"),
+            " FROM downstream_providers dp \
+             LEFT JOIN upstream_servers s ON s.id = dp.upstream_server_id \
+             WHERE NOT EXISTS (SELECT 1 FROM workspace_downstream_access g \
+                                WHERE g.workspace_id = $1 AND g.downstream_provider_id = dp.id) \
+             ORDER BY lower(dp.name), dp.id",
+        ))
+        .bind(id)
+        .fetch_all(db.conn())
+        .await
+        .map_err(failed("providers"))?,
+    );
+    let (mcp_servers, mcp_servers_oauth_incomplete) = split(
+        sqlx::query_as(concat!(
+            "SELECT vs.id, vs.name, vs.slug, false, ",
+            super::mcp::oauth_incomplete_sql!("vs.id"),
+            " FROM mcp_virtual_servers vs \
+             WHERE vs.workspace_id IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM workspace_mcp_access g \
+                                WHERE g.workspace_id = $1 AND g.virtual_server_id = vs.id) \
+             ORDER BY lower(vs.name), vs.id",
+        ))
+        .bind(id)
+        .fetch_all(db.conn())
+        .await
+        .map_err(failed("mcp servers"))?,
+    );
+    let (a2a_agents, _) = split(
+        sqlx::query_as(
+            "SELECT a.id, a.name, a.slug, false, false FROM a2a_upstream_agents a \
+             WHERE NOT EXISTS (SELECT 1 FROM workspace_a2a_access g \
+                                WHERE g.workspace_id = $1 AND g.agent_id = a.id) \
+             ORDER BY lower(a.name), a.id",
+        )
+        .bind(id)
+        .fetch_all(db.conn())
+        .await
+        .map_err(failed("a2a agents"))?,
+    );
+    Ok(Json(WorkspaceGrantable { providers, providers_off, mcp_servers, mcp_servers_oauth_incomplete, a2a_agents }))
 }
 
 /// Current daily + monthly budget spend, in the tenant's accounting currency,
@@ -1015,7 +1053,7 @@ fn turns_guardrail_off(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/workspaces/{id}",
+    path = "/{id}",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     request_body = UpdateWorkspaceRequest,
@@ -1035,18 +1073,7 @@ pub async fn update_workspace(
 ) -> Result<Json<Workspace>, ApiError> {
     // Existence gate.
     workspace_role(&mut db, id).await?;
-    let tenant_id = db.tenant_uuid();
-
-    // Checked here as well as by the column CHECK, so an unknown value is a 400
-    // naming the accepted set rather than a 500 from a constraint violation.
-    if let Some(v) = req.member_visibility.as_deref()
-        && !matches!(v, "private" | "members")
-    {
-        return Err(
-            ApiError::bad_request("member_visibility must be 'private' or 'members'")
-                .code(ApiErrorCode::ValidationFailed),
-        );
-    }
+    let tenant_id = db.tenant_id();
 
     // Both checked here as well as by the column constraints, so a bad value is
     // a 400 that says what is wrong rather than a 500 from the database.
@@ -1083,6 +1110,7 @@ pub async fn update_workspace(
         .as_ref()
         .map(|v| oidc_rule_field(v.as_deref(), "OIDC claim pattern"))
         .transpose()?;
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
     let touches_oidc_rule = oidc_claim_name.is_some() || oidc_claim_pattern.is_some();
 
     // One transaction: the workspace row UPDATE plus N per-kind assignment writes
@@ -1112,14 +1140,14 @@ pub async fn update_workspace(
                    created_at, updated_at",
     )
     .bind(id)
-    .bind(req.name.as_deref().map(str::trim))
+    .bind(name)
     .bind(req.description.is_some())
     .bind(req.description.flatten())
     .bind(oidc_claim_name.is_some())
     .bind(oidc_claim_name.flatten())
     .bind(oidc_claim_pattern.is_some())
     .bind(oidc_claim_pattern.flatten())
-    .bind(req.member_visibility.as_deref())
+    .bind(req.member_visibility)
     .bind(req.counts_toward_tenant_budget)
     .bind(req.qos_class_id.is_some())
     .bind(req.qos_class_id.flatten())
@@ -1156,17 +1184,13 @@ pub async fn update_workspace(
             let kind = streamscope_core::config::ProfileKind::parse(kind_str).ok_or_else(|| {
                 ApiError::bad_request("unknown profile kind").code(ApiErrorCode::ProfileKindInvalid)
             })?;
-            // The Default of such a kind is never stored as an
-            // assignment: choosing it is choosing to inherit, so the workspace
-            // follows a later Default (the invariant is stated on
-            // `is_default_for_assignment`). Settled before the choice is
-            // judged: naming the Default is inherit on every workspace, the
-            // Agent and Inline AI ones included.
+            // The Default is never stored as an assignment: choosing it is choosing
+            // to inherit, so the workspace follows a later Default. Settled before
+            // the choice is judged: naming the Default is inherit on every workspace,
+            // the Agent and Inline AI ones included.
             let names_default = match sel {
-                ProfileAssignmentChoice::Profile { id: pid }
-                    if kind.always_one_whole_profile() =>
-                {
-                    super::client_access_profiles::is_default_for_assignment(&mut tx, kind, *pid).await?
+                ProfileAssignmentChoice::Profile { id: pid } => {
+                    super::profiles::is_default_for_assignment(&mut tx, kind, ProfileId::new(*pid)).await?
                 }
                 _ => false,
             };
@@ -1182,19 +1206,14 @@ pub async fn update_workspace(
             }
             match sel {
                 ProfileAssignmentChoice::Profile { id: pid } => {
-                    // Target must exist in this tenant AND match the kind —
-                    // which `is_default_for_assignment` established above for
-                    // a kind it was asked about.
-                    if !kind.always_one_whole_profile() {
-                        super::profiles::ensure_profile_exists(&mut tx, *pid, kind).await?;
-                    }
+                    // It exists in this tenant and is of this kind: read above.
                     sqlx::query(
                         "INSERT INTO workspace_profile_assignments (workspace_id, tenant_id, kind, profile_id) \
                          VALUES ($1, $2, $3, $4) \
                          ON CONFLICT (tenant_id, workspace_id, kind) DO UPDATE SET profile_id = EXCLUDED.profile_id",
                     )
                     .bind(id)
-                    .bind(tenant_id)
+                    .bind(tenant_id.as_uuid())
                     .bind(kind.as_str())
                     .bind(*pid)
                     .execute(&mut *tx)
@@ -1213,7 +1232,7 @@ pub async fn update_workspace(
                          ON CONFLICT (tenant_id, workspace_id, kind) DO UPDATE SET profile_id = NULL",
                     )
                     .bind(id)
-                    .bind(tenant_id)
+                    .bind(tenant_id.as_uuid())
                     .bind(kind.as_str())
                     .execute(&mut *tx)
                     .await
@@ -1254,7 +1273,7 @@ pub async fn update_workspace(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}",
+    path = "/{id}",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     responses(
@@ -1291,16 +1310,16 @@ pub async fn delete_workspace(
         tracing::error!("delete workspace: {e}");
         ApiError::internal("failed to delete workspace")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
     sqlx::query("SELECT 1 FROM workspaces WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.map_err(failed)?;
-    super::access_requests::forget_requests(&mut tx, None, Some(id)).await?;
+    super::access_requests::forget_requests(&mut tx, None, Some(WorkspaceId::new(id))).await?;
     sqlx::query("DELETE FROM workspaces WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut tx, tenant_id).await?;
+    tx.lock(super::mcp_oauth::WithdrawMcpGrants(tenant_id)).await?.revoke_orphaned_tokens().await?;
     tx.commit().await.map_err(failed)?;
 
     Ok(Json(ActionResponse::ok().with_message("workspace deleted")))
@@ -1312,7 +1331,7 @@ pub async fn delete_workspace(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/members",
+    path = "/{id}/members",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
@@ -1349,7 +1368,7 @@ pub async fn list_members(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/workspaces/{id}/members",
+    path = "/{id}/members",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     request_body = AddMemberRequest,
@@ -1367,8 +1386,7 @@ pub async fn add_member(
     Json(req): Json<AddMemberRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    validate_member_role(&req.role)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // FK validation bypasses RLS — confirm the user is in this tenant (RLS-scoped
     // SELECT) before adding, else a cross-tenant user could be enrolled.
     let user_ok: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
@@ -1382,31 +1400,7 @@ pub async fn add_member(
     if user_ok.is_none() {
         return Err(ApiError::not_found("user not found", ApiErrorCode::UserNotFound));
     }
-    sqlx::query(
-        "INSERT INTO workspace_members (workspace_id, user_id, tenant_id, role) \
-         VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (tenant_id, workspace_id, user_id) DO UPDATE SET role = EXCLUDED.role",
-    )
-    .bind(id)
-    .bind(req.user_id)
-    .bind(tenant_id)
-    .bind(&req.role)
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
-        // `workspace_members` carries THREE foreign keys — workspace, user and
-        // tenant — and all three raise 23503, so the SQLSTATE says a referenced
-        // row is gone without saying which. The workspace and the user are both
-        // pre-checked above, leaving only a race (a concurrent delete of either)
-        // to reach here, which is why the message names both rather than
-        // asserting the user: answering "user not found" for a workspace deleted
-        // mid-request sends the caller after the wrong thing.
-        if super::is_foreign_key_violation(&e) {
-            return ApiError::not_found("user or workspace no longer exists", ApiErrorCode::UserNotFound);
-        }
-        tracing::error!("add member: {e}");
-        ApiError::internal("failed to add member")
-    })?;
+    super::first_access::join_workspace(db.conn(), tenant_id, WorkspaceId::new(id), UserId::new(req.user_id), req.role).await?;
     audit_sink.set(
         serde_json::Value::Null,
         serde_json::json!({ "workspace_id": id, "user_id": req.user_id, "role": req.role }),
@@ -1416,7 +1410,7 @@ pub async fn add_member(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/workspaces/{id}/members/{user_id}",
+    path = "/{id}/members/{user_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -1437,7 +1431,6 @@ pub async fn update_member(
     Json(req): Json<UpdateMemberRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    validate_member_role(&req.role)?;
     let prev_role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
     )
@@ -1452,7 +1445,7 @@ pub async fn update_member(
     let res = sqlx::query("UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2")
         .bind(id)
         .bind(user_id)
-        .bind(&req.role)
+        .bind(req.role)
         .execute(db.conn())
         .await
         .map_err(|e| {
@@ -1477,11 +1470,11 @@ pub async fn update_member(
 /// keys it ended and the exception it removed, for the response and the audit.
 /// Every path that ends a membership goes through here.
 pub(crate) async fn remove_membership(
-    tx: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
-) -> Result<(u64, Option<UserRateLimitOverride>), ApiError> {
+    tx: &mut TenantTx<'_>,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
+) -> Result<(u64, Option<MemberException>), ApiError> {
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("remove membership ({what}): {e}");
@@ -1489,43 +1482,43 @@ pub(crate) async fn remove_membership(
         }
     };
     sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
-        .bind(workspace_id)
-        .bind(user_id)
-        .execute(&mut *tx)
+        .bind(workspace_id.uuid())
+        .bind(user_id.uuid())
+        .execute(&mut **tx)
         .await
         .map_err(failed("membership"))?;
     // After the membership delete: the sweep revokes bearers whose grant the
     // deleted membership carried.
-    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut *tx, tenant_id).await?;
+    tx.lock(super::mcp_oauth::WithdrawMcpGrants(tenant_id)).await?.revoke_orphaned_tokens().await?;
     // Revoked, never deleted: the audit trail must keep resolving what the
     // keys did.
     let ended = sqlx::query(
         "UPDATE api_keys SET revoked_at = NOW() \
           WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL",
     )
-        .bind(workspace_id)
-        .bind(user_id)
-        .execute(&mut *tx)
+        .bind(workspace_id.uuid())
+        .bind(user_id.uuid())
+        .execute(&mut **tx)
         .await
         .map_err(failed("keys"))?
         .rows_affected();
-    let exception = sqlx::query_as::<_, UserRateLimitOverride>(
+    let exception = sqlx::query_as::<_, ExceptionRow>(
         concat!(
             "DELETE FROM workspace_user_rate_limit_overrides WHERE workspace_id = $1 AND user_id = $2 RETURNING ",
             exception_columns!()
         ),
     )
-    .bind(workspace_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .bind(workspace_id.uuid())
+    .bind(user_id.uuid())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(failed("exception"))?;
-    Ok((ended, exception))
+    Ok((ended, exception.map(Into::into)))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}/members/{user_id}",
+    path = "/{id}/members/{user_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -1544,7 +1537,7 @@ pub async fn remove_member(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("remove member ({what}): {e}");
@@ -1566,7 +1559,7 @@ pub async fn remove_member(
             ApiErrorCode::WorkspaceMembershipRequired,
         ));
     }
-    let (keys_revoked, exception) = remove_membership(&mut tx, tenant_id, id, user_id).await?;
+    let (keys_revoked, exception) = remove_membership(&mut tx, tenant_id, WorkspaceId::new(id), UserId::new(user_id)).await?;
     tx.commit().await.map_err(failed("commit"))?;
     // The membership as it stood, with the live keys it carried — the ones
     // the removal revoked.
@@ -1621,7 +1614,7 @@ async fn fetch_providers(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/providers",
+    path = "/{id}/providers",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
@@ -1644,7 +1637,7 @@ pub async fn list_workspace_providers(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/workspaces/{id}/providers",
+    path = "/{id}/providers",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     request_body = AddProviderRequest,
@@ -1663,7 +1656,7 @@ pub async fn add_provider(
     Json(req): Json<AddProviderRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("add provider ({what}): {e}");
@@ -1671,7 +1664,7 @@ pub async fn add_provider(
         }
     };
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
-    grant_provider(&mut tx, tenant_id, id, req.provider_id).await?;
+    grant_provider(&mut tx, tenant_id, WorkspaceId::new(id), req.provider_id).await?;
     tx.commit().await.map_err(failed("commit"))?;
     audit_sink.set(
         serde_json::Value::Null,
@@ -1682,7 +1675,7 @@ pub async fn add_provider(
 
 /// Let the workspace `id` use a provider, in the caller's transaction. Returns
 /// whether it could already.
-pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid, provider_id: Uuid) -> Result<bool, ApiError> {
+pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: TenantId, id: WorkspaceId, provider_id: Uuid) -> Result<bool, ApiError> {
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("grant provider ({what}): {e}");
@@ -1719,7 +1712,7 @@ pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid,
         "SELECT 1 FROM workspace_downstream_access \
           WHERE workspace_id = $1 AND downstream_provider_id = $2 FOR UPDATE",
     )
-    .bind(id)
+    .bind(id.uuid())
     .bind(provider_id)
     .fetch_optional(&mut *conn)
     .await
@@ -1744,9 +1737,9 @@ pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid,
         "INSERT INTO workspace_downstream_access (workspace_id, downstream_provider_id, tenant_id) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
-    .bind(id)
+    .bind(id.uuid())
     .bind(provider_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await
     .map_err(failed("insert"))?;
@@ -1755,7 +1748,7 @@ pub(super) async fn grant_provider(conn: &mut Scoped, tenant_id: Uuid, id: Uuid,
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}/providers/{provider_id}",
+    path = "/{id}/providers/{provider_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -1802,10 +1795,10 @@ async fn fetch_mcp_servers(
 ) -> Result<Vec<WorkspaceMcpServer>, ApiError> {
     // Every workspace — the Default included — shows the MCP servers in its
     // explicit allowlist.
-    let sql = "SELECT vs.id, vs.slug, vs.name, vs.description, vs.enabled, vs.oauth_enabled, a.mode FROM mcp_virtual_servers vs \
+    let sql = concat!("SELECT vs.id, vs.slug, vs.name, vs.description, vs.enabled, vs.oauth_enabled, a.mode, a.installed, ", super::mcp::oauth_incomplete_sql!("vs.id"), " AS oauth_incomplete FROM mcp_virtual_servers vs \
          JOIN workspace_mcp_access a ON a.virtual_server_id = vs.id AND a.workspace_id = $1 \
          WHERE vs.workspace_id IS NULL \
-         ORDER BY vs.name ASC LIMIT $2 OFFSET $3";
+         ORDER BY vs.name ASC LIMIT $2 OFFSET $3");
     sqlx::query_as::<_, WorkspaceMcpServer>(sql)
         .bind(id)
         .bind(limit)
@@ -1820,7 +1813,7 @@ async fn fetch_mcp_servers(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/mcp-servers",
+    path = "/{id}/mcp-servers",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
@@ -1843,7 +1836,7 @@ pub async fn list_workspace_mcp_servers(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/workspaces/{id}/mcp-servers",
+    path = "/{id}/mcp-servers",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     request_body = AddMcpServerRequest,
@@ -1861,8 +1854,8 @@ pub async fn add_mcp_server(
     Json(req): Json<AddMcpServerRequest>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    let tenant_id = db.tenant_uuid();
-    grant_mcp_server(db.conn(), tenant_id, id, req.virtual_server_id).await?;
+    let tenant_id = db.tenant_id();
+    grant_mcp_server(db.conn(), tenant_id, WorkspaceId::new(id), VirtualServerId::new(req.virtual_server_id)).await?;
     audit_sink.set(
         serde_json::Value::Null,
         serde_json::json!({ "workspace_id": id, "virtual_server_id": req.virtual_server_id }),
@@ -1874,14 +1867,14 @@ pub async fn add_mcp_server(
 /// could already.
 pub(super) async fn grant_mcp_server(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    id: Uuid,
-    virtual_server_id: Uuid,
+    tenant_id: TenantId,
+    id: WorkspaceId,
+    virtual_server_id: VirtualServerId,
 ) -> Result<bool, ApiError> {
     // FK validation bypasses RLS — confirm the virtual server is in this tenant
     // (RLS-scoped SELECT) before inserting, else a cross-tenant id would take.
     let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL")
-        .bind(virtual_server_id)
+        .bind(virtual_server_id.uuid())
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
@@ -1893,14 +1886,14 @@ pub(super) async fn grant_mcp_server(
     }
     // An endpoint routing an incomplete per_user_oauth upstream fails every
     // portal connect — refuse to allowlist it until its OAuth client is set.
-    super::mcp::ensure_endpoint_oauth_grantable(conn, virtual_server_id).await?;
+    super::mcp::ensure_endpoint_oauth_grantable(conn, virtual_server_id.uuid()).await?;
     sqlx::query(
         "INSERT INTO workspace_mcp_access (workspace_id, virtual_server_id, tenant_id) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
-    .bind(id)
-    .bind(virtual_server_id)
-    .bind(tenant_id)
+    .bind(id.uuid())
+    .bind(virtual_server_id.uuid())
+    .bind(tenant_id.as_uuid())
     .execute(&mut *conn)
     .await
     .map(|done| done.rows_affected() == 0)
@@ -1912,7 +1905,7 @@ pub(super) async fn grant_mcp_server(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}",
+    path = "/{id}/mcp-servers/{server_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -1939,23 +1932,41 @@ pub async fn update_mcp_server(
         tracing::error!("update workspace mcp server: {e}");
         ApiError::internal("failed to change how the MCP server is reached")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    // Refused = nothing committed, the merged connection included.
-    let before = super::mcp_merged::set_mode(&mut tx, tenant_id, id, server_id, req.mode)
-        .await?
-        .ok_or_else(|| ApiError::not_found("MCP server not found", ApiErrorCode::McpVirtualServerNotFound))?;
+    let before: Option<(McpAccessMode, bool)> = sqlx::query_as(
+        "SELECT mode, installed FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2",
+    )
+    .bind(id)
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let not_found = || ApiError::not_found("MCP server not found", ApiErrorCode::McpVirtualServerNotFound);
+    let (mut mode, installed) = before.ok_or_else(not_found)?;
+    let now = (req.mode.unwrap_or(mode), req.installed.unwrap_or(installed));
+    if let Some(wanted) = req.mode {
+        // Refused = nothing committed, the merged connection included.
+        mode = super::mcp_merged::set_mode(&mut tx, tenant_id, WorkspaceId::new(id), server_id, wanted).await?.ok_or_else(not_found)?;
+    }
+    sqlx::query("UPDATE workspace_mcp_access SET installed = $3 WHERE workspace_id = $1 AND virtual_server_id = $2 AND installed <> $3")
+        .bind(id)
+        .bind(server_id)
+        .bind(now.1)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
     tx.commit().await.map_err(failed)?;
-    let row = |mode: McpAccessMode| {
-        serde_json::json!({ "workspace_id": id, "virtual_server_id": server_id, "mode": mode })
+    let row = |(mode, installed): (McpAccessMode, bool)| {
+        serde_json::json!({ "workspace_id": id, "virtual_server_id": server_id, "mode": mode, "installed": installed })
     };
-    audit_sink.set(row(before), row(req.mode));
+    audit_sink.set(row((mode, installed)), row(now));
     Ok(Json(ActionResponse::ok().with_message("MCP server updated")))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}",
+    path = "/{id}/mcp-servers/{server_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -1978,7 +1989,7 @@ pub async fn remove_mcp_server(
         tracing::error!("remove mcp server: {e}");
         ApiError::internal("failed to remove MCP server")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
     sqlx::query("DELETE FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2 \
                  AND virtual_server_id NOT IN (SELECT id FROM mcp_virtual_servers WHERE workspace_id IS NOT NULL)")
@@ -1990,7 +2001,7 @@ pub async fn remove_mcp_server(
     // The next config body cuts the `sk-` keys; only revocation withdraws an
     // OAuth bearer, which otherwise renews for thirty days. Runs in this
     // request so the revoked jtis ride the same config body.
-    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut tx, tenant_id).await?;
+    tx.lock(super::mcp_oauth::WithdrawMcpGrants(tenant_id)).await?.revoke_orphaned_tokens().await?;
     tx.commit().await.map_err(failed)?;
     audit_sink.set(
         serde_json::json!({ "workspace_id": id, "virtual_server_id": server_id }),
@@ -2027,7 +2038,7 @@ async fn fetch_a2a_agents(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/a2a-agents",
+    path = "/{id}/a2a-agents",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
@@ -2050,7 +2061,7 @@ pub async fn list_workspace_a2a_agents(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/workspaces/{id}/a2a-agents",
+    path = "/{id}/a2a-agents",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     request_body = AddA2aAgentRequest,
@@ -2104,7 +2115,7 @@ pub async fn add_a2a_agent(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}/a2a-agents/{agent_id}",
+    path = "/{id}/a2a-agents/{agent_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -2143,77 +2154,66 @@ pub async fn remove_a2a_agent(
 // Rate limits
 // ---------------------------------------------------------------------------
 
-async fn fetch_rate_limits(db: &mut TenantConn, id: Uuid) -> Result<WorkspaceRateLimits, ApiError> {
-    let row = sqlx::query_as::<_, WorkspaceRateLimits>(
+/// The row of a workspace's limits.
+#[derive(Default, sqlx::FromRow)]
+struct LimitsRow {
+    requests_per_minute: Option<i32>,
+    requests_per_minute_mcp: Option<i32>,
+    requests_per_minute_a2a: Option<i32>,
+    tokens_per_minute: Option<i32>,
+    daily_budget: Option<f64>,
+    monthly_budget: Option<f64>,
+    budget_mode: Option<BudgetMode>,
+    member_requests_per_minute: Option<i32>,
+    member_requests_per_minute_mcp: Option<i32>,
+    member_requests_per_minute_a2a: Option<i32>,
+    member_tokens_per_minute: Option<i32>,
+    member_daily_budget: Option<f64>,
+    member_monthly_budget: Option<f64>,
+    member_budget_mode: Option<BudgetMode>,
+    loop_guard_mode: Option<String>,
+    loop_guard_nudge_at: Option<i32>,
+    loop_guard_stop_at: Option<i32>,
+}
+
+/// A workspace's stored limits. One that has no row has none.
+async fn read_limits(conn: &mut Scoped, id: Uuid) -> Result<StoredLimits, sqlx::Error> {
+    let r: LimitsRow = sqlx::query_as(
         "SELECT requests_per_minute, requests_per_minute_mcp, requests_per_minute_a2a, tokens_per_minute, \
-                daily_budget, monthly_budget, budget_mode \
-         FROM workspace_rate_limits WHERE workspace_id = $1",
+                daily_budget, monthly_budget, budget_mode, \
+                member_requests_per_minute, member_requests_per_minute_mcp, member_requests_per_minute_a2a, \
+                member_tokens_per_minute, member_daily_budget, member_monthly_budget, member_budget_mode, \
+                loop_guard_mode, loop_guard_nudge_at, loop_guard_stop_at \
+           FROM workspace_rate_limits WHERE workspace_id = $1",
     )
     .bind(id)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("fetch rate limits: {e}");
-        ApiError::internal("failed to load rate limits")
-    })?;
-    Ok(row.unwrap_or(WorkspaceRateLimits {
-        requests_per_minute: None,
-        requests_per_minute_mcp: None,
-        requests_per_minute_a2a: None,
-        tokens_per_minute: None,
-        daily_budget: None,
-        monthly_budget: None,
-        budget_mode: default_budget_mode(),
-    }))
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or_default();
+    Ok(StoredLimits {
+        pool: LimitScope::Pool.read(&LimitColumns {
+            requests_per_minute: r.requests_per_minute,
+            requests_per_minute_mcp: r.requests_per_minute_mcp,
+            requests_per_minute_a2a: r.requests_per_minute_a2a,
+            tokens_per_minute: r.tokens_per_minute,
+            daily_budget: r.daily_budget,
+            monthly_budget: r.monthly_budget,
+            budget_mode: r.budget_mode,
+        }),
+        member_defaults: LimitScope::MemberDefault.read(&LimitColumns {
+            requests_per_minute: r.member_requests_per_minute,
+            requests_per_minute_mcp: r.member_requests_per_minute_mcp,
+            requests_per_minute_a2a: r.member_requests_per_minute_a2a,
+            tokens_per_minute: r.member_tokens_per_minute,
+            daily_budget: r.member_daily_budget,
+            monthly_budget: r.member_monthly_budget,
+            budget_mode: r.member_budget_mode,
+        }),
+        loop_guard: crate::limits::own_loop_guard(r.loop_guard_mode.as_deref(), r.loop_guard_nudge_at, r.loop_guard_stop_at),
+    })
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/workspaces/{id}/rate-limits",
-    tag = "Workspaces",
-    params(("id" = Uuid, Path, description = "Workspace id")),
-    responses(
-        (status = 200, description = "Workspace rate limits (null = inherit tenant default)", body = WorkspaceRateLimits),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_rate_limits(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-) -> Result<Json<WorkspaceRateLimits>, ApiError> {
-    workspace_role(&mut db, id).await?;
-    Ok(Json(fetch_rate_limits(&mut db, id).await?))
-}
-
-#[utoipa::path(
-    put,
-    path = "/api/v1/admin/workspaces/{id}/rate-limits",
-    tag = "Workspaces",
-    params(("id" = Uuid, Path, description = "Workspace id")),
-    request_body = WorkspaceRateLimits,
-    responses(
-        (status = 200, description = "Rate limits updated", body = WorkspaceRateLimits),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn put_rate_limits(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-    axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
-    Json(req): Json<WorkspaceRateLimits>,
-) -> Result<Json<WorkspaceRateLimits>, ApiError> {
-    workspace_role(&mut db, id).await?;
-    validate_limit_values(
-        &[req.requests_per_minute, req.requests_per_minute_mcp, req.requests_per_minute_a2a, req.tokens_per_minute],
-        req.daily_budget,
-        req.monthly_budget,
-    )?;
-    let tenant_id = db.tenant_uuid();
-    let before = fetch_rate_limits(&mut db, id).await?;
+async fn write_pool(tx: &mut Scoped, tenant_id: TenantId, id: WorkspaceId, c: &LimitColumns) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO workspace_rate_limits (workspace_id, tenant_id, requests_per_minute, requests_per_minute_mcp, \
             requests_per_minute_a2a, tokens_per_minute, daily_budget, monthly_budget, budget_mode) \
@@ -2228,24 +2228,39 @@ pub async fn put_rate_limits(
             budget_mode = EXCLUDED.budget_mode, \
             updated_at = now()",
     )
-    .bind(id)
-    .bind(tenant_id)
-    .bind(req.requests_per_minute)
-    .bind(req.requests_per_minute_mcp)
-    .bind(req.requests_per_minute_a2a)
-    .bind(req.tokens_per_minute)
-    .bind(req.daily_budget)
-    .bind(req.monthly_budget)
-    .bind(norm_budget_mode(&req.budget_mode))
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("put rate limits: {e}");
-        ApiError::internal("failed to update rate limits")
-    })?;
-    let after = fetch_rate_limits(&mut db, id).await?;
-    audit_sink.record(Some(&before), Some(&after));
-    Ok(Json(after))
+    .bind(id.uuid())
+    .bind(tenant_id.as_uuid())
+    .bind(c.requests_per_minute)
+    .bind(c.requests_per_minute_mcp)
+    .bind(c.requests_per_minute_a2a)
+    .bind(c.tokens_per_minute)
+    .bind(c.daily_budget)
+    .bind(c.monthly_budget)
+    .bind(c.budget_mode.unwrap_or_default())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// The three columns are one value: written together, NULL together.
+async fn write_loop_guard(tx: &mut Scoped, tenant_id: TenantId, id: WorkspaceId, own: Option<LoopGuardSettings>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO workspace_rate_limits (workspace_id, tenant_id, loop_guard_mode, loop_guard_nudge_at, loop_guard_stop_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (tenant_id, workspace_id) DO UPDATE SET \
+            loop_guard_mode = EXCLUDED.loop_guard_mode, \
+            loop_guard_nudge_at = EXCLUDED.loop_guard_nudge_at, \
+            loop_guard_stop_at = EXCLUDED.loop_guard_stop_at, \
+            updated_at = now()",
+    )
+    .bind(id.uuid())
+    .bind(tenant_id.as_uuid())
+    .bind(own.map(|g| g.mode.as_str()))
+    .bind(own.map(|g| g.nudge_at as i32))
+    .bind(own.map(|g| g.stop_at as i32))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2254,11 +2269,11 @@ pub async fn put_rate_limits(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/rate-limit-overrides",
+    path = "/{id}/rate-limit-overrides",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id"), PageQuery),
     responses(
-        (status = 200, description = "Per-user overrides", body = OffsetPage<UserRateLimitOverride>),
+        (status = 200, description = "Per-user overrides", body = OffsetPage<MemberException>),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -2268,7 +2283,7 @@ pub async fn list_rate_limit_overrides(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
-) -> Result<Json<OffsetPage<UserRateLimitOverride>>, ApiError> {
+) -> Result<Json<OffsetPage<MemberException>>, ApiError> {
     workspace_role(&mut db, id).await?;
     Ok(Json(list_member_exceptions(&mut db, id, page).await?))
 }
@@ -2280,9 +2295,9 @@ pub(crate) async fn list_member_exceptions(
     db: &mut TenantConn,
     id: Uuid,
     page: PageQuery,
-) -> Result<OffsetPage<UserRateLimitOverride>, ApiError> {
+) -> Result<OffsetPage<MemberException>, ApiError> {
     let (limit, offset) = page.resolve();
-    let mut rows = sqlx::query_as::<_, UserRateLimitOverride>(
+    let rows = sqlx::query_as::<_, ExceptionRow>(
         "SELECT o.user_id, o.requests_per_minute, o.requests_per_minute_mcp, o.requests_per_minute_a2a, \
                 o.tokens_per_minute, o.daily_budget, o.monthly_budget, o.budget_mode, o.set_via, o.set_by_email \
          FROM workspace_user_rate_limit_overrides o \
@@ -2301,12 +2316,14 @@ pub(crate) async fn list_member_exceptions(
     })?;
     // Fill current daily/monthly spend, in the tenant's accounting currency, so
     // the UI can show spend-vs-cap.
-    let tenant = db.tenant_uuid();
-    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "user")
-        .await
-        .unwrap_or_default();
+    let tenant = db.tenant_id();
+    let spend = crate::routes::analytics::current_budget_spend(db.conn(), tenant, "user").await?;
+    let mut rows: Vec<MemberException> = rows.into_iter().map(Into::into).collect();
     for r in &mut rows {
-        let member = streamscope_core::auth::member_limits::member_scope_id(id, r.user_id);
+        let member = streamscope_core::auth::member_limits::member_scope_id(
+            streamscope_core::ids::WorkspaceId::new(id),
+            streamscope_core::ids::UserId::new(r.user_id),
+        );
         if let Some((daily, monthly)) = spend.get(&member) {
             r.daily_spent = *daily;
             r.monthly_spent = *monthly;
@@ -2317,15 +2334,15 @@ pub(crate) async fn list_member_exceptions(
 
 #[utoipa::path(
     put,
-    path = "/api/v1/admin/workspaces/{id}/rate-limit-overrides/{user_id}",
+    path = "/{id}/rate-limit-overrides/{user_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
         ("user_id" = Uuid, Path, description = "User id"),
     ),
-    request_body = PutRateLimitOverrideRequest,
+    request_body = LimitSet,
     responses(
-        (status = 200, description = "Override set", body = UserRateLimitOverride),
+        (status = 200, description = "Override set", body = MemberException),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -2336,12 +2353,12 @@ pub async fn put_rate_limit_override(
     mut db: TenantConn,
     Path((id, user_id)): Path<(Uuid, Uuid)>,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
-    Json(req): Json<PutRateLimitOverrideRequest>,
-) -> Result<Json<UserRateLimitOverride>, ApiError> {
+    Json(req): Json<LimitSet>,
+) -> Result<Json<MemberException>, ApiError> {
     workspace_role(&mut db, id).await?;
     let email = actor_email(db.conn(), &ctx).await?;
     let setter = ExceptionSetter { via: "admin", email };
-    let (before, row) = upsert_member_exception(&mut db, id, user_id, &req, setter).await?;
+    let (before, row) = upsert_member_exception(&mut db, WorkspaceId::new(id), UserId::new(user_id), &req, setter).await?;
     audit_sink.record(before.as_ref(), Some(&row));
     Ok(Json(row))
 }
@@ -2368,18 +2385,17 @@ pub(crate) struct ExceptionSetter {
     pub email: Option<String>,
 }
 
-/// Set one member's exception (replacing the workspace default per metric:
-/// `null` inherits, `0` is unlimited, a positive value is the member's own).
+/// Set one member's exception, whole.
 /// The shared body of the admin and workspace-manager writes; returns the row
 /// before and after, for the audit.
 pub(crate) async fn upsert_member_exception(
     db: &mut TenantConn,
-    id: Uuid,
-    user_id: Uuid,
-    req: &PutRateLimitOverrideRequest,
+    id: WorkspaceId,
+    user_id: UserId,
+    req: &LimitSet,
     setter: ExceptionSetter,
-) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
-    let tenant_id = db.tenant_uuid();
+) -> Result<(Option<MemberException>, MemberException), ApiError> {
+    let tenant_id = db.tenant_id();
     let failed = |e: sqlx::Error| {
         tracing::error!("put override: {e}");
         ApiError::internal("failed to set override")
@@ -2393,34 +2409,35 @@ pub(crate) async fn upsert_member_exception(
 /// Set one field of a member's exception, the others kept.
 pub(super) async fn set_member_metric(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    id: WorkspaceId,
+    user_id: UserId,
     metric: LimitMetric,
     amount: f64,
     setter: ExceptionSetter,
-) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
+) -> Result<(Option<MemberException>, MemberException), ApiError> {
     let failed = |e: sqlx::Error| {
         tracing::error!("set member metric: {e}");
         ApiError::internal("failed to set override")
     };
     // Locked before it is read, so what is kept is what stands.
-    lock_member_limits(tx, id).await.map_err(failed)?;
-    let now: Option<UserRateLimitOverride> = sqlx::query_as(concat!(
+    lock_member_limits(tx, id.uuid()).await.map_err(failed)?;
+    let now: Option<ExceptionRow> = sqlx::query_as(concat!(
         "SELECT ", exception_columns!(), " FROM workspace_user_rate_limit_overrides WHERE workspace_id = $1 AND user_id = $2"
     ))
-    .bind(id)
-    .bind(user_id)
+    .bind(id.uuid())
+    .bind(user_id.uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(failed)?;
-    let default_mode: Option<String> =
+    let default_mode: Option<BudgetMode> =
         sqlx::query_scalar("SELECT member_budget_mode FROM workspace_rate_limits WHERE workspace_id = $1")
-            .bind(id)
+            .bind(id.uuid())
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?
             .flatten();
+    let now = now.map(|r| LimitScope::Exception.read(&r.limits));
     let req = with_metric(now.as_ref(), default_mode, metric, amount)?;
     write_member_exception(tx, tenant_id, id, user_id, &req, setter).await
 }
@@ -2429,33 +2446,25 @@ pub(super) async fn set_member_metric(
 /// counts once it has a budget: the first one keeps the mode the member has
 /// from the default.
 fn with_metric(
-    now: Option<&UserRateLimitOverride>,
-    default_mode: Option<String>,
+    now: Option<&LimitSet>,
+    default_mode: Option<BudgetMode>,
     metric: LimitMetric,
     amount: f64,
-) -> Result<PutRateLimitOverrideRequest, ApiError> {
-    let caps = |o: &UserRateLimitOverride| [o.daily_budget, o.monthly_budget].iter().flatten().any(|b| *b > 0.0);
+) -> Result<LimitSet, ApiError> {
+    let has_budget = |l: &LimitSet| l.daily_budget.value().is_some() || l.monthly_budget.value().is_some();
     let budget_mode = match now {
-        Some(o) if caps(o) => o.budget_mode.clone(),
-        _ => default_mode.unwrap_or_else(default_budget_mode),
+        Some(l) if has_budget(l) => l.budget_mode,
+        _ => default_mode.unwrap_or_default(),
     };
-    let mut req = PutRateLimitOverrideRequest {
-        requests_per_minute: now.and_then(|o| o.requests_per_minute),
-        requests_per_minute_mcp: now.and_then(|o| o.requests_per_minute_mcp),
-        requests_per_minute_a2a: now.and_then(|o| o.requests_per_minute_a2a),
-        tokens_per_minute: now.and_then(|o| o.tokens_per_minute),
-        daily_budget: now.and_then(|o| o.daily_budget),
-        monthly_budget: now.and_then(|o| o.monthly_budget),
-        budget_mode,
-    };
-    let whole = || metric.whole(amount).map(Some);
+    let mut req = LimitSet { budget_mode, ..now.cloned().unwrap_or_default() };
+    let whole = || metric.whole(amount).map(|value| Limit::Value { value });
     match metric {
         LimitMetric::RequestsPerMinute => req.requests_per_minute = whole()?,
         LimitMetric::RequestsPerMinuteMcp => req.requests_per_minute_mcp = whole()?,
         LimitMetric::RequestsPerMinuteA2a => req.requests_per_minute_a2a = whole()?,
         LimitMetric::TokensPerMinute => req.tokens_per_minute = whole()?,
-        LimitMetric::DailyBudget => req.daily_budget = Some(amount),
-        LimitMetric::MonthlyBudget => req.monthly_budget = Some(amount),
+        LimitMetric::DailyBudget => req.daily_budget = Limit::Value { value: amount },
+        LimitMetric::MonthlyBudget => req.monthly_budget = Limit::Value { value: amount },
     }
     Ok(req)
 }
@@ -2513,40 +2522,36 @@ const MAX_BUDGET_ASKED: f64 = 1_000_000_000.0;
 /// [`upsert_member_exception`], in the caller's transaction.
 pub(super) async fn write_member_exception(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    id: Uuid,
-    user_id: Uuid,
-    req: &PutRateLimitOverrideRequest,
+    tenant_id: TenantId,
+    id: WorkspaceId,
+    user_id: UserId,
+    req: &LimitSet,
     setter: ExceptionSetter,
-) -> Result<(Option<UserRateLimitOverride>, UserRateLimitOverride), ApiError> {
-    validate_limit_values(
-        &[req.requests_per_minute, req.requests_per_minute_mcp, req.requests_per_minute_a2a, req.tokens_per_minute],
-        req.daily_budget,
-        req.monthly_budget,
-    )?;
+) -> Result<(Option<MemberException>, MemberException), ApiError> {
+    let c = LimitScope::Exception.columns(req).map_err(invalid_limit)?;
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("put override ({what}): {e}");
             ApiError::internal("failed to set override")
         }
     };
-    lock_member_limits(tx, id).await.map_err(failed("lock"))?;
+    lock_member_limits(tx, id.uuid()).await.map_err(failed("lock"))?;
     // Only an exception that leaves the member a budget — its own, or the
     // default's it inherits — can newly cap one; the default is read under the
     // lock, so a concurrent default write is either seen or seeds the member
     // itself (crate::budget_seed).
     let members_before = match crate::budget_seed::read_member_default_budget(tx, tenant_id, id).await {
-        Some(default) if crate::budget_seed::could_cap_a_member(default, Some((req.daily_budget, req.monthly_budget))) => {
+        Some(default) if crate::budget_seed::could_cap_a_member(default, Some((c.daily_budget, c.monthly_budget))) => {
             crate::budget_seed::read_member_buckets(tx, tenant_id, id, Some(user_id)).await
         }
         _ => None,
     };
-    let before = sqlx::query_as::<_, UserRateLimitOverride>(concat!(
+    let before = sqlx::query_as::<_, ExceptionRow>(concat!(
         "SELECT ", exception_columns!(), " FROM workspace_user_rate_limit_overrides \
           WHERE workspace_id = $1 AND user_id = $2"
     ))
-    .bind(id)
-    .bind(user_id)
+    .bind(id.uuid())
+    .bind(user_id.uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(failed("load before"))?;
@@ -2554,15 +2559,15 @@ pub(super) async fn write_member_exception(
     // membership check is RLS-scoped, so it also rejects cross-tenant user ids.
     let is_member: Option<Uuid> =
         sqlx::query_scalar("SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
-            .bind(id)
-            .bind(user_id)
+            .bind(id.uuid())
+            .bind(user_id.uuid())
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed("check membership"))?;
     if is_member.is_none() {
         return Err(ApiError::not_found("user is not a member of this workspace", ApiErrorCode::WorkspaceMembershipRequired));
     }
-    let row = sqlx::query_as::<_, UserRateLimitOverride>(concat!(
+    let row = sqlx::query_as::<_, ExceptionRow>(concat!(
         "INSERT INTO workspace_user_rate_limit_overrides (workspace_id, user_id, tenant_id, requests_per_minute, \
             requests_per_minute_mcp, requests_per_minute_a2a, tokens_per_minute, daily_budget, monthly_budget, \
             budget_mode, set_via, set_by_email) \
@@ -2580,16 +2585,16 @@ pub(super) async fn write_member_exception(
             updated_at = now() \
          RETURNING ", exception_columns!()
     ))
-    .bind(id)
-    .bind(user_id)
-    .bind(tenant_id)
-    .bind(req.requests_per_minute)
-    .bind(req.requests_per_minute_mcp)
-    .bind(req.requests_per_minute_a2a)
-    .bind(req.tokens_per_minute)
-    .bind(req.daily_budget)
-    .bind(req.monthly_budget)
-    .bind(norm_budget_mode(&req.budget_mode))
+    .bind(id.uuid())
+    .bind(user_id.uuid())
+    .bind(tenant_id.as_uuid())
+    .bind(c.requests_per_minute)
+    .bind(c.requests_per_minute_mcp)
+    .bind(c.requests_per_minute_a2a)
+    .bind(c.tokens_per_minute)
+    .bind(c.daily_budget)
+    .bind(c.monthly_budget)
+    .bind(req.budget_mode)
     .bind(setter.via)
     .bind(setter.email)
     .fetch_one(&mut *tx)
@@ -2598,7 +2603,7 @@ pub(super) async fn write_member_exception(
     if let Some(members_before) = &members_before {
         crate::budget_seed::seed_members(tx, tenant_id, id, Some(user_id), members_before).await;
     }
-    Ok((before, row))
+    Ok((before.map(Into::into), row.into()))
 }
 
 /// Lock a workspace's member limits for a write: the workspace row, `FOR NO
@@ -2618,7 +2623,7 @@ pub(super) async fn lock_member_limits(tx: &mut Scoped, id: Uuid) -> Result<(), 
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/workspaces/{id}/rate-limit-overrides/{user_id}",
+    path = "/{id}/rate-limit-overrides/{user_id}",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -2637,8 +2642,8 @@ pub async fn delete_rate_limit_override(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
-    let removed = delete_member_exception(&mut db, id, user_id).await?;
-    audit_sink.record(removed.as_ref(), None::<&UserRateLimitOverride>);
+    let removed = delete_member_exception(&mut db, WorkspaceId::new(id), UserId::new(user_id)).await?;
+    audit_sink.record(removed.as_ref(), None::<&MemberException>);
     Ok(Json(ActionResponse::ok().with_message("override removed")))
 }
 
@@ -2648,10 +2653,10 @@ pub async fn delete_rate_limit_override(
 /// counts the spend already made (`crate::budget_seed`).
 pub(crate) async fn delete_member_exception(
     db: &mut TenantConn,
-    id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<UserRateLimitOverride>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    id: WorkspaceId,
+    user_id: UserId,
+) -> Result<Option<MemberException>, ApiError> {
+    let tenant_id = db.tenant_id();
     let failed = |what: &'static str| {
         move |e: sqlx::Error| {
             tracing::error!("delete override ({what}): {e}");
@@ -2659,7 +2664,7 @@ pub(crate) async fn delete_member_exception(
         }
     };
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
-    lock_member_limits(&mut tx, id).await.map_err(failed("lock"))?;
+    lock_member_limits(&mut tx, id.uuid()).await.map_err(failed("lock"))?;
     // The member falls back to the default: only a default with a budget can
     // newly cap them (read under the lock, as for an exception write).
     let members_before = match crate::budget_seed::read_member_default_budget(&mut tx, tenant_id, id).await {
@@ -2668,12 +2673,12 @@ pub(crate) async fn delete_member_exception(
         }
         _ => None,
     };
-    let removed = sqlx::query_as::<_, UserRateLimitOverride>(concat!(
+    let removed = sqlx::query_as::<_, ExceptionRow>(concat!(
         "DELETE FROM workspace_user_rate_limit_overrides WHERE workspace_id = $1 AND user_id = $2 RETURNING ",
         exception_columns!()
     ))
-    .bind(id)
-    .bind(user_id)
+    .bind(id.uuid())
+    .bind(user_id.uuid())
     .fetch_optional(&mut *tx)
     .await
     .map_err(failed("delete"))?;
@@ -2681,148 +2686,19 @@ pub(crate) async fn delete_member_exception(
         crate::budget_seed::seed_members(&mut tx, tenant_id, id, Some(user_id), members_before).await;
     }
     tx.commit().await.map_err(failed("commit"))?;
-    Ok(removed)
+    Ok(removed.map(Into::into))
 }
 
 // ---------------------------------------------------------------------------
 // Member limit defaults + effective limits
 // ---------------------------------------------------------------------------
 
-/// `(rpm, rpm_mcp, rpm_a2a, tpm, daily, monthly, budget_mode)` of the
-/// member-default columns.
-type MemberDefaultsRow = (Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, Option<String>);
-
-async fn fetch_member_defaults(db: &mut TenantConn, id: Uuid) -> Result<MemberLimitDefaults, ApiError> {
-    let row: Option<MemberDefaultsRow> = sqlx::query_as(
-        "SELECT member_requests_per_minute, member_requests_per_minute_mcp, member_requests_per_minute_a2a, \
-                member_tokens_per_minute, member_daily_budget, member_monthly_budget, member_budget_mode \
-           FROM workspace_rate_limits WHERE workspace_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("fetch member defaults: {e}");
-        ApiError::internal("failed to load member defaults")
-    })?;
-    Ok(match row {
-        Some((rpm, rpm_mcp, rpm_a2a, tpm, daily, monthly, mode)) => MemberLimitDefaults {
-            requests_per_minute: rpm,
-            requests_per_minute_mcp: rpm_mcp,
-            requests_per_minute_a2a: rpm_a2a,
-            tokens_per_minute: tpm,
-            daily_budget: daily,
-            monthly_budget: monthly,
-            budget_mode: mode.unwrap_or_else(default_budget_mode),
-        },
-        None => MemberLimitDefaults { budget_mode: default_budget_mode(), ..Default::default() },
-    })
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/workspaces/{id}/member-defaults",
-    tag = "Workspaces",
-    params(("id" = Uuid, Path, description = "Workspace id")),
-    responses(
-        (status = 200, description = "The workspace's default member limit (null = no default for that metric)", body = MemberLimitDefaults),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_member_defaults(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-) -> Result<Json<MemberLimitDefaults>, ApiError> {
-    workspace_role(&mut db, id).await?;
-    Ok(Json(fetch_member_defaults(&mut db, id).await?))
-}
-
-/// Replace the workspace's default member limit. Its own sub-resource so a
-/// client writing the pool with today's shape can never clear it.
-#[utoipa::path(
-    put,
-    path = "/api/v1/admin/workspaces/{id}/member-defaults",
-    tag = "Workspaces",
-    params(("id" = Uuid, Path, description = "Workspace id")),
-    request_body = MemberLimitDefaults,
-    responses(
-        (status = 200, description = "Member defaults updated", body = MemberLimitDefaults),
-        (status = 400, description = "Invalid value, or a workspace that takes no member default", body = ApiErrorResponse),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn put_member_defaults(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-    axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
-    Json(req): Json<MemberLimitDefaults>,
-) -> Result<Json<MemberLimitDefaults>, ApiError> {
-    let role = workspace_role(&mut db, id).await?;
-    validate_limit_values(
-        &[req.requests_per_minute, req.requests_per_minute_mcp, req.requests_per_minute_a2a, req.tokens_per_minute],
-        req.daily_budget,
-        req.monthly_budget,
-    )?;
-    // `0` and unset mean the same thing on a default — no default for that
-    // metric — so they are stored one way.
-    let none_if_zero_i = |v: Option<i32>| v.filter(|n| *n > 0);
-    let none_if_zero_f = |v: Option<f64>| v.filter(|n| *n > 0.0);
-    let defaults = MemberLimitDefaults {
-        requests_per_minute: none_if_zero_i(req.requests_per_minute),
-        requests_per_minute_mcp: none_if_zero_i(req.requests_per_minute_mcp),
-        requests_per_minute_a2a: none_if_zero_i(req.requests_per_minute_a2a),
-        tokens_per_minute: none_if_zero_i(req.tokens_per_minute),
-        daily_budget: none_if_zero_f(req.daily_budget),
-        monthly_budget: none_if_zero_f(req.monthly_budget),
-        budget_mode: norm_budget_mode(&req.budget_mode),
-    };
-    let sets_any = defaults.requests_per_minute.is_some()
-        || defaults.requests_per_minute_mcp.is_some()
-        || defaults.requests_per_minute_a2a.is_some()
-        || defaults.tokens_per_minute.is_some()
-        || defaults.daily_budget.is_some()
-        || defaults.monthly_budget.is_some();
-    if sets_any && matches!(role, WorkspaceRole::Agent | WorkspaceRole::Inline) {
-        return Err(ApiError::bad_request(
-            "The Agent and Inline AI workspaces have no default member limit, because one service \
-             account sends all their requests. Set the limit of the workspace instead.",
-        )
-        .code(ApiErrorCode::MemberDefaultsNotAllowed));
-    }
-    let tenant_id = db.tenant_uuid();
-    let failed = |what: &'static str| {
-        move |e: sqlx::Error| {
-            tracing::error!("put member defaults ({what}): {e}");
-            ApiError::internal("failed to update member defaults")
-        }
-    };
-    // Only a default carrying a budget can newly cap a member's budget — a
-    // member it newly caps inherits it (crate::budget_seed).
-    let could_cap = crate::budget_seed::could_cap_a_member((defaults.daily_budget, defaults.monthly_budget), None);
-    let before = fetch_member_defaults(&mut db, id).await?;
-    let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
-    lock_member_limits(&mut tx, id).await.map_err(failed("lock"))?;
-    let members_before = if could_cap { crate::budget_seed::read_member_buckets(&mut tx, tenant_id, id, None).await } else { None };
-    write_member_defaults(&mut tx, tenant_id, id, &defaults).await.map_err(failed("write"))?;
-    if let Some(members_before) = &members_before {
-        crate::budget_seed::seed_members(&mut tx, tenant_id, id, None, members_before).await;
-    }
-    tx.commit().await.map_err(failed("commit"))?;
-    let after = fetch_member_defaults(&mut db, id).await?;
-    audit_sink.record(Some(&before), Some(&after));
-    Ok(Json(after))
-}
-
-/// Store a workspace's default member limit (`0` already folded into unset).
+/// Store a workspace's default member limit.
 async fn write_member_defaults(
     tx: &mut Scoped,
-    tenant_id: Uuid,
-    id: Uuid,
-    d: &MemberLimitDefaults,
+    tenant_id: TenantId,
+    id: WorkspaceId,
+    d: &LimitColumns,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO workspace_rate_limits (workspace_id, tenant_id, member_requests_per_minute, \
@@ -2839,15 +2715,15 @@ async fn write_member_defaults(
             member_budget_mode = EXCLUDED.member_budget_mode, \
             updated_at = now()",
     )
-    .bind(id)
-    .bind(tenant_id)
+    .bind(id.uuid())
+    .bind(tenant_id.as_uuid())
     .bind(d.requests_per_minute)
     .bind(d.requests_per_minute_mcp)
     .bind(d.requests_per_minute_a2a)
     .bind(d.tokens_per_minute)
     .bind(d.daily_budget)
     .bind(d.monthly_budget)
-    .bind(&d.budget_mode)
+    .bind(d.budget_mode.unwrap_or_default())
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -2855,28 +2731,30 @@ async fn write_member_defaults(
 
 /// The default member limit a newly created workspace starts with, per
 /// surface: LLM, MCP and A2A requests per minute; no token rate, no budget.
-/// Only `create_workspace` applies it, to the standard workspaces it creates —
-/// the Default, Agent and Inline AI workspaces come from the tenant seed and
+/// Applied to the standard workspaces `create_workspace` makes and to the Default
+/// one of a new tenant ([`start_member_limits`]). The Agent and Inline AI workspaces
 /// take none, and a workspace that existed before keeps what it has.
-fn new_workspace_member_defaults() -> MemberLimitDefaults {
-    MemberLimitDefaults {
+fn new_workspace_member_defaults() -> LimitColumns {
+    LimitColumns {
         requests_per_minute: Some(120),
         requests_per_minute_mcp: Some(300),
         requests_per_minute_a2a: Some(60),
-        tokens_per_minute: None,
-        daily_budget: None,
-        monthly_budget: None,
-        budget_mode: default_budget_mode(),
+        ..Default::default()
     }
+}
+
+/// Give the Default workspace of a tenant being created the limits a new one starts with.
+pub(crate) async fn start_member_limits(tx: &mut Scoped, tenant_id: TenantId, id: WorkspaceId) -> Result<(), sqlx::Error> {
+    write_member_defaults(tx, tenant_id, id, &new_workspace_member_defaults()).await
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/limits",
+    path = "/{id}/limits",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
     responses(
-        (status = 200, description = "Pool, inherited tenant default, member default and counts", body = WorkspaceLimitsOverview),
+        (status = 200, description = "Pool, inherited tenant default, member default, loop guard and counts", body = WorkspaceLimitsOverview),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -2897,14 +2775,14 @@ pub(crate) async fn limits_overview(
     id: Uuid,
     role: WorkspaceRole,
 ) -> Result<WorkspaceLimitsOverview, ApiError> {
-    let pool = fetch_rate_limits(db, id).await?;
-    let member_defaults = fetch_member_defaults(db, id).await?;
     let internal = |e: sqlx::Error| {
         tracing::error!("limits overview: {e}");
         ApiError::internal("failed to load limits")
     };
-    let default = crate::limits::load_tenant_budget_default(db.conn()).await.map_err(internal)?;
-    let loop_guard = fetch_loop_guard(db, id, role).await?;
+    let StoredLimits { pool, member_defaults, loop_guard } = read_limits(db.conn(), id).await.map_err(internal)?;
+    let crate::limits::TenantBudgetSettings { default, alert_percent: budget_alert_percent, .. } =
+        crate::limits::load_tenant_budget_settings(db.conn()).await.map_err(internal)?;
+    let tenant_default_loop_guard = crate::limits::load_tenant_loop_guard(db.conn()).await.map_err(internal)?;
     let (member_count, exception_count): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM workspace_members WHERE workspace_id = $1), \
                 (SELECT COUNT(*) FROM workspace_user_rate_limit_overrides o \
@@ -2923,90 +2801,40 @@ pub(crate) async fn limits_overview(
         pool,
         tenant_default_daily_budget: default.daily,
         tenant_default_monthly_budget: default.monthly,
+        budget_alert_percent,
         member_defaults,
         member_defaults_allowed: !matches!(role, WorkspaceRole::Agent | WorkspaceRole::Inline),
         member_count,
         exception_count,
-        loop_guard: loop_guard.loop_guard,
-        tenant_default_loop_guard: loop_guard.tenant_default,
-        loop_guard_allowed: loop_guard.allowed,
+        loop_guard,
+        tenant_default_loop_guard,
+        loop_guard_allowed: !matches!(role, WorkspaceRole::Agent),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Agent loop guard
-// ---------------------------------------------------------------------------
-
-/// A workspace's agent loop guard as stored, beside the tenant default.
-async fn fetch_loop_guard(db: &mut TenantConn, id: Uuid, role: WorkspaceRole) -> Result<WorkspaceLoopGuard, ApiError> {
-    let internal = |e: sqlx::Error| {
-        tracing::error!("fetch loop guard: {e}");
-        ApiError::internal("failed to load the agent loop guard")
-    };
-    let row: Option<(Option<String>, Option<i32>, Option<i32>)> = sqlx::query_as(
-        "SELECT loop_guard_mode, loop_guard_nudge_at, loop_guard_stop_at \
-           FROM workspace_rate_limits WHERE workspace_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(internal)?;
-    let tenant_default = crate::limits::load_tenant_loop_guard(db.conn()).await.map_err(internal)?;
-    Ok(WorkspaceLoopGuard {
-        loop_guard: row.and_then(|(mode, nudge, stop)| crate::limits::own_loop_guard(mode.as_deref(), nudge, stop)),
-        tenant_default,
-        allowed: !matches!(role, WorkspaceRole::Agent),
-    })
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/workspaces/{id}/loop-guard",
-    tag = "Workspaces",
-    params(("id" = Uuid, Path, description = "Workspace id")),
-    responses(
-        (status = 200, description = "The workspace's own agent loop guard (null = the tenant default) and the tenant default", body = WorkspaceLoopGuard),
-        (status = 404, description = "Not found", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_loop_guard(
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-) -> Result<Json<WorkspaceLoopGuard>, ApiError> {
-    let role = workspace_role(&mut db, id).await?;
-    Ok(Json(fetch_loop_guard(&mut db, id, role).await?))
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/workspaces/{id}/loop-guard",
+    path = "/{id}/limits",
     tag = "Workspaces",
     params(("id" = Uuid, Path, description = "Workspace id")),
-    request_body = UpdateWorkspaceLoopGuard,
+    request_body = UpdateWorkspaceLimits,
     responses(
-        (status = 200, description = "Agent loop guard updated", body = WorkspaceLoopGuard),
-        (status = 400, description = "A threshold out of bounds, or an own guard on the Agent workspace", body = ApiErrorResponse),
+        (status = 200, description = "The limits as they now are", body = WorkspaceLimitsOverview),
+        (status = 400, description = "An invalid value, a limit that has nothing to inherit, or one this workspace does not take", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn update_loop_guard(
+pub async fn update_limits(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
-    Json(req): Json<UpdateWorkspaceLoopGuard>,
-) -> Result<Json<WorkspaceLoopGuard>, ApiError> {
+    Json(req): Json<UpdateWorkspaceLimits>,
+) -> Result<Json<WorkspaceLimitsOverview>, ApiError> {
     let role = workspace_role(&mut db, id).await?;
-    // Read for the answer's tenant default and an absent field's reply; the
-    // audit's before is re-read under the write's lock.
-    let before = fetch_loop_guard(&mut db, id, role).await?;
-    let Some(own) = req.loop_guard else {
-        return Ok(Json(before));
-    };
-    if let Some(g) = &own {
+    let tenant_id = db.tenant_id();
+    if let Some(Some(g)) = &req.loop_guard {
         if matches!(role, WorkspaceRole::Agent) {
             return Err(ApiError::bad_request(
                 "The Agent workspace cannot have a loop guard: its requests are the gateway's own.",
@@ -3017,58 +2845,51 @@ pub async fn update_loop_guard(
             ApiError::bad_request(format!("agent loop guard: {e}")).code(ApiErrorCode::InvalidLoopGuard)
         })?;
     }
-    let tenant_id = db.tenant_uuid();
-    let internal = |e: sqlx::Error| {
-        tracing::error!("update loop guard: {e}");
-        ApiError::internal("failed to update the agent loop guard")
+    let failed = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!("update workspace limits ({what}): {e}");
+            ApiError::internal("failed to update the limits")
+        }
     };
-    // The before the audit records is read under the row's lock, in the
-    // write's own transaction: a concurrent save waits, and is never
-    // recorded as this one's.
-    let mut tx = db.conn().begin().await.map_err(internal)?;
-    let locked: Option<(Option<String>, Option<i32>, Option<i32>)> = sqlx::query_as(
-        "SELECT loop_guard_mode, loop_guard_nudge_at, loop_guard_stop_at \
-           FROM workspace_rate_limits WHERE workspace_id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let before_own =
-        locked.and_then(|(mode, nudge, stop)| crate::limits::own_loop_guard(mode.as_deref(), nudge, stop));
-    // The three columns are one value: written together, NULL together.
-    let (mode, nudge_at, stop_at) = match own {
-        Some(g) => (Some(g.mode.as_str()), Some(g.nudge_at as i32), Some(g.stop_at as i32)),
-        None => (None, None, None),
-    };
-    sqlx::query(
-        "INSERT INTO workspace_rate_limits (workspace_id, tenant_id, loop_guard_mode, loop_guard_nudge_at, loop_guard_stop_at) \
-         VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (tenant_id, workspace_id) DO UPDATE SET \
-            loop_guard_mode = EXCLUDED.loop_guard_mode, \
-            loop_guard_nudge_at = EXCLUDED.loop_guard_nudge_at, \
-            loop_guard_stop_at = EXCLUDED.loop_guard_stop_at, \
-            updated_at = now()",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .bind(mode)
-    .bind(nudge_at)
-    .bind(stop_at)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    audit_sink.record(
-        Some(&serde_json::json!({ "loop_guard": before_own })),
-        Some(&serde_json::json!({ "loop_guard": own })),
-    );
-    Ok(Json(WorkspaceLoopGuard { loop_guard: own, ..before }))
+    let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
+    // Read under the lock: what a patch leaves alone, and what the audit records
+    // as the before, is what stands.
+    lock_member_limits(&mut tx, id).await.map_err(failed("lock"))?;
+    let before = read_limits(&mut tx, id).await.map_err(failed("read"))?;
+    if let Some(patch) = req.pool {
+        let pool = LimitScope::Pool.columns(&patch.over(&before.pool)).map_err(invalid_limit)?;
+        write_pool(&mut tx, tenant_id, WorkspaceId::new(id), &pool).await.map_err(failed("pool"))?;
+    }
+    if let Some(patch) = req.member_defaults {
+        let defaults = LimitScope::MemberDefault.columns(&patch.over(&before.member_defaults)).map_err(invalid_limit)?;
+        if defaults.caps_anything() && matches!(role, WorkspaceRole::Agent | WorkspaceRole::Inline) {
+            return Err(ApiError::bad_request(
+                "The Agent and Inline AI workspaces have no default member limit, because one service \
+                 account sends all their requests. Set the limit of the workspace instead.",
+            )
+            .code(ApiErrorCode::MemberDefaultsNotAllowed));
+        }
+        // Only a default carrying a budget can newly cap a member's budget — a
+        // member it newly caps inherits it (crate::budget_seed).
+        let could_cap = crate::budget_seed::could_cap_a_member((defaults.daily_budget, defaults.monthly_budget), None);
+        let members_before = if could_cap { crate::budget_seed::read_member_buckets(&mut tx, tenant_id, WorkspaceId::new(id), None).await } else { None };
+        write_member_defaults(&mut tx, tenant_id, WorkspaceId::new(id), &defaults).await.map_err(failed("member default"))?;
+        if let Some(members_before) = &members_before {
+            crate::budget_seed::seed_members(&mut tx, tenant_id, WorkspaceId::new(id), None, members_before).await;
+        }
+    }
+    if let Some(own) = req.loop_guard {
+        write_loop_guard(&mut tx, tenant_id, WorkspaceId::new(id), own).await.map_err(failed("loop guard"))?;
+    }
+    let after = read_limits(&mut tx, id).await.map_err(failed("read back"))?;
+    tx.commit().await.map_err(failed("commit"))?;
+    audit_sink.record(Some(&before), Some(&after));
+    Ok(Json(limits_overview(&mut db, id, role).await?))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/workspaces/{id}/members/{user_id}/effective-limits",
+    path = "/{id}/members/{user_id}/effective-limits",
     tag = "Workspaces",
     params(
         ("id" = Uuid, Path, description = "Workspace id"),
@@ -3090,42 +2911,32 @@ pub async fn get_member_effective_limits(
         tracing::error!("effective limits: {e}");
         ApiError::internal("failed to load limits")
     };
-    require_member(&mut db, id, user_id).await?;
-    let tenant_id = db.tenant_uuid();
-    Ok(Json(crate::limits::effective_stack(db.conn(), tenant_id, id, user_id, crate::limits::StackViewer::Admin).await.map_err(internal)?))
+    require_member(&mut db, WorkspaceId::new(id), UserId::new(user_id)).await?;
+    let tenant_id = db.tenant_id();
+    Ok(Json(crate::limits::effective_stack(db.conn(), tenant_id, WorkspaceId::new(id), UserId::new(user_id), crate::limits::StackViewer::Admin).await.map_err(internal)?))
 }
 
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn workspaces_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{delete, get, post, put};
-
-    axum::Router::new()
-        .route("/", post(create_workspace).get(list_workspaces))
-        .route("/{id}", get(get_workspace).patch(update_workspace).delete(delete_workspace))
-        .route("/{id}/members", get(list_members).post(add_member))
-        .route("/{id}/members/{user_id}", axum::routing::patch(update_member).delete(remove_member))
-        .route("/{id}/providers", get(list_workspace_providers).post(add_provider))
-        .route("/{id}/providers/{provider_id}", delete(remove_provider))
-        .route("/{id}/mcp-servers", get(list_workspace_mcp_servers).post(add_mcp_server))
-        .route("/{id}/mcp-servers/{server_id}", axum::routing::patch(update_mcp_server).delete(remove_mcp_server))
-        .route("/{id}/a2a-agents", get(list_workspace_a2a_agents).post(add_a2a_agent))
-        .route("/{id}/a2a-agents/{agent_id}", delete(remove_a2a_agent))
-        .route("/{id}/rate-limits", get(get_rate_limits).put(put_rate_limits))
-        .route("/{id}/member-defaults", get(get_member_defaults).put(put_member_defaults))
-        .route("/{id}/limits", get(get_limits_overview))
-        // A sub-resource, as `/member-defaults` is: `/rate-limits` is a full
-        // replace whose absent field means "no limit", so a field there would
-        // be cleared by every rate-limit save.
-        .route("/{id}/loop-guard", get(get_loop_guard).patch(update_loop_guard))
-        .route("/{id}/members/{user_id}/effective-limits", get(get_member_effective_limits))
-        .route("/{id}/rate-limit-overrides", get(list_rate_limit_overrides))
-        .route(
-            "/{id}/rate-limit-overrides/{user_id}",
-            put(put_rate_limit_override).delete(delete_rate_limit_override),
-        )
+pub fn workspaces_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(create_workspace, list_workspaces))
+        .routes(routes!(get_workspace, update_workspace, delete_workspace))
+        .routes(routes!(list_members, add_member))
+        .routes(routes!(update_member, remove_member))
+        .routes(routes!(list_workspace_providers, add_provider))
+        .routes(routes!(remove_provider))
+        .routes(routes!(list_workspace_mcp_servers, add_mcp_server))
+        .routes(routes!(update_mcp_server, remove_mcp_server))
+        .routes(routes!(list_workspace_a2a_agents, add_a2a_agent))
+        .routes(routes!(remove_a2a_agent))
+        .routes(routes!(get_limits_overview, update_limits))
+        .routes(routes!(get_grantable))
+        .routes(routes!(get_member_effective_limits))
+        .routes(routes!(list_rate_limit_overrides))
+        .routes(routes!(put_rate_limit_override, delete_rate_limit_override))
 }
 
 #[cfg(test)]
@@ -3214,32 +3025,6 @@ mod guardrail_off_tests {
             assert!(!turns_off(ProfileKind::Tools, role, &Choice::Off, false), "{role:?}: another kind");
         }
         assert!(!turns_off(ProfileKind::Guardrail, WorkspaceRole::Agent, &Choice::Off, false));
-    }
-}
-
-#[cfg(test)]
-mod limit_value_tests {
-    use super::validate_limit_values;
-
-    /// Both sides of every boundary: 0 is a stored value (explicitly
-    /// unlimited on an inheriting field), a negative is refused, and a budget
-    /// must be a finite number.
-    #[test]
-    fn zero_is_a_limit_value_and_a_negative_or_non_finite_one_is_refused() {
-        assert!(validate_limit_values(&[Some(0), Some(0), Some(0), Some(0)], Some(0.0), Some(0.0)).is_ok());
-        assert!(validate_limit_values(&[Some(60), None, Some(1), None], Some(5.0), None).is_ok());
-        assert!(validate_limit_values(&[None, None, None, None], None, None).is_ok());
-        for i in 0..4 {
-            let mut rates = [None; 4];
-            rates[i] = Some(-1);
-            assert!(validate_limit_values(&rates, None, None).is_err(), "rate #{i}");
-        }
-        assert!(validate_limit_values(&[], Some(-0.01), None).is_err());
-        assert!(validate_limit_values(&[], None, Some(-0.01)).is_err());
-        for bad in [f64::NAN, f64::INFINITY] {
-            assert!(validate_limit_values(&[], Some(bad), None).is_err(), "{bad}");
-            assert!(validate_limit_values(&[], None, Some(bad)).is_err(), "{bad}");
-        }
     }
 }
 

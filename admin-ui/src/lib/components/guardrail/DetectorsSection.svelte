@@ -6,20 +6,23 @@
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
-  import type { AgentModels } from '#lib/expertModels.js';
+  import { ask } from '#lib/ask.svelte.js';
+  import { readAgentModels, type AgentModels } from '#lib/expertModels.js';
   import type { components } from '#lib/generated/api-types.js';
   import { usedIn, type Detector } from '#lib/guardrailDetectors.js';
   import { piiName } from '#lib/guardrailPolicy.js';
+  import { LatestRead } from '#lib/latestRead.js';
   import { thref } from '#lib/tenant.js';
   import { toast } from '#lib/toast.svelte.js';
-  import Callout from '#lib/components/Callout.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import DefaultDecisionModel from './DefaultDecisionModel.svelte';
-  import DetectorCard from './DetectorCard.svelte';
   import DetectorModal from './DetectorModal.svelte';
+  import DetectorRow from './DetectorRow.svelte';
 
   type Settings = components['schemas']['GuardrailSettingsResponse'];
 
@@ -30,7 +33,6 @@
   let loadError = $state('');
   let testing = $state<string | null>(null);
   let editing = $state<{ saved: Detector | null } | null>(null);
-  let deleting = $state<Detector | null>(null);
   let inUse = $state<Detector | null>(null);
   let tested = $state<{ id: string; result: components['schemas']['ClassifierProbe'] } | null>(null);
 
@@ -39,26 +41,26 @@
   /** How many questions ask the default model. */
   const using = $derived((list ?? []).filter((d) => d.question && d.question.model === null).length);
 
+  const reads = new LatestRead();
   async function load() {
+    const landed = reads.begin('detectors');
     try {
       const [detectors, stored] = await Promise.all([
         fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/detectors', { params: { query: { offset, limit } } })),
         adminApi.GET('/api/v1/admin/settings/guardrail'),
       ]);
+      if (!landed()) return;
       if (stored.error) throw new Error(extractError(stored.error));
       list = detectors;
       settings = stored.data;
       loadError = '';
     } catch (e: unknown) {
-      loadError = e instanceof Error ? e.message : String(e);
+      if (landed()) loadError = extractError(e);
     }
   }
 
   async function loadModels() {
-    const { data, error } = await adminApi.GET('/api/v1/admin/experts/agent-models');
-    models = data
-      ? { llm: data.models, decision: data.decision_models, loaded: true, error: '' }
-      : { ...models, loaded: false, error: extractError(error) };
+    models = await readAgentModels(models);
   }
 
   onMount(() => {
@@ -82,15 +84,13 @@
     else if (data) tested = { id: d.id, result: data };
   }
 
-  function askDelete(d: Detector) {
-    if (d.used_by.length > 0) inUse = d;
-    else deleting = d;
-  }
-
-  async function remove() {
-    const d = deleting;
-    deleting = null;
-    if (!d) return;
+  async function remove(d: Detector) {
+    if (d.used_by.length > 0) {
+      inUse = d;
+      return;
+    }
+    const message = d.classifier ? m.detector_delete_classifier({ name: d.name }) : m.detector_delete_question({ name: d.name });
+    if (!(await ask({ title: m.detector_delete_title(), message, confirmLabel: m.common_delete(), destructive: true }))) return;
     const { error } = await adminApi.DELETE('/api/v1/admin/detectors/{id}', { params: { path: { id: d.id } } });
     if (error) toast.error(m.detector_delete_failed({ name: d.name }), { body: extractError(error) });
     else toast.success(m.detector_deleted({ name: d.name }));
@@ -99,55 +99,47 @@
 </script>
 
 {#if loadError}
-  <Callout severity="error" title={m.detector_load_failed()}>
-    {loadError}
-    {#snippet action()}
-      <button type="button" onclick={load} class="text-xs text-(--accent) hover:underline">{m.common_retry()}</button>
-    {/snippet}
-  </Callout>
+  <div class="mb-6"><ReadFailure title={m.detector_load_failed()} error={loadError} onretry={() => void load()} /></div>
 {/if}
 
 {#if list && settings}
-  <div class="space-y-8">
+  <div class="space-y-6">
     {#key defaultModel}
-      <DefaultDecisionModel stored={defaultModel} {models} {using} onsaved={load} />
+      <DefaultDecisionModel stored={defaultModel} {models} {using} onsaved={load} onretry={() => void loadModels()} />
     {/key}
 
     <section aria-labelledby="detectors-title">
       <div class="flex items-start justify-between gap-4 mb-3">
         <div>
-          <h3 id="detectors-title" class="text-sm font-semibold text-(--text-primary)">{m.detector_list_title()}</h3>
-          <p class="text-xs text-(--text-secondary) mt-1">
-            {m.detector_list_help()}
-          </p>
+          <h2 id="detectors-title" class="text-sm font-semibold text-(--text-primary)">{m.detector_list_title()}</h2>
+          <p class="text-xs text-(--text-secondary) mt-1">{m.detector_list_help()}</p>
         </div>
         <button type="button" onclick={() => (editing = { saved: null })} class="btn-primary shrink-0">{m.detector_new_button()}</button>
       </div>
-      <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <!-- Never empty: the built-in one is always there. -->
+      <ListCard label={m.detector_list_title()} empty={false} emptyTitle="">
         {#each sorted as d (d.id)}
-          <DetectorCard detector={d} result={tested?.id === d.id ? tested.result : null}>
-            {#snippet actions()}
-              {#if d.classifier}
-                <button type="button" onclick={() => test(d)} disabled={testing !== null} class="text-(--accent) hover:underline disabled:opacity-50">{testing === d.id ? m.common_testing() : m.common_test()}</button>
-              {/if}
-              <button type="button" onclick={() => (editing = { saved: d })} class="text-(--accent) hover:underline">{m.common_edit()}</button>
-              <button type="button" onclick={() => askDelete(d)} class="ml-auto text-(--error) hover:underline">{m.common_delete()}</button>
-            {/snippet}
-          </DetectorCard>
+          <DetectorRow
+            detector={d}
+            result={tested?.id === d.id ? tested.result : null}
+            busy={testing === d.id ? m.common_testing() : undefined}
+            onopen={() => (editing = { saved: d })}
+            actions={[
+              { label: m.common_edit(), run: () => (editing = { saved: d }) },
+              d.classifier ? { label: m.common_test(), run: () => void test(d), disabled: testing !== null } : null,
+              { label: m.common_delete(), run: () => void remove(d), danger: true },
+            ]}
+          />
         {/each}
-        <article class="card flex flex-col gap-3 p-4" data-testid="detector-card">
-          <div class="flex items-center gap-2 flex-wrap">
-            <h4 class="text-sm font-semibold text-(--text-primary)">{piiName()}</h4>
-            <TagBadge color="neutral" class="text-[10px]">{m.common_built_in()}</TagBadge>
-          </div>
-          <p class="text-sm text-(--text-secondary)">{m.detector_pii_about()}</p>
-          <p class="text-xs text-(--text-secondary)">{m.detector_pii_choose()}</p>
-        </article>
-      </div>
+        <ListRow testid="detector-card" name={piiName()} description={m.detector_pii_about()}>
+          {#snippet badges()}<TagBadge>{m.common_built_in()}</TagBadge>{/snippet}
+          {#snippet about()}<p class="mt-0.5 text-xs text-(--text-tertiary)">{m.detector_pii_choose()}</p>{/snippet}
+        </ListRow>
+      </ListCard>
     </section>
   </div>
 {:else if !loadError}
-  <Skeleton variant="card" />
+  <Skeleton variant="row" count={4} />
 {/if}
 
 {#if editing}
@@ -165,13 +157,3 @@
     </ul>
   {/if}
 </Modal>
-
-<ConfirmDialog
-  open={deleting !== null}
-  title={m.detector_delete_title()}
-  message={!deleting ? '' : deleting.classifier ? m.detector_delete_classifier({ name: deleting.name }) : m.detector_delete_question({ name: deleting.name })}
-  confirmLabel={m.common_delete()}
-  destructive
-  onconfirm={remove}
-  oncancel={() => (deleting = null)}
-/>

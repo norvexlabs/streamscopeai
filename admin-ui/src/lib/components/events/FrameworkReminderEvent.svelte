@@ -1,5 +1,6 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
+  import TagBadge from '#lib/components/TagBadge.svelte';
   import { guardrailsTone, type GuardrailInfo } from '#lib/badges.js';
   import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
   import GuardrailPill from '#lib/components/events/GuardrailPill.svelte';
@@ -45,13 +46,13 @@
     aria-expanded={expanded}
     class="w-full flex items-center gap-2 px-4 py-2 text-left hover:bg-(--bg-elevated) transition-colors"
   >
-    <span class="inline-block text-[10px] transition-transform {expanded ? 'rotate-90' : ''} text-(--text-secondary)">&#9654;</span>
-    <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{LABELS[label]()}</span>
-    <span class="text-[10px] text-(--text-secondary)">{m.conv_n_chars({ count: content.length })}</span>
+    <span class="inline-block text-xs transition-transform {expanded ? 'rotate-90' : ''} text-(--text-secondary)">&#9654;</span>
+    <span class="text-xs font-semibold text-(--text-secondary)">{LABELS[label]()}</span>
+    <span class="text-xs text-(--text-secondary)">{m.conv_n_chars({ count: content.length })}</span>
     {#if prior}
-      <span class="text-[9px] px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) font-medium">{m.conv_prior()}</span>
+      <TagBadge>{m.conv_prior()}</TagBadge>
     {/if}
-    {#each guardrails as g}<GuardrailPill guardrail={g} />{/each}
+    <GuardrailPill {guardrails} />
   </button>
   {#if expanded}
     <div class="px-4 pb-3 text-sm text-(--text-primary)">

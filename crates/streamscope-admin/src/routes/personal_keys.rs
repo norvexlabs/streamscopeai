@@ -15,6 +15,7 @@ use axum::extract::{Path, Query};
 use axum::{Extension, Json};
 use serde::Serialize;
 use streamscope_core::config::ProfileKind;
+use streamscope_core::ids::{ProfileId, WorkspaceId};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -97,7 +98,7 @@ pub(super) async fn refuse_personal_key(
         Some(WorkspaceRole::Agent | WorkspaceRole::Inline) => return Ok(()),
         Some(WorkspaceRole::Default | WorkspaceRole::Standard) => {}
     }
-    let Some(profile) = hold_profile(tx, workspace_id).await? else {
+    let Some(profile) = hold_profile(tx, WorkspaceId::new(workspace_id)).await? else {
         return Err(ApiError::conflict(
             "this workspace's profile is being changed: try again",
             ApiErrorCode::ProfileChanged,
@@ -116,11 +117,11 @@ pub(super) async fn refuse_personal_key(
 /// Hold the profile the held workspace is on. Another can be made the Default
 /// while this waits, so it is resolved again under the lock, and once more from
 /// the start; `None` when it changed both times.
-async fn hold_profile(tx: &mut Scoped, workspace_id: Uuid) -> Result<Option<Uuid>, ApiError> {
+async fn hold_profile(tx: &mut Scoped, workspace_id: WorkspaceId) -> Result<Option<ProfileId>, ApiError> {
     for _ in 0..2 {
         let profile = client_access::profile_of_workspace(tx, workspace_id, ProfileKind::ClientAccess).await?;
         sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR SHARE")
-            .bind(profile)
+            .bind(profile.uuid())
             .execute(&mut *tx)
             .await
             .map_err(failed(CHECK))?;
@@ -161,16 +162,16 @@ macro_rules! personal_keys_sql {
     };
 }
 
-async fn workspace_ids(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+async fn workspace_ids(conn: &mut Scoped, profile_id: ProfileId) -> Result<Vec<Uuid>, ApiError> {
     // `nil` leaves none out.
-    let on = client_access::workspaces_on(conn, profile_id, ProfileKind::ClientAccess, Uuid::nil()).await?;
+    let on = client_access::workspaces_on(conn, profile_id, ProfileKind::ClientAccess, WorkspaceId::new(Uuid::nil())).await?;
     Ok(on.into_iter().map(|w| w.id).collect())
 }
 
 #[utoipa::path(
     get,
     operation_id = "list_profile_personal_keys",
-    path = "/api/v1/admin/profiles/{id}/client-access/personal-keys",
+    path = "/{id}/client-access/personal-keys",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Client-access profile id"), PageQuery),
     responses(
@@ -187,6 +188,7 @@ pub async fn list(
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<OffsetPage<PersonalKey>>, ApiError> {
+    let id = ProfileId::new(id);
     let (limit, offset) = page.resolve();
     client_access::ensure_client_access_profile(db.conn(), id).await?;
     let workspaces = workspace_ids(db.conn(), id).await?;
@@ -208,7 +210,7 @@ pub async fn list(
 #[utoipa::path(
     post,
     operation_id = "revoke_profile_personal_keys",
-    path = "/api/v1/admin/profiles/{id}/client-access/actions/revoke-personal-keys",
+    path = "/{id}/client-access/actions/revoke-personal-keys",
     tag = "Profiles",
     params(("id" = Uuid, Path, description = "Client-access profile id")),
     responses(
@@ -226,6 +228,7 @@ pub async fn revoke_all(
     Path(id): Path<Uuid>,
     Extension(audit_sink): Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    let id = ProfileId::new(id);
     let mut tx = db.conn().begin().await.map_err(failed(REVOKE))?;
     client_access::lock_for_write(&mut tx, id).await?;
     client_access::ensure_client_access_profile(&mut tx, id).await?;
@@ -278,6 +281,7 @@ mod tests {
     /// Every file that writes a gateway key, with how many times it does, and
     /// whether that key can be a person's: one that can calls
     /// [`refuse_personal_key`] in the same file. A new writer is classified here.
+    /// One that names the CLI sign-in it was made under takes the lock of that sign-in.
     #[test]
     fn every_writer_of_a_key_is_known_and_a_persons_is_checked() {
         // An administrator's own act (`keys.rs`) is not refused; the console
@@ -303,6 +307,11 @@ mod tests {
                     let text = std::fs::read_to_string(&path).expect("a source file");
                     let writes = text.matches("INSERT INTO api_keys").count();
                     if writes > 0 {
+                        assert_eq!(
+                            text.contains("minted_by, cli_login_chain"),
+                            text.contains(".lock(super::cli_oauth::LiveLogin("),
+                            "{path:?}: a key that names its CLI sign-in is written under LiveLogin"
+                        );
                         let name = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
                         found.push((name, writes, text.contains("refuse_personal_key(")));
                     }

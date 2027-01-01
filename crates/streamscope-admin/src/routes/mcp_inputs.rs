@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use streamscope_core::ids::{UpstreamId, VirtualServerId};
 use streamscope_core::mcp::header_inputs::{
     self as hi, Filler, InputSpec, KeyValueInput, Remote, RemoteError, RemoteType,
 };
@@ -247,14 +248,20 @@ pub(crate) fn as_patch(values: &HashMap<String, String>) -> HashMap<String, Opti
     values.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect()
 }
 
-/// The first required input of `filler` with neither a stored value nor a
-/// default, as the `mcp_input_required` refusal.
+/// The required inputs of `filler` with neither a stored value nor a default.
+pub(crate) fn unfilled(specs: &[InputSpec], filler: Filler, stored: &HashMap<String, String>) -> Vec<String> {
+    let mut ids = required_ids(specs, filler);
+    ids.retain(|id| !stored.contains_key(id));
+    ids
+}
+
+/// The first of the [`unfilled`] inputs, as the `mcp_input_required` refusal.
 pub(crate) fn require_filled(
     specs: &[InputSpec],
     filler: Filler,
     stored: &HashMap<String, String>,
 ) -> Result<(), ApiError> {
-    match required_ids(specs, filler).into_iter().find(|id| !stored.contains_key(id)) {
+    match unfilled(specs, filler, stored).into_iter().next() {
         None => Ok(()),
         Some(id) => Err(ApiError::bad_request(format!("input '{id}' is required and has no value"))
             .code(ApiErrorCode::McpInputRequired)),
@@ -598,8 +605,8 @@ fn bound_of(rows: Vec<BoundRow>) -> Vec<Bound> {
 /// upstream's existence (a route to a missing upstream is the caller's 404).
 pub(crate) async fn lock_and_check_route_binding(
     conn: &mut Scoped,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
+    virtual_server_id: VirtualServerId,
+    upstream_id: UpstreamId,
 ) -> Result<Option<bool>, ApiError> {
     let fail = |e: sqlx::Error| {
         tracing::error!("route collision check: {e}");
@@ -607,7 +614,7 @@ pub(crate) async fn lock_and_check_route_binding(
     };
     let vs: Option<(String, bool)> =
         sqlx::query_as("SELECT slug, oauth_enabled FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL FOR UPDATE")
-            .bind(virtual_server_id)
+            .bind(virtual_server_id.uuid())
             .fetch_optional(&mut *conn)
             .await
             .map_err(fail)?;
@@ -621,24 +628,24 @@ pub(crate) async fn lock_and_check_route_binding(
            ORDER BY u.id
            FOR SHARE"#,
     )
-    .bind(virtual_server_id)
-    .bind(upstream_id)
+    .bind(virtual_server_id.uuid())
+    .bind(upstream_id.uuid())
     .bind(&slug)
     .fetch_all(&mut *conn)
     .await
     .map_err(fail)?;
     let bound = bound_of(rows);
-    let Some(new) = bound.iter().find(|b| b.upstream_id == upstream_id) else {
+    let Some(new) = bound.iter().find(|b| b.upstream_id == upstream_id.uuid()) else {
         return Ok(Some(false));
     };
-    if let Some((h, b)) = first_collision(upstream_id, &new.specs, &bound) {
+    if let Some((h, b)) = first_collision(upstream_id.uuid(), &new.specs, &bound) {
         return Err(collision_error(&h, b));
     }
     if oauth_enabled && let Some(b) = first_unusable_on_oauth(std::slice::from_ref(new)) {
         return Err(oauth_binding_error(&slug, &b.upstream_name));
     }
     if let Some(obstacle) = search_obstacle(&new.specs, new.transport)
-        && searched_server(conn, &[virtual_server_id]).await.map_err(fail)?.is_some()
+        && searched_server(conn, &[virtual_server_id.uuid()]).await.map_err(fail)?.is_some()
     {
         return Err(search_binding_error(&slug, &new.upstream_name, &obstacle));
     }

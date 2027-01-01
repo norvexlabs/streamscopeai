@@ -4,7 +4,7 @@
    *  profile's draft with Done; the profile's own Save stores them. */
   import {
     checkKey, checkLabel, detectorName, FOLLOW, kindOf, lineView, piiProblem,
-    takesSpotlight, whyFindsNothing, type Cell, type CheckView, type Draft, type Follow, type Level, type Mode, type OnError,
+    readerOf, whyFindsNothing, type Cell, type CheckView, type Draft, type Follow, type Level, type Mode, type OnError,
     type PiiDraft, type Saved,
   } from '#lib/guardrailPolicy.js';
   import { page } from '$app/state';
@@ -92,12 +92,12 @@
   onsave={done}
 >
   {#if line.held}
-    <FormError severity="info" message={m.guardrail_line_locked()} />
-    {#if defaultId}
-      <p class="text-xs"><a href={thref(slug, `/guardrail/profiles/${defaultId}`)} class="text-(--accent) hover:underline">{m.guardrail_open_default()}</a></p>
-    {/if}
+    <FormError severity="info">
+      {m.guardrail_line_locked()}
+      {#if defaultId}<a href={thref(slug, `/guardrail/profiles/${defaultId}`)} class="underline">{m.guardrail_open_default()}</a>{/if}
+    </FormError>
   {/if}
-  {#if line.note}<p class="text-xs text-(--warning-text)" data-testid="line-note">{line.note}</p>{/if}
+  <FormError severity="warning" message={line.note} data-testid="line-note" />
 
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
     <FormField label={m.common_mode()} for={`${uid}-mode`}>
@@ -122,7 +122,7 @@
   {/if}
 
   {@render yesOrNo('notify', m.guardrail_notify(), m.guardrail_notify_help())}
-  {#if takesSpotlight(view)}
+  {#if readerOf(saved.policy, view)?.takes_spotlight}
     {@render yesOrNo('spotlight', m.guardrail_spotlight(), m.guardrail_spotlight_help())}
   {/if}
   {#if saved.place === 'default'}
@@ -136,12 +136,12 @@
 
   {#if kind === 'pii'}
     <div class="border-t border-(--border) pt-4">
-      <h4 class="text-sm font-semibold text-(--text-primary) mb-3">{m.guardrail_every_text()}</h4>
+      <h3 class="text-sm font-semibold text-(--text-primary) mb-3">{m.guardrail_every_text()}</h3>
       <PiiSettings policy={saved.policy} layered={saved.place === 'layered'} value={pii} {findsNothing} {problem} onchange={(next) => { pii = next; form.markDirty(); }} />
     </div>
   {/if}
 
   {#if onremove}
-    <button type="button" onclick={onremove} class="text-xs text-(--error) hover:underline" data-testid="line-remove">{m.guardrail_remove_from({ text: checkLabel(view.check) })}</button>
+    <button type="button" onclick={onremove} class="text-xs text-(--error-text) hover:underline" data-testid="line-remove">{m.guardrail_remove_from({ text: checkLabel(view.check) })}</button>
   {/if}
 </FormModal>

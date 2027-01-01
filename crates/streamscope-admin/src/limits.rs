@@ -12,8 +12,207 @@ use std::collections::HashMap;
 use streamscope_core::auth::member_limits::MemberLimits;
 use streamscope_core::auth::RateLimitConfig;
 use streamscope_core::config::loop_guard::{LoopGuardMode, LoopGuardSettings};
+use streamscope_core::ids::{UserId, WorkspaceId};
+use streamscope_core::middleware::rate_limit::to_budget_units;
 use uuid::Uuid;
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
+
+/// What a budget does when it is spent. Applies to a scope's daily and monthly
+/// budgets together. Every writer goes through this type, so the TEXT columns
+/// hold these two spellings only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum BudgetMode {
+    /// Requests over the budget are refused.
+    #[default]
+    Enforce,
+    /// Going over is notified, and nothing is refused.
+    AlertOnly,
+}
+
+impl BudgetMode {
+    pub fn alert_only(self) -> bool {
+        self == Self::AlertOnly
+    }
+}
+
+/// One limit, in words. Where a limit can be inherited, and how the columns spell
+/// it, is [`LimitScope`]'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Limit<T> {
+    /// What the scope above says: the organisation's default budget for a
+    /// workspace, the workspace's default member limit for a member.
+    #[default]
+    Inherit,
+    /// No limit here, whatever the scope above says.
+    Unlimited,
+    /// At most this much, above 0.
+    Value { value: T },
+}
+
+impl<T> Limit<T> {
+    /// The limit's own cap; `None` for one inherited or unlimited.
+    pub fn value(self) -> Option<T> {
+        match self {
+            Self::Value { value } => Some(value),
+            Self::Inherit | Self::Unlimited => None,
+        }
+    }
+}
+
+/// The six limits of a scope and what its budgets do when they are spent. Written
+/// whole: every field is named.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LimitSet {
+    /// LLM requests per minute (chat, media, `/v1/analyze`).
+    pub requests_per_minute: Limit<i32>,
+    /// MCP requests per minute, the built-in Web server included.
+    pub requests_per_minute_mcp: Limit<i32>,
+    /// A2A requests per minute.
+    pub requests_per_minute_a2a: Limit<i32>,
+    pub tokens_per_minute: Limit<i32>,
+    /// In the organisation's accounting currency, as `monthly_budget`.
+    pub daily_budget: Limit<f64>,
+    pub monthly_budget: Limit<f64>,
+    pub budget_mode: BudgetMode,
+}
+
+/// A field that is there says something: `null` is refused, never read as absent.
+fn stated<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// A change to a [`LimitSet`]: an absent field stays as it is.
+#[derive(Debug, Clone, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct LimitSetPatch {
+    #[serde(default, deserialize_with = "stated")]
+    pub requests_per_minute: Option<Limit<i32>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub requests_per_minute_mcp: Option<Limit<i32>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub requests_per_minute_a2a: Option<Limit<i32>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub tokens_per_minute: Option<Limit<i32>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub daily_budget: Option<Limit<f64>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub monthly_budget: Option<Limit<f64>>,
+    #[serde(default, deserialize_with = "stated")]
+    pub budget_mode: Option<BudgetMode>,
+}
+
+impl LimitSetPatch {
+    pub fn over(self, now: &LimitSet) -> LimitSet {
+        LimitSet {
+            requests_per_minute: self.requests_per_minute.unwrap_or(now.requests_per_minute),
+            requests_per_minute_mcp: self.requests_per_minute_mcp.unwrap_or(now.requests_per_minute_mcp),
+            requests_per_minute_a2a: self.requests_per_minute_a2a.unwrap_or(now.requests_per_minute_a2a),
+            tokens_per_minute: self.tokens_per_minute.unwrap_or(now.tokens_per_minute),
+            daily_budget: self.daily_budget.unwrap_or(now.daily_budget),
+            monthly_budget: self.monthly_budget.unwrap_or(now.monthly_budget),
+            budget_mode: self.budget_mode.unwrap_or(now.budget_mode),
+        }
+    }
+}
+
+/// Whose limits a [`LimitSet`] is: which of them can be inherited, and so what
+/// an empty column and a 0 mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitScope {
+    /// Shared by the members of a workspace. A budget inherits the
+    /// organisation's default; a rate has nothing above it.
+    Pool,
+    /// What each member gets. Nothing above it: the pool applies as well.
+    MemberDefault,
+    /// One member's own, over the workspace's default member limit.
+    Exception,
+}
+
+/// The seven columns of a [`LimitSet`], as they are stored.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct LimitColumns {
+    pub requests_per_minute: Option<i32>,
+    pub requests_per_minute_mcp: Option<i32>,
+    pub requests_per_minute_a2a: Option<i32>,
+    pub tokens_per_minute: Option<i32>,
+    pub daily_budget: Option<f64>,
+    pub monthly_budget: Option<f64>,
+    /// Unset on a workspace whose default member limit was never written.
+    pub budget_mode: Option<BudgetMode>,
+}
+
+/// A limit from its column: with something to inherit, an empty column inherits
+/// and 0 is unlimited; without, both are unlimited.
+fn from_column<T: PartialOrd + Default>(inherits: bool, stored: Option<T>) -> Limit<T> {
+    match stored {
+        None if inherits => Limit::Inherit,
+        Some(value) if value > T::default() => Limit::Value { value },
+        None | Some(_) => Limit::Unlimited,
+    }
+}
+
+/// The inverse of [`from_column`]. `Err` says why the limit cannot be stored.
+fn to_column<T: Default>(inherits: bool, limit: Limit<T>, takes: fn(&T) -> bool) -> Result<Option<T>, &'static str> {
+    match limit {
+        Limit::Inherit if inherits => Ok(None),
+        Limit::Inherit => Err("this limit has no default to inherit: choose unlimited or a value"),
+        Limit::Unlimited => Ok(inherits.then(T::default)),
+        Limit::Value { value } if takes(&value) => Ok(Some(value)),
+        Limit::Value { .. } => Err("a limit is a number above 0; for no limit, choose unlimited"),
+    }
+}
+
+impl LimitScope {
+    fn inherits_rates(self) -> bool {
+        self == Self::Exception
+    }
+
+    fn inherits_budgets(self) -> bool {
+        matches!(self, Self::Exception | Self::Pool)
+    }
+
+    pub fn read(self, c: &LimitColumns) -> LimitSet {
+        let (rates, budgets) = (self.inherits_rates(), self.inherits_budgets());
+        LimitSet {
+            requests_per_minute: from_column(rates, c.requests_per_minute),
+            requests_per_minute_mcp: from_column(rates, c.requests_per_minute_mcp),
+            requests_per_minute_a2a: from_column(rates, c.requests_per_minute_a2a),
+            tokens_per_minute: from_column(rates, c.tokens_per_minute),
+            daily_budget: from_column(budgets, c.daily_budget),
+            monthly_budget: from_column(budgets, c.monthly_budget),
+            budget_mode: c.budget_mode.unwrap_or_default(),
+        }
+    }
+
+    /// `Err` is a refusal to show the caller.
+    pub fn columns(self, l: &LimitSet) -> Result<LimitColumns, &'static str> {
+        let rate = |v| to_column(self.inherits_rates(), v, |n: &i32| *n > 0);
+        // A budget the gateway counts as 0 would be no budget at all.
+        let budget = |v| to_column(self.inherits_budgets(), v, |n: &f64| n.is_finite() && *n > 0.0 && to_budget_units(*n) > 0);
+        Ok(LimitColumns {
+            requests_per_minute: rate(l.requests_per_minute)?,
+            requests_per_minute_mcp: rate(l.requests_per_minute_mcp)?,
+            requests_per_minute_a2a: rate(l.requests_per_minute_a2a)?,
+            tokens_per_minute: rate(l.tokens_per_minute)?,
+            daily_budget: budget(l.daily_budget)?,
+            monthly_budget: budget(l.monthly_budget)?,
+            budget_mode: Some(l.budget_mode),
+        })
+    }
+}
+
+impl LimitColumns {
+    /// Whether any of the six holds a cap.
+    pub fn caps_anything(&self) -> bool {
+        [self.requests_per_minute, self.requests_per_minute_mcp, self.requests_per_minute_a2a, self.tokens_per_minute]
+            .into_iter()
+            .flatten()
+            .any(|n| n > 0)
+            || [self.daily_budget, self.monthly_budget].into_iter().flatten().any(|n| n > 0.0)
+    }
+}
 
 /// A stored integer limit as a member-limit field (negative values are refused
 /// at write; clamped here so a stray one reads as "unlimited", never wraps).
@@ -47,12 +246,21 @@ pub struct TenantBudgetSettings {
     pub org_monthly: f64,
     pub org_alert_only: bool,
     pub default: TenantBudgetDefault,
+    /// The percent of a budget at which it is "approaching", whichever budget
+    /// it is.
+    pub alert_percent: u32,
 }
+
+/// The `system_settings` key of [`TenantBudgetSettings::alert_percent`].
+pub const BUDGET_ALERT_PERCENT_KEY: &str = "budget_alert_percent";
+pub const DEFAULT_BUDGET_ALERT_PERCENT: u32 = 80;
+/// What an administrator may choose. 100 is the budget itself.
+pub const BUDGET_ALERT_PERCENTS: std::ops::RangeInclusive<u32> = 1..=99;
 
 pub async fn load_tenant_budget_settings(conn: &mut Scoped) -> Result<TenantBudgetSettings, sqlx::Error> {
     let s = read_settings(
         &mut *conn,
-        &["tenant_daily_budget", "tenant_monthly_budget", "tenant_budget_mode", "default_daily_budget", "default_monthly_budget"],
+        &["tenant_daily_budget", "tenant_monthly_budget", "tenant_budget_mode", "default_daily_budget", "default_monthly_budget", BUDGET_ALERT_PERCENT_KEY],
     )
     .await?;
     let num = |k: &str| s.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
@@ -61,6 +269,11 @@ pub async fn load_tenant_budget_settings(conn: &mut Scoped) -> Result<TenantBudg
         org_monthly: num("tenant_monthly_budget"),
         org_alert_only: s.get("tenant_budget_mode").and_then(|v| v.as_str()) == Some("alert_only"),
         default: TenantBudgetDefault { daily: num("default_daily_budget"), monthly: num("default_monthly_budget") },
+        alert_percent: s
+            .get(BUDGET_ALERT_PERCENT_KEY)
+            .and_then(|v| u32::try_from(v.as_u64()?).ok())
+            .filter(|p| BUDGET_ALERT_PERCENTS.contains(p))
+            .unwrap_or(DEFAULT_BUDGET_ALERT_PERCENT),
     })
 }
 
@@ -179,7 +392,7 @@ pub struct PoolRow {
     pub tokens_per_minute: Option<i32>,
     pub daily_budget: Option<f64>,
     pub monthly_budget: Option<f64>,
-    pub budget_mode: String,
+    pub budget_mode: BudgetMode,
 }
 
 /// The pool that applies to a workspace.
@@ -198,7 +411,7 @@ pub fn resolve_pool(row: Option<&PoolRow>, default: TenantBudgetDefault) -> Rate
         tokens_per_minute: row.map_or(0, |p| r(p.tokens_per_minute)),
         daily_budget: row.and_then(|p| p.daily_budget).unwrap_or(default.daily).max(0.0),
         monthly_budget: row.and_then(|p| p.monthly_budget).unwrap_or(default.monthly).max(0.0),
-        budget_alert_only: row.is_some_and(|p| p.budget_mode == "alert_only"),
+        budget_alert_only: row.is_some_and(|p| p.budget_mode.alert_only()),
         exempt: false,
     }
 }
@@ -225,7 +438,7 @@ pub async fn load_pools_with_default(
     conn: &mut Scoped,
     default: TenantBudgetDefault,
 ) -> Result<HashMap<Uuid, RateLimitConfig>, sqlx::Error> {
-    type Row = (Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, Option<String>);
+    type Row = (Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, Option<BudgetMode>);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT w.id, r.requests_per_minute, r.requests_per_minute_mcp, r.requests_per_minute_a2a, \
                 r.tokens_per_minute, r.daily_budget, r.monthly_budget, r.budget_mode \
@@ -266,9 +479,9 @@ pub async fn load_defaults(conn: &mut Scoped) -> Result<HashMap<Uuid, MemberLimi
 /// [`load_defaults`], narrowed to one workspace when `workspace` is set.
 async fn load_defaults_where(
     conn: &mut Scoped,
-    workspace: Option<Uuid>,
+    workspace: Option<WorkspaceId>,
 ) -> Result<HashMap<Uuid, MemberLimits>, sqlx::Error> {
-    type Row = (Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, Option<String>);
+    type Row = (Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, Option<BudgetMode>);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT r.workspace_id, r.member_requests_per_minute, r.member_requests_per_minute_mcp, \
                 r.member_requests_per_minute_a2a, r.member_tokens_per_minute, \
@@ -281,7 +494,7 @@ async fn load_defaults_where(
                  OR r.member_requests_per_minute_a2a IS NOT NULL OR r.member_tokens_per_minute IS NOT NULL \
                  OR r.member_daily_budget IS NOT NULL OR r.member_monthly_budget IS NOT NULL)",
     )
-    .bind(workspace)
+    .bind(workspace.map(WorkspaceId::uuid))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
@@ -296,7 +509,7 @@ async fn load_defaults_where(
                     tokens_per_minute: rate(tpm),
                     daily_budget: budget(daily),
                     monthly_budget: budget(monthly),
-                    budget_alert_only: mode.as_deref() == Some("alert_only"),
+                    budget_alert_only: mode.is_some_and(BudgetMode::alert_only),
                 },
             )
         })
@@ -314,18 +527,18 @@ pub async fn load_exceptions(
 /// [`load_exceptions`], narrowed to one workspace and/or one user.
 async fn load_exceptions_where(
     conn: &mut Scoped,
-    workspace: Option<Uuid>,
-    user: Option<Uuid>,
+    workspace: Option<WorkspaceId>,
+    user: Option<UserId>,
 ) -> Result<HashMap<(Uuid, Uuid), MemberLimits>, sqlx::Error> {
-    type Row = (Uuid, Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, String);
+    type Row = (Uuid, Uuid, Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<f64>, Option<f64>, BudgetMode);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT workspace_id, user_id, requests_per_minute, requests_per_minute_mcp, requests_per_minute_a2a, \
                 tokens_per_minute, daily_budget, monthly_budget, budget_mode \
            FROM workspace_user_rate_limit_overrides \
           WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR user_id = $2)",
     )
-    .bind(workspace)
-    .bind(user)
+    .bind(workspace.map(WorkspaceId::uuid))
+    .bind(user.map(UserId::uuid))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
@@ -340,7 +553,7 @@ async fn load_exceptions_where(
                     tokens_per_minute: rate(tpm),
                     daily_budget: budget(daily),
                     monthly_budget: budget(monthly),
-                    budget_alert_only: mode == "alert_only",
+                    budget_alert_only: mode.alert_only(),
                 },
             )
         })
@@ -355,16 +568,16 @@ async fn load_exceptions_where(
 /// for someone who left.
 pub async fn load_member_buckets(
     conn: &mut Scoped,
-    workspace_filter: Option<Uuid>,
-    user_filter: Option<Uuid>,
-) -> Result<HashMap<(Uuid, Uuid), RateLimitConfig>, sqlx::Error> {
+    workspace_filter: Option<WorkspaceId>,
+    user_filter: Option<UserId>,
+) -> Result<HashMap<(WorkspaceId, UserId), RateLimitConfig>, sqlx::Error> {
     let defaults = load_defaults_where(&mut *conn, workspace_filter).await?;
     let exceptions = load_exceptions_where(&mut *conn, workspace_filter, user_filter).await?;
     let limited_workspaces: Vec<Uuid> = defaults
         .keys()
         .copied()
         .chain(exceptions.keys().map(|(ws, _)| *ws))
-        .filter(|ws| workspace_filter.is_none_or(|f| f == *ws))
+        .filter(|ws| workspace_filter.is_none_or(|f| f.uuid() == *ws))
         .collect();
     if limited_workspaces.is_empty() {
         return Ok(HashMap::new());
@@ -375,7 +588,7 @@ pub async fn load_member_buckets(
           WHERE m.workspace_id = ANY($1) AND ($2::uuid IS NULL OR m.user_id = $2)",
     )
     .bind(&limited_workspaces)
-    .bind(user_filter)
+    .bind(user_filter.map(|u| u.uuid()))
     .fetch_all(&mut *conn)
     .await?;
     Ok(members
@@ -384,9 +597,9 @@ pub async fn load_member_buckets(
             streamscope_core::auth::member_limits::resolve_member_limit(
                 defaults.get(&ws),
                 exceptions.get(&(ws, uid)),
-                crate::service_account::member_kind(auth_source.as_deref(), made_in, ws),
+                crate::service_account::member_kind(auth_source.as_deref(), made_in.map(WorkspaceId::new), WorkspaceId::new(ws)),
             )
-            .map(|bucket| ((ws, uid), bucket))
+            .map(|bucket| ((WorkspaceId::new(ws), UserId::new(uid)), bucket))
         })
         .collect())
 }
@@ -427,8 +640,8 @@ pub struct LimitLayer {
     pub tokens_per_minute: LimitMeter,
     pub daily_budget: LimitMeter,
     pub monthly_budget: LimitMeter,
-    /// `enforce` | `alert_only` — how this layer's budgets act at the cap.
-    pub budget_mode: String,
+    /// How this layer's budgets act at the cap.
+    pub budget_mode: BudgetMode,
     /// Where this layer's limits come from: `own` (set on this scope),
     /// `tenant_default` (a workspace whose every cap is the tenant default
     /// budget), `member_default` (the workspace's default member limit),
@@ -457,6 +670,8 @@ pub struct EffectiveLimitStack {
     /// Whether the member's LLM requests over a rate limit use spare capacity
     /// where the gateway manages the model's server, instead of being refused.
     pub uses_spare_capacity: bool,
+    /// The percent of a budget from which it is "approaching".
+    pub budget_alert_percent: u32,
 }
 
 /// How many meters a layer carries, in the order every per-metric array uses:
@@ -517,7 +732,7 @@ impl LimitLayer {
             tokens_per_minute: meter(c.tokens_per_minute as f64, used[3], inherited[3]),
             daily_budget: meter(c.daily_budget, used[4], inherited[4]),
             monthly_budget: meter(c.monthly_budget, used[5], inherited[5]),
-            budget_mode: if c.budget_alert_only { "alert_only" } else { "enforce" }.to_string(),
+            budget_mode: if c.budget_alert_only { BudgetMode::AlertOnly } else { BudgetMode::Enforce },
             source: source.to_string(),
             binding: false,
         }
@@ -624,7 +839,7 @@ fn binding_layer(layers: &[LimitLayer]) -> Option<usize> {
 /// units — one read for every layer of a stack.
 async fn scopes_use(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     scopes: &[(&'static str, Uuid)],
 ) -> Result<HashMap<(String, Uuid), [f64; METERS]>, sqlx::Error> {
     use streamscope_core::usage::UsageWindowKind as W;
@@ -640,7 +855,7 @@ async fn scopes_use(
               OR (window_kind = 'daily' AND window_start = $5) \
               OR (window_kind = 'monthly' AND window_start = $6))",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&kinds)
     .bind(&ids)
     .bind(at(W::Minute))
@@ -662,9 +877,10 @@ async fn scopes_use(
 /// pool has a budget, so it answers where the effective stack has no pool layer.
 pub(crate) async fn workspace_spend(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
 ) -> Result<(f64, f64), sqlx::Error> {
+    let workspace_id = workspace_id.uuid();
     let used = scopes_use(conn, tenant_id, &[("workspace", workspace_id)]).await?;
     let [_, _, _, _, daily, monthly] = used.get(&("workspace".to_string(), workspace_id)).copied().unwrap_or_default();
     Ok((daily, monthly))
@@ -721,9 +937,9 @@ pub async fn spare_capacity_reach(conn: &mut Scoped, workspace_id: Uuid) -> Resu
 /// already names its bucket).
 pub async fn effective_stack(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
     viewer: StackViewer,
 ) -> Result<EffectiveLimitStack, sqlx::Error> {
     // Each layer beside the counter scope its use is read from.
@@ -732,18 +948,18 @@ pub async fn effective_stack(
     let (counts_toward_tenant, pool_shared, uses_spare_capacity): (bool, bool, bool) = sqlx::query_as(
         "SELECT counts_toward_tenant_budget, member_visibility = 'members', use_spare_capacity FROM workspaces WHERE id = $1",
     )
-    .bind(workspace_id)
+    .bind(workspace_id.uuid())
     .fetch_optional(&mut *conn)
     .await?
     .unwrap_or((true, false, false));
     // Only where it applies to a model: told otherwise, a member whose every
     // extra request is refused would read that it is served.
-    let uses_spare_capacity = uses_spare_capacity && spare_capacity_reach(&mut *conn, workspace_id).await?.1 > 0;
+    let uses_spare_capacity = uses_spare_capacity && spare_capacity_reach(&mut *conn, workspace_id.uuid()).await?.1 > 0;
     let settings = load_tenant_budget_settings(&mut *conn).await?;
     if counts_toward_tenant && (settings.org_daily > 0.0 || settings.org_monthly > 0.0) {
         let c = RateLimitConfig::budget_only(settings.org_daily, settings.org_monthly, settings.org_alert_only);
         let layer = LimitLayer::from_config(LimitBucket::Organisation, &c, [0.0; METERS], [false; METERS], "own");
-        layers.push((layer, ("tenant", tenant_id)));
+        layers.push((layer, ("tenant", tenant_id.as_uuid())));
     }
 
     let default = settings.default;
@@ -752,7 +968,7 @@ pub async fn effective_stack(
                 tokens_per_minute, daily_budget, monthly_budget, budget_mode \
            FROM workspace_rate_limits WHERE workspace_id = $1",
     )
-    .bind(workspace_id)
+    .bind(workspace_id.uuid())
     .fetch_optional(&mut *conn)
     .await?;
     let pool = resolve_pool(row.as_ref(), default);
@@ -761,21 +977,21 @@ pub async fn effective_stack(
         if layer.all_inherited() {
             layer.source = "tenant_default".to_string();
         }
-        layers.push((layer, ("workspace", workspace_id)));
+        layers.push((layer, ("workspace", workspace_id.uuid())));
     }
 
     let defaults = load_defaults_where(&mut *conn, Some(workspace_id)).await?;
     let exceptions = load_exceptions_where(&mut *conn, Some(workspace_id), Some(user_id)).await?;
-    let exception = exceptions.get(&(workspace_id, user_id));
+    let exception = exceptions.get(&(workspace_id.uuid(), user_id.uuid()));
     let (auth_source, made_in): (Option<String>, Option<Uuid>) =
         sqlx::query_as("SELECT auth_source, made_in_workspace_id FROM users WHERE id = $1")
-            .bind(user_id)
+            .bind(user_id.uuid())
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or_default();
-    let member = crate::service_account::member_kind(auth_source.as_deref(), made_in, workspace_id);
+    let member = crate::service_account::member_kind(auth_source.as_deref(), made_in.map(WorkspaceId::new), workspace_id);
     if let Some(bucket) =
-        streamscope_core::auth::member_limits::resolve_member_limit(defaults.get(&workspace_id), exception, member)
+        streamscope_core::auth::member_limits::resolve_member_limit(defaults.get(&workspace_id.uuid()), exception, member)
     {
         let layer = LimitLayer::from_config(
             LimitBucket::Member,
@@ -788,7 +1004,7 @@ pub async fn effective_stack(
         layers.push((layer, ("user", member)));
     }
 
-    type KeyRow = (Uuid, Option<String>, String, Option<f64>, Option<f64>, String);
+    type KeyRow = (Uuid, Option<String>, String, Option<f64>, Option<f64>, BudgetMode);
     // Only a key that still authenticates can be stopped by its budget: an
     // expired or revoked one is no limit on anything.
     let keys: Vec<KeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -798,12 +1014,12 @@ pub async fn effective_stack(
           ORDER BY created_at",
         crate::routes::keys::KEY_LIVE
     )))
-    .bind(workspace_id)
-    .bind(user_id)
+    .bind(workspace_id.uuid())
+    .bind(user_id.uuid())
     .fetch_all(&mut *conn)
     .await?;
     for (key_id, name, prefix, daily, monthly, mode) in keys {
-        let c = RateLimitConfig::budget_only(daily.unwrap_or(0.0), monthly.unwrap_or(0.0), mode == "alert_only");
+        let c = RateLimitConfig::budget_only(daily.unwrap_or(0.0), monthly.unwrap_or(0.0), mode.alert_only());
         let mut layer = LimitLayer::from_config(LimitBucket::Key, &c, [0.0; METERS], [false; METERS], "own");
         layer.key_id = Some(key_id);
         layer.key_name = name;
@@ -834,7 +1050,8 @@ pub async fn effective_stack(
         }
     }
     let currency = crate::routes::pricing::accounting_currency(&mut *conn).await.to_string();
-    Ok(EffectiveLimitStack { workspace_id, user_id, layers, binding, currency, uses_spare_capacity })
+    Ok(EffectiveLimitStack { workspace_id: workspace_id.uuid(), user_id: user_id.uuid(), layers, binding, currency, budget_alert_percent: settings.alert_percent,
+        uses_spare_capacity })
 }
 
 #[cfg(test)]
@@ -911,7 +1128,7 @@ mod tests {
     #[test]
     fn a_workspace_without_a_row_inherits_the_default_budget() {
         let none = resolve_pool(None, DEFAULT);
-        let blank = resolve_pool(Some(&PoolRow { budget_mode: "enforce".into(), ..Default::default() }), DEFAULT);
+        let blank = resolve_pool(Some(&PoolRow { budget_mode: BudgetMode::Enforce, ..Default::default() }), DEFAULT);
         assert_eq!((none.daily_budget, none.monthly_budget), (10.0, 100.0));
         assert_eq!((blank.daily_budget, blank.monthly_budget), (10.0, 100.0));
         // No tenant default rate: an unset rate is unlimited either way.
@@ -920,7 +1137,7 @@ mod tests {
 
     #[test]
     fn an_explicit_zero_is_unlimited_and_a_value_wins() {
-        let row = PoolRow { daily_budget: Some(0.0), monthly_budget: Some(40.0), budget_mode: "alert_only".into(), ..Default::default() };
+        let row = PoolRow { daily_budget: Some(0.0), monthly_budget: Some(40.0), budget_mode: BudgetMode::AlertOnly, ..Default::default() };
         let pool = resolve_pool(Some(&row), DEFAULT);
         assert_eq!((pool.daily_budget, pool.monthly_budget), (0.0, 40.0));
         assert!(pool.budget_alert_only);
@@ -937,7 +1154,7 @@ mod tests {
     /// budget marked as the default's.
     #[test]
     fn provenance_is_per_metric() {
-        let row = PoolRow { requests_per_minute: Some(60), daily_budget: Some(5.0), budget_mode: "enforce".into(), ..Default::default() };
+        let row = PoolRow { requests_per_minute: Some(60), daily_budget: Some(5.0), budget_mode: BudgetMode::Enforce, ..Default::default() };
         let pool = resolve_pool(Some(&row), DEFAULT);
         let l = LimitLayer::from_config(LimitBucket::Workspace, &pool, [0.0; METERS], pool_inherits(Some(&row)), "own");
         let flags = |l: &LimitLayer| l.meters().map(|m| m.inherited);
@@ -1075,5 +1292,113 @@ mod tests {
     fn no_default_and_no_row_is_unlimited() {
         let pool = resolve_pool(None, TenantBudgetDefault::default());
         assert!(is_unlimited(&pool));
+    }
+}
+
+#[cfg(test)]
+mod limit_word_tests {
+    use super::*;
+
+    const SCOPES: [LimitScope; 3] = [LimitScope::Pool, LimitScope::MemberDefault, LimitScope::Exception];
+
+    fn rate(limit: Limit<i32>) -> LimitSet {
+        LimitSet { requests_per_minute: limit, ..unlimited() }
+    }
+
+    fn daily(limit: Limit<f64>) -> LimitSet {
+        LimitSet { daily_budget: limit, ..unlimited() }
+    }
+
+    fn unlimited() -> LimitSet {
+        LimitSet {
+            requests_per_minute: Limit::Unlimited,
+            requests_per_minute_mcp: Limit::Unlimited,
+            requests_per_minute_a2a: Limit::Unlimited,
+            tokens_per_minute: Limit::Unlimited,
+            daily_budget: Limit::Unlimited,
+            monthly_budget: Limit::Unlimited,
+            budget_mode: BudgetMode::Enforce,
+        }
+    }
+
+    #[test]
+    fn an_empty_column_inherits_only_where_something_is_above() {
+        let read = |scope: LimitScope| {
+            let l = scope.read(&LimitColumns::default());
+            (l.requests_per_minute, l.monthly_budget)
+        };
+        assert_eq!(read(LimitScope::Pool), (Limit::Unlimited, Limit::Inherit));
+        assert_eq!(read(LimitScope::MemberDefault), (Limit::Unlimited, Limit::Unlimited));
+        assert_eq!(read(LimitScope::Exception), (Limit::Inherit, Limit::Inherit));
+    }
+
+    #[test]
+    fn a_stored_zero_is_unlimited_in_every_scope() {
+        let zero = LimitColumns { requests_per_minute: Some(0), daily_budget: Some(0.0), ..Default::default() };
+        for scope in SCOPES {
+            let l = scope.read(&zero);
+            assert_eq!((l.requests_per_minute, l.daily_budget), (Limit::Unlimited, Limit::Unlimited), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_read_back_the_same() {
+        for scope in SCOPES {
+            for set in [unlimited(), rate(Limit::Value { value: 1 }), daily(Limit::Value { value: 0.01 })] {
+                assert_eq!(scope.columns(&set).map(|c| scope.read(&c)), Ok(set), "{scope:?}");
+            }
+        }
+        let inherits = LimitSet::default();
+        assert_eq!(LimitScope::Exception.columns(&inherits).map(|c| LimitScope::Exception.read(&c)), Ok(inherits));
+    }
+
+    #[test]
+    fn unlimited_over_a_default_is_stored_as_such_never_as_inherited() {
+        assert_eq!(LimitScope::Exception.columns(&unlimited()).map(|c| c.requests_per_minute), Ok(Some(0)));
+        assert_eq!(LimitScope::Pool.columns(&unlimited()).map(|c| (c.requests_per_minute, c.daily_budget)), Ok((None, Some(0.0))));
+    }
+
+    #[test]
+    fn inherit_is_refused_where_nothing_is_above() {
+        assert!(LimitScope::Pool.columns(&rate(Limit::Inherit)).is_err());
+        assert!(LimitScope::MemberDefault.columns(&rate(Limit::Inherit)).is_err());
+        assert!(LimitScope::MemberDefault.columns(&daily(Limit::Inherit)).is_err());
+        assert!(LimitScope::Pool.columns(&daily(Limit::Inherit)).is_ok());
+    }
+
+    #[test]
+    fn a_value_is_above_zero_and_finite() {
+        for scope in SCOPES {
+            for value in [0, -1] {
+                assert!(scope.columns(&rate(Limit::Value { value })).is_err(), "{scope:?} {value}");
+            }
+            // The last one is counted as 0 by the gateway, which is no budget.
+            for value in [0.0, -0.01, f64::NAN, f64::INFINITY, 1e-9] {
+                assert!(scope.columns(&daily(Limit::Value { value })).is_err(), "{scope:?} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let now = LimitSet { budget_mode: BudgetMode::AlertOnly, ..rate(Limit::Value { value: 5 }) };
+        let patch: LimitSetPatch = serde_json::from_value(serde_json::json!({ "daily_budget": { "mode": "value", "value": 2.5 } })).unwrap();
+        assert_eq!(patch.over(&now), LimitSet { daily_budget: Limit::Value { value: 2.5 }, ..now });
+    }
+
+    #[test]
+    fn a_limit_is_a_word_on_the_wire() {
+        let patch = |v: serde_json::Value| serde_json::from_value::<LimitSetPatch>(v);
+        let l = patch(serde_json::json!({ "tokens_per_minute": { "mode": "unlimited" } })).unwrap();
+        assert_eq!((l.tokens_per_minute, l.requests_per_minute), (Some(Limit::Unlimited), None));
+        assert_eq!(serde_json::to_value(Limit::Value { value: 3 }).unwrap(), serde_json::json!({ "mode": "value", "value": 3 }));
+        // A bare number, and a value without its number, say nothing.
+        assert!(patch(serde_json::json!({ "tokens_per_minute": 5 })).is_err());
+        assert!(patch(serde_json::json!({ "tokens_per_minute": { "mode": "value" } })).is_err());
+        // Nor does `null`: an absent field is how a limit stays as it is.
+        assert!(patch(serde_json::json!({ "tokens_per_minute": null })).is_err());
+        assert!(patch(serde_json::json!({ "budget_mode": null })).is_err());
+        // A whole set names every limit.
+        assert!(serde_json::from_value::<LimitSet>(serde_json::json!({ "budget_mode": "enforce" })).is_err());
     }
 }

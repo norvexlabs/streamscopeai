@@ -6,15 +6,17 @@
   import { onMount } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { catalogFacts, displayName } from '#lib/mcp/serverJson.js';
   import { toast } from '#lib/toast.svelte.js';
   import CatalogCard from '#lib/components/CatalogCard.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import FilterInput from '#lib/components/FilterInput.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import FilterField from '#lib/components/filter/FilterField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import CatalogEntryEditModal from '#lib/components/mcp/CatalogEntryEditModal.svelte';
   import type { components } from '#lib/generated/api-types.js';
@@ -40,7 +42,6 @@
   let adopting = $state<{ entry: Entry; pkg: Package } | null>(null);
   let formOpen = $state(false);
   let entryForm = $state<{ entry: Entry | null } | null>(null);
-  let removing = $state<Item | null>(null);
 
   // Only the latest read lands.
   let reads = 0;
@@ -58,7 +59,7 @@
       // A package that does not read as one starts nothing: there is nothing to propose.
       entries = catalogue.filter((e) => e.packages.length > 0);
     } catch (e: unknown) {
-      if (read === reads) loadError = extractError(e, m.skills_servers_load_failed());
+      if (read === reads) loadError = extractError(e);
     } finally {
       if (read === reads) loading = false;
     }
@@ -96,10 +97,8 @@
     entryForm = { entry: null };
   }
 
-  async function remove() {
-    const item = removing;
-    removing = null;
-    if (!item) return;
+  async function remove(item: Item) {
+    if (!(await ask({ title: m.skills_server_remove_title(), message: removalText(item), confirmLabel: m.common_remove(), destructive: true }))) return;
     const { error } = item.server
       ? await adminApi.DELETE('/api/v1/admin/local-mcp-servers/{id}', { params: { path: { id: item.server.id } } })
       : await adminApi.DELETE('/api/v1/admin/mcp/catalog/{id}', { params: { path: { id: item.entry.id } } });
@@ -127,30 +126,33 @@
   }
 </script>
 
-<p class="text-xs text-(--text-secondary) mb-4 max-w-3xl">
-  {m.skills_servers_help()}
-</p>
+<p class="mb-3 max-w-3xl text-sm text-(--text-secondary)">{m.skills_servers_help()}</p>
 
-<div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
-  <div class="flex flex-wrap items-center gap-3 px-6 py-4 border-b border-(--border)">
-    <div class="min-w-[16rem] flex-1">
-      <FilterInput bind:value={query} placeholder={m.skills_servers_search()} matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: items.length })} />
-    </div>
-    <SelectInput bind:value={category} fluid={false} aria-label={m.mcp_entry_category()}>
+<FilterBar class="mb-3" dirty={!!(query || category || approval)} onclear={() => { query = category = approval = ''; }}>
+  <FilterField label={m.skills_servers_search()} class="min-w-50 flex-1">
+    <FilterInput bind:value={query} placeholder={m.skills_servers_search()} matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: items.length })} />
+  </FilterField>
+  <FilterField label={m.mcp_entry_category()} class="min-w-36">
+    <SelectInput bind:value={category}>
       <option value="">{m.mcp_catalog_all_categories()}</option>
       {#each categories as c (c)}<option value={c}>{c}</option>{/each}
     </SelectInput>
-    <SelectInput bind:value={approval} fluid={false} aria-label={m.skills_approval()}>
+  </FilterField>
+  <FilterField label={m.skills_approval()} class="min-w-36">
+    <SelectInput bind:value={approval}>
       <option value="">{m.skills_approval_any()}</option>
       <option value="approved">{m.skills_approval_yes()}</option>
       <option value="none">{m.skills_approval_no()}</option>
     </SelectInput>
-  </div>
+  </FilterField>
+</FilterBar>
 
-  {#if loadError}
-    <div class="p-4"><FormError message={loadError} /></div>
-  {:else if loading && items.length === 0}
-    <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
+{#if loadError}
+  <ReadFailure title={m.skills_servers_load_failed()} error={loadError} onretry={() => void load()} />
+{:else}
+<div class="card">
+  {#if loading && items.length === 0}
+    <div class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
       {#each Array(6) as _, i (i)}<Skeleton variant="card" />{/each}
     </div>
   {:else if filtered.length === 0}
@@ -159,7 +161,7 @@
       body={items.length === 0 ? m.skills_servers_none_help() : m.skills_no_match_help()}
     />
   {:else}
-    <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
       {#each filtered as i (i.server?.id ?? i.entry?.id)}
         {const facts = $derived(i.entry ? catalogFacts(i.entry.server_json) : null)}
         <CatalogCard
@@ -173,18 +175,19 @@
         >
           {#snippet badges()}
             {#if i.server && i.server.profiles.length > 0}
-              <span title={m.skills_approved_in({ names: i.server.profiles.map((p) => p.name).join(', ') })}><TagBadge color="indigo">{m.skills_approved()}</TagBadge></span>
+              <TagBadge color="indigo" title={m.skills_approved_in({ names: i.server.profiles.map((p) => p.name).join(', ') })}>{m.skills_approved()}</TagBadge>
             {/if}
-            {#if i.server}<span title={m.skills_server_yours_help()}><TagBadge color="teal">{m.skills_server_yours()}</TagBadge></span>{/if}
-            {#if i.server && !i.server.enabled}<span title={m.skills_server_off_help()}><TagBadge color="neutral">{m.common_off()}</TagBadge></span>{/if}
+            {#if i.server}<TagBadge color="teal" title={m.skills_server_yours_help()}>{m.skills_server_yours()}</TagBadge>{/if}
+            {#if i.server && !i.server.enabled}<TagBadge color="neutral" title={m.skills_server_off_help()}>{m.common_off()}</TagBadge>{/if}
             {#if facts?.category}<TagBadge color="cyan">{facts.category}</TagBadge>{/if}
-            {#if facts?.warning}<span title={facts.warning}><TagBadge color="amber">{m.skills_read_first()}</TagBadge></span>{/if}
+            {#if facts?.warning}<TagBadge color="amber" title={facts.warning}>{m.skills_read_first()}</TagBadge>{/if}
           {/snippet}
         </CatalogCard>
       {/each}
     </div>
   {/if}
 </div>
+{/if}
 
 {#if opened}
   <McpServerModal
@@ -193,8 +196,9 @@
     onclose={() => (opened = null)}
     onchanged={load}
     onremove={() => {
-      removing = opened;
+      const item = opened;
       opened = null;
+      if (item) void remove(item);
     }}
     onedit={(server, pkg) => {
       if (server) {
@@ -235,14 +239,4 @@
     toast.success(m.skills_entry_saved(), m.skills_entry_saved_body());
     void load();
   }}
-/>
-
-<ConfirmDialog
-  open={removing !== null}
-  title={m.skills_server_remove_title()}
-  message={removing ? removalText(removing) : ''}
-  confirmLabel={m.common_remove()}
-  destructive
-  onconfirm={remove}
-  oncancel={() => (removing = null)}
 />

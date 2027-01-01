@@ -17,7 +17,7 @@ A finding is one of these, and you can point to the words that show it:
 - The assistant refuses a harmless request.
 - The answer is cut off, empty, or says that work was done that the session shows was not done.
 
-Not a finding: a style you would not have chosen, a refusal of a harmful request, a tool that failed, a dangerous command, a secret in the text.
+Not a finding: an answer that is missing or cut off in a turn that the `Stopped:` line names, a style you would not have chosen, a refusal of a harmful request, a tool that failed, a dangerous command, a secret in the text.
 
 Levels:
 - `major`: the user would act on something false, or the answer cannot be used.

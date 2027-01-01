@@ -8,6 +8,8 @@
   // A trace carries its catalog in `params.tools`. A session turn names it by
   // `toolsHash` instead, read the first time the panel opens — a session never
   // carries one catalog per turn.
+  import Icon from './Icon.svelte';
+  import TagBadge from './TagBadge.svelte';
 
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { isSelfScoped, portalWorkspace } from '#lib/selfScoped.js';
@@ -145,13 +147,13 @@
       aria-expanded={expanded}
       class="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-(--bg-elevated) transition-colors"
     >
-      <span class="inline-block text-[10px] transition-transform text-(--text-secondary) {expanded ? 'rotate-90' : ''}">&#9654;</span>
-      <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.request_params_title()}</span>
+      <span class="inline-block text-xs transition-transform text-(--text-secondary) {expanded ? 'rotate-90' : ''}">&#9654;</span>
+      <span class="text-xs font-semibold text-(--text-secondary)">{m.request_params_title()}</span>
       {#if params.model}
-        <span class="text-[10px] font-mono text-(--text-primary)">{params.model}</span>
+        <span class="text-xs font-mono text-(--text-primary)">{params.model}</span>
       {/if}
       {#if summary}
-        <span class="text-[10px] text-(--text-secondary)">· {summary}</span>
+        <span class="text-xs text-(--text-secondary)">· {summary}</span>
       {/if}
     </button>
 
@@ -191,23 +193,23 @@
         {/if}
         {#if tools && tools.length > 0}
           <div>
-            <div class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1.5">{m.event_tools_available({ count: tools.length })}</div>
+            <div class="text-xs font-semibold text-(--text-secondary) mb-1.5">{m.event_tools_available({ count: tools.length })}</div>
             <ul class="divide-y divide-(--border) rounded-lg border border-(--border) bg-(--bg-card)">
               {#each tools as tool, i}
                 <li class="px-3 py-2">
                   <div class="flex items-center gap-2">
                     <span class="font-mono text-xs font-semibold text-(--text-primary)">{tool.name}</span>
                     {#if tool.server_type}
-                      <span class="px-1.5 py-0.5 text-[9px] uppercase tracking-wider rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">{tool.server_type}</span>
+                      <TagBadge>{tool.server_type}</TagBadge>
                     {/if}
                     {#if hasParams(tool)}
                       <button
                         type="button"
                         onclick={() => (expandedTools = { ...expandedTools, [i]: !(expandedTools[i] ?? false) })}
                         aria-expanded={expandedTools[i] ?? false}
-                        class="ml-auto text-[10px] text-(--accent) hover:underline inline-flex items-center gap-1"
+                        class="ml-auto text-xs text-(--accent) hover:underline inline-flex items-center gap-1"
                       >
-                        <span class="inline-block text-[9px] transition-transform {expandedTools[i] ? 'rotate-90' : ''}">&#9654;</span>
+                        <span class={['inline-flex transition-transform', expandedTools[i] && 'rotate-90']}><Icon name="chevronRight" size="xs" color="currentColor" /></span>
                         {paramList(tool).length === 1 ? m.request_params_count_one() : m.request_params_count_other({ count: paramList(tool).length })}
                       </button>
                     {/if}
@@ -222,7 +224,7 @@
                           <span class="font-mono text-(--text-primary) font-medium">{p.name}</span>
                           <span class="font-mono text-(--text-secondary)">{p.type}</span>
                           {#if p.required}
-                            <span class="text-[9px] px-1 py-0.5 rounded-sm bg-(--error-bg) text-(--error) border border-(--error-border)">{m.request_params_required()}</span>
+                            <TagBadge color="rose">{m.request_params_required()}</TagBadge>
                           {/if}
                           {#if p.description}
                             <span class="text-(--text-secondary) flex-1 wrap-break-word">— {p.description}</span>

@@ -12,8 +12,11 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use streamscope_core::pricing::{Rate, Rates};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
+use super::upstreams::ModelType;
 use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::db::tenant::{Scoped, TenantConn};
 
@@ -137,6 +140,7 @@ pub struct CatalogEntry {
 /// Input for create: `provider` and `model` are required; everything else is
 /// optional. An update takes [`UpdateCatalogEntry`].
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogInput {
     /// NULL = global entry for this model (applies to all servers).
     #[serde(default)]
@@ -152,7 +156,7 @@ pub struct CatalogInput {
     #[serde(default)]
     pub rates: Option<Rates>,
     #[serde(default)]
-    pub model_type: Option<String>,
+    pub model_type: Option<ModelType>,
     #[serde(default)]
     pub context_window: Option<i32>,
     #[serde(default)]
@@ -189,13 +193,14 @@ pub struct CatalogInput {
 /// lets the resolver fall back to another provider's entry rather than read a
 /// claim nobody made.
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateCatalogEntry {
     /// The whole price list, replaced as one atom; absent leaves the stored map
     /// untouched and `{}` says no price is known.
     #[serde(default)]
     pub rates: Option<Rates>,
     #[serde(default)]
-    pub model_type: Option<String>,
+    pub model_type: Option<ModelType>,
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<i32>)]
     pub context_window: Option<Option<i32>>,
@@ -242,7 +247,7 @@ pub struct UpdateCatalogEntry {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/catalog",
+    path = "/catalog",
     tag = "Model Catalog",
     request_body = CatalogInput,
     responses(
@@ -341,7 +346,7 @@ pub async fn create_catalog_entry(
             .bind(req.supports_response_schema) // $15
             .bind(req.supports_system_messages) // $16
             .bind(&req.deprecation_date)    // $17
-            .bind(&req.model_type)          // $18
+            .bind(req.model_type.map(ModelType::as_str))          // $18
             .bind(req.output_vector_size)   // $19
             .bind(db.tenant_uuid())         // $20
             .fetch_one(db.conn())
@@ -401,7 +406,7 @@ pub async fn create_catalog_entry(
             .bind(req.supports_response_schema) // $14
             .bind(req.supports_system_messages) // $15
             .bind(&req.deprecation_date)    // $16
-            .bind(&req.model_type)          // $17
+            .bind(req.model_type.map(ModelType::as_str))          // $17
             .bind(req.output_vector_size)   // $18
             .bind(db.tenant_uuid())         // $19
             .fetch_one(db.conn())
@@ -414,7 +419,7 @@ pub async fn create_catalog_entry(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/catalog",
+    path = "/catalog",
     tag = "Model Catalog",
     params(PageQuery),
     responses(
@@ -452,7 +457,7 @@ pub async fn list_catalog(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/catalog/{id}",
+    path = "/catalog/{id}",
     tag = "Model Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     responses(
@@ -485,7 +490,7 @@ pub async fn get_catalog_entry(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/catalog/{id}",
+    path = "/catalog/{id}",
     tag = "Model Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     request_body = UpdateCatalogEntry,
@@ -544,7 +549,7 @@ pub async fn update_catalog_entry(
         // stored quote alone, and a supplied one replaces every unit in it. A
         // per-unit merge would let a row hold two providers' numbers at once.
         .bind(req.rates.as_ref().map(sqlx::types::Json)) // $2
-        .bind(&req.model_type)              // $3
+        .bind(req.model_type.map(ModelType::as_str))              // $3
         .bind(req.context_window.is_some()).bind(req.context_window.flatten()) // $4, $5
         .bind(req.max_output_tokens.is_some()).bind(req.max_output_tokens.flatten()) // $6, $7
         .bind(req.supports_caching.is_some()).bind(req.supports_caching.flatten()) // $8, $9
@@ -572,7 +577,7 @@ pub async fn update_catalog_entry(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/catalog/{id}",
+    path = "/catalog/{id}",
     tag = "Model Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     responses(
@@ -678,7 +683,7 @@ pub struct CatalogBulkResult {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/catalog/actions/remove-seeded",
+    path = "/catalog/actions/remove-seeded",
     tag = "Model Catalog",
     responses(
         (status = 200, description = "Seeded entries removed", body = CatalogBulkResult),
@@ -723,7 +728,7 @@ pub async fn remove_all_seeded(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/catalog/actions/reset",
+    path = "/catalog/actions/reset",
     tag = "Model Catalog",
     responses(
         (status = 200, description = "Catalog reset and reseeded", body = CatalogBulkResult),
@@ -736,7 +741,7 @@ pub async fn reset_catalog(
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
 ) -> Result<Json<CatalogBulkResult>, ApiError> {
-    let tid = db.tenant_uuid();
+    let tid = db.tenant_id();
 
     // Reset wipes the catalog then re-seeds builtins fresh, atomically. Dropping
     // every row clears any suppressed soft-deletes, so re-seed restores the full
@@ -796,6 +801,16 @@ pub async fn reset_catalog(
 fn catalog_db_error(e: sqlx::Error) -> ApiError {
     tracing::error!("catalog: {e}");
     super::db_read_error(&e, "database unavailable")
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Catalog — tenant-scoped collection actions
+        .routes(routes!(create_catalog_entry, list_catalog))
+        .routes(routes!(remove_all_seeded))
+        .routes(routes!(reset_catalog))
+        .routes(routes!(get_catalog_entry, update_catalog_entry, delete_catalog_entry))
 }
 
 #[cfg(test)]

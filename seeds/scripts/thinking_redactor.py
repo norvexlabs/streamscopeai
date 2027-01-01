@@ -3,7 +3,6 @@
 # phase = "response"
 # scope = "thinking"
 # priority = 50
-# enabled = false
 # app_filter = "!streamscope-agent"
 
 def transform(ctx):

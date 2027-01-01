@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use streamscope_core::ids::{KeyId, UserId};
 use streamscope_mcp_auth::jwt::new_jti;
 use streamscope_mcp_auth::metadata::AuthorizationServerMetadata;
 use streamscope_mcp_auth::{verify_s256_challenge, Keyring, SURFACE_CLI, TOKEN_ISSUER};
@@ -40,7 +41,7 @@ use super::admin_auth::keyring;
 use super::oauth_common::{
     authorization_error_redirect, authorization_redirect, decode_refresh_jwt, encode_refresh_jwt,
     generate_authorization_code, surface_issuer, OauthSurface,
-    require_tenant_portal_session, credential_ok, resolve_tenant_id, retire_chain_on_reuse,
+    require_tenant_portal_session, credential_ok, resolve_tenant_id,
     token_ok,
     validate_loopback_redirect_uri, AuthorizeApproveResponse, AuthorizeRejection, CredentialReply,
     TokenReply, TokenRequest, TokenResponse,
@@ -49,8 +50,8 @@ use super::oauth_common::{
 };
 use super::oauth_error::{OauthError, OauthErrorCode, OauthErrorResponse, OauthForm};
 use super::portal_auth::{PortalClaims, SCOPE_PROVISION};
-use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
+use crate::db::tenant::{Locked, Scoped, TenantConn, TenantId, TxLock};
 use crate::AdminState;
 
 /// The single, well-known public client id of the `ssai` CLI. First
@@ -426,7 +427,7 @@ pub async fn cli_authorize_approve(
         };
     }
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli authorize_approve: tdb: {e}");
@@ -449,7 +450,7 @@ pub async fn cli_authorize_approve(
            VALUES ($1, $2, 'cli', $3, $4, $5, $6, $7, $8, $9)"#,
     )
     .bind(&code)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(CLI_CLIENT_ID)
     .bind(portal.user_id)
     .bind(&device_name)
@@ -541,7 +542,7 @@ pub async fn cli_device_authorization(
     )
     .await?;
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli device_authorization: tdb: {e}");
@@ -563,7 +564,7 @@ pub async fn cli_device_authorization(
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
         )
         .bind(&device_code)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(&user_code)
         .bind(CLI_CLIENT_ID)
         .bind(SCOPE_PROVISION)
@@ -656,7 +657,7 @@ pub async fn cli_device_preview(
     let (portal, tenant_id) =
         require_tenant_portal_session(&state.db, &tenant_slug, &headers).await?;
     let user_code = pending_user_code(&body.user_code)?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli device preview: tdb: {e}");
@@ -671,7 +672,7 @@ pub async fn cli_device_preview(
             WHERE tenant_id = $1 AND user_code = $2
               AND status = 'pending' AND expires_at > NOW()"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&user_code)
     .fetch_optional(db.conn())
     .await
@@ -703,7 +704,7 @@ async fn decide_device_code(
     let (portal, tenant_id) =
         require_tenant_portal_session(&state.db, tenant_slug, headers).await?;
     let user_code = pending_user_code(raw_user_code)?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli device decide: tdb: {e}");
@@ -731,7 +732,7 @@ async fn decide_device_code(
     )
     .bind(status)
     .bind(approved_user_id)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&user_code)
     .fetch_optional(&mut *tx)
     .await
@@ -889,7 +890,7 @@ async fn cli_token_device_code(
             .code(ApiErrorCode::OauthInvalidGrant));
     }
     let tenant_id = resolve_tenant_id(&state.db, &tenant_slug).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli device token: tdb: {e}");
@@ -920,7 +921,7 @@ async fn cli_token_device_code(
             WHERE device_code = $1 AND tenant_id = $2"#,
     )
     .bind(&device_code)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -1003,7 +1004,7 @@ async fn cli_token_device_code(
     let pair = mint_cli_token_pair(
         &mut tx,
         tenant_id,
-        user_id,
+        UserId::new(user_id),
         &email,
         row.device_name.as_deref(),
         // A fresh login is a new machine as far as revocation is concerned.
@@ -1039,7 +1040,7 @@ async fn cli_token_authorization_code(
             .code(ApiErrorCode::OauthInvalidGrant));
     }
     let tenant_id = resolve_tenant_id(&state.db, &tenant_slug).await?;
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli token: tdb: {e}");
@@ -1124,7 +1125,7 @@ async fn cli_token_authorization_code(
     let pair = mint_cli_token_pair(
         &mut tx,
         tenant_id,
-        row.user_id,
+        UserId::new(row.user_id),
         &email,
         row.device_name.as_deref(),
         // A fresh login is a new machine as far as revocation is concerned.
@@ -1166,7 +1167,7 @@ async fn cli_token_refresh(
     }
 
     let url_tenant_id = resolve_tenant_id(&state.db, &tenant_slug).await?;
-    let token_tenant_id = Uuid::parse_str(&claims.tenant_id).map_err(|_| {
+    let token_tenant_id = Uuid::parse_str(&claims.tenant_id).map(TenantId::from_credential).map_err(|_| {
         ApiError::bad_request("invalid refresh token").code(ApiErrorCode::OauthInvalidGrant)
     })?;
     if token_tenant_id != url_tenant_id {
@@ -1175,7 +1176,7 @@ async fn cli_token_refresh(
                 .code(ApiErrorCode::OauthInvalidGrant),
         );
     }
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_credential(token_tenant_id))
+    let mut db = TenantConn::acquire(&state.db, token_tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("cli refresh: tdb: {e}");
@@ -1221,9 +1222,9 @@ async fn cli_token_refresh(
                 .code(ApiErrorCode::OauthInvalidGrant),
         );
     };
-    lock_login_chain(&mut tx, login_chain, "cli refresh").await?;
+    let mut login = tx.lock(LoginChain { id: login_chain, doing: "cli refresh" }).await?;
     if let Some(subject) = subject {
-        lock_subject(&mut tx, subject).await?;
+        lock_subject(&mut login, subject).await?;
     }
 
     // Authoritative, and now race-free: an operator revoke that committed while
@@ -1238,7 +1239,7 @@ async fn cli_token_refresh(
             RETURNING user_id, device_name"#,
     )
     .bind(presented_jti)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *login)
     .await
     .map_err(|e| {
         tracing::error!("cli refresh: revoke old jti: {e}");
@@ -1249,8 +1250,8 @@ async fn cli_token_refresh(
         // so this is not an unknown token. Either it expired, or it already
         // rotated and a second holder is presenting it. Only the latter is
         // evidence of theft, and only the latter costs the device its chain.
-        if retire_chain_on_reuse(&mut tx, token_tenant_id, presented_jti, SURFACE_CLI).await? {
-            revoke_replayed_keys(&mut tx, login_chain, presented_jti).await?;
+        if login.retire_on_reuse(token_tenant_id, presented_jti, SURFACE_CLI).await? {
+            login.revoke_replayed_keys(presented_jti).await?;
         }
         // Commit before returning the error. The retirement is a write inside
         // this transaction, and returning `Err` drops the transaction — which
@@ -1291,7 +1292,7 @@ async fn cli_token_refresh(
     let pair = mint_cli_token_pair(
         &mut tx,
         token_tenant_id,
-        user_id,
+        UserId::new(user_id),
         &email,
         device_name.as_deref(),
         // A rotation is the SAME machine — carry its chain so an operator
@@ -1306,26 +1307,32 @@ async fn cli_token_refresh(
     Ok(Json(pair))
 }
 
-/// Take the per-chain lock that makes a rotation and an operator revoke
-/// mutually exclusive. Transaction-scoped, so it releases on commit or rollback
-/// with nothing to remember to unlock.
+/// The per-chain lock that makes a rotation and an operator revoke mutually
+/// exclusive, held until the transaction ends.
 ///
-/// Both writers MUST take it, and both MUST re-read the rows they act on
-/// afterwards — the lock orders them, it does not make a stale read fresh.
-pub(crate) async fn lock_login_chain(
-    tx: &mut Scoped,
-    login_chain: Uuid,
-    context: &str,
-) -> Result<(), ApiError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
-        .bind(login_chain)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("{context}: lock login chain: {e}");
-            ApiError::internal("failed to lock the CLI session")
-        })?;
-    Ok(())
+/// What ends a sign-in is a method of `Locked<'_, LoginChain>`. A rotation takes it
+/// too, and re-reads the rows it acts on afterwards: the lock orders the two, it
+/// does not make a stale read fresh.
+pub(crate) struct LoginChain {
+    pub id: Uuid,
+    /// What it is taken for, in the log.
+    pub doing: &'static str,
+}
+
+impl TxLock for LoginChain {
+    type Read = ();
+
+    async fn take(&self, conn: &mut Scoped) -> Result<(), ApiError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
+            .bind(self.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("{}: lock login chain: {e}", self.doing);
+                ApiError::internal("failed to lock the CLI session")
+            })?;
+        Ok(())
+    }
 }
 
 /// How long after its rotation an old refresh token may come back without it
@@ -1347,147 +1354,166 @@ enum Replay {
     AllKeys,
 }
 
-async fn replay_of(conn: &mut Scoped, login_chain: Uuid, jti: Uuid) -> Result<Replay, ApiError> {
-    let row: Option<(chrono::DateTime<Utc>, bool)> = sqlx::query_as(
-        "SELECT presented.revoked_at, \
-                presented.revoked_at < NOW() - make_interval(secs => $3) \
-                AND EXISTS (SELECT 1 FROM oauth_issued_tokens used \
-                             WHERE used.login_chain = $1 AND used.issued_at > presented.issued_at \
-                               AND (used.last_used_at IS NOT NULL \
-                                    OR EXISTS (SELECT 1 FROM oauth_issued_tokens next \
-                                                WHERE next.login_chain = $1 AND next.issued_at > used.issued_at))) \
-           FROM oauth_issued_tokens presented \
-          WHERE presented.jti = $2 AND presented.login_chain = $1 AND presented.revoked_at IS NOT NULL \
-            AND EXISTS (SELECT 1 FROM oauth_issued_tokens later \
-                         WHERE later.login_chain = $1 AND later.issued_at > presented.issued_at)",
-    )
-    .bind(login_chain)
-    .bind(jti)
-    .bind(CONCURRENT_REFRESH_GRACE_SECS as f64)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("cli refresh: rotation probe: {e}");
-        ApiError::internal("failed to check refresh token")
-    })?;
-    Ok(match row {
-        None => Replay::No,
-        Some((_, true)) => Replay::AllKeys,
-        Some((replaced_at, false)) => Replay::KeysSince(replaced_at),
-    })
-}
+impl Locked<'_, LoginChain> {
+    /// [`lock_subject`] for the user the login belongs to. Every writer of a sign-in
+    /// takes the chain, then the user, then the token and key rows; deleting a user
+    /// starts at the user's row.
+    pub(crate) async fn lock_subject(&mut self) -> Result<(), ApiError> {
+        let user: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM oauth_issued_tokens WHERE login_chain = $1 AND user_id IS NOT NULL LIMIT 1",
+        )
+        .bind(self.held().id)
+        .fetch_optional(&mut **self)
+        .await
+        .map_err(|e| {
+            tracing::error!("cli login: resolve subject: {e}");
+            ApiError::internal("failed to read the CLI session")
+        })?;
+        match user {
+            Some(user) => lock_subject(self, user).await,
+            None => Ok(()),
+        }
+    }
 
-/// Revoke what [`replay_of`] says goes.
-async fn revoke_replayed_keys(conn: &mut Scoped, login_chain: Uuid, jti: Uuid) -> Result<(), ApiError> {
-    let since = match replay_of(conn, login_chain, jti).await? {
-        Replay::No => return Ok(()),
-        Replay::KeysSince(at) => Some(at),
-        Replay::AllKeys => None,
-    };
-    let keys = revoke_login_keys(conn, login_chain, since).await?;
-    tracing::warn!(login_chain = %login_chain, keys, "a replaced CLI refresh token came back: revoked the login's keys");
-    Ok(())
-}
-
-/// Revoke every working gateway key the login's CLI made (`since` a time, if given). The caller holds the
-/// chain's lock ([`hold_live_login`]) and has retired its tokens, so no key can
-/// be made after this has looked.
-async fn revoke_login_keys(
-    conn: &mut Scoped,
-    login_chain: Uuid,
-    since: Option<chrono::DateTime<Utc>>,
-) -> Result<u64, ApiError> {
-    sqlx::query(
-        "UPDATE api_keys SET revoked_at = NOW() \
-          WHERE cli_login_chain = $1 AND revoked_at IS NULL AND ($2::timestamptz IS NULL OR created_at >= $2)",
-    )
-        .bind(login_chain)
-        .bind(since)
-        .execute(&mut *conn)
+    /// End the login's tokens of `surface` that still work, naming the administrator
+    /// who did it, if one. Answers how many.
+    pub(super) async fn retire_tokens(&mut self, surface: &'static str, by: Option<Uuid>) -> sqlx::Result<u64> {
+        sqlx::query(
+            "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = COALESCE($3, revoked_by_user_id) \
+              WHERE login_chain = $1 AND surface = $2 AND revoked_at IS NULL",
+        )
+        .bind(self.held().id)
+        .bind(surface)
+        .bind(by)
+        .execute(&mut **self)
         .await
         .map(|done| done.rows_affected())
-        .map_err(|e| {
-            tracing::error!("revoke the keys of a cli login: {e}");
-            ApiError::internal("failed to revoke the device's keys")
-        })
-}
-
-/// Hold the login's chain lock until the transaction ends and refuse a login
-/// that is no longer live. Every key a CLI makes is written under it: the check
-/// in `portal_auth` ran before the transaction, so without this a key could land
-/// just after the device was revoked and outlive it. `tx` is the transaction the
-/// key is written in: on a bare connection the lock would end with the statement.
-pub(crate) async fn hold_live_login(
-    tx: &mut Scoped,
-    login: &super::portal_auth::CliLogin,
-) -> Result<(), ApiError> {
-    lock_login_chain(tx, login.chain, "cli key").await?;
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM oauth_issued_tokens \
-                         WHERE login_chain = $1 AND surface = 'cli' \
-                           AND revoked_at IS NULL AND expires_at > NOW())",
-    )
-    .bind(login.chain)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("cli key: login check: {e}");
-        ApiError::internal("failed to check the CLI session")
-    })?;
-    if !live {
-        return Err(super::rejected_credential());
     }
-    Ok(())
+
+    /// Revoke every working gateway key the login's CLI made (`since` a time, if given).
+    /// A key is made under the same lock and only while the sign-in is live
+    /// ([`LiveLogin`]), so with its tokens retired no key follows this look.
+    pub(super) async fn revoke_keys(
+        &mut self,
+        since: Option<chrono::DateTime<Utc>>,
+    ) -> Result<u64, ApiError> {
+        sqlx::query(
+            "UPDATE api_keys SET revoked_at = NOW() \
+              WHERE cli_login_chain = $1 AND revoked_at IS NULL AND ($2::timestamptz IS NULL OR created_at >= $2)",
+        )
+            .bind(self.held().id)
+            .bind(since)
+            .execute(&mut **self)
+            .await
+            .map(|done| done.rows_affected())
+            .map_err(|e| {
+                tracing::error!("revoke the keys of a cli login: {e}");
+                ApiError::internal("failed to revoke the device's keys")
+            })
+    }
+
+    async fn replay_of(&mut self, jti: Uuid) -> Result<Replay, ApiError> {
+        let row: Option<(chrono::DateTime<Utc>, bool)> = sqlx::query_as(
+            "SELECT presented.revoked_at, \
+                    presented.revoked_at < NOW() - make_interval(secs => $3) \
+                    AND EXISTS (SELECT 1 FROM oauth_issued_tokens used \
+                                 WHERE used.login_chain = $1 AND used.issued_at > presented.issued_at \
+                                   AND (used.last_used_at IS NOT NULL \
+                                        OR EXISTS (SELECT 1 FROM oauth_issued_tokens next \
+                                                    WHERE next.login_chain = $1 AND next.issued_at > used.issued_at))) \
+               FROM oauth_issued_tokens presented \
+              WHERE presented.jti = $2 AND presented.login_chain = $1 AND presented.revoked_at IS NOT NULL \
+                AND EXISTS (SELECT 1 FROM oauth_issued_tokens later \
+                             WHERE later.login_chain = $1 AND later.issued_at > presented.issued_at)",
+        )
+        .bind(self.held().id)
+        .bind(jti)
+        .bind(CONCURRENT_REFRESH_GRACE_SECS as f64)
+        .fetch_optional(&mut **self)
+        .await
+        .map_err(|e| {
+            tracing::error!("cli refresh: rotation probe: {e}");
+            ApiError::internal("failed to check refresh token")
+        })?;
+        Ok(match row {
+            None => Replay::No,
+            Some((_, true)) => Replay::AllKeys,
+            Some((replaced_at, false)) => Replay::KeysSince(replaced_at),
+        })
+    }
+
+    /// Revoke what [`Self::replay_of`] says goes.
+    async fn revoke_replayed_keys(&mut self, jti: Uuid) -> Result<(), ApiError> {
+        let since = match self.replay_of(jti).await? {
+            Replay::No => return Ok(()),
+            Replay::KeysSince(at) => Some(at),
+            Replay::AllKeys => None,
+        };
+        let keys = self.revoke_keys(since).await?;
+        tracing::warn!(login_chain = %self.held().id, keys, "a replaced CLI refresh token came back: revoked the login's keys");
+        Ok(())
+    }
 }
 
-/// Tie `key_id` to the sign-in of the device that holds it: a device that
-/// signed in again would otherwise keep keys no revocation of it reaches. Only
-/// from a sign-in that is over: one device's key reused on another still goes
-/// when the first is revoked. Refuses a login that is no longer live.
-pub(crate) async fn key_follows_login(
-    tx: &mut Scoped,
-    tenant_id: Uuid,
-    key_id: Uuid,
-    login: &super::portal_auth::CliLogin,
-) -> Result<(), ApiError> {
-    hold_live_login(tx, login).await?;
-    sqlx::query(
-        "UPDATE api_keys SET cli_login_chain = $3, cli_device_name = $4 \
-          WHERE tenant_id = $1 AND id = $2 AND cli_login_chain IS DISTINCT FROM $3 \
-            AND NOT EXISTS (SELECT 1 FROM oauth_issued_tokens t \
-                             WHERE t.login_chain = api_keys.cli_login_chain AND t.surface = 'cli' \
-                               AND t.revoked_at IS NULL AND t.expires_at > NOW())",
-    )
-    .bind(tenant_id)
-    .bind(key_id)
-    .bind(login.chain)
-    .bind(login.device_name.as_deref())
-    .execute(&mut *tx)
-    .await
-    .map(drop)
-    .map_err(|e| {
-        tracing::error!("link a key to its cli login: {e}");
-        ApiError::internal("failed to link the key to this sign-in")
-    })
+/// The lock of a sign-in that is live, as a key made by its CLI needs: refused
+/// once the sign-in is over. Every key a CLI makes is written under it: the check
+/// in `portal_auth` ran before the transaction, so without this a key could land
+/// just after the device was revoked and outlive it.
+pub(crate) struct LiveLogin<'a>(pub &'a super::portal_auth::CliLogin);
+
+impl TxLock for LiveLogin<'_> {
+    type Read = ();
+
+    async fn take(&self, conn: &mut Scoped) -> Result<(), ApiError> {
+        LoginChain { id: self.0.chain, doing: "cli key" }.take(&mut *conn).await?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oauth_issued_tokens \
+                             WHERE login_chain = $1 AND surface = 'cli' \
+                               AND revoked_at IS NULL AND expires_at > NOW())",
+        )
+        .bind(self.0.chain)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("cli key: login check: {e}");
+            ApiError::internal("failed to check the CLI session")
+        })?;
+        if !live {
+            return Err(super::rejected_credential());
+        }
+        Ok(())
+    }
 }
 
-/// [`lock_subject`] for the user a login belongs to. Every writer of a sign-in
-/// takes the chain, then the user, then the token and key rows; deleting a user
-/// starts at the user's row.
-pub(crate) async fn lock_chain_subject(conn: &mut Scoped, login_chain: Uuid) -> Result<(), ApiError> {
-    let user: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM oauth_issued_tokens WHERE login_chain = $1 AND user_id IS NOT NULL LIMIT 1",
-    )
-    .bind(login_chain)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| {
-        tracing::error!("cli login: resolve subject: {e}");
-        ApiError::internal("failed to read the CLI session")
-    })?;
-    match user {
-        Some(user) => lock_subject(conn, user).await,
-        None => Ok(()),
+impl Locked<'_, LiveLogin<'_>> {
+    /// Tie `key_id` to the sign-in of the device that holds it: a device that
+    /// signed in again would otherwise keep keys no revocation of it reaches. Only
+    /// from a sign-in that is over: one device's key reused on another still goes
+    /// when the first is revoked.
+    pub(crate) async fn adopt_key(
+        &mut self,
+        tenant_id: TenantId,
+        key_id: KeyId,
+    ) -> Result<(), ApiError> {
+        let login = self.held().0;
+        sqlx::query(
+            "UPDATE api_keys SET cli_login_chain = $3, cli_device_name = $4 \
+              WHERE tenant_id = $1 AND id = $2 AND cli_login_chain IS DISTINCT FROM $3 \
+                AND NOT EXISTS (SELECT 1 FROM oauth_issued_tokens t \
+                                 WHERE t.login_chain = api_keys.cli_login_chain AND t.surface = 'cli' \
+                                   AND t.revoked_at IS NULL AND t.expires_at > NOW())",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(key_id.uuid())
+        .bind(login.chain)
+        .bind(login.device_name.as_deref())
+        .execute(&mut **self)
+        .await
+        .map(drop)
+        .map_err(|e| {
+            tracing::error!("link a key to its cli login: {e}");
+            ApiError::internal("failed to link the key to this sign-in")
+        })
     }
 }
 
@@ -1539,8 +1565,8 @@ async fn require_active_user(
 /// one thing, so a new call site must decide deliberately which it is.
 async fn mint_cli_token_pair(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    user_id: UserId,
     email: &str,
     device_name: Option<&str>,
     login_chain: Uuid,
@@ -1620,8 +1646,8 @@ async fn mint_cli_token_pair(
     )
     .bind(access_jti_uuid)
     .bind(refresh_jti_uuid)
-    .bind(tenant_id)
-    .bind(user_id)
+    .bind(tenant_id.as_uuid())
+    .bind(user_id.uuid())
     .bind(CLI_CLIENT_ID)
     .bind(device_name)
     .bind(SCOPE_PROVISION)
@@ -1704,7 +1730,7 @@ pub async fn cli_revoke_endpoint(
     let Ok(url_tenant_id) = resolve_tenant_id(&state.db, &tenant_slug).await else {
         return done;
     };
-    let Ok(token_tenant_id) = Uuid::parse_str(&claims.tenant_id) else {
+    let Ok(token_tenant_id) = Uuid::parse_str(&claims.tenant_id).map(TenantId::from_credential) else {
         return done;
     };
     if token_tenant_id != url_tenant_id {
@@ -1713,7 +1739,7 @@ pub async fn cli_revoke_endpoint(
     let Ok(jti) = Uuid::parse_str(&claims.jti) else {
         return done;
     };
-    let Ok(mut db) = TenantConn::acquire(&state.db, TenantId::from_credential(token_tenant_id)).await else {
+    let Ok(mut db) = TenantConn::acquire(&state.db, token_tenant_id).await else {
         tracing::error!("cli revoke: failed to acquire tenant connection");
         return Err(OauthError::server_error("failed to revoke token"));
     };
@@ -1733,257 +1759,12 @@ pub async fn cli_revoke_endpoint(
     };
     // The chain, not the token: if a copy was refreshed first, this device holds
     // an old token, and only ending the chain ends the copy.
-    lock_login_chain(&mut tx, chain, "cli revoke").await?;
-    lock_chain_subject(&mut tx, chain).await?;
-    revoke_replayed_keys(&mut tx, chain, jti).await?;
-    sqlx::query("UPDATE oauth_issued_tokens SET revoked_at = NOW() WHERE login_chain = $1 AND surface = 'cli' AND revoked_at IS NULL")
-        .bind(chain)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
+    let mut login = tx.lock(LoginChain { id: chain, doing: "cli revoke" }).await?;
+    login.lock_subject().await?;
+    login.revoke_replayed_keys(jti).await?;
+    login.retire_tokens(SURFACE_CLI, None).await.map_err(failed)?;
     tx.commit().await.map_err(failed)?;
     done
-}
-
-// ---------------------------------------------------------------------------
-// Admin surface — CLI device sessions
-// ---------------------------------------------------------------------------
-//
-// A `ssai login` mints one long-lived credential per machine. Revoking a
-// single lost device needs the operator to be able to SEE it first: the
-// MCP-shaped issued-tokens view deliberately excludes `surface = 'cli'` rows
-// (they carry no virtual server or audience to render), so without this surface
-// the only lever is disabling the whole user account.
-
-/// One `ssai login` — the machine, not the token.
-///
-/// A login is a **chain** of token rows: each pair is access + refresh, and
-/// every refresh rotation retires the pair and mints another onto the same
-/// chain. This row aggregates one chain, which is why its id is the chain and
-/// not a jti — the operator revokes a machine, and the tokens are an
-/// implementation detail of how that machine holds its access.
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
-pub struct CliSessionRow {
-    /// The login chain. Also the revoke handle.
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub user_email: String,
-    pub user_display_name: Option<String>,
-    /// Self-reported by the CLI at login (device-grant logins name the host).
-    /// Absent for a login that reported none — never treat it as an identifier.
-    pub device_name: Option<String>,
-    pub scope: String,
-    /// When the machine signed in.
-    pub signed_in_at: chrono::DateTime<Utc>,
-    /// When the sign-in ends if the machine does not use it: every refresh
-    /// moves it 30 days ahead.
-    pub expires_at: chrono::DateTime<Utc>,
-    /// Gateway keys this machine made that still work. Revoking the machine
-    /// revokes them too, unless asked to keep them.
-    pub live_keys: i64,
-    /// When the machine was deliberately cut off — by an operator here, or by
-    /// its own `ssai logout`. Read from the chain's NEWEST generation,
-    /// never from "some row is revoked": rotation revokes the generation it
-    /// replaces, so the latter would report every rotated-then-expired chain as
-    /// revoked, stamped with the time of a rotation.
-    pub revoked_at: Option<chrono::DateTime<Utc>>,
-    /// When the machine last called, across the whole chain — a rotation mints
-    /// a new generation, but the last call belongs to the machine rather than
-    /// to whichever generation was holding its access at the time.
-    ///
-    /// `None` means it has not called yet. It is stamped at
-    /// roughly one write a minute, so read it as "active around then", never
-    /// as an exact last-request time.
-    pub last_used_at: Option<chrono::DateTime<Utc>>,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct CliSessionListQuery {
-    /// Restrict to one user's devices.
-    pub user_id: Option<Uuid>,
-    /// Lifecycle filter. Defaults to `active`.
-    pub status: Option<super::mcp_oauth::TokenStatusFilter>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/admin/cli/sessions",
-    tag = "CLI",
-    params(CliSessionListQuery),
-    responses(
-        (status = 200, description = "CLI device sessions (paginated)", body = OffsetPage<CliSessionRow>),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_cli_sessions(
-    mut db: TenantConn,
-    axum::extract::Query(query): axum::extract::Query<CliSessionListQuery>,
-) -> Result<Json<OffsetPage<CliSessionRow>>, ApiError> {
-    use super::mcp_oauth::TokenStatusFilter;
-
-    let (limit, offset) = PageQuery {
-        limit: query.limit,
-        offset: query.offset,
-    }
-    .resolve();
-
-    // Every fragment spliced here is a compile-time literal; the user filter and
-    // the page bounds are bound. The optional filter rides a nullable bind
-    // rather than a conditional clause so the statement stays one constant.
-    //
-    // Status is a property of the CHAIN, and specifically of its NEWEST
-    // generation — never of "does any row carry a revoked_at". Rotation stamps
-    // `revoked_at` on the pair it replaces, so a chain that rotated normally and
-    // then simply expired is full of revoked rows while nobody ever revoked it;
-    // counting those would report a revocation that did not happen, at the
-    // timestamp of a rotation. The newest generation tells the three cases
-    // apart cleanly: rotation always leaves it unrevoked, a deliberate revoke
-    // (operator or `ssai logout`) always kills it, and natural expiry
-    // leaves it unrevoked but past `expires_at`.
-    //
-    // Picking that generation needs a TOTAL order. A rotation inserts both of a
-    // generation's rows in one statement, so they share `issued_at`, and
-    // `expires_at` separates them (refresh outlives access) — but neither alone
-    // is total, and `ARRAY_AGG` over a tie returns an arbitrary row, which makes
-    // the status non-deterministic rather than merely imprecise. `jti` breaks any
-    // remaining tie so the same chain always classifies the same way.
-    const NEWEST_FIRST: &str = "ORDER BY t.issued_at DESC, t.expires_at DESC, t.jti DESC";
-    let newest_revoked_at = format!("(ARRAY_AGG(t.revoked_at {NEWEST_FIRST}))[1]");
-    let status_predicate = match query.status.unwrap_or_default() {
-        TokenStatusFilter::Active => {
-            " HAVING (ARRAY_AGG(t.revoked_at ORDER BY t.issued_at DESC, t.expires_at DESC, t.jti DESC))[1] IS NULL \
-                 AND MAX(t.expires_at) > NOW()"
-        }
-        TokenStatusFilter::Revoked => {
-            " HAVING (ARRAY_AGG(t.revoked_at ORDER BY t.issued_at DESC, t.expires_at DESC, t.jti DESC))[1] IS NOT NULL"
-        }
-        TokenStatusFilter::Expired => {
-            " HAVING (ARRAY_AGG(t.revoked_at ORDER BY t.issued_at DESC, t.expires_at DESC, t.jti DESC))[1] IS NULL \
-                 AND MAX(t.expires_at) <= NOW()"
-        }
-        TokenStatusFilter::All => "",
-    };
-
-    let rows = sqlx::query_as::<_, CliSessionRow>(sqlx::AssertSqlSafe(&*format!(
-        "SELECT t.login_chain AS id, \
-                t.user_id, \
-                u.email AS user_email, \
-                u.display_name AS user_display_name, \
-                MAX(t.device_name) AS device_name, \
-                MAX(t.scope) AS scope, \
-                MIN(COALESCE(t.signed_in_at, t.issued_at)) AS signed_in_at, \
-                MAX(t.expires_at) AS expires_at, \
-                {newest_revoked_at} AS revoked_at, \
-                MAX(t.last_used_at) AS last_used_at, \
-                (SELECT COUNT(*) FROM api_keys k \
-                  WHERE k.tenant_id = current_tenant_id() AND k.user_id = t.user_id \
-                    AND k.cli_login_chain = t.login_chain AND k.revoked_at IS NULL \
-                    AND (k.expires_at IS NULL OR k.expires_at > NOW())) AS live_keys \
-         FROM oauth_issued_tokens t \
-         JOIN users u ON u.id = t.user_id \
-         WHERE t.surface = 'cli' \
-           AND ($3::uuid IS NULL OR t.user_id = $3) \
-         GROUP BY t.login_chain, t.user_id, u.email, u.display_name{status_predicate} \
-         ORDER BY MIN(COALESCE(t.signed_in_at, t.issued_at)) DESC, t.login_chain \
-         LIMIT $1 OFFSET $2"
-    )))
-    .bind(limit + 1)
-    .bind(offset)
-    .bind(query.user_id)
-    .fetch_all(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("list cli sessions: {e}");
-        ApiError::internal("failed to list CLI sessions")
-    })?;
-
-    Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct RevokeCliSessionQuery {
-    /// Leave the gateway keys this device made working. By default they are
-    /// revoked with it: whoever holds the device holds them.
-    #[serde(default)]
-    pub keep_keys: bool,
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/cli/sessions/{id}/actions/revoke",
-    tag = "CLI",
-    params(("id" = Uuid, Path, description = "Login chain of the CLI session"), RevokeCliSessionQuery),
-    responses(
-        (status = 200, description = "Session revoked", body = ActionResponse),
-        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 404, description = "No live CLI session with this id", body = ApiErrorResponse),
-        (status = 500, description = "Internal server error", body = ApiErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn revoke_cli_session(
-    axum::Extension(ctx): axum::Extension<crate::db::tenant::AdminTenantCtx>,
-    axum::Extension(diff): axum::Extension<crate::middleware::audit_common::AuditDiffSink>,
-    mut db: TenantConn,
-    Path(id): Path<Uuid>,
-    axum::extract::Query(query): axum::extract::Query<RevokeCliSessionQuery>,
-) -> Result<Json<ActionResponse>, ApiError> {
-    // Retire the WHOLE chain, not one token. Killing only the access row leaves
-    // the refresh token free to mint a replacement pair on the device's next
-    // rotation — the device comes back, and the revoke reads as a no-op.
-    // Killing only the refresh row leaves the access token working until it
-    // expires. Both rows of every generation must go.
-    //
-    // Under the same per-chain lock the rotation takes, so a rotation in flight
-    // cannot slip a freshly minted pair past this UPDATE's snapshot and hand the
-    // device a live credential after we have reported it revoked.
-    //
-    // No config body involved: `portal_auth` re-reads these rows on every provisioning
-    // request, so this lands on the device's next call.
-    let mut tx = db.conn().begin().await.map_err(|e| {
-        tracing::error!("revoke cli session: begin: {e}");
-        ApiError::internal("failed to revoke the CLI session")
-    })?;
-    lock_login_chain(&mut tx, id, "revoke cli session").await?;
-    lock_chain_subject(&mut tx, id).await?;
-    let result = sqlx::query(
-        "UPDATE oauth_issued_tokens \
-            SET revoked_at = NOW(), revoked_by_user_id = $2 \
-          WHERE login_chain = $1 AND surface = 'cli' AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .bind(ctx.admin_account_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("revoke cli session: {e}");
-        ApiError::internal("failed to revoke the CLI session")
-    })?;
-
-    let revoked_keys = if query.keep_keys { 0 } else { revoke_login_keys(&mut tx, id, None).await? };
-    // A device whose sign-in already ended can still have working keys.
-    if result.rows_affected() == 0 && revoked_keys == 0 {
-        return Err(ApiError::not_found("no live CLI session with this id", ApiErrorCode::CliSessionNotFound));
-    }
-    tx.commit().await.map_err(|e| {
-        tracing::error!("revoke cli session: commit: {e}");
-        ApiError::internal("failed to revoke the CLI session")
-    })?;
-    // A summary rather than the generic single-row snapshot: the generic path
-    // maps a route to one `(table, id_col)` row, and a chain is many rows, so it
-    // would capture an arbitrary one of them and read as if that were the whole
-    // change.
-    diff.set(
-        serde_json::json!({ "login_chain": id, "live_tokens": result.rows_affected(), "revoked_keys": 0 }),
-        serde_json::json!({ "login_chain": id, "live_tokens": 0, "revoked_keys": revoked_keys }),
-    );
-    Ok(Json(ActionResponse::ok().with_message(format!("CLI session revoked, with {revoked_keys} key(s)"))))
 }
 
 #[cfg(test)]

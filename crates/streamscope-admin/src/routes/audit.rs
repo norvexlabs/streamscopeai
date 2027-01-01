@@ -15,6 +15,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 // Pagination defaults
@@ -42,7 +44,7 @@ use crate::audit_store::timeline::{
 };
 use crate::audit_store::trace;
 use crate::conversation::{build_events, ConversationEvent, ToolsChangeKind, TurnMetadata, TurnRow};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use streamscope_core::audit::BlobType;
 
 
@@ -231,8 +233,8 @@ pub struct AuditQuery {
     /// the `a2a_agent_filter` policy pivot, the dashboard's by-agent key), so a
     /// deep-link from any of those surfaces lands here unchanged.
     pub agent_slug: Option<String>,
-    /// A2A-side: filter to one `TASK_STATE_*`. Whitelisted at the handler, so an
-    /// unknown value can't reach the inline SQL literal.
+    /// A2A-side: filter to one task state, as the agent sent it (`TASK_STATE_*`,
+    /// or a state of a newer version).
     pub task_state: Option<String>,
     /// Comma-separated badges: `code` for rows that carry it (of several, ANY),
     /// `!code` for rows that do not (of several, NONE). `sandbox` is what was sent
@@ -244,6 +246,22 @@ pub struct AuditQuery {
     pub key_id: Option<Uuid>,
     /// The `ssai run` the request was sent from. Applies to every `kind`.
     pub run_id: Option<Uuid>,
+    /// Every request of one session: its turns, its model requests that got no
+    /// answer, the calls its web tools made, and the media, MCP, web and agent
+    /// calls made under the same client session id while it was under way (half
+    /// an hour more on each side). Applies to every `kind`.
+    pub session_id: Option<Uuid>,
+    #[serde(skip)]
+    #[param(ignore)]
+    pub(crate) session_reach: Option<timeline::SessionReach>,
+    /// The end client's IP address, as an inline gateway forwarded it; one
+    /// written another way is the same address. A text that is no IP address is a
+    /// 400. Applies to every `kind`.
+    #[param(value_type = Option<String>)]
+    pub client_ip: Option<std::net::IpAddr>,
+    /// A piece of the end user's name, as an inline gateway forwarded it, case
+    /// ignored. Applies to every `kind`.
+    pub end_user: Option<String>,
     /// The requests in which this detector of the guardrail read something; with
     /// `kind=decision`, the calls it made to a decision model.
     pub detector_id: Option<Uuid>,
@@ -382,7 +400,7 @@ impl AuditQuery {
 /// written before the audit row). A tool-less turn issues no read.
 async fn resolve_tool_definitions(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     available: Option<&str>,
     effective: Option<&str>,
 ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), ApiError> {
@@ -1158,12 +1176,12 @@ pub struct A2aAuditLogEntry {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/audit",
+    path = "/audit",
     tag = "Audit",
     params(AuditQuery),
     responses(
         (status = 200, description = "Paginated audit log entries (kind-discriminated)", body = OffsetPage<AuditLogRow>),
-        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, or a `sort` the kind, a search term or the window cannot serve", body = ApiErrorResponse),
+        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, a `client_ip` that is no IP address, or a `sort` the kind, a search term or the window cannot serve", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -1178,7 +1196,7 @@ pub async fn list_audit_logs(
     let limit = query.limit.unwrap_or(AUDIT_DEFAULT_LIMIT).clamp(1, crate::settings::admin_settings().audit_max_limit.max(1));
     let offset = crate::routes::resolve_offset(query.offset);
     let scope = query.console_scope();
-    list_audit_rows(db.conn(), &query, &scope, limit, offset).await.map(Json)
+    list_audit_rows(db.conn(), query, &scope, limit, offset).await.map(Json)
 }
 // ---------------------------------------------------------------------------
 // Trace + Session Endpoints
@@ -1282,7 +1300,7 @@ pub struct TraceMediaMeta {
 /// didn't trigger any substitution dispatch.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/audit/{request_id}/web",
+    path = "/audit/{request_id}/web",
     tag = "Audit",
     params(
         ("request_id" = Uuid, Path, description = "Orchestrating LLM request_id"),
@@ -1315,9 +1333,73 @@ pub async fn list_web_calls_for_request(
         .map(Json)
 }
 
+/// One choice of a filter: the value it sends, and the name shown for it.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct FilterOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// What an administrator may pick from in the filters of the requests, the tool
+/// calls and the sessions: configuration only, never a scan of the traffic.
+#[derive(Serialize, ToSchema)]
+pub struct AuditFilterOptions {
+    /// Apps by `app_id` (the key an audit row records).
+    pub apps: Vec<FilterOption>,
+    /// Virtual MCP servers by id.
+    pub mcp_virtual_servers: Vec<FilterOption>,
+    /// Upstream MCP servers by id.
+    pub mcp_upstream_servers: Vec<FilterOption>,
+    /// A2A agents by slug (the filter's key).
+    pub a2a_agents: Vec<FilterOption>,
+    /// QoS classes by id, to name the class an audit row records.
+    pub qos_classes: Vec<FilterOption>,
+    /// The organisation's guardrail detectors by id. The check for personal
+    /// information is none of them: its key is `pii`.
+    pub detectors: Vec<FilterOption>,
+    /// The experts that ask a question, by id: those a session's answers can be
+    /// filtered by.
+    pub experts: Vec<FilterOption>,
+}
+
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/traces/{request_id}",
+    path = "/audit/filter-options",
+    tag = "Audit",
+    responses(
+        (status = 200, description = "What the audit filters can be set to", body = AuditFilterOptions),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn audit_filter_options(mut db: TenantConn) -> Result<Json<AuditFilterOptions>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let mut of = async |sql: &'static str| {
+        sqlx::query_as::<_, FilterOption>(sql).bind(tenant_id).fetch_all(db.conn()).await.map_err(|e| {
+            tracing::error!("audit filter options: {e}");
+            ApiError::internal("failed to read the filter options")
+        })
+    };
+    Ok(Json(AuditFilterOptions {
+        apps: of("SELECT app_key AS id, name FROM apps WHERE tenant_id = $1 AND NOT suppressed ORDER BY app_key").await?,
+        mcp_virtual_servers: of("SELECT id::text AS id, name FROM mcp_virtual_servers WHERE tenant_id = $1 ORDER BY name, id").await?,
+        mcp_upstream_servers: of("SELECT id::text AS id, name FROM mcp_upstream_servers WHERE tenant_id = $1 ORDER BY name, id").await?,
+        a2a_agents: of("SELECT slug AS id, name FROM a2a_upstream_agents WHERE tenant_id = $1 ORDER BY name, slug").await?,
+        qos_classes: of("SELECT id::text AS id, name FROM qos_classes WHERE tenant_id = $1 AND NOT suppressed ORDER BY rank").await?,
+        detectors: of("SELECT id::text AS id, name FROM detectors WHERE tenant_id = $1 ORDER BY name, id").await?,
+        experts: of(
+            "SELECT e.id::text AS id, e.axis AS name FROM agent_experts e \
+             WHERE e.tenant_id = $1 AND EXISTS (SELECT 1 FROM expert_questions q WHERE q.tenant_id = e.tenant_id AND q.expert_id = e.id) \
+             ORDER BY e.axis, e.id",
+        )
+        .await?,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/traces/{request_id}",
     tag = "Audit",
     params(
         ("request_id" = Uuid, Path, description = "Request ID of the turn to trace"),
@@ -1337,7 +1419,7 @@ pub async fn get_trace(
     Query(query): Query<TraceQuery>,
 ) -> Result<Json<TraceResponse>, ApiError> {
     let format = query.format.unwrap_or(ResponseFormat::Raw);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     get_trace_impl(db.conn(), tenant_id, request_id, format, &AuditScope::tenant(None, None)).await
 }
 
@@ -1346,14 +1428,11 @@ pub async fn get_trace(
 /// has no turn after it, or none `view` admits.
 async fn answering_turn(
     conn: &mut Scoped,
-    request_id: Uuid,
-    timestamp: chrono::DateTime<chrono::Utc>,
-    session_id: Uuid,
-    turn_number: i32,
+    call: trace::CallTurn,
     call_hashes: &[String],
     view: &TurnsView,
 ) -> Result<Option<(trace::NextTurn, Vec<String>)>, ApiError> {
-    let next = trace::next_turn(conn, request_id, timestamp, session_id, turn_number, view)
+    let next = trace::next_turn(conn, call, view)
         .await
         .map_err(|e| {
             tracing::error!("get_trace next turn query: {e}");
@@ -1375,7 +1454,7 @@ async fn answering_turn(
 /// another workspace's.
 pub async fn get_trace_impl(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     request_id: Uuid,
     format: ResponseFormat,
     scope: &AuditScope,
@@ -1399,6 +1478,10 @@ pub async fn get_trace_impl(
         // the session timeline renders. This is what lets the audit drawer reuse
         // one renderer for the call, on par with the LLM trace.
         if let Some(trace) = a2a_trace(&mut *conn, request_id, format_str_for(format)).await? {
+            return Ok(trace);
+        }
+        // An MCP call the same way, with the calls of the program it ran.
+        if let Some(trace) = mcp_trace(&mut *conn, request_id, format_str_for(format), scope).await? {
             return Ok(trace);
         }
         // Otherwise this is normal for error audits that failed before the
@@ -1478,10 +1561,8 @@ pub async fn get_trace_impl(
         && t_protocol.is_some()
         && let Some(session_id) = t_session_id
     {
-        answer =
-            answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes, &view)
-                .await
-                .ok();
+        let call = trace::CallTurn { request_id: t_request_id, timestamp: t_timestamp, session_id, turn_number: t_turn_number };
+        answer = answering_turn(&mut *conn, call, &t_message_hashes, &view).await.ok();
     }
     let answer_read = answer.is_some();
 
@@ -1648,8 +1729,9 @@ pub async fn get_trace_impl(
                 let next = match answer.take() {
                     Some(read) => read,
                     None => {
-                        answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes, &view)
-                            .await?
+                        let call =
+                            trace::CallTurn { request_id: t_request_id, timestamp: t_timestamp, session_id, turn_number: t_turn_number };
+                        answering_turn(&mut *conn, call, &t_message_hashes, &view).await?
                     }
                 };
 
@@ -1864,11 +1946,40 @@ async fn a2a_trace(
         return Ok(None);
     };
 
-    let timestamp = row.timestamp;
-    let status_code = row.status_code;
-    let event = a2a_call_event(row, 0);
+    let (timestamp, status_code) = (row.timestamp, row.status_code);
+    Ok(Some(call_trace(request_id, timestamp, status_code, format_str, vec![a2a_call_event(row, 0)])))
+}
 
-    Ok(Some(Json(TraceResponse {
+/// An MCP call's trace: the event a session shows for it, then the events of the
+/// calls its program made, oldest first. `None` when the request is no MCP call.
+async fn mcp_trace(
+    conn: &mut Scoped,
+    request_id: Uuid,
+    format_str: &'static str,
+    scope: &AuditScope,
+) -> Result<Option<Json<TraceResponse>>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("mcp_trace query: {e}");
+        ApiError::internal("Failed to query MCP trace")
+    };
+    let Some(row) = trace::mcp_call(&mut *conn, request_id).await.map_err(failed)? else {
+        return Ok(None);
+    };
+    let made = asking::calls_of_program(&mut *conn, &row, scope.calls_view()).await.map_err(failed)?;
+    let (timestamp, status_code) = (row.timestamp, row.status_code);
+    let events = std::iter::once(row).chain(made).map(|call| mcp_call_event(call, 0)).collect();
+    Ok(Some(call_trace(request_id, timestamp, status_code, format_str, events)))
+}
+
+/// The trace of a call that is no model turn: its events alone.
+fn call_trace(
+    request_id: Uuid,
+    timestamp: chrono::DateTime<chrono::Utc>,
+    status_code: Option<i16>,
+    format_str: &'static str,
+    events: Vec<ConversationEvent>,
+) -> Json<TraceResponse> {
+    Json(TraceResponse {
         request_id,
         timestamp,
         session_id: None,
@@ -1886,7 +1997,7 @@ async fn a2a_trace(
         request_size_bytes: None,
         response_size_bytes: None,
         format: format_str.to_string(),
-        events: Some(vec![event]),
+        events: Some(events),
         media_meta: None,
         params: None,
         status_code,
@@ -1894,7 +2005,7 @@ async fn a2a_trace(
         error_detail: None,
         model_used: None,
         provider: None,
-    })))
+    })
 }
 
 /// Fallback trace response built solely from `gateway_audit + llm_audit` for
@@ -1994,7 +2105,7 @@ pub struct SessionTurnSummary {
 /// Get all turns in a session, ordered by turn_number.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}",
+    path = "/sessions/{session_id}",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), PageQuery),
     responses(
@@ -2010,7 +2121,7 @@ pub async fn get_session(
     Query(page): Query<PageQuery>,
 ) -> Result<Json<OffsetPage<SessionTurnSummary>>, ApiError> {
     let (limit, offset) = page.resolve();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let rows = timeline::session_turns(db.conn(), session_id, limit + 1, offset)
         .await
         .map_err(|e| {
@@ -2061,7 +2172,7 @@ pub(crate) const LINKED_SESSIONS_MAX_LIMIT: i64 = 100;
 /// Get linked sessions (parent + children) for a given session.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}/linked",
+    path = "/sessions/{session_id}/linked",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), LinkedSessionsQuery),
     responses(
@@ -2477,7 +2588,7 @@ pub struct SessionSummary {
 /// List recent sessions from the materialized `sessions` table.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions",
+    path = "/sessions",
     tag = "Sessions",
     params(SessionListQuery),
     responses(
@@ -2620,6 +2731,9 @@ pub struct ConversationResponse {
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<ConversationEvent>>,
+    /// Whether `events` leaves out requests that got no answer: older than the
+    /// newest 500, or all of them when they could not be read.
+    pub unanswered_left_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_turns: Option<Vec<RawTurn>>,
     /// The most serious thing found in it, while it happened or afterwards;
@@ -2806,7 +2920,7 @@ impl SessionNotFound {
 /// Get normalized conversation for a session — single endpoint, no N+1.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}/conversation",
+    path = "/sessions/{session_id}/conversation",
     tag = "Sessions",
     params(
         ("session_id" = Uuid, Path, description = "Session ID"),
@@ -2827,10 +2941,32 @@ pub async fn get_session_conversation(
     Query(query): Query<ConversationQuery>,
 ) -> Result<Json<ConversationResponse>, ApiError> {
     let format = query.format.unwrap_or(ResponseFormat::Parsed);
-    let tenant_id = db.tenant_uuid();
-    get_session_conversation_impl(db.conn(), tenant_id, session_id, format, &AuditScope::tenant(None, None)).await
-        .map(Json)
-        .map_err(|e| SessionNotFound::into_api_error(e, "get_session_conversation"))
+    let tenant_id = db.tenant_id();
+    let scope = AuditScope::tenant(None, None);
+    let conversation = get_session_conversation_impl(db.conn(), tenant_id, session_id, format, &scope)
+        .await
+        .map_err(|e| SessionNotFound::into_api_error(e, "get_session_conversation"))?;
+    Ok(Json(conversation.with_unanswered(db.conn(), &scope).await))
+}
+
+impl ConversationResponse {
+    /// With the requests of the session that got no answer in its events, those
+    /// `scope` admits: for a person reading it, on either plane. An export and an
+    /// expert read the conversation without them. A session with no turn is its
+    /// calls alone.
+    pub(crate) async fn with_unanswered(mut self, conn: &mut Scoped, scope: &AuditScope) -> Self {
+        let Some(turns) = self.summary.started_at.zip(self.summary.ended_at) else { return self };
+        let Some(events) = self.events.take() else { return self };
+        let (rows, left_out) = timeline::unanswered(conn, self.session_id, self.user_id.map(streamscope_core::ids::UserId::new), turns, &scope.turns_view())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("session conversation requests without an answer: {e}");
+                (Vec::new(), true)
+            });
+        self.events = Some(crate::conversation::unanswered::place(events, rows));
+        self.unanswered_left_out = left_out;
+        self
+    }
 }
 
 /// The marker a chat turn renders as when its events cannot be built — its
@@ -2869,7 +3005,7 @@ fn unrendered_turn_marker(
 /// the connection's own tenant, or those reads find nothing.
 pub async fn get_session_conversation_impl(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     session_id: Uuid,
     format: ResponseFormat,
     scope: &AuditScope,
@@ -2898,13 +3034,9 @@ pub async fn get_session_conversation_impl(
     // whenever they were made. Only what the reader's view admits: one user's
     // calls under one header may go through keys of several workspaces.
     let span = {
-        const MARGIN: chrono::Duration = chrono::Duration::minutes(30);
         let started = rows.iter().map(|r| asking::began(r.timestamp, r.latency_total_ms.unwrap_or(0))).min();
         let ended = rows.iter().map(|r| r.timestamp).max();
-        let (since, until) = match (started, ended) {
-            (Some(started), Some(ended)) => (started - MARGIN, ended + MARGIN),
-            _ => (chrono::DateTime::UNIX_EPOCH, chrono::Utc::now() + chrono::Duration::days(1)),
-        };
+        let (since, until) = timeline::under_way(started.zip(ended));
         let (user, workspaces) = scope.calls_view();
         timeline::CallScope { since, until, user, workspaces }
     };
@@ -3164,6 +3296,7 @@ pub async fn get_session_conversation_impl(
             summary,
             format: format_str.to_string(),
             events: None,
+            unanswered_left_out: false,
             raw_turns: Some(raw_turns),
             finding,
             finding_request_id,
@@ -3730,6 +3863,7 @@ pub async fn get_session_conversation_impl(
             summary,
             format: format_str.to_string(),
             events: Some(merged),
+            unanswered_left_out: false,
             raw_turns: None,
             finding,
             finding_request_id,
@@ -3761,6 +3895,7 @@ pub async fn get_session_conversation_impl(
         summary,
         format: format_str.to_string(),
         events: Some(events),
+        unanswered_left_out: false,
         raw_turns: None,
         finding,
         finding_request_id,
@@ -4461,6 +4596,23 @@ fn place_program_calls(events: Vec<ConversationEvent>) -> Vec<ConversationEvent>
     out
 }
 
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Audit
+        .routes(routes!(list_audit_logs))
+        .routes(routes!(audit_filter_options))
+        .routes(routes!(get_media_blob))
+        .routes(routes!(get_tool_definition_blob))
+        .routes(routes!(list_web_calls_for_request))
+        // Traces + Sessions
+        .routes(routes!(get_trace))
+        .routes(routes!(get_session, super::session_flag::update_session))
+        .routes(routes!(get_session_conversation))
+        .routes(routes!(list_sessions))
+        .routes(routes!(get_session_linked))
+}
+
 #[cfg(test)]
 mod program_call_tests {
     use super::*;
@@ -4539,7 +4691,8 @@ fn mcp_call_guardrails(
     steps.iter().cloned().chain(rest).collect()
 }
 
-fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
+fn mcp_call_event(mut row: McpCallRowForSession, turn: i32) -> ConversationEvent {
+    row.transform_diff.iter_mut().flat_map(|d| d.0.guardrail_steps.iter_mut()).for_each(streamscope_core::proxy::content::GuardrailStepDiff::settle_level);
     let steps = row.transform_diff.as_ref().map(|d| d.0.guardrail_steps.as_slice()).unwrap_or_default();
     let guardrails = mcp_call_guardrails(steps, &row.badges.0, &row.tool_id);
     let policy = row.transform_diff.as_ref().and_then(|d| d.0.policy_classification.as_ref()).filter(|p| p.stopped());
@@ -4607,7 +4760,7 @@ pub struct BlobQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/audit/media/{hash}",
+    path = "/audit/media/{hash}",
     tag = "Audit",
     params(
         ("hash" = String, Path, description = "SHA-256 content hash"),
@@ -4638,7 +4791,7 @@ pub async fn get_media_blob(
         None => BlobType::ResponseBody,
     };
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     serve_media_blob(db.conn(), tenant_id, &hash, blob_type, headers.get(axum::http::header::RANGE)).await
 }
 
@@ -4648,7 +4801,7 @@ pub async fn get_media_blob(
 /// such blob, whichever read finds it gone.
 pub(crate) async fn serve_media_blob(
     conn: &mut crate::db::tenant::Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     hash: &str,
     blob_type: BlobType,
     range: Option<&axum::http::HeaderValue>,
@@ -4844,7 +4997,7 @@ pub(crate) fn tool_definition_response(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/audit/tool-definitions/{hash}",
+    path = "/audit/tool-definitions/{hash}",
     tag = "Audit",
     params(
         ("hash" = String, Path, description = "SHA-256 content hash of the tool-definition blob"),
@@ -4864,7 +5017,7 @@ pub async fn get_tool_definition_blob(
     Path(hash): Path<String>,
     Query(q): Query<ToolDefinitionQuery>,
 ) -> Result<Json<ToolDefinitionBlobResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let row = crate::content_store::tool_definitions::get(db.conn(), tenant_id, &hash)
         .await
         .map_err(|e| {
@@ -4882,409 +5035,5 @@ pub async fn get_tool_definition_blob(
 }
 
 #[cfg(test)]
-mod tests {
-    /// A row goes under the tool call it names, in that call's turn; where
-    /// answers repeat an id, under the last before it; a row that names none
-    /// here is handed back.
-    #[test]
-    fn a_call_is_placed_under_the_tool_call_it_names() {
-        use super::{ConversationEvent, Place, place_by_tool_call};
-        let at = |second: i64| chrono::DateTime::from_timestamp(1_700_000_000 + second, 0).unwrap();
-        let boundary = |turn, second| ConversationEvent::TurnBoundary { turn, timestamp: Some(at(second).to_rfc3339()), metadata: None };
-        let call = |id: &str, turn| ConversationEvent::ToolCall {
-            name: "t".into(),
-            arguments: serde_json::json!({}),
-            id: id.into(),
-            turn,
-            is_new: true,
-            metadata: None,
-            raw: None,
-            risk_level: None,
-            risk_description: None,
-            blocked: None,
-            intercepted: None,
-            modifications: None,
-        };
-        let events = || vec![boundary(1, 0), call("a", 1), call("b", 1), boundary(2, 100), call("a", 2)];
-        // Each placed row becomes a boundary carrying its own number, to be read back.
-        let place = |rows: Vec<(Option<&str>, Option<i64>, i64)>| {
-            let rows = rows.into_iter().map(|(id, turn, n)| (Place { id: id.map(str::to_string), turn: turn.map(at) }, n)).collect();
-            let (out, rest) = place_by_tool_call(events(), rows, |n, turn| ConversationEvent::TurnBoundary {
-                turn,
-                timestamp: Some(format!("row {n}")),
-                metadata: None,
-            });
-            let read: Vec<String> = out
-                .iter()
-                .map(|ev| match ev {
-                    ConversationEvent::ToolCall { id, turn, .. } => format!("{id}{turn}"),
-                    ConversationEvent::TurnBoundary { timestamp: Some(t), turn, .. } if t.starts_with("row") => format!("{t} in {turn}"),
-                    _ => "|".into(),
-                })
-                .collect();
-            (read, rest)
-        };
-        let of_turns = vec![(Some("a"), Some(0), 1), (Some("a"), Some(0), 2), (Some("b"), Some(0), 3), (Some("a"), Some(100), 4)];
-        assert_eq!(place(of_turns).0, ["|", "a1", "row 1 in 1", "row 2 in 1", "b1", "row 3 in 1", "|", "a2", "row 4 in 2"], "a retry follows");
-        assert_eq!(place(vec![(Some("a"), None, 1)]).0, ["|", "a1", "b1", "|", "a2", "row 1 in 2"], "the last of the id");
-        let (read, rest) = place(vec![(None, None, 1), (Some("x"), None, 2), (Some("b"), Some(100), 3)]);
-        assert_eq!(read, ["|", "a1", "b1", "|", "a2"]);
-        assert_eq!(rest, [1, 2, 3], "no id, an unknown one, another turn's");
-    }
-
-    use super::*;
-
-    /// A finding with a step is told by it, once; one without by its badge.
-    #[test]
-    fn a_calls_findings_are_its_steps_and_the_badges_no_step_tells() {
-        use streamscope_core::audit::badge::{AuditBadge, GuardrailAction};
-        use streamscope_core::guardrail::GuardrailCategory::{Jailbreak, Pii, PromptInjection};
-        let badge = |category, action| AuditBadge::Guardrail { categories: vec![category], max_confidence: 1.0, action, level: None };
-        let error = |reason: &str| AuditBadge::GuardrailError { reason: reason.into(), withheld: false };
-        let step = |rest: serde_json::Value| {
-            let mut step = serde_json::json!({ "tool_use_id": "", "name": "guardrail:pii", "phase": "request", "target": "pay" });
-            step.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
-            step
-        };
-        let event = |steps: serde_json::Value, badges: Vec<AuditBadge>| {
-            let row = McpCallRowForSession {
-                request_id: Uuid::nil(),
-                timestamp: chrono::DateTime::UNIX_EPOCH,
-                client_session_id: None,
-                method: "tools/call".into(),
-                tool_id: Some("pay".into()),
-                tool_use_id: None,
-                arguments_hash: None,
-                prompt_id: None,
-                resource_uri: None,
-                program_request_id: None,
-                error_code: None,
-                error_message: None,
-                status_code: Some(200),
-                latency_total_ms: None,
-                transform_diff: Some(sqlx::types::Json(serde_json::from_value(steps).unwrap())),
-                virtual_server_slug: None,
-                upstream_server_name: None,
-                params: None,
-                result: None,
-                badges: sqlx::types::Json(badges),
-            };
-            let ConversationEvent::McpCall { guardrails, transform_diff, .. } = mcp_call_event(row, 1) else { panic!("an MCP call") };
-            let told: Vec<_> = guardrails
-                .into_iter()
-                .map(|g| (g.name, g.category, g.outcome == streamscope_core::proxy::content::GuardrailStepOutcome::Blocked, g.entities, g.error))
-                .collect();
-            (told, transform_diff.is_some())
-        };
-
-        let found = step(serde_json::json!({ "category": "pii", "confidence": 1.0, "outcome": "flagged", "entities": ["US_SSN"] }));
-        let unread = step(serde_json::json!({ "outcome": "error", "error": "pii_incomplete" }));
-        let (told, kept) = event(
-            serde_json::json!({ "guardrail_steps": [found, unread] }),
-            vec![
-                badge(Pii, GuardrailAction::Flag), error("pii_incomplete"),
-                badge(PromptInjection, GuardrailAction::Block), error("timeout"),
-            ],
-        );
-        assert!(kept, "a diff that holds steps alone is not an empty one");
-        // Name, category, whether it blocked, types, error.
-        type Told = (String, Option<streamscope_core::guardrail::GuardrailCategory>, bool, Option<Vec<String>>, Option<String>);
-        let expected: Vec<Told> = vec![
-            ("guardrail:pii".into(), Some(Pii), false, Some(vec!["US_SSN".to_string()]), None),
-            ("guardrail:pii".into(), None, false, None, Some("pii_incomplete".to_string())),
-            ("guardrail:classifier".into(), Some(PromptInjection), true, None, None),
-            ("guardrail:classifier".into(), None, false, None, Some("timeout".to_string())),
-        ];
-        assert_eq!(told, expected);
-
-        // One badge may tell of several steps; it is left out only when each has its own.
-        let step_of = |category: &str| -> streamscope_core::proxy::content::GuardrailStepDiff {
-            serde_json::from_value(step(serde_json::json!({ "category": category, "outcome": "flagged" }))).unwrap()
-        };
-        let both = [AuditBadge::Guardrail {
-            categories: vec![PromptInjection, Jailbreak],
-            max_confidence: 0.9,
-            action: GuardrailAction::Flag,
-            level: None,
-        }];
-        assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection"), step_of("jailbreak")], &both, &None).len(), 2);
-        assert_eq!(mcp_call_guardrails(&[step_of("prompt_injection")], &both, &None).len(), 2, "the other is told by the badge");
-
-        // With no step (withheld from this reader), a badge tells all there is.
-        let (told, kept) = event(serde_json::json!({}), vec![badge(PromptInjection, GuardrailAction::Flag)]);
-        assert!(!kept && told.len() == 1, "{told:?}");
-        let alone = mcp_call_guardrails(&[], &[badge(Pii, GuardrailAction::Block), badge(PromptInjection, GuardrailAction::Block)], &None);
-        assert_eq!(alone.iter().map(|g| (g.name.as_str(), g.phase)).collect::<Vec<_>>(), [
-            ("guardrail:pii", streamscope_core::audit::Phase::Request),
-            ("guardrail:classifier", streamscope_core::audit::Phase::Response),
-        ]);
-    }
-
-    /// A stored blob is served so that nothing in it runs on the console's
-    /// origin, whatever type it was recorded under: a type the views render
-    /// inline stays inline, any other (an SVG or HTML file a client sent, a
-    /// PDF) is an attachment, and all of them are sandboxed.
-    #[test]
-    fn a_served_blob_is_a_document_that_runs_nothing() {
-        let served = |mt: &str| {
-            let resp = media_blob_response(mt.into(), b"x".to_vec());
-            let h = resp.headers();
-            assert_eq!(h[axum::http::header::CONTENT_TYPE], mt);
-            assert_eq!(h[axum::http::header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{mt}");
-            let csp = h[axum::http::header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
-            assert!(csp.contains("default-src 'none'") && !csp.contains("allow-scripts"), "{mt}: {csp}");
-            (h[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap().to_string(), csp.contains("sandbox"))
-        };
-        for mt in ["image/svg+xml", "text/html", "text/html; charset=utf-8", "application/xhtml+xml", "text/xml", "application/octet-stream", "application/pdf"] {
-            assert_eq!(served(mt), ("attachment".into(), true), "{mt}");
-        }
-        for mt in ["image/png", "image/jpeg", "IMAGE/WEBP", "audio/mpeg", "video/mp4"] {
-            assert_eq!(served(mt), ("inline".into(), true), "{mt}");
-        }
-    }
-
-    /// The recorded type is a client's own text: a non-ASCII one is served as
-    /// its bytes, one no header can carry under the generic type; both answer
-    /// with the file.
-    #[test]
-    fn a_blob_is_served_whatever_text_its_type_is() {
-        for (mt, sent) in [("image/pngé", "image/pngé"), ("image/png\r\nx: y", "application/octet-stream")] {
-            let resp = media_blob_response(mt.into(), b"x".to_vec());
-            assert_eq!(resp.status(), StatusCode::OK, "{mt:?}");
-            assert_eq!(resp.headers()[axum::http::header::CONTENT_TYPE].as_bytes(), sent.as_bytes());
-            assert_eq!(resp.headers()[axum::http::header::CONTENT_DISPOSITION], "attachment");
-        }
-    }
-
-    /// One range of a blob is answered with its bytes (206), whichever of
-    /// the three forms asks for it, its last byte cut to the blob's; a first
-    /// byte at the end or past it, or an empty suffix, is refused (416, the
-    /// length named); anything else is the whole blob (200). Each boundary
-    /// is held on both sides.
-    #[test]
-    fn a_blob_answers_one_byte_range_and_refuses_one_past_its_end() {
-        use RangeAnswer::*;
-        // The answer as (kind, start, end), so cases compare without a derive.
-        let shown = |a: RangeAnswer| match a {
-            Slice(s, e) => ("slice", s, e),
-            Unsatisfiable => ("unsatisfiable", 0, 0),
-            Whole => ("whole", 0, 0),
-        };
-        let len = 10;
-        for (value, answer) in [
-            ("bytes=0-1", Slice(0, 1)),
-            ("bytes=0-", Slice(0, 9)),
-            ("bytes=9-9", Slice(9, 9)),
-            ("bytes=9-", Slice(9, 9)),
-            ("bytes=10-", Unsatisfiable),
-            ("bytes=10-12", Unsatisfiable),
-            ("bytes=2-99", Slice(2, 9)),
-            ("bytes=2-9", Slice(2, 9)),
-            ("bytes=-3", Slice(7, 9)),
-            ("bytes=-10", Slice(0, 9)),
-            ("bytes=-11", Slice(0, 9)),
-            ("bytes=-0", Unsatisfiable),
-            ("bytes=3-2", Whole),
-            ("bytes=3-3", Slice(3, 3)),
-            ("bytes=0-1,4-5", Whole),
-            ("items=0-1", Whole),
-            ("bytes=a-b", Whole),
-            ("bytes=-", Whole),
-            ("bytes=+1-2", Whole),
-        ] {
-            assert_eq!(shown(byte_range(value, len)), shown(answer), "{value}");
-        }
-        assert_eq!(shown(byte_range("bytes=0-", 0)), shown(Unsatisfiable));
-        assert_eq!(shown(byte_range("bytes=-1", 0)), shown(Unsatisfiable));
-
-        let part = media_part_response("audio/mpeg".into(), b"234".to_vec(), 2, 4, 10);
-        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(part.headers()[axum::http::header::CONTENT_RANGE], "bytes 2-4/10");
-        assert_eq!(part.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
-        assert_eq!(part.headers()[axum::http::header::CONTENT_TYPE], "audio/mpeg");
-        assert_eq!(part.headers()[axum::http::header::CONTENT_SECURITY_POLICY], "default-src 'none'; sandbox");
-        let whole = media_blob_response("audio/mpeg".into(), b"0123456789".to_vec());
-        assert_eq!(whole.status(), StatusCode::OK);
-        assert_eq!(whole.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
-        let past = range_not_satisfiable(10);
-        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(past.headers()[axum::http::header::CONTENT_RANGE], "bytes */10");
-        assert_eq!(past.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
-        assert_eq!(past.headers()[axum::http::header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    }
-
-    proptest::proptest! {
-        /// `byte_range` reads a client's `Range` header: whatever the value,
-        /// a slice it answers lies inside the blob (`start <= end < len`), and
-        /// a refusal is given only
-        /// when the blob holds no byte the value could select (its first byte
-        /// at or past the end, or an empty suffix). Deliberately NOT claimed:
-        /// that every well-formed multi-range or other unit is answered — the
-        /// RFC lets a server answer those whole, and this one does.
-        #[test]
-        fn a_range_answer_never_leaves_the_blob(value in "(bytes=)?[0-9-, ]{0,12}|bytes=[0-9]{0,22}-[0-9]{0,22}", len in 0u64..64) {
-            match byte_range(&value, len) {
-                RangeAnswer::Slice(start, end) => proptest::prop_assert!(start <= end && end < len, "{value} {len}"),
-                RangeAnswer::Unsatisfiable => {
-                    let spec = value.trim().trim_start_matches("bytes=").trim();
-                    let first = spec.split('-').next().unwrap_or("").trim();
-                    let past_end = first.parse::<u64>().is_ok_and(|f| f >= len);
-                    let empty_suffix = spec.trim_start_matches('-').trim().parse::<u64>() == Ok(0);
-                    proptest::prop_assert!(past_end || len == 0 || empty_suffix, "{value} {len}");
-                }
-                RangeAnswer::Whole => {}
-            }
-        }
-    }
-
-    #[test]
-    fn an_audit_sort_by_figure_needs_its_kind_no_term_and_a_bounded_window() {
-        use AuditKind::*;
-        let now = chrono::Utc::now();
-        let week = (Some(now - chrono::Duration::days(7)), None);
-        let ok = |sort, kind, search| AuditSort::check(Some(sort), kind, search, week).is_ok();
-        // Newest is every listing's order, with or without a window.
-        for kind in [None, Some(Llm), Some(Decision), Some(Model), Some(Mcp), Some(Web), Some(A2a), Some(All)] {
-            assert!(ok(AuditSort::Newest, kind, Some("term")));
-            assert!(AuditSort::check(Some(AuditSort::Newest), kind, None, (None, None)).is_ok());
-        }
-        // Latency: any one kind, never the interleaved `all`.
-        for kind in [None, Some(Llm), Some(Decision), Some(Model), Some(Mcp), Some(Web), Some(A2a)] {
-            assert!(ok(AuditSort::Latency, kind, None));
-        }
-        assert!(!ok(AuditSort::Latency, Some(All), None));
-        // Cost and tokens: the kinds of a model call, `llm` being the default.
-        for sort in [AuditSort::Cost, AuditSort::Tokens] {
-            assert!(ok(sort, None, None) && ok(sort, Some(Decision), None) && ok(sort, Some(Model), None));
-            assert!(ok(sort, Some(Llm), Some("  ")), "a blank term is no search");
-            for kind in [Mcp, Web, A2a, All] {
-                let err = AuditSort::check(Some(sort), Some(kind), None, week).unwrap_err();
-                assert_eq!(err.code, ApiErrorCode::SortUnsupportedForKind);
-            }
-            let err = AuditSort::check(Some(sort), Some(Llm), Some("term"), week).unwrap_err();
-            assert_eq!(err.code, ApiErrorCode::SortUnsupportedWithSearch);
-        }
-        // The window: a start is owed, and its span is capped on both sides of the bound.
-        let days = |d| Some(now - chrono::Duration::days(d));
-        let window = |w| AuditSort::check(Some(AuditSort::Latency), Some(Llm), None, w);
-        assert_eq!(window((None, None)).unwrap_err().code, ApiErrorCode::SortNeedsWindow);
-        assert_eq!(window((None, Some(now))).unwrap_err().code, ApiErrorCode::SortNeedsWindow);
-        assert!(window((days(crate::routes::FIGURE_SORT_MAX_DAYS), Some(now))).is_ok());
-        assert_eq!(
-            window((days(crate::routes::FIGURE_SORT_MAX_DAYS + 1), Some(now))).unwrap_err().code,
-            ApiErrorCode::SortNeedsWindow
-        );
-        // An absent end is now.
-        assert!(window((days(crate::routes::FIGURE_SORT_MAX_DAYS - 1), None)).is_ok());
-    }
-
-    #[test]
-    fn a_session_sort_by_figure_needs_a_bounded_window_and_the_others_do_not() {
-        let now = chrono::Utc::now();
-        for figure in [SessionSort::Turns, SessionSort::Cost, SessionSort::Tokens] {
-            assert_eq!(SessionSort::check_window(Some(figure), None, None).unwrap_err().code, ApiErrorCode::SortNeedsWindow);
-            assert!(SessionSort::check_window(Some(figure), Some(now - chrono::Duration::days(30)), None).is_ok());
-            assert!(SessionSort::check_window(Some(figure), Some(now - chrono::Duration::days(40)), Some(now)).is_err());
-        }
-        for by_time in [None, Some(SessionSort::Newest), Some(SessionSort::Oldest), Some(SessionSort::Alerts)] {
-            assert!(SessionSort::check_window(by_time, None, None).is_ok());
-        }
-    }
-
-    #[test]
-    fn only_a_rank_with_a_term_is_refused() {
-        for ranked in [SessionSort::Alerts, SessionSort::Turns, SessionSort::Cost, SessionSort::Tokens] {
-            assert!(SessionSort::check_with_search(Some(ranked), Some("x")).is_err());
-            assert!(SessionSort::check_with_search(Some(ranked), Some("  ")).is_ok());
-            assert!(SessionSort::check_with_search(Some(ranked), None).is_ok());
-        }
-        assert!(SessionSort::check_with_search(Some(SessionSort::Oldest), Some("x")).is_ok());
-        assert!(SessionSort::check_with_search(None, Some("x")).is_ok());
-        // `top_level` alone, or with a blank term, is a tree; with a term, refused.
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), Some("x")).is_err());
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::ByRun), Some("x")).is_err());
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::ByRun), None).is_ok());
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), Some("  ")).is_ok());
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), None).is_ok());
-        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::Unlinked), Some("x")).is_ok());
-    }
-
-    #[test]
-    fn test_extract_thinking_with_tags() {
-        let (thinking, text) = extract_thinking("<think>Let me consider this</think>The answer is 42");
-        assert_eq!(thinking, Some("Let me consider this".to_string()));
-        assert_eq!(text, "The answer is 42");
-    }
-
-    #[test]
-    fn test_extract_thinking_no_opening_tag() {
-        let (thinking, text) = extract_thinking("internal reasoning</think>The answer is 42");
-        assert_eq!(thinking, Some("internal reasoning".to_string()));
-        assert_eq!(text, "The answer is 42");
-    }
-
-    #[test]
-    fn test_extract_thinking_no_tags() {
-        let (thinking, text) = extract_thinking("Just a normal response");
-        assert!(thinking.is_none());
-        assert_eq!(text, "Just a normal response");
-    }
-
-    #[test]
-    fn test_extract_thinking_empty_think() {
-        let (thinking, text) = extract_thinking("<think></think>The answer");
-        assert!(thinking.is_none());
-        assert_eq!(text, "The answer");
-    }
-
-    #[test]
-    fn test_extract_thinking_with_thinking_tags() {
-        let (thinking, text) = extract_thinking("<thinking>\nLet me reason\n</thinking>\n\nThe answer is 42");
-        assert_eq!(thinking, Some("Let me reason".to_string()));
-        assert_eq!(text, "The answer is 42");
-    }
-
-    #[test]
-    fn test_extract_thinking_no_opening_thinking_tag() {
-        let (thinking, text) = extract_thinking("internal reasoning</thinking>\n\nThe answer is 42");
-        assert_eq!(thinking, Some("internal reasoning".to_string()));
-        assert_eq!(text, "The answer is 42");
-    }
-
-    /// Regression: `DomainRequestMeta.extra` is `HashMap<String, Value>`, whose
-    /// iteration order is non-deterministic. The session-view dedup in
-    /// `get_session_conversation_impl` must compare via `serde_json::Value`
-    /// (which is order-insensitive for objects) rather than via
-    /// `serde_json::to_string` (which is byte-sensitive to HashMap order).
-    #[test]
-    fn request_params_signature_ignores_hashmap_key_order() {
-        use streamscope_core::api::domain_request::DomainRequestMeta;
-
-        let mut a = DomainRequestMeta {
-            model: "m".into(),
-            ..Default::default()
-        };
-        a.extra.insert("context_management".into(), serde_json::json!({"enabled": true}));
-        a.extra.insert("output_config".into(), serde_json::json!({"format": "json"}));
-
-        let mut b = DomainRequestMeta {
-            model: "m".into(),
-            ..Default::default()
-        };
-        // Insert in the *opposite* order. HashMap internal state differs;
-        // `serde_json::to_string` can (and on some inputs will) emit keys
-        // in a different order — defeating a byte-equality dedup.
-        b.extra.insert("output_config".into(), serde_json::json!({"format": "json"}));
-        b.extra.insert("context_management".into(), serde_json::json!({"enabled": true}));
-
-        let sig_a = serde_json::to_value(&a).expect("to_value a");
-        let sig_b = serde_json::to_value(&b).expect("to_value b");
-        assert_eq!(sig_a, sig_b, "identical content must compare equal regardless of HashMap insertion order");
-
-        // Negative: flipping a real value must break equality.
-        let mut c = b.clone();
-        c.extra.insert("context_management".into(), serde_json::json!({"enabled": false}));
-        let sig_c = serde_json::to_value(&c).expect("to_value c");
-        assert_ne!(sig_a, sig_c, "different content must compare non-equal");
-    }
-}
+#[path = "audit_tests.rs"]
+mod tests;

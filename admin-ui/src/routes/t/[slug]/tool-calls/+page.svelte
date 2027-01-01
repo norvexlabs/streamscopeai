@@ -13,10 +13,10 @@
 
   let slug = $derived(params.slug);
   import type { ToolCallRow, ToolCallKind } from '#lib/api-types.js';
-  import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { daysToDateRange } from '#lib/formatters.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { consoleScope, workspaceIdsQuery, PERIOD_FILTER_KEYS, PERIOD_FILTER_DEFAULTS } from '#lib/scope.svelte.js';
   import { TOOLCALLS_FILTER_KEYS, type ToolCallsFilterKey } from '#lib/deeplinks.js';
@@ -37,7 +37,7 @@
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import { auditKindLabel } from '#lib/colormaps/audit_kinds.js';
-  import { consolePlane } from '#lib/browse/planes.js';
+  import { NO_OPTIONS, consolePlane } from '#lib/browse/planes.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -48,6 +48,8 @@
   // matching detail component below.
   let calls = $state<ToolCallRow[]>([]);
   let loading = $state(true);
+  /** Why the list asked for was not read: said in its place, never as another list. */
+  let error = $state('');
   // A refresh keeps what is shown, so an auto-refresh tick never blanks it;
   // a filter or page change shows the skeleton (`useRefreshView`).
   const view = useRefreshView(() => loading);
@@ -75,13 +77,8 @@
   // investigative views and stays shareable via the URL.
   const period = useAuditPeriod(filters, applyFilters);
 
-  // MCP lookup tables for the Endpoint / Upstream dropdowns rendered under
-  // `kind=mcp`. Loaded once at mount.
-  type VirtualServerRow = components['schemas']['McpVirtualServerRow'];
-  type UpstreamRow = components['schemas']['McpUpstreamServerRow'];
-  let virtualServers = $state<VirtualServerRow[]>([]);
-  let upstreamServers = $state<UpstreamRow[]>([]);
-  let apps = $state<Map<string, { name?: string }>>(new Map());
+  // What the App, Endpoint and Upstream filters offer, read once.
+  let options = $state.raw(NO_OPTIONS);
   let filterKind = $derived<ToolCallKind>(filters.values.kind as ToolCallKind);
 
   const pager = usePagination({ limit: 50 });
@@ -93,21 +90,11 @@
     return row.kind === 'llm' ? row.invocation_id : row.request_id;
   }
 
-  // The App filter's suggestions: read once, on their own — a failure leaves
-  // the field free text, and costs the other filters nothing.
-  void consolePlane.apps().then((a) => (apps = a), () => {});
-
   usePeriodicLoad(async () => {
-    try {
-      const [vsRes, upRes] = await Promise.all([
-        adminApi.GET('/api/v1/admin/mcp/virtual-servers', { params: { query: { limit: 200 } } }),
-        adminApi.GET('/api/v1/admin/mcp/upstream-servers', { params: { query: { limit: 200 } } }),
-      ]);
-      virtualServers = vsRes.data?.items ?? [];
-      upstreamServers = upRes.data?.items ?? [];
-    } catch (e) {
-      toast.error(extractError(e));
-    }
+    // Without them the list is still right: ids stand for the names.
+    const read = await consolePlane.options().catch((e: unknown) => ({ data: undefined, error: e }));
+    if (read.data) options = read.data;
+    else toast.error(m.browse_filters_err_load(), { body: extractError(read.error) });
 
     await loadCalls();
     filters.arm();
@@ -178,11 +165,19 @@
         limit: pager.limit,
         offset: pager.offset,
       } },
-    });
+    }).catch((e: unknown) => ({ data: undefined, error: e }));
     if (gen !== loadGen) return; // superseded by a newer load
-    if (err) {
-      toast.error(extractError(err));
+    if (err || !data) {
+      const reason = extractError(err, m.common_load_failed());
+      if (!refreshing) {
+        error = reason;
+        calls = [];
+      } else if (!error) {
+        // A failed refresh keeps what the page showed, and says so once.
+        toast.error(m.browse_refresh_failed(), { body: reason });
+      }
     } else {
+      error = '';
       calls = pager.absorbOffset(data);
 
       // Deep-link auto-expand: try invocation_id first (LLM-side), then
@@ -231,11 +226,7 @@
 
   // What the rows shown were asked with, whatever stands in the fields now.
   let asked = $state.raw<{ sent: Record<string, unknown>; kind: ToolCallKind }>({ sent: {}, kind: 'all' });
-  const chips = $derived(filterChips(asked.sent, {
-    apps,
-    virtualServers: virtualServers.map((v) => ({ id: v.id, name: v.slug })),
-    upstreamServers,
-  }, asked.kind).map((c) => (c.keys[0] === 'error_category' ? { ...c, label: m.browse_filter_result(), text: RESULTS[asked.sent.error_category as string]?.() ?? c.text } : c)));
+  const chips = $derived(filterChips(asked.sent, options, asked.kind).map((c) => (c.keys[0] === 'error_category' ? { ...c, label: m.browse_filter_result(), text: RESULTS[asked.sent.error_category as string]?.() ?? c.text } : c)));
   // This page asks whether a call failed, not which error it met.
   const RESULTS: Record<string, () => string> = { _any: m.tool_calls_failed, _none: m.tool_calls_succeeded };
 
@@ -310,7 +301,7 @@
       <WorkspaceFilter bind:value={filters.values.workspace_ids} onchange={applyFilters} />
       <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
       {#snippet more()}
-      <AppFilter bind:value={filters.values.app_id} {apps} label={m.browse_filter_app()} onapply={applyFilters} />
+      <AppFilter bind:value={filters.values.app_id} apps={options.apps} label={m.browse_filter_app()} onapply={applyFilters} />
 
       <!-- ── LLM-specific (visible only when kind=llm) ── -->
       {#if filterKind === 'llm'}
@@ -401,15 +392,15 @@
         <FilterField label={m.browse_filter_endpoint()} class="min-w-40">
           <SelectInput bind:value={filters.values.virtual_server_id} onchange={applyFilters}>
             <option value="">{m.browse_filter_endpoint_all()}</option>
-            {#each virtualServers as vs (vs.id)}
-              <option value={vs.id}>{vs.slug}</option>
+            {#each options.virtualServers as vs (vs.id)}
+              <option value={vs.id}>{vs.name}</option>
             {/each}
           </SelectInput>
         </FilterField>
         <FilterField label={m.browse_filter_upstream()} class="min-w-40">
           <SelectInput bind:value={filters.values.upstream_server_id} onchange={applyFilters}>
             <option value="">{m.browse_filter_upstream_all()}</option>
-            {#each upstreamServers as us (us.id)}
+            {#each options.upstreamServers as us (us.id)}
               <option value={us.id}>{us.name}</option>
             {/each}
           </SelectInput>
@@ -446,6 +437,8 @@
     <div class="card p-4">
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
+  {:else if error}
+    <ReadFailure title={m.tool_calls_err_load()} {error} onretry={() => void loadCalls()} />
   {:else}
     <div class="card overflow-hidden">
       {#each calls as row (rowKey(row))}
@@ -476,8 +469,9 @@
         >
           {#snippet action()}
             <button
+              type="button"
               onclick={clearFilters}
-              class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+              class="btn-secondary"
             >
               {m.browse_clear_filters()}
             </button>

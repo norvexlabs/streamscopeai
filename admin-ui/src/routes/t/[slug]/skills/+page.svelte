@@ -35,7 +35,7 @@
     {#if tab.current === 'library'}
       <button type="button" onclick={() => library?.openAdd()} class="btn-primary">{m.skills_page_add_skill()}</button>
     {:else if tab.current === 'mcp'}
-      <button type="button" onclick={() => servers?.openImport()} class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium">{m.skills_page_import()}</button>
+      <button type="button" onclick={() => servers?.openImport()} class="btn-secondary">{m.skills_page_import()}</button>
       <button type="button" onclick={() => servers?.openAdd()} class="btn-primary">{m.skills_page_add_server()}</button>
     {:else if tab.current === 'blocked'}
       <button type="button" onclick={() => blocked?.openAdd()} class="btn-primary">{m.skills_page_add_block()}</button>

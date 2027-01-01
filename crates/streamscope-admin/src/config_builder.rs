@@ -16,13 +16,14 @@ use std::collections::HashMap;
 
 use streamscope_core::config::ProfileKind;
 use streamscope_core::config::tool_enforcement::ToolEnforcement;
+use streamscope_core::ids::WorkspaceId;
 use streamscope_core::config::model_map::{ModelMap, UpstreamModel};
 
 use crate::db::tenant::Scoped;
 use crate::db::tenant::TenantId;
 use streamscope_edge_api::config::{
     ConfigResponse, EdgeA2aAgent, EdgeApiKey, EdgeMcpUpstreamServer, EdgeMcpUserCredential,
-    EdgeMcpUserInputs, EdgeMcpVirtualRoute, EdgeMcpVirtualServer, EdgeModelMapping, EdgeTransformProgram,
+    EdgeMcpUserInputs, EdgeMcpVirtualRoute, EdgeMcpVirtualServer, EdgeModelMapping, EdgeTransformProfile, EdgeTransformProgram,
 };
 
 /// Every table [`build_tenant_body`] reads, the shared loaders it calls
@@ -62,6 +63,7 @@ pub const BODY_TABLES: &[&str] = &[
     "tenants",
     "tool_field_profiles",
     "tool_policy_rules",
+    "transform_profile_programs",
     "transform_programs",
     "upstream_model_endpoints",
     "upstream_models",
@@ -123,7 +125,7 @@ fn scanned_outside(before: &ScanCounts, after: &ScanCounts, also_read: &[&str]) 
 /// caller's REPEATABLE READ transaction).
 pub async fn build_tenant_body(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     tenant_slug: String,
 ) -> Result<ConfigResponse, sqlx::Error> {
     // Fetch ALL enabled downstream routes (JOIN through models + servers + providers).
@@ -452,7 +454,7 @@ pub async fn build_tenant_body(
     let default_profiles: Vec<(ProfileKind, uuid::Uuid)> = sqlx::query_as::<_, (String, uuid::Uuid)>(
         "SELECT kind, id FROM profiles WHERE tenant_id = $1 AND is_default = true",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -464,7 +466,7 @@ pub async fn build_tenant_body(
     let profile_modes: Vec<(uuid::Uuid, ProfileKind, bool)> = sqlx::query_as::<_, (uuid::Uuid, String, bool)>(
         "SELECT id, kind, standalone FROM profiles WHERE tenant_id = $1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -477,7 +479,7 @@ pub async fn build_tenant_body(
         "SELECT id, tool_enforcement FROM profiles \
          WHERE tenant_id = $1 AND kind = 'tools' AND tool_enforcement IS NOT NULL",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -489,7 +491,7 @@ pub async fn build_tenant_body(
     let default_workspace_id: Option<uuid::Uuid> = sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'default'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -498,7 +500,7 @@ pub async fn build_tenant_body(
     let agent_workspace_id: Option<uuid::Uuid> = sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'agent'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -509,7 +511,7 @@ pub async fn build_tenant_body(
     let inline_ai_workspace_id: Option<uuid::Uuid> = sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM workspaces WHERE tenant_id = $1 AND role = 'inline'",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -601,12 +603,12 @@ pub async fn build_tenant_body(
             sqlx::Error::Protocol("failed to load detectors for config snapshot".into())
         })?;
 
-    // `app_registry` is no longer a `system_settings` row — it's the `apps`
-    // table. Inject it under the same key + shape the proxy reads (an array of
-    // AppInfo) for request attribution. Best-effort: app attribution degrades
-    // gracefully (it never blocks a request), so a load error / empty set just
-    // omits the key rather than aborting the snapshot.
-    let apps = crate::routes::analytics::load_apps_snapshot(conn, tenant_id).await;
+    // The `apps` table, under the key and shape the proxy reads (an array of
+    // AppInfo) to name the program a request comes from. A failed read stops the
+    // build: a body without its apps would stop naming every client's traffic.
+    let apps = crate::routes::apps::load_apps(conn, tenant_id).await.inspect_err(|e| {
+        tracing::error!(%tenant_id, "load apps for config snapshot failed: {e}");
+    })?;
     if !apps.is_empty()
         && let Ok(value) = serde_json::to_value(&apps)
     {
@@ -642,7 +644,7 @@ pub async fn build_tenant_body(
            WHERE tenant_id = $1
            ORDER BY downstream_id, path_pattern"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -665,18 +667,30 @@ pub async fn build_tenant_body(
         );
     }
 
-    // Fetch active transform programs, ordered by priority.
-    let transform_programs = sqlx::query_as::<_, (String, String, String, String, String, i32, bool, i32, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>(
-        r#"SELECT id::text, name, source, phase, scope, priority, enabled, version, model_filter, app_filter, trigger_regex, match_mode, profile_id::text
+    // What each transform profile runs, and those programs once each: one that no
+    // profile runs is not sent.
+    let running = crate::routes::profile_catalog::CatalogProfiles::load(&mut *conn, tenant_id, crate::routes::profile_catalog::Catalog::Programs).await?;
+    let transform_profiles: Vec<EdgeTransformProfile> = running
+        .all_running()
+        .filter(|(_, programs)| !programs.is_empty())
+        .map(|(profile_id, programs)| EdgeTransformProfile {
+            profile_id: profile_id.uuid(),
+            program_ids: programs.iter().map(uuid::Uuid::to_string).collect(),
+        })
+        .collect();
+    let sent: Vec<uuid::Uuid> = running.runs_somewhere().into_iter().collect();
+    let transform_programs = sqlx::query_as::<_, (String, String, String, String, String, i32, i32, Option<String>, Option<String>, Option<String>, Option<String>)>(
+        r#"SELECT id::text, name, source, phase, scope, priority, version, model_filter, app_filter, trigger_regex, match_mode
            FROM transform_programs
-           WHERE enabled = true AND NOT suppressed
+           WHERE id = ANY($1) AND NOT suppressed
            ORDER BY priority, name"#,
     )
+    .bind(&sent)
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|(id, name, source, phase, scope, priority, enabled, version, model_filter, app_filter, trigger_regex, match_mode, profile_id)| {
-        EdgeTransformProgram { id, name, source, phase, scope, priority, enabled, version, model_filter, app_filter, trigger_regex, match_mode, profile_id }
+    .map(|(id, name, source, phase, scope, priority, version, model_filter, app_filter, trigger_regex, match_mode)| {
+        EdgeTransformProgram { id, name, source, phase, scope, priority, version, model_filter, app_filter, trigger_regex, match_mode }
     })
     .collect::<Vec<_>>();
 
@@ -706,7 +720,7 @@ pub async fn build_tenant_body(
            WHERE tenant_id = $1
            ORDER BY name"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -721,7 +735,7 @@ pub async fn build_tenant_body(
            FROM mcp_user_credentials
            WHERE tenant_id = $1"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -731,7 +745,7 @@ pub async fn build_tenant_body(
            FROM mcp_user_inputs
            WHERE tenant_id = $1"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -761,7 +775,7 @@ pub async fn build_tenant_body(
            WHERE tenant_id = $1
            ORDER BY slug"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -773,7 +787,7 @@ pub async fn build_tenant_body(
            WHERE tenant_id = $1
            ORDER BY virtual_server_id, position"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -789,7 +803,7 @@ pub async fn build_tenant_body(
            WHERE tenant_id = $1
            ORDER BY slug"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -805,7 +819,7 @@ pub async fn build_tenant_body(
              AND revoked_at IS NOT NULL
            ORDER BY jti"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -814,7 +828,7 @@ pub async fn build_tenant_body(
     // being disabled or deleted, never by a housekeeping of another table.
     let active_user_ids: Vec<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 AND is_active ORDER BY id")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_all(&mut *conn)
             .await?;
 
@@ -853,12 +867,12 @@ pub async fn build_tenant_body(
     // SYSTEM's (the defaults) in one borrow.
     const PUBLIC_URLS: [&str; 3] = ["proxy_public_url", "admin_public_url", "api_public_url"];
     let read_keys = async |conn: &mut Scoped,
-                           scope: uuid::Uuid,
+                           scope: TenantId,
                            keys: &[&str]|
      -> Result<HashMap<String, serde_json::Value>, sqlx::Error> {
         let rows: Vec<(String, serde_json::Value)> =
             sqlx::query_as("SELECT key, value FROM system_settings WHERE tenant_id = $1 AND key = ANY($2)")
-                .bind(scope)
+                .bind(scope.as_uuid())
                 .bind(keys)
                 .fetch_all(&mut *conn)
                 .await?;
@@ -866,7 +880,7 @@ pub async fn build_tenant_body(
     };
     let own = read_keys(&mut *conn, tenant_id, &PUBLIC_URLS).await?;
     let system = crate::db::tenant::with_system_scope(&mut *conn, async |c| {
-        read_keys(c, TenantId::SYSTEM.as_uuid(), &PUBLIC_URLS).await
+        read_keys(c, TenantId::SYSTEM, &PUBLIC_URLS).await
     })
     .await?;
     let pick = |v: Option<&serde_json::Value>| -> Option<String> {
@@ -883,7 +897,9 @@ pub async fn build_tenant_body(
     // Apps: their audiences carry the tenant's prefix, built from the proxy public
     // URL just resolved and the tenant's id.
     let audience_prefix =
-        proxy_public_url.as_deref().map(|url| streamscope_core::auth::apps::audience_prefix(url, tenant_id));
+        proxy_public_url.as_deref().map(|url| {
+            streamscope_core::auth::apps::audience_prefix(url, streamscope_core::config::TenantId::from_config(tenant_id.as_uuid()))
+        });
     let apps = load_apps(&mut *conn, tenant_id, audience_prefix.as_deref(), &bake).await?;
 
     tracing::debug!(
@@ -910,6 +926,7 @@ pub async fn build_tenant_body(
         apps,
         settings,
         transform_programs,
+        transform_profiles,
         mcp_upstream_servers,
         mcp_virtual_servers,
         mcp_virtual_routes,
@@ -993,7 +1010,7 @@ struct Credential {
     forward_auth: bool,
     daily_budget: Option<f64>,
     monthly_budget: Option<f64>,
-    budget_mode: String,
+    budget_mode: crate::limits::BudgetMode,
     bound_downstream_id: Option<uuid::Uuid>,
     qos_class_id: Option<uuid::Uuid>,
     qos_class_elevated: bool,
@@ -1125,7 +1142,7 @@ impl CredentialBake<'_> {
             let user_rate_override = streamscope_core::auth::member_limits::resolve_member_limit(
                 self.member_limit_defaults.get(&workspace_id),
                 self.member_limit_exceptions.get(&(workspace_id, user_id)),
-                crate::service_account::member_kind(auth_source.as_deref(), made_in_workspace_id, workspace_id),
+                crate::service_account::member_kind(auth_source.as_deref(), made_in_workspace_id.map(WorkspaceId::new), WorkspaceId::new(workspace_id)),
             );
             // Per-key budget bucket: baked only when this key carries an
             // explicit daily/monthly cap; enforced keyed by key_id (budget
@@ -1135,7 +1152,7 @@ impl CredentialBake<'_> {
                 (daily, monthly) => Some(streamscope_core::auth::RateLimitConfig::budget_only(
                     daily.unwrap_or(0.0),
                     monthly.unwrap_or(0.0),
-                    key_budget_mode == "alert_only",
+                    key_budget_mode.alert_only(),
                 )),
             };
 
@@ -1290,13 +1307,13 @@ struct AppMemberRow {
 /// members those may name; `None` when none can serve.
 async fn load_apps(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     audience_prefix: Option<&str>,
     bake: &CredentialBake<'_>,
 ) -> Result<Option<streamscope_edge_api::config::EdgeApps>, sqlx::Error> {
     let apps: Vec<AppRow> =
         sqlx::query_as(sqlx::AssertSqlSafe(&*format!("{APP_SELECT} WHERE a.tenant_id = $1 AND a.enabled ORDER BY a.id")))
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_all(&mut *conn)
             .await?;
     if apps.is_empty() {
@@ -1317,7 +1334,7 @@ async fn load_apps(
              AND wm.workspace_id IN (SELECT workspace_id FROM oidc_apps WHERE tenant_id = $1 AND enabled AND mode = 'each_user')
            ORDER BY wm.workspace_id, u.id"#,
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(sign_in.oidc_issuer())
     .fetch_all(&mut *conn)
     .await?;
@@ -1335,7 +1352,7 @@ async fn load_apps(
 /// (`IssuerSpec::addresses`): they are judged on what each token states. An app has no budget of its own: the workspace's and
 /// the member's limits apply.
 fn bake_apps(
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     apps: &[AppRow],
     members: Vec<AppMemberRow>,
     sign_in: &SignIn,
@@ -1372,7 +1389,7 @@ fn bake_apps(
         };
         let context = bake.context(Credential {
             user_id,
-            tenant_id,
+            tenant_id: tenant_id.as_uuid(),
             email,
             display_name,
             auth_source,
@@ -1383,7 +1400,7 @@ fn bake_apps(
             forward_auth: false,
             daily_budget: None,
             monthly_budget: None,
-            budget_mode: "enforce".to_string(),
+            budget_mode: Default::default(),
             bound_downstream_id: None,
             qos_class_id: None,
             qos_class_elevated: false,
@@ -1409,7 +1426,7 @@ fn bake_apps(
             user_rate_override: streamscope_core::auth::member_limits::resolve_member_limit(
                 bake.member_limit_defaults.get(&m.workspace_id),
                 bake.member_limit_exceptions.get(&(m.workspace_id, m.user_id)),
-                crate::service_account::member_kind(m.auth_source.as_deref(), None, m.workspace_id),
+                crate::service_account::member_kind(m.auth_source.as_deref(), None, WorkspaceId::new(m.workspace_id)),
             ),
             email: Some(m.email),
         });
@@ -1596,7 +1613,7 @@ mod tests {
         }
 
         fn baked(apps: &[AppRow], members: Vec<AppMemberRow>, sign_in: &SignIn) -> Option<streamscope_edge_api::config::EdgeApps> {
-            bake_apps(id(TENANT), apps, members, sign_in, Some(&stored()), Some(PREFIX), &bake(&rows()))
+            bake_apps(TenantId::from_row(id(TENANT)), apps, members, sign_in, Some(&stored()), Some(PREFIX), &bake(&rows()))
         }
 
         fn ids(apps: &Option<streamscope_edge_api::config::EdgeApps>) -> Vec<u128> {
@@ -1624,7 +1641,7 @@ mod tests {
         fn an_organisation_or_an_app_that_cannot_serve_is_left_out() {
             let each = [app(1, "each_user")];
             let with = |sign_in: &SignIn, stored: Option<&StoredIssuer>, prefix: Option<&str>| {
-                ids(&bake_apps(id(TENANT), &each, vec![], sign_in, stored, prefix, &bake(&rows())))
+                ids(&bake_apps(TenantId::from_row(id(TENANT)), &each, vec![], sign_in, stored, prefix, &bake(&rows())))
             };
             assert_eq!(with(&oidc(), Some(&stored()), Some(PREFIX)), [1]);
             assert!(with(&oidc(), None, Some(PREFIX)).is_empty(), "no keys read");

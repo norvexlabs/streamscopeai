@@ -14,7 +14,7 @@
 
 <button
 	onclick={copy}
-	class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {copied ? 'bg-(--tag-teal-bg) text-(--success)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
+	class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {copied ? 'bg-(--tag-teal-bg) text-(--success)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
 	title={copied ? m.copy_done() : label}
 >
 	{#if copied}

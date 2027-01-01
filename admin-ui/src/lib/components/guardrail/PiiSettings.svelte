@@ -3,6 +3,7 @@
   /** What the search for personal information looks for, on every text of the
    *  profile, and what it writes in its place. */
   import { FOLLOW, heldEntities, type Follow, type PiiDraft, type Policy } from '#lib/guardrailPolicy.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -76,9 +77,9 @@
           {const allOn = $derived(group.types.every((t) => chosen.includes(t)))}
           <div>
             <div class="flex items-center gap-2 mb-1.5">
-              <span class="text-[11px] font-semibold text-(--text-primary)">{group.label}</span>
+              <span class="text-xs font-semibold text-(--text-primary)">{group.label}</span>
               {#if !followsTypes}
-                <button type="button" onclick={() => setTypes(group.types, !allOn)} class="text-[10px] text-(--accent) hover:underline disabled:opacity-50"
+                <button type="button" onclick={() => setTypes(group.types, !allOn)} class="text-xs text-(--accent) hover:underline disabled:opacity-50"
                   aria-label={allOn ? m.pii_group_clear({ group: group.label }) : m.pii_group_all({ group: group.label })}>{allOn ? m.pii_clear() : m.pii_all()}</button>
               {/if}
             </div>
@@ -101,11 +102,9 @@
       </div>
     </FormField>
     {#if held.length > 0}
-      <p class="text-xs text-(--warning) mt-2" data-testid="types-held">{m.pii_lock_adds({ types: held.join(', ') })}</p>
+      <FormError severity="info" class="mt-2" message={m.pii_lock_adds({ types: held.join(', ') })} data-testid="types-held" />
     {/if}
-    {#if findsNothing}
-      <p class="text-xs text-(--warning-text) mt-2" role="status">{findsNothing}</p>
-    {/if}
+    <FormError severity="warning" class="mt-2" message={findsNothing} />
   </div>
 
   <div>
@@ -117,7 +116,7 @@
     />
   </div>
 
-  <FormField label={m.pii_mask()} for={`${uid}-mask`} help={m.pii_mask_help({ entity: '{entity}' })}>
+  <FormField label={m.pii_mask()} for={`${uid}-mask`} help={m.pii_mask_help({ entity: '{entity}' })} error={problem}>
     {#if layered}
       {@render source(`${uid}-mask-source`, m.pii_mask_source(), followsMask, (v) =>
         onchange({ ...value, redaction_placeholder: v === FOLLOW ? null : (pii.redaction_placeholder ?? pii.inherited.redaction_placeholder) }))}
@@ -130,5 +129,4 @@
       bind:value={() => mask, (v) => onchange({ ...value, redaction_placeholder: v })}
     />
   </FormField>
-  {#if problem}<p class="text-xs text-(--error) -mt-3" role="alert">{problem}</p>{/if}
 </div>

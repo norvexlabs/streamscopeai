@@ -22,6 +22,7 @@
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import CurrencyInput from '#lib/components/forms/CurrencyInput.svelte';
   import SourceBadge, { type FieldSource } from '#lib/components/SourceBadge.svelte';
+  import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import HelpTooltip from '#lib/components/HelpTooltip.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { formatPrice } from '#lib/formatters.js';
@@ -104,27 +105,22 @@
         : m.llm_rates_help_reference()}
     />
     {#if inheritable}
-      <div class="ml-auto inline-flex rounded-lg border border-(--border) overflow-hidden">
-        <button
-          type="button"
-          onclick={stopOverride}
-          class="px-2.5 py-1 text-xs transition-colors {form.overriding
-            ? 'text-(--text-secondary) hover:bg-(--bg-elevated)'
-            : 'bg-(--accent) text-(--accent-fg)'}"
-        >{m.llm_rates_inherit()}</button>
-        <button
-          type="button"
-          onclick={startOverride}
-          class="px-2.5 py-1 text-xs transition-colors {form.overriding
-            ? 'bg-(--accent) text-(--accent-fg)'
-            : 'text-(--text-secondary) hover:bg-(--bg-elevated)'}"
-        >{m.llm_rates_override()}</button>
+      <div class="ml-auto">
+        <SegmentedControl
+          label={m.llm_rates_title()}
+          options={[
+            { value: 'inherit', label: m.llm_rates_inherit() },
+            { value: 'override', label: m.llm_rates_override() },
+          ]}
+          value={form.overriding ? 'override' : 'inherit'}
+          onchange={(next) => (next === 'override' ? startOverride() : stopOverride())}
+        />
       </div>
     {/if}
   </div>
 
   <div class="flex items-center gap-3">
-    <label class="text-[10px] uppercase tracking-wider text-(--text-secondary) shrink-0" for="{idPrefix}-currency">
+    <label class="text-xs text-(--text-secondary) shrink-0" for="{idPrefix}-currency">
       {m.llm_rates_currency()}
     </label>
     <div class="w-24 shrink-0">
@@ -139,20 +135,20 @@
         />
       {/if}
     </div>
-    <p class="text-[10px] text-(--text-secondary)">
+    <p class="text-xs text-(--text-secondary)">
       {m.llm_rates_currency_help()}
     </p>
   </div>
 
   {#if form.overriding}
-    <p class="text-[10px] text-(--text-secondary)">
+    <p class="text-xs text-(--text-secondary)">
       <RichText text={m.llm_rates_blank_help()} />
     </p>
   {/if}
 
   {#each RATE_UNIT_GROUPS as group (group.label)}
     <div>
-      <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">
+      <h5 class="text-xs font-medium text-(--text-primary) mb-2">
         {group.label}
       </h5>
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -183,7 +179,7 @@
                     type="button"
                     title={m.llm_rates_make_flat_title()}
                     onclick={() => flattenTier(unit.key)}
-                    class="ml-auto shrink-0 text-[10px] text-(--accent) hover:text-(--accent-hover) font-medium"
+                    class="ml-auto shrink-0 text-xs text-(--accent) hover:text-(--accent-hover) font-medium"
                   >{m.llm_rates_make_flat()}</button>
                 {/if}
               </div>
@@ -214,7 +210,7 @@
   {/each}
 
   <div>
-    <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">
+    <h5 class="text-xs font-medium text-(--text-primary) mb-2">
       {m.llm_rates_multipliers()}
       <HelpTooltip
         body={m.llm_rates_multipliers_help()}
@@ -249,7 +245,7 @@
   </div>
 
   {#if form.overriding && !priced}
-    <p class="flex items-start gap-1.5 text-[10px] text-(--warning-text)">
+    <p class="flex items-start gap-1.5 text-xs text-(--warning-text)">
       <span class="shrink-0 mt-px"><Icon name="alert" size="sm" tone="warning" /></span>
       <span>
         <RichText text={m.llm_rates_empty_warning()} />{#if inheritable}
@@ -257,7 +253,7 @@
       </span>
     </p>
   {:else if !form.overriding && ratesAreEmpty(resolved)}
-    <p class="flex items-start gap-1.5 text-[10px] text-(--warning-text)">
+    <p class="flex items-start gap-1.5 text-xs text-(--warning-text)">
       <span class="shrink-0 mt-px"><Icon name="alert" size="sm" tone="warning" /></span>
       <span>
         {m.llm_rates_no_catalog_price()}

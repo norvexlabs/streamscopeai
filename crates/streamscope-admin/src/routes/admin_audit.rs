@@ -23,6 +23,8 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ApiError, ApiErrorResponse, OffsetPage, PageQuery};
@@ -80,6 +82,10 @@ pub struct AdminAuditListQuery {
     pub offset: Option<i64>,
     /// Filter to actions performed by this admin account.
     pub actor_id: Option<Uuid>,
+    /// Filter to actions performed under this email, whole and in any letter
+    /// case. It is the email kept with each action, so a deleted account is
+    /// found too; one that did nothing gives an empty list.
+    pub actor_email: Option<String>,
     /// Filter to actions performed by this `ak-` automation key.
     pub actor_key_id: Option<Uuid>,
     /// Filter by canonical verb (e.g. `users.create`, `keys.revoke`).
@@ -94,9 +100,14 @@ pub struct AdminAuditListQuery {
     pub request_id: Option<Uuid>,
 }
 
+/// The email typed as a filter; blank is no filter.
+fn email_filter(typed: Option<&str>) -> Option<&str> {
+    typed.map(str::trim).filter(|e| !e.is_empty())
+}
+
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/admin-audit",
+    path = "/admin-audit",
     tag = "Admin Audit",
     params(AdminAuditListQuery),
     responses(
@@ -132,6 +143,11 @@ pub async fn list_admin_audit(
         sql.push_str(&format!(" AND actor_id = ${idx}"));
         idx += 1;
     }
+    let actor_email = email_filter(query.actor_email.as_deref());
+    if actor_email.is_some() {
+        sql.push_str(&format!(" AND lower(actor_email) = lower(${idx})"));
+        idx += 1;
+    }
     if query.actor_key_id.is_some() {
         sql.push_str(&format!(" AND actor_key_id = ${idx}"));
         idx += 1;
@@ -164,6 +180,9 @@ pub async fn list_admin_audit(
     let mut q = sqlx::query_as::<_, AdminAuditRow>(sqlx::AssertSqlSafe(&*sql));
     if let Some(actor_id) = query.actor_id {
         q = q.bind(actor_id);
+    }
+    if let Some(email) = actor_email {
+        q = q.bind(email);
     }
     if let Some(actor_key_id) = query.actor_key_id {
         q = q.bind(actor_key_id);
@@ -232,9 +251,11 @@ pub struct GlobalAdminAuditListQuery {
     pub offset: Option<i64>,
     /// Restrict to a single tenant (by UUID). Omit for a merged cross-tenant feed.
     pub tenant_id: Option<Uuid>,
-    /// Restrict to a single tenant (by slug). Alternative to `tenant_id`; ignored when both are set.
+    /// Restrict to a single tenant (by slug). Alternative to `tenant_id`: naming both is refused.
     pub tenant_slug: Option<String>,
     pub actor_id: Option<Uuid>,
+    /// Filter to actions performed under this email, whole and in any letter case.
+    pub actor_email: Option<String>,
     pub action: Option<String>,
     pub resource_kind: Option<String>,
     pub start: Option<DateTime<Utc>>,
@@ -244,7 +265,7 @@ pub struct GlobalAdminAuditListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/admin-audit",
+    path = "/admin-audit",
     tag = "Admin Audit",
     params(GlobalAdminAuditListQuery),
     responses(
@@ -279,17 +300,22 @@ pub async fn list_global_admin_audit(
             "supply at most one of tenant_id / tenant_slug",
         ));
     }
+    // A slug no tenant has gives an empty list, never every tenant's.
     let target_tenant_id = if let Some(tid) = query.tenant_id {
         Some(tid)
     } else if let Some(slug) = query.tenant_slug.as_deref() {
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM tenants WHERE slug = $1")
+        let found = sqlx::query_scalar::<_, Uuid>("SELECT id FROM tenants WHERE slug = $1")
             .bind(slug)
             .fetch_optional(state.db.global(Global::TenantRegistry))
             .await
             .map_err(|e| {
                 tracing::error!("list global admin_audit tenant lookup: {e}");
                 ApiError::internal("failed to list admin audit")
-            })?
+            })?;
+        if found.is_none() {
+            return Ok(Json(OffsetPage::from_overfetched(Vec::new(), limit, offset)));
+        }
+        found
     } else {
         None
     };
@@ -336,6 +362,11 @@ pub async fn list_global_admin_audit(
         sql_filters.push_str(&format!(" AND actor_id = ${idx}"));
         idx += 1;
     }
+    let actor_email = email_filter(query.actor_email.as_deref());
+    if actor_email.is_some() {
+        sql_filters.push_str(&format!(" AND lower(actor_email) = lower(${idx})"));
+        idx += 1;
+    }
     if query.action.is_some() {
         sql_filters.push_str(&format!(" AND action = ${idx}"));
         idx += 1;
@@ -378,6 +409,9 @@ pub async fn list_global_admin_audit(
         let mut q = sqlx::query_as::<_, AdminAuditRow>(sqlx::AssertSqlSafe(&*sql));
         if let Some(actor_id) = query.actor_id {
             q = q.bind(actor_id);
+        }
+        if let Some(email) = actor_email {
+            q = q.bind(email);
         }
         if let Some(ref action) = query.action {
             q = q.bind(action);
@@ -507,7 +541,7 @@ pub struct PortalAuditListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/portal-audit",
+    path = "/portal-audit",
     tag = "Admin Audit",
     params(PortalAuditListQuery),
     responses(
@@ -652,7 +686,7 @@ pub struct SecurityAuditListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/security-audit",
+    path = "/security-audit",
     tag = "Admin Audit",
     params(SecurityAuditListQuery),
     responses(
@@ -803,7 +837,7 @@ pub struct GlobalPortalAuditListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/portal-audit",
+    path = "/portal-audit",
     tag = "Admin Audit",
     params(GlobalPortalAuditListQuery),
     responses(
@@ -938,7 +972,7 @@ pub struct GlobalSecurityAuditListQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/global/security-audit",
+    path = "/security-audit",
     tag = "Admin Audit",
     params(GlobalSecurityAuditListQuery),
     responses(
@@ -990,4 +1024,15 @@ pub async fn list_global_security_audit(
         ApiError::internal("failed to list security audit")
     })?;
     Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Admin-action audit (operator mutations log — who modified what)
+        .routes(routes!(list_admin_audit))
+        // Portal-action audit (end-user mutations — key/MCP/quickstart)
+        .routes(routes!(list_portal_audit))
+        // Pre-auth security events (login / setup / invite / oauth attempts)
+        .routes(routes!(list_security_audit))
 }

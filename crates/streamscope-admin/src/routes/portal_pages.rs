@@ -91,12 +91,6 @@ impl HiddenPages {
         self.cli_auto_update
     }
 
-    /// The set a request body names; a page named twice is hidden once.
-    pub(crate) fn from_pages(pages: &[PortalPage]) -> Self {
-        Self::new(pages.contains(&PortalPage::Sessions), pages.contains(&PortalPage::Requests))
-            .with_activity_hidden(pages.contains(&PortalPage::Activity))
-    }
-
     /// Whether the caller may export a session (`/sessions/{id}/export`).
     pub(crate) fn export_allowed(self) -> bool {
         self.export_allowed
@@ -108,12 +102,6 @@ impl HiddenPages {
             PortalPage::Requests => self.requests,
             PortalPage::Activity => self.activity || self.sessions || self.requests,
         }
-    }
-
-    /// The explorer's own switch, whatever the two pages say: what a profile
-    /// stores.
-    pub(crate) fn activity_switch(self) -> bool {
-        self.activity
     }
 
     /// Whether conversation content is withheld from the caller — what hiding
@@ -288,14 +276,14 @@ pub(crate) const NOT_FENCED_ROUTES: &[&str] = &[
     "/workspaces/{id}/members",
     "/workspaces/{id}/members/{uid}/keys",
     "/workspaces/{id}/members/{uid}/keys/{key_id}/actions/revoke",
-    "/workspaces/{id}/members/{uid}/keys/{key_id}/budget",
+    "/workspaces/{id}/members/{uid}/keys/{key_id}",
     "/workspaces/{id}/limits",
     "/workspaces/{id}/member-exceptions",
     "/workspaces/{id}/members/{uid}/limits",
-    "/workspaces/{id}/automation-accounts",
-    "/workspaces/{id}/automation-accounts/{said}/keys",
-    "/workspaces/{id}/automation-accounts/{said}/keys/{key_id}/actions/revoke",
-    "/workspaces/{id}/automation-accounts/{said}/actions/revoke",
+    "/workspaces/{id}/service-accounts",
+    "/workspaces/{id}/service-accounts/{said}/keys",
+    "/workspaces/{id}/service-accounts/{said}/keys/{key_id}/actions/revoke",
+    "/workspaces/{id}/service-accounts/{said}/actions/revoke",
     // Aggregates over the caller's activity — counts, tokens and spend, per
     // key or per member, never a session or a request: deliberately open.
     "/stats",
@@ -310,13 +298,19 @@ pub(crate) const NOT_FENCED_ROUTES: &[&str] = &[
 mod tests {
     use super::*;
 
+    /// The switches that name these pages.
+    fn from_pages(pages: &[PortalPage]) -> HiddenPages {
+        HiddenPages::new(pages.contains(&PortalPage::Sessions), pages.contains(&PortalPage::Requests))
+            .with_activity_hidden(pages.contains(&PortalPage::Activity))
+    }
+
     /// Export is off unless resolved on, whatever is hidden, and allowing it
     /// changes no fence.
     #[test]
     fn export_is_refused_unless_resolved_allowed_and_moves_no_fence() {
         assert!(!HiddenPages::default().export_allowed());
         assert!(!HiddenPages::new(false, false).export_allowed());
-        assert!(!HiddenPages::from_pages(&[]).export_allowed());
+        assert!(!from_pages(&[]).export_allowed());
         let allowed = HiddenPages::new(true, false).with_export_allowed(true);
         assert!(allowed.export_allowed());
         for fence in [PageFence::Sessions, PageFence::Content, PageFence::Requests, PageFence::Activity, PageFence::Options] {
@@ -361,14 +355,14 @@ mod tests {
         use PortalPage::{Activity, Requests, Sessions};
         assert_eq!(HiddenPages::new(true, true).into_vec(), vec![Sessions, Requests, Activity]);
         assert_eq!(HiddenPages::new(false, true).into_vec(), vec![Requests, Activity]);
-        assert_eq!(HiddenPages::from_pages(&[Activity]).into_vec(), vec![Activity]);
+        assert_eq!(from_pages(&[Activity]).into_vec(), vec![Activity]);
         // A profile names the explorer only by its own switch.
         assert_eq!(HiddenPages::new(true, true).switches(), vec![Sessions, Requests]);
-        assert_eq!(HiddenPages::from_pages(&[Activity, Requests]).switches(), vec![Requests, Activity]);
+        assert_eq!(from_pages(&[Activity, Requests]).switches(), vec![Requests, Activity]);
         assert_eq!(HiddenPages::default().into_vec(), Vec::<PortalPage>::new());
-        assert_eq!(HiddenPages::from_pages(&[Requests, Sessions, Requests]), HiddenPages::new(true, true));
-        assert_eq!(HiddenPages::from_pages(&[Sessions, Sessions]).switches(), vec![Sessions]);
-        assert_eq!(HiddenPages::from_pages(&[]), HiddenPages::default());
+        assert_eq!(from_pages(&[Requests, Sessions, Requests]), HiddenPages::new(true, true));
+        assert_eq!(from_pages(&[Sessions, Sessions]).switches(), vec![Sessions]);
+        assert_eq!(from_pages(&[]), HiddenPages::default());
         // The keys are sent as written here; they are append-only.
         assert_eq!(serde_json::to_value(vec![Sessions, Requests, Activity]).unwrap(), serde_json::json!(["sessions", "requests", "activity"]));
         assert!(serde_json::from_value::<PortalPage>(serde_json::json!("usage")).is_err());

@@ -17,11 +17,11 @@ use std::sync::{Arc, LazyLock};
 use dashmap::DashMap;
 use futures::StreamExt;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use super::classifier::GuardrailCategory;
 use super::question::{refusal, Decision, DetectorAction, DetectorResult, Question, Reader, Unchecked, MOST_IN_A_CALL, WITHIN};
 use super::settings::DetectorCheck;
+use crate::config::TenantId;
 use crate::decision::Wording;
 
 pub use text::{latest_words, MOST_REQUEST_CHARS};
@@ -37,7 +37,7 @@ const AT_ONCE: usize = 4;
 /// as long as the model is slow.
 const AT_ONCE_A_MODEL: usize = 16;
 
-static ASKING: LazyLock<DashMap<(Uuid, String), Arc<Semaphore>>> = LazyLock::new(DashMap::new);
+static ASKING: LazyLock<DashMap<(TenantId, String), Arc<Semaphore>>> = LazyLock::new(DashMap::new);
 
 /// The questions asked about tool calls, each a check that records.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +108,7 @@ async fn ask(checks: &[DetectorCheck], reader: &Reader, words: &str, call: &Prop
     let Some(alias) = asked.first().and_then(|question| question.model()) else { return none(Unchecked::NoModel) };
     let Some(judge) = reader.judge() else { return none(Unchecked::NoAccess) };
     let turn = ASKING
-        .entry((reader.tenant, alias.to_string()))
+        .entry((reader.person().0, alias.to_string()))
         .or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE_A_MODEL)))
         .clone();
     let Ok(_turn) = turn.try_acquire() else { return none(Unchecked::Busy) };

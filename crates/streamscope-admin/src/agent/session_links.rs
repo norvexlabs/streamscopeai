@@ -1,8 +1,8 @@
 //! Store the session links that experts find.
 
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::leader::LOCK_SESSION_LINKS;
-use crate::link_ring::closes_a_ring;
+use crate::link_ring::{closes_a_ring, Link};
 
 /// A session label proposed by a cluster expert.
 pub struct SessionLabel {
@@ -23,7 +23,7 @@ pub struct SessionLabel {
 /// Returns the count of labels successfully applied.
 pub async fn store_session_labels(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     labels: &[SessionLabel],
 ) -> usize {
     let mut applied = 0;
@@ -41,7 +41,7 @@ pub async fn store_session_labels(
             continue;
         };
         match write_linkage_relation(
-            conn, tenant_id, child_id, parent_id, "agent", &label.confidence, label.spawn_turn,
+            conn, tenant_id, Link { linked: child_id, to: parent_id }, "agent", &label.confidence, label.spawn_turn,
             label.spawn_tool_call_id.as_deref(),
         )
         .await
@@ -75,7 +75,7 @@ pub enum LinkOutcome {
     ClosesARing,
 }
 
-/// Insert a `kind='linkage'` cross-session relation (parent→child) with
+/// Insert a `kind='linkage'` cross-session relation (`link.to` the parent, `link.linked` the child) with
 /// FIRST-WRITE-WINS semantics: the one-parent-per-child partial unique index
 /// (`role='child'`) turns a second link on an already-linked child into a no-op
 /// via `ON CONFLICT DO NOTHING`, so a link already written — the ingest's
@@ -96,12 +96,10 @@ pub enum LinkOutcome {
 /// is waited for, and no writer that holds one ever asks for it, so nothing
 /// waits in a circle. The check is a statement of its own after it, so it reads
 /// what the writer before committed.
-#[expect(clippy::too_many_arguments)] // one relation row's columns, kept flat
 pub async fn write_linkage_relation(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
-    child_id: uuid::Uuid,
-    parent_id: uuid::Uuid,
+    tenant_id: TenantId,
+    link: Link,
     origin: &str,
     confidence: &str,
     spawn_turn: Option<i32>,
@@ -110,16 +108,16 @@ pub async fn write_linkage_relation(
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
         .bind(LOCK_SESSION_LINKS)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *tx)
         .await?;
     // A self-link (an index the agent repeated) is the shortest ring.
-    if closes_a_ring(tenant_id, child_id, parent_id).fetch_one(&mut *tx).await? {
+    if closes_a_ring(tenant_id, link).fetch_one(&mut *tx).await? {
         tx.rollback().await?;
         return Ok(LinkOutcome::ClosesARing);
     }
     let relation_id: uuid::Uuid = sqlx::query_scalar(LINKAGE_RELATION_SQL)
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(confidence)
         .bind(spawn_turn)
         .bind(spawn_tool_call_id)
@@ -130,8 +128,8 @@ pub async fn write_linkage_relation(
     // parent) returns no row → the whole relation is rolled back.
     let landed: Option<uuid::Uuid> = sqlx::query_scalar(LINKAGE_CHILD_SQL)
         .bind(relation_id)
-        .bind(tenant_id)
-        .bind(child_id)
+        .bind(tenant_id.as_uuid())
+        .bind(link.linked)
         .fetch_optional(&mut *tx)
         .await?;
     if landed.is_none() {
@@ -140,8 +138,8 @@ pub async fn write_linkage_relation(
     }
     sqlx::query(LINKAGE_PARENT_SQL)
         .bind(relation_id)
-        .bind(tenant_id)
-        .bind(parent_id)
+        .bind(tenant_id.as_uuid())
+        .bind(link.to)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

@@ -9,7 +9,7 @@
  */
 import { m } from '#lib/paraglide/messages.js';
 import type { components } from '../generated/api-types';
-import { declaredInputs, type Remote, type Input } from './headerInputs';
+import type { Remote, Input } from './headerInputs';
 
 export type ServerJson = components['schemas']['ServerJson'];
 export type CatalogMeta = components['schemas']['CatalogMeta'];
@@ -95,19 +95,6 @@ export function withCatalogMeta(doc: ServerJson, meta: CatalogMeta): ServerJson 
 /** The name the console shows: `title`, else `name`. */
 export function displayName(doc: ServerJson): string {
   return doc.title || doc.name;
-}
-
-/** How an entry's first remote authenticates, for the catalog badges. */
-export type AuthKind = 'oauth' | 'key' | 'headers' | 'none';
-
-export function authKind(doc: ServerJson): AuthKind {
-  if (catalogMeta(doc).oauth) return 'oauth';
-  const remote = doc.remotes?.[0];
-  if (!remote) return 'none';
-  const inputs = declaredInputs(remote);
-  if (inputs.some((d) => d.isSecret)) return 'key';
-  if (inputs.length > 0) return 'headers';
-  return 'none';
 }
 
 /** Parse a pasted `server.json`. Only the shape the form needs is checked —

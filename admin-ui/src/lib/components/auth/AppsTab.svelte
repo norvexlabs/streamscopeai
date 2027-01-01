@@ -6,6 +6,7 @@
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { formatTimeAgo } from '#lib/formatters.js';
   import { thref } from '#lib/tenant.js';
   import { toast } from '#lib/toast.svelte.js';
@@ -29,15 +30,15 @@
   } from '#lib/oidcApps.js';
   import AppSetup from './AppSetup.svelte';
   import Callout from '#lib/components/Callout.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import Modal from '#lib/components/Modal.svelte';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
@@ -76,7 +77,7 @@
       bySubject = cfg.data.primary_sid?.by_subject ?? 0;
       apps = all;
       readiness = ready.data;
-      accounts = sa.filter((a) => !a.is_builtin);
+      accounts = sa.filter((a) => !a.builtin_kind);
       workspaces = ws.filter((w) => w.role === 'standard' || w.role === 'default');
       loadError = '';
     } catch (e: unknown) {
@@ -143,7 +144,6 @@
 
   // ---------- Row actions ----------
   let setupFor = $state<OidcApp | null>(null);
-  let deleteTarget = $state<OidcApp | null>(null);
   let busyId = $state<string | null>(null);
   let readingKeys = $state(false);
 
@@ -156,10 +156,13 @@
     await load();
   }
 
-  async function remove() {
-    const app = deleteTarget;
-    deleteTarget = null;
-    if (!app) return;
+  async function remove(app: OidcApp) {
+    if (!(await ask({
+      title: m.apps_delete_title(),
+      message: m.apps_delete_body({ name: app.name, workspace: app.workspace_name }),
+      confirmLabel: m.common_delete(),
+      destructive: true,
+    }))) return;
     busyId = app.id;
     const { error } = await adminApi.DELETE('/api/v1/admin/oidc-apps/{id}', { params: { path: { id: app.id } } });
     busyId = null;
@@ -182,7 +185,6 @@
 
   usePeriodicLoad(() => (isSystemTenant ? undefined : load()));
 
-  const th = 'px-4 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider';
   const action = 'text-xs text-(--accent) hover:underline disabled:opacity-50';
 </script>
 
@@ -195,15 +197,15 @@
         {m.apps_intro()}
       </p>
       <button
+        type="button"
         onclick={() => open(null)}
         disabled={loading || blocked}
         title={blocked ? m.apps_fix_first() : undefined}
-        class="shrink-0 px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50"
+        class="btn-primary shrink-0"
         data-testid="app-add"
       >{m.apps_add_button()}</button>
     </div>
 
-    <FormError message={loadError} />
     {#each missing as gap (gap.problem)}
       {const fix = $derived(fixLink(gap.problem))}
       <div data-testid="app-missing">
@@ -227,55 +229,53 @@
         </Callout>
       </div>
     {/if}
-    {#if loading}
-      <Skeleton variant="card" count={1} />
-    {:else if apps.length === 0}
-      <EmptyState title={m.apps_empty()} body={m.apps_empty_body()} />
-    {:else}
-      <div class="card overflow-x-auto">
-        <table class="w-full text-sm">
-          <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class={th}>{m.apps_col_app()}</th>
-            <th class={th}>{m.common_workspace()}</th>
-            <th class={th}>{m.apps_col_who()}</th>
-            <th class={th}>{m.apps_col_state()}</th>
-            <th class="{th} text-right">{m.common_actions()}</th>
-          </tr></thead>
-          <tbody>
-            {#each apps as a (a.id)}
-              {const state = $derived(appState(a))}
-              {const busy = $derived(busyId === a.id)}
-              <tr class="border-b border-(--border) last:border-0 align-top" data-testid="app-row">
-                <td class="px-4 py-3">
-                  <div class="text-(--text-primary)">{a.name}</div>
-                  <div class="font-mono text-xs text-(--text-secondary) break-all">{a.client_id}</div>
-                </td>
-                <td class="px-4 py-3">
-                  <a href={thref(slug, `/workspaces/${a.workspace_id}`)} class="text-(--accent) hover:underline">{a.workspace_name}</a>
-                </td>
-                <td class="px-4 py-3 text-(--text-primary)">{whoLabel(a, accountEmail(a.service_account_user_id))}</td>
-                <td class="px-4 py-3">
-                  <StatusChip status={state} label={APP_STATE[state].label} icon={APP_STATE[state].icon} tone={APP_STATE[state].tone} />
-                  {#if state === 'blocked' && a.blocked}
-                    <div class="mt-0.5 max-w-xs text-xs text-(--text-secondary) wrap-break-word" data-testid="app-blocked">{problemText(a.blocked.problem)}</div>
-                  {/if}
-                </td>
-                <td class="px-4 py-3 text-right whitespace-nowrap space-x-3">
-                  <button onclick={() => (setupFor = a)} class={action}>{m.apps_set_up()}</button>
-                  <button onclick={() => open(a)} disabled={busy} class={action}>{m.common_edit()}</button>
-                  <button onclick={() => setEnabled(a, !a.enabled)} disabled={busy} class={action}>{a.enabled ? m.apps_turn_off() : m.apps_turn_on()}</button>
-                  <button onclick={() => (deleteTarget = a)} disabled={busy} class="text-xs text-(--error) hover:underline disabled:opacity-50">{m.common_delete()}</button>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+    <ListCard
+      label={m.auth_tab_apps()}
+      {loading}
+      error={loadError}
+      errorTitle={m.apps_err_load()}
+      onretry={() => void load()}
+      empty={apps.length === 0}
+      emptyTitle={m.apps_empty()}
+      emptyBody={m.apps_empty_body()}
+    >
+      {#each apps as a (a.id)}
+        {const state = $derived(appState(a))}
+        {const busy = $derived(busyId === a.id)}
+        <ListRow testid="app-row" name={a.name} code={a.client_id} off={state === 'off'} onopen={() => open(a)}>
+          {#snippet badges()}
+            <StatusChip status={state} label={APP_STATE[state].label} icon={APP_STATE[state].icon} tone={APP_STATE[state].tone} />
+          {/snippet}
+          {#snippet about()}
+            <p class="mt-0.5 text-xs text-(--text-secondary)">
+              {whoLabel(a, accountEmail(a.service_account_user_id))} · {m.common_workspace()}
+              <a href={thref(slug, `/workspaces/${a.workspace_id}`)} class="text-(--accent) hover:underline">{a.workspace_name}</a>
+            </p>
+            {#if state === 'blocked' && a.blocked}
+              <p class="mt-0.5 text-xs text-(--warning-text) wrap-break-word" data-testid="app-blocked">{problemText(a.blocked.problem)}</p>
+            {/if}
+          {/snippet}
+          {#snippet actions()}
+            <button type="button" onclick={() => (setupFor = a)} class={action}>{m.apps_set_up()}</button>
+            <RowMenu
+              name={a.name}
+              busy={busy ? m.common_saving() : undefined}
+              actions={[
+                { label: m.common_edit(), run: () => open(a), disabled: busy },
+                { label: a.enabled ? m.apps_turn_off() : m.apps_turn_on(), run: () => void setEnabled(a, !a.enabled), disabled: busy },
+                { label: m.common_delete(), run: () => void remove(a), danger: true, disabled: busy },
+              ]}
+            />
+          {/snippet}
+        </ListRow>
+      {/each}
+    </ListCard>
+    {#if apps.length > 0 && !loadError}
       {#if provider && readiness}
         <p class="text-xs text-(--text-secondary)" data-testid="app-keys">
           {m.apps_tokens_from({ provider: PROVIDER_LABEL[provider], issuer: readiness.issuer ?? '' })}
           {#if readiness.keys_error}
-            <span class="text-(--warning)">{m.apps_keys_error({ error: readiness.keys_error })}</span>
+            <span class="text-(--warning-text)">{m.apps_keys_error({ error: readiness.keys_error })}</span>
           {:else if readiness.keys_fetched_at}
             {m.apps_keys_fetched({ when: formatTimeAgo(readiness.keys_fetched_at) })}
           {/if}
@@ -340,7 +340,7 @@
           { value: 'app', label: m.apps_made_by_app(), title: m.apps_made_by_app_title() },
         ]}
       />
-      <p class="text-[10px] text-(--text-secondary) mt-1">
+      <p class="text-xs text-(--text-tertiary) mt-1">
         {draft.mode === 'each_user'
           ? m.apps_made_by_person_help()
           : m.apps_made_by_app_help()}
@@ -372,16 +372,4 @@
   <Modal open={setupFor !== null} title={setupFor ? m.apps_set_up_title({ name: setupFor.name }) : m.apps_set_up()} onclose={() => (setupFor = null)} autoFocus="close-button" maxWidth="max-w-3xl">
     {#if setupFor}<AppSetup app={setupFor} {provider} />{/if}
   </Modal>
-
-  <ConfirmDialog
-    open={deleteTarget !== null}
-    title={m.apps_delete_title()}
-    message={deleteTarget
-      ? m.apps_delete_body({ name: deleteTarget.name, workspace: deleteTarget.workspace_name })
-      : ''}
-    confirmLabel={m.common_delete()}
-    destructive
-    onconfirm={remove}
-    oncancel={() => (deleteTarget = null)}
-  />
 {/if}

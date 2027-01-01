@@ -31,6 +31,7 @@ use axum::http::{HeaderValue, Response, StatusCode};
 use streamscope_core::auth::{TenantRequestCtx, UserContext};
 use streamscope_core::config::TenantId;
 use streamscope_core::error::{AppError, AuthError};
+use streamscope_core::ids::{UserId, WorkspaceId};
 use streamscope_mcp_auth::jwt::{decode_and_verify_with_key, McpAccessClaims, McpJwtError};
 use streamscope_mcp_auth::keys;
 use streamscope_mcp_auth::metadata::IMPLICIT_SCOPE;
@@ -183,7 +184,7 @@ pub async fn validate_jwt_bearer(
     // Look up the virtual server — and this token's verification key — in the
     // per-tenant snapshot.
     let cfg = state
-        .load_tenant_config(TenantId(tenant_id_uuid))
+        .load_tenant_config(TenantId::unverified(tenant_id_uuid))
         .ok_or_else(|| invalid(bearer))?;
 
     // Either the generation was retired, or this replica holds a snapshot older
@@ -319,7 +320,7 @@ pub async fn validate_jwt_bearer(
         rate_limit,
         // The member bucket resolves exactly as a baked key's does, so a token
         // is held to its member's limit inside the claim's workspace.
-        user_rate_override: cfg.member_limit_for(workspace_id_uuid, user_id_uuid),
+        user_rate_override: cfg.member_limit_for(WorkspaceId::new(workspace_id_uuid), UserId::new(user_id_uuid)),
         key_budget: None,
         // The org-total ceiling applies to every path that spends, so an MCP
         // token is held to it exactly as a key is — unless the claim's workspace
@@ -625,11 +626,12 @@ mod tests {
             let (audit_tx, audit_rx) = streamscope_core::audit::create_audit_channel();
             // The validator never sends, but a closed channel would be a
             // misleading state to test against — keep the receiver alive.
+            #[expect(clippy::mem_forget)]
             std::mem::forget(audit_rx);
 
             let registry = streamscope_core::config::new_tenant_registry();
             let mut map = HashMap::new();
-            map.insert(TenantId(tenant), Arc::new(cfg));
+            map.insert(TenantId::from_config(tenant), Arc::new(cfg));
             streamscope_core::config::publish(&registry, streamscope_core::config::Registry::new(map));
 
             Arc::new(AppState {
@@ -671,7 +673,7 @@ mod tests {
                 audit_task_tracker: tokio_util::task::TaskTracker::new(),
             late_rows: Default::default(),
                 config_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admission::AdminService::new())),
+                app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admin_service::AdminService::new())),
                 dispatch_gate: std::sync::Arc::new(
                     streamscope_core::proxy::dispatch_gate::DispatchGate::new(Default::default()),
                 ),

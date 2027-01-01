@@ -8,6 +8,12 @@
 //! All types are designed for multi-tenant isolation — tenant context flows
 //! through every layer via [`config::TenantId`] and [`auth::UserContext`].
 
+// A test's last arm fails on whatever the value is instead: naming the case adds nothing there.
+#![cfg_attr(test, expect(clippy::match_wildcard_for_single_variants))]
+
+// A test sets process variables, which is `unsafe`; the product needs none.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 /// Application version extracted from `CHANGELOG.md` at compile time.
 pub const VERSION: &str = env!("STREAMSCOPE_VERSION");
 

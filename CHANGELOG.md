@@ -5,6 +5,208 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2027.1.1]
+
+### Before you upgrade
+
+- **You cannot go back to an earlier release after this upgrade** without a backup. The export rules now name an expert or a detector
+  by its identity, not by its name. A rule that names one that no longer exists is kept, and the page says so.
+- **BREAKING: your transform programs and transform profiles are deleted by this upgrade. Copy the scripts that you want to keep before
+  you upgrade.** Only the programs supplied with the product are there after it, and all of them are off, even those that ran. A workspace that had a transform
+  profile of its own follows the Default. After the upgrade, create your programs again, then switch on what you need under **Governance → Transforms →
+  Profiles**. Do you use Claude Code with a server that speaks Anthropic Messages but is not Anthropic? Then switch on `server_tool_filter` again if that
+  server refuses Anthropic's own tools. A gateway that is not upgraded yet continues with the configuration that it has.
+- **Members will read what the experts wrote about their own sessions**, in the portal, also for sessions from before the upgrade. Before,
+  they saw only the level. Of a teammate's session, they still see only the level. Do you want to keep it for administrators? Switch off **Show expert alerts** in **Portal & clients**: the
+  level is then hidden too.
+- **BREAKING, for scripts that call the admin API.** The console needs nothing from you. The `ssai` CLI is not concerned. The main changes:
+
+  | Before | Now |
+  |---|---|
+  | A limit is a number, `null` or `-1` | A limit is `{"mode": "inherit"}`, `{"mode": "unlimited"}` or `{"mode": "value", "value": 60}` |
+  | `rate-limits`, `member-defaults` and `loop-guard` of a workspace | `PATCH /workspaces/{id}/limits`, with only what changes |
+  | `/settings` takes any field and any number | An unknown field, or a number out of range, is refused; `ranges` in the answer gives the ranges |
+  | `tool_rules` and `app_registry` in `/settings` | `/tool-rules` and `/apps` |
+  | `position` of a tool rule | `place`, relative to another rule |
+  | `/tool-rule-detectors` | `/tool-rule-choices` |
+  | A new tool rule can take the id of a removed one | The id stays taken when the removed rule was a built-in one, or when a profile has a copy of it |
+  | `profile_id` moves a tool rule to another profile | A rule stays in its profile: create it in the other one, or copy the profile |
+  | `PUT` of a client profile, a downstream provider, an expert profile | `PATCH`, with only what changes |
+  | `enabled` and `profile_id` of a transform program | `PATCH /profiles/{id}/transform` with `{"programs": [{"id": …, "enabled": true}]}` |
+  | `enabled` of an expert, `expert_ids` of an expert profile | `PATCH /profiles/{id}/expert` with `{"experts": [{"id": …, "enabled": true}]}` |
+  | `reset_fields` of a model | `null` in the field to reset |
+  | `from_discovery` on models | `/servers/{id}/actions/apply-sync` |
+  | `/analytics/apps` | `/apps` |
+  | `/experts/agent-models` | `/agent/models` |
+  | `experts` of an export rule, by name | `raisers`, by id |
+  | `rotate-agent-key`, `rotate-inline-ai-key` of a workspace | `rotate-key` |
+  | A service account's own route to revoke a key | `/keys/{id}/actions/revoke` |
+  | `automation-accounts` in the portal API | `service-accounts` |
+  | A tenant is created, then its first admin is invited | `admin_email` on the creation; the answer has the `invite` |
+
+  A blank name and a value that the API does not know are now refused; some were accepted and ignored. The API reference has each route.
+- **BREAKING: a provider's error on a path that the gateway forwards as it is comes back in the gateway's own form.** These are the paths
+  you allow under the route policies, such as `/v1/batches`, with a stored key or with the user's own. The status does
+  not change. The provider's message is still there when it is in `error.message` or `error`; any other part of its answer, its error `type` and `code`
+  included, is not. A program that reads them must use the status.
+
+### Added
+
+- **A new organization is safe from the start.** Add a provider, give it to the Default workspace, add a person: they run
+  `ssai run` and work. Nothing else is needed. **An organization that exists already keeps its settings.** In a new one:
+
+  | Area | At the start |
+  |---|---|
+  | Keys | People have no keys of their own: `ssai` gets them |
+  | Sandbox | Required. The internet is open; internal networks, and paste and file-sharing sites, are blocked |
+  | Tool rules | They block. The Default workspace uses **In a sandbox**, which also stops `git push`, publishing and deploying |
+  | Web pages | The **web** server is set up in each tool, with no command to run. Search waits for a search engine |
+  | Personal information | Card numbers, IBANs, the French NIR and the Italian Codice Fiscale are recorded in what people write. To mask them, choose **Block** |
+  | Skills and local MCP servers | Only approved ones run |
+  | Experts, and the question **Outside the request?** | On, and waiting: they start when you choose an LLM and a decision model. Until then they cost nothing and slow nothing |
+
+  The Admin Guide's *Getting started* shows each step. An app that sends each person's sign-in needs a workspace whose sandbox is **Off**.
+- **Give an MCP server to everyone in a workspace.** Turn on **Installed for everyone** beside it, on the workspace's **Access** tab: `ssai
+  provision` and `ssai sync` set it up in each tool, without a question.
+- **Claude Code gets the gateway's MCP servers from `ssai run`, at each start**, in every sandbox and without one. You no longer
+  run `claude mcp add-json` commands: they stay only for a `claude` that you start yourself, and for a server that needs a value of yours.
+  Your own servers, and your own `--mcp-config`, still work. A server that your administrator removes is gone after `ssai sync`. Update
+  `ssai`, then run `ssai sync` once.
+- **The first classifier of an organization reads by itself.** It records web pages, MCP results and results of
+  the users' own tools that hide instructions. You choose when it blocks. This is also so in an existing organization that has no classifier yet.
+- **Ctrl K finds settings, presets and names in the console**, not only pages. Type some words, such as "cache presets" or the name
+  of a workspace: it opens the right tab and marks the setting. In the portal, which has few pages, Ctrl K is removed.
+- **A Layered profile can leave out an expert or a transform of the Default**, and says for each one if it follows the Default.
+- **The catalog of transforms and of experts says where each item runs**, and **Restore built-in** brings back the supplied ones that you
+  changed or deleted.
+- **Search in more lists**: client profiles, detection rules, local MCP servers, destination lists.
+- **One page for each transform program**, with the code and its test side by side. The test runs the code on the screen, saved or not.
+- **Discard beside Save** in every form, and a question before you leave with changes that are not saved.
+- **The first admin of a tenant is invited when you create the tenant.** The link is shown at once.
+- **Notifications in Slack, in Mattermost or in your own service.** An administrator adds a channel under **Settings →
+  Notifications**, and chooses the severity, the kinds and the workspaces it is sent. When a channel fails, the gateway tries again for
+  24 hours, and the page shows why. For a session, only the title and a link are sent, never what was said in it. If your chat server has a
+  private address, the platform administrator first allows it under **Settings → Egress → Notification channels**.
+- **You choose when a budget alerts.** Until now it was at 80 % of the budget. Set another level under **Settings → Budget**: it applies to
+  every budget of the organization, in the notifications, on the dashboard and in the portal.
+- **You are told before a provider's credential ends.** Enter its end date in the provider's settings: a notification comes in the 7
+  days before.
+- **The Platform Overview shows the platform's notifications**, such as a new version of the appliance.
+- **A session shows its requests that got no answer**, at the place where they happened: a budget or a limit refused them, no server had
+  room, the model does not exist, or no provider answered. You read the reason and the message that the client received. The same
+  refusal several times in a row is one line with a count.
+- **The audit log filters by session, client IP and end user**, in the console and in the portal. **Requests**, at the top of a session,
+  opens the list of all its requests.
+
+### Changed
+
+- The prices and the list of models are up to date.
+- **In the portal, members now read what an expert found in their own session**: its name and what it wrote. Before, they saw only the level.
+  Scores stay with the administrators. To hide all of it, switch off **Show expert alerts** in **Portal & clients**.
+- **Explore activity opens on the session alone**, with its sub-agents. Before, it opened with everything that ran at the same time.
+  **Wider** shows what ran around the session, and **Narrower** comes back to it.
+- **Reset to seed, and a new Portal & clients profile, give the stricter start** that a new organization has: the sandbox required, no personal keys,
+  internal networks blocked; for the guardrail, four types of numbers recorded; for skills and local MCP servers, **Locked**.
+- **The Overview lists what is left to set up**: a provider, a person, and optionally an LLM, a decision model, a classifier and a search engine.
+  Select **Finish setup** and the list goes away for good. Organizations that exist already see it too, until
+  an administrator finishes it; it changes nothing by itself.
+- **`ssai provision` shows only the command that works.** Where the workspace requires the sandbox, that is `ssai run <tool>`.
+- **A new administrator no longer starts with "What's New".** The dialog told them about changes made before they came. It now opens only
+  after an upgrade, once for each account, on any computer.
+- **No LLM is chosen for the experts of a new organization.** They wait until you choose one, and then also read the sessions from before.
+- **Transforms work like experts.** You write a program once, under **Request** or **Response**, and switch it on in the profiles that need it. Before, a program
+  belonged to one profile.
+- **An expert has one switch, in the profile.** It is no longer also on or off for the whole organization. An expert that was off is now off in
+  each profile. An expert or a program that a new release brings is off, and marked **New**.
+- **Another profile made the Default changes nothing for the old one.** It keeps its tool rules and its export rules. A **Standalone** profile
+  now becomes the Default as it is: the rules of the old Default no longer act in the workspaces that follow the Default. The console asks
+  first, and says which rules, experts or programs start or stop there.
+- **Every page of the console and the portal now works the same way.** A list is one card with a line for each thing: click its name to
+  open it, and find its other actions in the **…** menu. A form has one **Save**. A question comes before each action that takes something away.
+- **Some actions moved.** The most used ones:
+
+  | Page | Where it is now |
+  |---|---|
+  | **Gateways → LLM**: Sync now, Review, Edit, Delete of a server | The menu of the server |
+  | **Gateways → LLM**: Enable all, Disable all | The menu of the server's models |
+  | **Gateways → LLM**: Remove built-in, Reset catalog | The menu of the model catalog |
+  | **Gateways → MCP**: Edit, Delete, move up and down | The menu of the row |
+  | **Experts**: Edit, Test, Delete of an expert or a detector | The name opens it; the rest is in the menu |
+  | **Auth → Accounts**: Enable, Disable | The menu of the person |
+  | **Keys**: Edit budget, Rotate, Revoke | The menu of the key |
+  | **Transforms**: code, filters, priority | The page of the program, which opens after you create it |
+
+- **Service accounts have one name.** The portal called them automation accounts.
+- **The rule editor offers only the choices that work together**: the place, the scope, the action and the condition.
+- **A model's type is always stated.** **Auto** is no longer a choice for a model that is stored; its present type is shown.
+- **Titles and buttons are written in one style**, and the smallest texts are larger.
+- **One organization cannot hold up the session exports of the others.** An organization exports one session at a time on each replica of
+  the admin API. A second export asked at the same moment is refused, and works once the first one is finished. An
+  installation with a single organization had two at a time.
+- **Access requests are notified for each workspace**, once a day each, instead of once for the whole organization.
+
+### Security
+
+- **The copy of the database that an upgrade makes is encrypted, and old copies are deleted** (Docker and VM). It is encrypted to your
+  backup recipients; with none, it stays plain and the upgrade warns you. The last three copies are kept, and the one that a rollback
+  needs. **This upgrade deletes the older ones**: save them elsewhere first if you need them. `ssai-stow restore --input` loads one.
+- **An install directory whose `.env` does not name its Compose project is refused** by `ssai-stow`, with the line to put back.
+- **An A2A task is reached only by who started it.** Everyone with access to an agent could list, read, continue and cancel the tasks of the
+  others, also from another workspace. The gateway now remembers who started each task and each conversation. To anyone else, the task
+  does not exist, and the list of tasks holds only their own. The owner is one account in one workspace. A task started before this
+  upgrade is no longer reached through the gateway. A conversation started before it belongs to the first person who continues it.
+- **A provider's whole error answer is no longer returned** on the paths that the gateway forwards as they are: it could name the account
+  behind a stored key. The client gets the status and the error message, as on the other paths.
+
+### Fixed
+
+- **The experts are told when the client did not wait for the answer.** Some tools ask for a title and close before it comes. The experts
+  often took this for a mistake of the model, and found something **Major** in a session that has no answer. A small model can still
+  make this mistake, but rarely.
+- **A request to a model with no price is no longer marked "Estimated cost"** when the client left before the end. There is no cost to
+  estimate: it is marked **Unpriced**.
+- **`ssai provision` ends once the gateway had the time to learn the new key**, three seconds at most. A tool started at once after it, in a script or a CI job, was refused
+  with "invalid API key".
+- **OpenCode and Continue work in the sandbox with a gateway on the same computer**, at an address such as `http://localhost:8080`. Their
+  connections were refused.
+- **Pi works in the sandbox when npm installed it in your home folder.** The sandbox now lets a tool read its whole npm package.
+- **You can sign in to a trial installation at `http://127.0.0.1:3000`.** This address, which the guides gave, ended in the error 403. The
+  console now opens at its own address, `http://localhost:3000`.
+- **The sandbox can read the certificates that your shell names**, in `SSL_CERT_FILE` for example. Before, every connection of the tool
+  failed on such a computer.
+- **The coordinates of a drawing, or an identifier, were taken for a card number.** A card number must now also start like one, and have
+  the length that its card network uses.
+- **A list that could not be loaded says so**, with **Try again**, on every page. Many looked empty, and some forms showed default values that a
+  save would have stored.
+- **A refused change is shown where you made it.** A switch that is refused goes back to its place.
+- **Saving a form no longer undoes what another administrator changed meanwhile** in other fields.
+- **Lists longer than a page are whole**: with more than 200 workspaces, profiles, routes or limit requests, some pages counted or offered only the first ones.
+- **A person's name, role and access are saved together or not at all.**
+- **Clearing a field works.** The description or the icon of a provider, for example, could not be emptied.
+- **An alert about a blocked call opens the rule that blocked it.**
+- **A blank name is refused everywhere.** A profile, a workspace, a server or an agent could be given one through the API.
+- **A key's budget too small to count is refused.** The key would have spent without a limit.
+- **A valid invite is no longer called invalid** when the gateway could not read it.
+- **CLI sessions: page 2 went back to page 1.**
+- **A tool with a name longer than 64 characters works, and so does a name with a special character** such as `read.file`. Many MCP servers
+  have such names. The gateway still sends the model another name (`readfile_1a2b3c4d`), but the client now gets back the name it declared.
+  Before, it got the changed name and could not run the tool. Two tools with nearly the same name are no longer mixed up. Rules and
+  the audit read the name the client declared, also for a blocked tool that the model calls again.
+- **A blocked tool with a special character in its name stays blocked in a streamed answer.** When the model called such a tool all the same,
+  the gateway changed the name first, and the rule did not recognise it.
+- **The gateway corrects a tool name in an answer only when it recognises the tool.** `Read!` still becomes `Read` when the client has a tool
+  `Read`. Before, the gateway also changed names it did not know, so a correct call could reach the client under a wrong name.
+- **Codex: a call to a tool of a group always names its group.** When an OpenAI model wrote the group and the tool as one name
+  (`mcp__crm__find`), the client got that name, which it had not declared.
+- **Anthropic: a tool that a system message adds during the conversation** can have a long name or a special character too.
+- **Inline AI: a request sent to `/v1/analyze` keeps the names of its tools.** The gateway shortened long names and removed special
+  characters. The inline gateway gives the answer to its client itself, so the client got a name it did not know.
+- **An argument called `name` reaches the tool as the model wrote it.** In an answer that is not streamed, from an Anthropic or a Gemini
+  model, the gateway removed the spaces and the punctuation of such an argument and cut it to 64 characters: `Quarterly report.txt`
+  became `Quarterlyreporttxt`.
+- **Explore activity: the hours above the timeline are on a 24-hour clock**, in your language. 20:30 was written 08:30.
+- **The API page lists only what your gateway answers**: the sign-in by header was on it also when it is switched off.
+
 ## [2026.12.91]
 
 ### Before you upgrade

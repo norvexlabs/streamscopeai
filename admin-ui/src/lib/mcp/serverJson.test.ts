@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  authKind,
   changedUrlValues,
   catalogFacts,
   catalogMeta,
@@ -69,16 +68,6 @@ describe('withCatalogMeta', () => {
   it('removes an emptied namespace, and _meta when nothing is left', () => {
     const d = doc({ _meta: { 'ai.streamscope/catalog': { category: 'Old' } } });
     expect(withCatalogMeta(d, {})._meta).toBeUndefined();
-  });
-});
-
-describe('authKind', () => {
-  it('reads OAuth from the hints, a key from a secret input, else headers or none', () => {
-    expect(authKind(doc({ _meta: { 'ai.streamscope/catalog': { oauth: {} } } }))).toBe('oauth');
-    expect(authKind(doc({ remotes: [{ url: 'https://x', headers: [{ name: 'Authorization', value: 'Bearer {t}', variables: { t: { isSecret: true } } }] }] }))).toBe('key');
-    expect(authKind(doc({ remotes: [{ url: 'https://x', headers: [{ name: 'X-Org' }] }] }))).toBe('headers');
-    expect(authKind(doc({ remotes: [{ url: 'https://x', headers: [{ name: 'X-Fixed', value: 'v' }] }] }))).toBe('none');
-    expect(authKind(doc())).toBe('none');
   });
 });
 

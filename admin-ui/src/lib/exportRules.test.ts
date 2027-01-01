@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+	CATEGORIES,
+	chosenRaisers,
 	newRule,
 	newTrigger,
 	parseHeaders,
+	raiserOptions,
 	ruleProblem,
 	triggerText,
 	TRIGGERS,
@@ -10,10 +13,13 @@ import {
 	withSends,
 	withTrigger,
 	type Destination,
+	type ExportRaiser,
 	type ExportRule,
 } from './exportRules.js';
 
 const rule = (over: Partial<ExportRule> = {}): ExportRule => ({ ...newRule('d1'), ...over });
+
+const expert = (id: string, name: string): ExportRaiser => ({ kind: 'expert', id, name });
 
 describe('export rules', () => {
 	it('a_new_rule_sends_nothing_by_itself_and_is_redacted', () => {
@@ -44,10 +50,27 @@ describe('export rules', () => {
 
 	it('every_trigger_reads_as_a_sentence', () => {
 		for (const { value } of TRIGGERS) expect(triggerText(newTrigger(value)), value).not.toBe('');
-		expect(triggerText({ type: 'alert', min_level: 'major', experts: ['quality', 'security'] })).toBe(
+		expect(triggerText({ type: 'alert', min_level: 'major', raisers: [expert('e1', 'quality'), expert('e2', 'security')] })).toBe(
 			'“Quality” or “Security” raises an alert (major)',
 		);
 		expect(triggerText({ type: 'guardrail', categories: ['pii'], blocked_only: true })).toBe('the guardrail blocks personal data');
+	});
+
+	it('a_raiser_that_no_longer_exists_is_shown_and_can_be_taken_out', () => {
+		const [quality, rude, old] = [expert('e1', 'quality'), { kind: 'question' as const, id: 'q1', name: 'quality' }, expert('e9', 'old_one')];
+		const all = [quality, rude];
+		// An expert and a question of one name are two chips.
+		expect(raiserOptions(all, []).map((o) => o.value)).toEqual(['e1', 'q1']);
+		const options = raiserOptions(all, [quality, old]);
+		expect(options.map((o) => o.value)).toEqual(['e1', 'q1', 'e9']);
+		expect(options[2].label).toContain('no longer exists');
+		expect(chosenRaisers(all, [quality, old], ['e9', 'q1'])).toEqual([old, rude]);
+		expect(chosenRaisers(all, [quality, old], ['e1'])).toEqual([quality]);
+	});
+
+	it('every_category_has_its_own_name', () => {
+		expect(new Set(CATEGORIES.map((c) => c.label)).size).toBe(CATEGORIES.length);
+		expect(CATEGORIES.map((c) => c.value)).toContain('policy');
 	});
 
 	it('a_share_is_over_0_and_at_most_100', () => {

@@ -3,6 +3,10 @@
   import { formatBytes, formatDuration, formatNumber } from '#lib/formatters.js';
   import { formatArgValue, parseArgs } from './tool-helpers';
   import { m } from '#lib/paraglide/messages.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import Icon from '#lib/components/Icon.svelte';
   import { formatErrorCategory } from '#lib/failures.js';
 
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
@@ -71,31 +75,21 @@
 >
   <!-- ── Request header + arguments ─────────────────────────────────── -->
   <div class="flex items-center gap-2 px-4 py-2.5 border-b border-(--border)">
-    <span style="color: {isError ? 'var(--error)' : HEADER_COLOR}">&#128269;</span>
+    <Icon name="search" size="sm" color={isError ? 'var(--error)' : HEADER_COLOR} />
     <span
       class="text-xs font-semibold"
       style="color: {isError ? 'var(--error)' : HEADER_COLOR}"
     >
       {row.operation === 'fetch' ? 'web_fetch' : 'web'}
     </span>
-    <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium uppercase border border-(--border) bg-(--bg-secondary) text-(--text-secondary)">
-      {row.surface === 'substitution' ? 'substitution' : 'mcp'}
-    </span>
+    <TagBadge>{row.surface === 'substitution' ? 'substitution' : 'mcp'}</TagBadge>
     {#if row.backend}
-      <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium uppercase border border-(--border) bg-(--bg-secondary) text-(--text-secondary)">
-        {row.backend}
-      </span>
+      <TagBadge>{row.backend}</TagBadge>
     {/if}
     {#if isError}
-      <span
-        class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase"
-        style="color: var(--error); background: var(--error-bg)"
-        title={row.error_detail ?? ''}
-      >
-        {row.error_category ? formatErrorCategory(row.error_category) : m.event_error()}
-      </span>
+      <StatusChip tone="error" icon="errorCircle" label={row.error_category ? formatErrorCategory(row.error_category) : m.event_error()} title={row.error_detail ?? undefined} />
     {/if}
-    <span class="ml-auto text-[10px] font-mono text-(--text-secondary)">
+    <span class="ml-auto text-xs font-mono text-(--text-secondary)">
       {results}
       {#if row.upstream_latency_ms != null}
         · {formatDuration(row.upstream_latency_ms)}
@@ -138,17 +132,12 @@
         class="w-full flex items-center gap-2 px-4 py-2 text-left text-[11px] text-(--text-secondary) hover:bg-(--bg-elevated) transition-colors"
       >
         <span class="inline-block transition-transform {expanded ? 'rotate-90' : ''}">&#9654;</span>
-        <span class="font-semibold uppercase tracking-wider text-[10px]">{m.event_response()}</span>
+        <span class="font-semibold text-xs">{m.event_response()}</span>
         {#if stripped && providerResponse}
           {const s = $derived(providerResponse as { stripped: true; size_bytes: number; reason: string })}
-          <span
-            class="ml-2 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium border bg-(--warning)/10 border-(--warning)/30 text-(--warning)"
-            title={m.event_provider_response_stripped_tooltip()}
-          >
-            {m.event_stripped()} · {formatBytes(s.size_bytes)}
-          </span>
+          <TagBadge color="amber" title={m.event_provider_response_stripped_tooltip()}>{m.event_stripped()} · {formatBytes(s.size_bytes)}</TagBadge>
         {:else if row.bytes_in != null}
-          <span class="ml-2 text-[10px] text-(--text-secondary) font-mono">
+          <span class="ml-2 text-xs text-(--text-secondary) font-mono">
             {formatBytes(row.bytes_in)}
           </span>
         {/if}
@@ -157,15 +146,11 @@
       {#if expanded}
         {#if stripped && providerResponse}
           {const s = $derived(providerResponse as { stripped: true; size_bytes: number; reason: string })}
-          <div class="px-4 py-3 bg-(--warning)/10 border-t border-(--warning)/30 text-[11px] text-(--text-primary)">
-            <span class="font-semibold text-(--warning)">{m.event_response_oversized()}</span>
-            <span class="text-(--text-secondary)">
-              {m.event_response_not_kept({ size: formatBytes(s.size_bytes) })}
-            </span>
-            <div class="mt-1 text-[10px] text-(--text-secondary)">
-              {m.event_raise_cap({ setting: m.mcp_web_audit_max() })}
-            </div>
-          </div>
+          <FormError severity="warning" class="mx-4 mb-3">
+            <span class="font-semibold">{m.event_response_oversized()}</span>
+            {m.event_response_not_kept({ size: formatBytes(s.size_bytes) })}
+            <span class="mt-0.5 block">{m.event_raise_cap({ setting: m.mcp_web_audit_max() })}</span>
+          </FormError>
         {:else if providerResponse}
           <pre class="px-4 py-3 text-[11px] font-mono text-(--text-primary) whitespace-pre-wrap break-all bg-(--bg-primary)/40 max-h-96 overflow-auto">{JSON.stringify(providerResponse, null, 2)}</pre>
         {:else if row.response_summary}
@@ -179,7 +164,7 @@
           {const verdicts = $derived(Array.isArray(row.url_results) ? row.url_results : [])}
           {#if verdicts.length > 0}
             <div class="px-4 py-3 border-t border-(--border) space-y-1">
-              <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
+              <span class="block text-xs font-semibold text-(--text-secondary)">
                 {m.event_url_filter_verdicts({ count: verdicts.length })}
               </span>
               {#each verdicts as v}
@@ -187,14 +172,13 @@
                 {const url = $derived((v as { url?: string }).url ?? '')}
                 {const reason = $derived((v as { reason?: string | null }).reason ?? null)}
                 <div class="flex items-start gap-2 text-[11px]">
-                  <span
-                    class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[9px] font-medium uppercase {verdict === 'allow' ? 'bg-(--success)/10 text-(--success) border border-(--success)/30' : 'bg-(--error)/10 text-(--error) border border-(--error)/30'}"
-                  >
-                    {verdict === 'allow' ? m.web_verdict_allowed() : verdict === 'deny' ? m.web_verdict_blocked() : verdict}
-                  </span>
+                  <StatusChip
+                    tone={verdict === 'allow' ? 'success' : 'error'}
+                    icon={verdict === 'allow' ? 'checkCircle' : 'blocked'}
+                    label={verdict === 'allow' ? m.web_verdict_allowed() : verdict === 'deny' ? m.web_verdict_blocked() : verdict} />
                   <span class="font-mono text-(--text-primary) break-all flex-1">{url}</span>
                   {#if reason}
-                    <span class="text-(--text-secondary) text-[10px]">{reason}</span>
+                    <span class="text-(--text-secondary) text-xs">{reason}</span>
                   {/if}
                 </div>
               {/each}

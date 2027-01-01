@@ -6,21 +6,24 @@
    * shared `RevealKeyModal`. In SYSTEM scope only the Operator (super-admin)
    * `ak-` shape is offered — the SYSTEM tenant runs no workloads.
    */
+  import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
-  import { extractError } from '#lib/api-helpers.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
   import { page } from '$app/state';
   import Modal from '#lib/components/Modal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import ScopePicker, { type ScopeOption } from '#lib/components/forms/ScopePicker.svelte';
   import ExpiryPicker from '#lib/components/forms/ExpiryPicker.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import KeyBudgetFields from '#lib/components/KeyBudgetFields.svelte';
   import RevealKeyModal from '#lib/components/RevealKeyModal.svelte';
-  import { buildKeyBudget } from '#lib/keyBudget.js';
+  import { readKeyBudget } from '#lib/keyBudget.js';
   import { mintedKeySnippet } from '#lib/keySnippets.js';
-  import { presetToExpiresAt, type ExpiryPreset } from '#lib/keyExpiry.js';
+  import { resolveExpiry, type ExpiryChoice, type ExpiryProblem } from '#lib/keyExpiry.js';
   import RichText from '#lib/components/RichText.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
@@ -46,15 +49,18 @@
 
   interface WorkspaceOpt { id: string; name: string }
 
+  const uid = $props.id();
   let keyType = $state<'admin' | 'gateway'>('admin');
   let keyName = $state('');
   let adminScope = $state('read_only');
   let forwardAuth = $state(false);
   let gwWorkspaceId = $state('');
-  let dailyBudget = $state<string | number>('');
-  let monthlyBudget = $state<string | number>('');
+  let dailyBudget = $state<number | null>(null);
+  let monthlyBudget = $state<number | null>(null);
   let budgetMode = $state<'enforce' | 'alert_only'>('enforce');
-  let expiresAt = $state<ExpiryPreset | 'custom'>('never');
+  let expiresAt = $state<ExpiryChoice>('never');
+  let customExpiry = $state('');
+  let expiryProblem = $state<ExpiryProblem | null>(null);
   let minting = $state(false);
   let mintError = $state('');
   let workspaces = $state<WorkspaceOpt[]>([]);
@@ -77,23 +83,33 @@
       adminScope = isSystemTenant ? 'super_admin' : 'read_only';
       forwardAuth = false;
       gwWorkspaceId = '';
-      dailyBudget = '';
-      monthlyBudget = '';
+      dailyBudget = null;
+      monthlyBudget = null;
       budgetMode = 'enforce';
       expiresAt = 'never';
+      customExpiry = '';
+      expiryProblem = null;
       mintError = '';
       if (!isSystemTenant) {
-        adminApi
-          .GET('/api/v1/admin/workspaces', { params: { query: { offset: 0, limit: 200 } } })
-          .then(({ data }) => {
-            workspaces = (data?.items ?? []).map((w) => ({ id: w.id, name: w.name }));
-            if (workspaces.length === 1) gwWorkspaceId = workspaces[0].id;
-          });
+        untrack(() => void readWorkspaces());
       }
     } else if (!open) {
       openedFor = null;
     }
   });
+
+  let workspacesError = $state('');
+  async function readWorkspaces() {
+    workspacesError = '';
+    try {
+      const all = await fetchAllPages<WorkspaceOpt>((offset, limit) =>
+        adminApi.GET('/api/v1/admin/workspaces', { params: { query: { offset, limit } } }));
+      workspaces = all;
+      if (all.length === 1) gwWorkspaceId = all[0].id;
+    } catch (e: unknown) {
+      workspacesError = extractError(e);
+    }
+  }
 
   async function mintKey() {
     if (!serviceAccountId || !keyName.trim()) return;
@@ -101,9 +117,12 @@
       mintError = m.mint_need_workspace();
       return;
     }
+    const expiry = resolveExpiry(expiresAt, customExpiry);
+    expiryProblem = expiry.ok ? null : expiry.problem;
+    const read = readKeyBudget(dailyBudget, monthlyBudget, budgetMode);
+    if (!expiry.ok || (keyType === 'gateway' && !read.ok)) return;
     minting = true;
     mintError = '';
-    const budget = keyType === 'gateway' ? buildKeyBudget(dailyBudget, monthlyBudget, budgetMode) : undefined;
     const { data, error } = await adminApi.POST('/api/v1/admin/service-accounts/{id}/keys', {
       params: { path: { id: serviceAccountId } },
       body: {
@@ -112,8 +131,8 @@
         admin_scope: keyType === 'admin' ? adminScope : undefined,
         workspace_id: keyType === 'gateway' ? gwWorkspaceId : undefined,
         forward_auth: keyType === 'gateway' ? forwardAuth : undefined,
-        budget,
-        expires_at: expiresAt === 'custom' ? undefined : presetToExpiresAt(expiresAt),
+        budget: keyType === 'gateway' && read.ok ? read.budget : undefined,
+        expires_at: expiry.expiresAt,
       },
     });
     if (error) {
@@ -171,55 +190,57 @@
         <RichText text={m.mint_system_intro()} />
       </p>
     {:else}
-      <div>
-        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{m.mint_key_type()}</span>
-        <div class="flex items-center gap-1">
-          <button aria-pressed={keyType === 'admin'} onclick={() => { keyType = 'admin'; }}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {keyType === 'admin' ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >{m.mint_type_admin()}</button>
-          <button aria-pressed={keyType === 'gateway'} onclick={() => { keyType = 'gateway'; }}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {keyType === 'gateway' ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >{m.mint_type_gateway()}</button>
-        </div>
-      </div>
+      <FormField label={m.mint_key_type()}>
+        <SegmentedControl
+          bind:value={keyType}
+          label={m.mint_key_type()}
+          options={[
+            { value: 'admin', label: m.mint_type_admin() },
+            { value: 'gateway', label: m.mint_type_gateway() },
+          ]}
+        />
+      </FormField>
     {/if}
 
-    <FormField label={m.mint_key_name()}>
-      <TextInput bind:value={keyName} placeholder={/* i18n-ok: an example name */ 'ci-deploy'} />
+    <FormField label={m.mint_key_name()} for="{uid}-name">
+      <TextInput id="{uid}-name" bind:value={keyName} placeholder={/* i18n-ok: an example name */ 'ci-deploy'} />
     </FormField>
 
     {#if keyType === 'admin'}
       <ScopePicker label={m.mint_scope()} options={scopeOptions} bind:value={adminScope} />
     {:else}
-      <FormField label={m.mint_workspace()} help={m.mint_workspace_help()}>
-        <SelectInput bind:value={gwWorkspaceId}>
-          <option value="" disabled>{m.portal_comp_select_workspace()}</option>
-          {#each workspaces as w}
-            <option value={w.id}>{w.name}</option>
-          {/each}
-        </SelectInput>
+      {#if workspacesError}
+        <ReadFailure title={m.ws_list_err_load()} error={workspacesError} onretry={() => void readWorkspaces()} />
+      {:else}
+        <FormField label={m.mint_workspace()} for="{uid}-workspace" help={m.mint_workspace_help()}>
+          <SelectInput id="{uid}-workspace" bind:value={gwWorkspaceId}>
+            <option value="" disabled>{m.portal_comp_select_workspace()}</option>
+            {#each workspaces as w (w.id)}
+              <option value={w.id}>{w.name}</option>
+            {/each}
+          </SelectInput>
+        </FormField>
+      {/if}
+      <FormField label={m.mint_gateway_type()}>
+        <SegmentedControl
+          bind:value={() => (forwardAuth ? 'vk' : 'sk'), (kind) => (forwardAuth = kind === 'vk')}
+          label={m.mint_gateway_type()}
+          options={[
+            { value: 'sk', label: m.mint_standard() },
+            { value: 'vk', label: m.portal_comp_byok_vk() },
+          ]}
+        />
       </FormField>
-      <div>
-        <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider mb-1.5 block">{m.mint_gateway_type()}</span>
-        <div class="flex items-center gap-1">
-          <button aria-pressed={!forwardAuth} onclick={() => { forwardAuth = false; }}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {!forwardAuth ? 'bg-(--accent) text-(--accent-fg) border border-(--accent)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >{m.mint_standard()}</button>
-          <button aria-pressed={forwardAuth} onclick={() => { forwardAuth = true; }}
-            class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {forwardAuth ? 'bg-(--warning) text-(--warning-fg) border border-(--warning)' : 'bg-(--bg-primary) text-(--text-secondary) border border-(--border) hover:text-(--text-primary)'}"
-          >BYOK (vk-)</button>
-        </div>
-      </div>
       <KeyBudgetFields bind:daily={dailyBudget} bind:monthly={monthlyBudget} bind:mode={budgetMode} />
     {/if}
 
-    <ExpiryPicker bind:value={expiresAt} />
+    <ExpiryPicker bind:value={expiresAt} bind:customValue={customExpiry} problem={expiryProblem} />
 
     <FormError message={mintError} />
 
     <div class="flex items-center justify-end gap-2">
-      <button onclick={onClose} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors">{m.common_cancel()}</button>
-      <button onclick={mintKey} disabled={minting || !keyName.trim()} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) transition-opacity disabled:opacity-50">
+      <button type="button" onclick={onClose} class="btn-secondary">{m.common_cancel()}</button>
+      <button type="button" onclick={mintKey} disabled={minting || !keyName.trim()} class="btn-primary">
         {minting ? m.common_creating() : m.mint_create()}
       </button>
     </div>

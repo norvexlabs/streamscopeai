@@ -42,10 +42,14 @@
   import { guardrailsTone, detailBadges } from '#lib/badges.js';
   import { isNestedCall, programCalls } from '#lib/programCalls.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
   import type { DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import { asLimitBucket, type LimitBucket } from '#lib/limits.js';
-  import { tagMarkColor, type TagColor } from '#lib/components/TagBadge.svelte';
+  import TagBadge, { tagMarkColor, type TagColor } from '#lib/components/TagBadge.svelte';
 
   let slug = $derived(page.params.slug ?? '');
   // Portal member plane: trace + media ride the portal routes, and admin-only
@@ -102,7 +106,10 @@
   // lifecycle. The $effect cleanup revokes any in-flight blob URL when the
   // row collapses and the component unmounts.
   let trace = $state<TraceResponse | null>(null);
-  let traceError = $state(false);
+  /** The gateway kept no content of this request. */
+  let noContent = $state(false);
+  /** Why the content could not be read. */
+  let unread = $state('');
   let loadingTrace = $state(false);
   let traceJsonMode = $state(false);
   let showBefore = $state(false);
@@ -112,21 +119,26 @@
 
   async function loadTrace() {
     loadingTrace = true;
-    // Member plane fetches its own request through the ownership-gated portal
-    // route; admin uses the tenant-scoped trace route (with raw payloads).
-    const { data, error: err } = selfScoped
-      ? await portalApi.GET('/api/v1/portal/audit/{request_id}', {
-          params: { path: { request_id: row.request_id }, query: workspaceQuery(viewedWorkspace()) },
-        })
-      : await adminApi.GET('/api/v1/admin/traces/{request_id}', {
-          params: { path: { request_id: row.request_id }, query: { format: 'parsed_raw' } },
-        });
-    if (err || !data) {
-      traceError = true;
-    } else {
-      trace = data;
+    noContent = false;
+    unread = '';
+    try {
+      // Member plane fetches its own request through the ownership-gated portal
+      // route; admin uses the tenant-scoped trace route (with raw payloads).
+      const { data, error: err } = selfScoped
+        ? await portalApi.GET('/api/v1/portal/audit/{request_id}', {
+            params: { path: { request_id: row.request_id }, query: workspaceQuery(viewedWorkspace()) },
+          })
+        : await adminApi.GET('/api/v1/admin/traces/{request_id}', {
+            params: { path: { request_id: row.request_id }, query: { format: 'parsed_raw' } },
+          });
+      if (data) trace = data;
+      else if (extractErrorCode(err) === 'audit_record_not_found') noContent = true;
+      else unread = extractError(err, m.common_load_failed());
+    } catch (e: unknown) {
+      unread = extractError(e, m.common_load_failed());
+    } finally {
+      loadingTrace = false;
     }
-    loadingTrace = false;
   }
   onMount(() => {
     // A decision is shown whole by `DecisionCall`: it has no conversation to read.
@@ -177,10 +189,7 @@
 {#snippet refusal()}
   <!-- ─── Limit refusal: which limit stopped it ───────────────────── -->
   {#if refusedBy}
-    <div class="flex items-center gap-2 px-3 py-2 rounded-lg border border-(--error-border) bg-(--error-bg) text-sm text-(--error-text)" data-testid="limit-refusal">
-      <Icon name="blocked" size="sm" tone="error" />
-      <span>{REFUSED_BY[refusedBy]()}</span>
-    </div>
+    <FormError message={REFUSED_BY[refusedBy]()} data-testid="limit-refusal" />
   {/if}
 {/snippet}
 
@@ -189,11 +198,11 @@
   {#if row.error_detail || row.error_category}
     <div class="space-y-1">
       <div class="flex flex-wrap items-baseline gap-2 text-xs text-(--text-secondary)">
-        <h4 class="text-[10px] font-semibold uppercase tracking-wider">{m.audit_detail_error_detail()}</h4>
+        <h4 class="text-xs font-semibold">{m.audit_detail_error_detail()}</h4>
         <span>{[row.error_category && formatErrorCategory(row.error_category), row.status_code && row.status_code >= 400 && `HTTP ${row.status_code}`].filter(Boolean).join(' · ')}</span>
       </div>
       {#if row.error_detail}
-      <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap p-2 rounded-sm bg-(--error)/5 border border-(--error) max-h-32 overflow-y-auto">{refusalText(row.error_detail)}</pre>
+      <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap p-2 rounded-sm bg-(--bg-primary) border border-(--border) max-h-32 overflow-y-auto">{refusalText(row.error_detail)}</pre>
       {/if}
     </div>
   {/if}
@@ -217,7 +226,7 @@
     {#if row.key_name || row.key_prefix}
       <DetailField label={m.audit_detail_api_key()}>
         <span class="ml-2 font-mono text-(--text-primary)">
-          {row.key_name || ''}{#if row.key_prefix} <code class="bg-(--bg-secondary) px-0.5 rounded-sm">{row.key_prefix}...</code>{/if}
+          {row.key_name || ''}{#if row.key_prefix}{' '}<code class="bg-(--bg-secondary) px-0.5 rounded-sm">{row.key_prefix}...</code>{/if}
         </span>
       </DetailField>
     {/if}
@@ -262,7 +271,7 @@
     {#if row.end_user}
       <DetailField label={m.audit_detail_end_user()} colSpan={2}>
         <span class="ml-2 text-(--text-primary)" title={m.audit_detail_forwarded_hint()}>
-          {row.end_user}{#if row.user_email} <span class="text-(--text-tertiary)">({row.user_email})</span>{/if}
+          {row.end_user}{#if row.user_email}{' '}<span class="text-(--text-tertiary)">({row.user_email})</span>{/if}
         </span>
       </DetailField>
     {/if}
@@ -287,7 +296,7 @@
     {const req_blob = $derived(firstBlobRef(mcall.input))}
     {const resp_blob = $derived(firstBlobRef(mcall.output))}
     <div class="space-y-2 pt-2 border-t border-(--border)">
-      <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_media_details()}</h4>
+      <h4 class="text-xs font-semibold text-(--text-secondary)">{m.audit_detail_media_details()}</h4>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-2 text-xs">
         <DetailField label={m.audit_detail_endpoint()} value={mcall.endpoint} />
         {#if minput}
@@ -317,7 +326,7 @@
         {const preview_mime = $derived(preview?.media_type ?? '')}
         {const preview_kind = $derived(resp_blob ? 'response_body' : 'request_upload')}
         <div class="pt-3 border-t border-(--border)">
-          <h5 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">{m.audit_detail_media_preview()}</h5>
+          <h5 class="text-xs font-semibold text-(--text-secondary) mb-2">{m.audit_detail_media_preview()}</h5>
           {#if viewingBlob && preview}
             <StoredMedia
               hash={preview.content_hash}
@@ -345,7 +354,7 @@
        as it is now, so a later settings change never restates it. -->
   <div class="space-y-2 pt-2 border-t border-(--border)">
     <div class="flex items-baseline gap-2 flex-wrap">
-      <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
+      <h4 class="text-xs font-semibold text-(--text-secondary)">
         {m.audit_detail_cost()}
       </h4>
       {#if !row.cost && (row.badges ?? []).some((b) => b.code === 'unpriced')}
@@ -354,7 +363,7 @@
         <span class="font-mono text-sm text-(--text-primary)">
           {formatPrice(row.cost, row.cost_currency)}
         </span>
-        <span class="text-[10px] text-(--text-tertiary)">{row.cost_currency}</span>
+        <span class="text-xs text-(--text-tertiary)">{row.cost_currency}</span>
       {/if}
       {#if converted}
         <!-- The provider quotes in its own currency; both figures belong on the
@@ -468,7 +477,7 @@
   <div class="flex flex-wrap gap-2 pt-2 border-t border-(--border)">
       <a
         href={sessionHref(slug, page.url.pathname, row.conversation_session_id, viewedWorkspace())}
-        class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-(--accent) rounded-lg text-xs font-medium text-(--accent) hover:bg-(--accent)/10 transition-colors"
+        class="btn-secondary"
         onclick={(e) => e.stopPropagation()}
       >
         {row.kind === 'decision' && row.askers.some((a) => a.by === 'expert') ? m.audit_detail_expert_session() : m.audit_detail_view_session()}
@@ -488,7 +497,7 @@
   {const catchall = $derived((row.catchall_path || row.catchall_method)
     ? { method: row.catchall_method, path: row.catchall_path } : undefined)}
   <div class={{ 'mt-4 pt-3 border-t border-(--border)': !besideSession }}>
-    {#if !besideSession}<h4 class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>{/if}
+    {#if !besideSession}<h4 class="text-xs text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>{/if}
     <div class="flex flex-wrap gap-1.5">
       {#each badgesShown as badge (badge.code)}
         <Badge {badge} context={{ modifyingTransforms, messageCount, catchall }} />
@@ -509,11 +518,10 @@
   <div class={{ 'mt-4 pt-4 border-t border-(--border)': !besideSession }}>
     {@render found?.()}
     {#if loadingTrace}
-      <div class="flex items-center gap-2 text-xs text-(--text-secondary) py-4 justify-center">
-        <div class="w-3 h-3 border border-(--accent) border-t-transparent rounded-full animate-spin"></div>
-        {m.audit_detail_loading_trace()}
-      </div>
-    {:else if traceError}
+      <Skeleton variant="text" count={6} />
+    {:else if unread}
+      <ReadFailure title={m.audit_detail_content_err_load()} error={unread} onretry={() => void loadTrace()} />
+    {:else if noContent}
       <p class="text-xs text-(--text-secondary) py-4 text-center">{m.audit_detail_no_content()}</p>
     {:else if trace}
       {const hasContent = $derived((trace.events && trace.events.length > 0)
@@ -548,9 +556,10 @@
             {/if}
             <button
               onclick={(e) => { e.stopPropagation(); traceJsonMode = !traceJsonMode; }}
-              class="ml-auto px-2 py-1 rounded-sm text-[10px] font-medium transition-colors {traceJsonMode ? 'bg-(--accent) text-(--accent-fg)' : 'bg-(--bg-secondary) text-(--text-secondary) hover:text-(--text-primary)'}"
+              aria-pressed={traceJsonMode}
+              class="ml-auto px-1.5 py-0.5 rounded-sm text-xs font-medium transition-colors {traceJsonMode ? 'bg-(--bg-elevated) text-(--text-primary)' : 'text-(--text-secondary) hover:text-(--text-primary)'}"
             >
-              {traceJsonMode ? m.audit_detail_parsed() : 'JSON'}
+              JSON
             </button>
           {/if}
         </div>
@@ -593,24 +602,24 @@
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: {isModified ? 'var(--tag-teal-bg)' : 'var(--tag-violet-bg)'}; border-color: {tagMarkColor(isModified ? 'teal' : 'violet')}">
                   <div class="flex items-center gap-2">
                     <!-- i18n-ok: the role on the wire -->
-                    <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">system</span>
+                    <span class="text-xs font-semibold" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">system</span>
                     {#if isModified}
-                      <span class="px-1.5 py-0.5 text-[9px] font-semibold rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text) border border-(--success-border)">{m.audit_detail_modified()}</span>
+                      <TagBadge color="teal">{m.audit_detail_modified()}</TagBadge>
                     {/if}
                   </div>
                   <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{ev.content}</pre>
                   {#if isModified && sysBlocks.length > 0}
                     {#each sysBlocks as block}
-                      <div class="mt-2 border-l-2 border-(--success) pl-3 bg-(--success-bg) rounded-r-lg py-2">
-                        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--success)">{block.transform}</span>
-                        <span class="text-[9px] text-(--text-secondary) ml-2">{block.action}</span>
+                      <div class="mt-2 border-l-2 border-(--success) pl-3 bg-(--tag-teal-bg) rounded-r-lg py-2">
+                        <span class="text-xs font-semibold text-(--success)">{block.transform}</span>
+                        <span class="text-xs text-(--text-secondary) ml-2">{block.action}</span>
                         <pre class="mt-1 whitespace-pre-wrap font-mono text-xs text-(--tag-teal-text)">{block.content}</pre>
                       </div>
                     {/each}
                     {#if injectedSP}
                       <button
                         onclick={(e) => { e.stopPropagation(); ondiff?.({ title: m.audit_detail_diff_title_system_prompt(), original: ev.content ?? '', effective: injectedSP, transform: sysBlocks[0]?.transform, phase: 'request', scope: 'system_prompt' }); }}
-                        class="mt-2 text-[10px] text-(--accent) hover:underline"
+                        class="mt-2 text-xs text-(--accent) hover:underline"
                       >{m.audit_detail_show_diff()}</button>
                     {/if}
                   {/if}
@@ -628,10 +637,8 @@
                 >
                   <div class="px-3 py-2">
                     <div class="flex items-center gap-2">
-                      <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {roleColor(ev.role || 'user')}">{ev.role}</span>
-                      {#each gs as g}
-                        <GuardrailPill guardrail={g} />
-                      {/each}
+                      <span class="text-xs font-semibold" style="color: {roleColor(ev.role || 'user')}">{ev.role}</span>
+                      <GuardrailPill guardrails={gs} />
                     </div>
                     {#if ev.thinking}
                       <pre class="text-xs font-mono text-(--text-secondary) whitespace-pre-wrap mt-1 italic">{m.audit_detail_thinking()} {ev.thinking}</pre>
@@ -645,7 +652,7 @@
                 </div>
               {:else if ev.type === 'tool_call'}
                 <div data-tool-call={before.has(i) ? undefined : ev.id} class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-orange-bg); border-color: {tagMarkColor('orange')}">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-orange-text)">tool_call: {ev.name}</span>
+                  <span class="text-xs font-semibold" style="color: var(--tag-orange-text)">tool_call: {ev.name}</span>
                   <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{JSON.stringify(ev.arguments, null, 2)}</pre>
                 </div>
               {:else if isNestedCall(ev, callsByProgram)}
@@ -661,8 +668,8 @@
                 >
                   <div class="px-3 py-2">
                     <div class="flex items-center gap-2">
-                      <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-cyan-text)">tool_result</span>
-                      {#each gs as g}<GuardrailPill guardrail={g} />{/each}
+                      <span class="text-xs font-semibold" style="color: var(--tag-cyan-text)">tool_result</span>
+                      <GuardrailPill guardrails={gs} />
                     </div>
                     <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{ev.content}</pre>
                   </div>
@@ -672,18 +679,18 @@
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-violet-bg); border-color: {tagMarkColor('violet')}">
                   <div class="flex items-center gap-2">
                     <!-- i18n-ok: the block's type on the wire -->
-                    <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-violet-text)">{ev.content_type ?? 'media'}</span>
-                    <span class="text-[10px] text-(--text-secondary)">{ev.role}</span>
+                    <span class="text-xs font-semibold" style="color: var(--tag-violet-text)">{ev.content_type ?? 'media'}</span>
+                    <span class="text-xs text-(--text-secondary)">{ev.role}</span>
                     {#if ev.media_type}
-                      <span class="px-1.5 py-0.5 text-[9px] font-medium rounded-sm bg-(--tag-violet-bg) text-(--tag-violet-text)">{ev.media_type}</span>
+                      <TagBadge color="violet">{ev.media_type}</TagBadge>
                     {/if}
                     {#if ev.size_bytes}
-                      <span class="text-[10px] text-(--text-secondary)">{formatBytes(ev.size_bytes)}</span>
+                      <span class="text-xs text-(--text-secondary)">{formatBytes(ev.size_bytes)}</span>
                     {/if}
                     {#if ev.content_hash}
-                      <span class="px-1.5 py-0.5 text-[9px] font-medium rounded-sm bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.audit_detail_stored()}</span>
+                      <TagBadge color="teal">{m.audit_detail_stored()}</TagBadge>
                     {:else if !ev.data && !ev.url}
-                      <span class="px-1.5 py-0.5 text-[9px] font-medium rounded-sm bg-(--bg-elevated) text-(--text-secondary)">{m.audit_detail_not_stored()}</span>
+                      <TagBadge>{m.audit_detail_not_stored()}</TagBadge>
                     {/if}
                   </div>
                   {#if ev.title}
@@ -695,11 +702,11 @@
                 {const tcLabel = $derived(ev.kind === 'policy_modified' ? m.audit_detail_tools_changed_policy() : m.audit_detail_tools_changed_turns())}
                 <div class="rounded-lg px-3 py-2 border-l-2 border-(--accent) bg-(--accent)/10">
                   <div class="flex items-center gap-2">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider text-(--accent)">{m.audit_detail_tools_changed()}</span>
+                    <span class="text-xs font-semibold text-(--accent)">{m.audit_detail_tools_changed()}</span>
                     <span class="text-xs text-(--text-primary)">{tcLabel}</span>
                   </div>
                   {#if ev.previous_hash || ev.current_hash}
-                    <div class="mt-1 text-[10px] text-(--text-secondary) font-mono">
+                    <div class="mt-1 text-xs text-(--text-secondary) font-mono">
                       {#if ev.previous_hash}<span title={ev.previous_hash}>{m.audit_detail_previous()} {ev.previous_hash.slice(0, 8)}…</span>{/if}
                       {#if ev.previous_hash && ev.current_hash}<span class="mx-2">&rarr;</span>{/if}
                       {#if ev.current_hash}<span title={ev.current_hash}>{m.audit_detail_current()} {ev.current_hash.slice(0, 8)}…</span>{/if}
@@ -716,23 +723,23 @@
                 <div class="space-y-2">
                   <div class="flex items-center gap-2">
                     {#if mcat === 'embedding'}
-                      <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-blue-bg) text-(--tag-blue-text)">{m.audit_detail_embedding()}</span>
+                      <TagBadge color="blue">{m.audit_detail_embedding()}</TagBadge>
                     {:else if mcat === 'audio'}
-                      <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-teal-bg) text-(--tag-teal-text)">{m.audit_detail_audio()}</span>
+                      <TagBadge color="teal">{m.audit_detail_audio()}</TagBadge>
                     {:else if mcat === 'image'}
-                      <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-violet-bg) text-(--tag-violet-text)">{m.audit_detail_image()}</span>
+                      <TagBadge color="violet">{m.audit_detail_image()}</TagBadge>
                     {:else if mcat === 'video'}
-                      <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--tag-indigo-bg) text-(--tag-indigo-text)">{m.audit_detail_video()}</span>
+                      <TagBadge color="indigo">{m.audit_detail_video()}</TagBadge>
                     {:else}
-                      <span class="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-(--bg-secondary) text-(--text-secondary)">{mcat}</span>
+                      <TagBadge>{mcat}</TagBadge>
                     {/if}
                     <span class="text-xs font-medium text-(--text-primary)">{mcall?.endpoint}</span>
                     {#if mcall?.model}
-                      <span class="text-[9px] text-(--text-secondary)">({mcall.model})</span>
+                      <span class="text-xs text-(--text-secondary)">({mcall.model})</span>
                     {/if}
                   </div>
                   <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-blue-bg); border-color: {tagMarkColor('blue')}">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-blue-text)">{m.audit_detail_request()}</span>
+                    <span class="text-xs font-semibold" style="color: var(--tag-blue-text)">{m.audit_detail_request()}</span>
                     {#if minput}
                       <p class="text-xs text-(--text-primary) whitespace-pre-wrap mt-1">{minput}</p>
                     {/if}
@@ -746,11 +753,11 @@
                         download={mcat === 'audio' ? 'upload.mp3' : undefined}
                         compact />
                     {:else if !minput}
-                      <p class="text-[10px] text-(--text-secondary) mt-1 italic">{mcall?.endpoint}</p>
+                      <p class="text-xs text-(--text-secondary) mt-1 italic">{mcall?.endpoint}</p>
                     {/if}
                   </div>
                   <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-teal-bg); border-color: {tagMarkColor('teal')}">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-teal-text)">{m.audit_detail_response()}</span>
+                    <span class="text-xs font-semibold" style="color: var(--tag-teal-text)">{m.audit_detail_response()}</span>
                     {#if moutput}
                       <p class="text-xs text-(--text-primary) whitespace-pre-wrap mt-1">{moutput}</p>
                     {/if}
@@ -766,14 +773,14 @@
                           compact />
                       </div>
                     {:else if mcat === 'video' && mcall?.job}
-                      <div class="mt-1 text-[10px]">
+                      <div class="mt-1 text-xs">
                         <p class="text-(--text-secondary)">{m.audit_detail_video_job()} <span class="font-mono text-(--text-primary)">{mcall.job.job_id}</span></p>
                         <p class="text-(--text-secondary)">{m.audit_detail_status_label()} <span class="text-(--text-primary)">{mcall.job.status}</span></p>
                       </div>
                     {:else if mcat === 'embedding'}
                       <p class="text-xs text-(--success) mt-1">{(mcall?.output_units ?? 1) === 1 ? m.count_vectors_one() : m.count_vectors_other({ count: formatNumber(mcall?.output_units) })}</p>
                     {:else if !moutput}
-                      <p class="text-[10px] text-(--text-secondary) mt-1 italic">{m.audit_detail_processing()}</p>
+                      <p class="text-xs text-(--text-secondary) mt-1 italic">{m.audit_detail_processing()}</p>
                     {/if}
                   </div>
                 </div>
@@ -781,7 +788,7 @@
             {/each}
           {:else}
             <div class="rounded-lg px-3 py-2 border-l-2 border-(--text-secondary) bg-(--bg-secondary)/30">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_no_conversation_events()}</span>
+              <span class="text-xs font-semibold text-(--text-secondary)">{m.audit_detail_no_conversation_events()}</span>
               <p class="text-xs text-(--text-secondary) mt-1">{m.audit_detail_toggle_raw_hint()}</p>
             </div>
           {/if}
@@ -789,7 +796,7 @@
           <!-- Response (only if not already in events) -->
           {#if trace.response_content && !responseInEvents(trace) && !trace.media_meta}
             <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-teal-bg); border-color: {tagMarkColor('teal')}">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-(--tag-teal-text)">{m.audit_detail_response()}</span>
+              <span class="text-xs font-semibold text-(--tag-teal-text)">{m.audit_detail_response()}</span>
               <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{trace.response_content}</pre>
             </div>
           {/if}
@@ -801,12 +808,12 @@
             {const mm_req_blob = $derived(firstBlobRef(mm_call?.input))}
             <div class="rounded-lg border border-(--border) bg-(--bg-secondary)/30 p-3 space-y-2">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_media_metadata()}</span>
+                <span class="text-xs font-semibold text-(--text-secondary)">{m.audit_detail_media_metadata()}</span>
                 {#if mm.model_used}
-                  <span class="text-[10px] font-mono text-(--text-secondary)">{mm.model_used}</span>
+                  <span class="text-xs font-mono text-(--text-secondary)">{mm.model_used}</span>
                 {/if}
                 {#if mm.provider}
-                  <span class="text-[10px] text-(--text-secondary)">{m.audit_detail_via({ provider: mm.provider })}</span>
+                  <span class="text-xs text-(--text-secondary)">{m.audit_detail_via({ provider: mm.provider })}</span>
                 {/if}
               </div>
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
@@ -819,7 +826,7 @@
               </div>
               {#if mm_call?.params && Object.keys(mm_call.params).length > 0}
                 <div>
-                  <p class="text-[9px] uppercase tracking-wider text-(--text-secondary) mb-0.5">{m.audit_detail_params()}</p>
+                  <p class="text-xs text-(--text-secondary) mb-0.5">{m.audit_detail_params()}</p>
                   <pre class="text-[11px] font-mono text-(--text-primary) whitespace-pre-wrap">{JSON.stringify(mm_call.params, null, 2)}</pre>
                 </div>
               {/if}
@@ -838,7 +845,7 @@
           {const hasContent = $derived(reqPrograms.length > 0 || toolBlocks.length > 0 || paramBlocks.length > 0 || rspPrograms.length > 0 || ((td.response_blocked_tools?.length ?? 0) > 0))}
           {#if hasContent}
             <div class="rounded-lg px-3 py-2 bg-(--bg-primary) border border-(--border) space-y-2">
-              <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_transforms_applied()}</span>
+              <span class="block text-xs font-semibold text-(--text-secondary)">{m.audit_detail_transforms_applied()}</span>
               {#if reqPrograms.length > 0}
                 <div class="space-y-1">
                   {#each reqPrograms as prog}
@@ -870,7 +877,7 @@
               {/if}
               {#if rspPrograms.length > 0 || td.response_blocked_tools?.length}
                 <div class="pt-1 border-t border-(--border)">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_response()}</span>
+                  <span class="text-xs font-semibold text-(--text-secondary)">{m.audit_detail_response()}</span>
                   {#each rspPrograms as prog}
                     {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs mt-1">
@@ -883,7 +890,7 @@
                     <div class="flex items-center gap-2 text-xs mt-1">
                       <span class="text-(--error)">B</span>
                       <span class="text-(--text-primary)">{bt.name}</span>
-                      {#if bt.not_applied}<span class="text-[9px] uppercase font-semibold text-(--warning)">{m.conv_not_applied()}</span>{/if}
+                      {#if bt.not_applied}<TagBadge color="amber">{m.conv_not_applied()}</TagBadge>{/if}
                       <span class="text-(--text-secondary)">— {bt.description} {m.audit_detail_response_phase()}</span>
                     </div>
                   {/each}
@@ -891,12 +898,12 @@
               {/if}
               {#if td.step_diffs?.length}
                 <details class="pt-1 border-t border-(--border)">
-                  <summary class="text-[10px] font-semibold uppercase tracking-wider text-(--accent) cursor-pointer select-none hover:text-(--accent-hover)">
+                  <summary class="text-xs font-semibold text-(--accent) cursor-pointer select-none hover:text-(--accent-hover)">
                     {m.audit_detail_step_diffs({ count: td.step_diffs.length })}
                   </summary>
                   {#each td.step_diffs as sd}
                     <div class="mt-1.5">
-                      <span class="text-[10px] font-semibold text-(--accent)">{sd.name}</span>
+                      <span class="text-xs font-semibold text-(--accent)">{sd.name}</span>
                       <pre class="mt-1 text-[11px] font-mono leading-relaxed whitespace-pre-wrap overflow-x-auto p-2 rounded-sm bg-(--bg-primary) border border-(--border)">{#each sd.diff.split('\n') as line}{#if line.startsWith('+')}<span class="text-(--success)">{line}</span>{:else if line.startsWith('-')}<span class="text-(--error)">{line}</span>{:else if line.startsWith('@@')}<span class="text-(--accent)">{line}</span>{:else}<span class="text-(--text-secondary)">{line}</span>{/if}
 {/each}</pre>
                     </div>

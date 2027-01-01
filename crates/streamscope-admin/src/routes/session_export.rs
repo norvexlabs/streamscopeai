@@ -17,10 +17,10 @@
 //! redaction runs on the blocking pool (the database connection still held),
 //! and the final assembly and serialisation run there once it is released;
 //! and a replica builds at most [`SESSION_EXPORT_MAX_CONCURRENT`]
-//! exports at once.
+//! exports at once, one of them for each organisation ([`Slots`]).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use axum::extract::{Path, Query};
 use axum::http::{header, StatusCode};
@@ -28,8 +28,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use axum::Extension;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use streamscope_core::ids::WorkspaceId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::audit::{
     get_session_conversation_impl, LinkedSessionsQuery, ResponseFormat, SessionLinkKind, SessionNotFound,
@@ -49,25 +52,60 @@ use crate::conversation::export::{
 };
 use crate::conversation::otlp::{self, SessionTraces};
 use crate::conversation::ConversationEvent;
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::middleware::audit_common::AuditedQuery;
 use crate::AdminState;
 
 /// How many exports one replica builds at once. Each holds up to a document
 /// of [`SESSION_EXPORT_MAX_BYTES`] several times over while it is redacted and
 /// serialised; past this, an export is refused (503 `session_export_busy`),
-/// never queued. A permit is held until the last blocking task the export
+/// never queued. A slot is held until the last blocking task the export
 /// started ends — each holds a share of it — not by the request, which a
 /// client that hangs up drops while that work goes on.
 pub const SESSION_EXPORT_MAX_CONCURRENT: usize = 2;
 
-static EXPORTS_IN_FLIGHT: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(SESSION_EXPORT_MAX_CONCURRENT)));
+static EXPORTS_IN_FLIGHT: LazyLock<Slots> = LazyLock::new(|| Slots::new(SESSION_EXPORT_MAX_CONCURRENT));
 
-/// The admin export route: `GET` only. A `HEAD` would run the whole export
-/// to send no body, unaudited (only the `GET` is an audited read): refused.
-pub fn admin_export_route() -> MethodRouter<Arc<AdminState>> {
-    get(export_session).head(refuse_head)
+/// The exports a replica builds at once, and whose they are: each
+/// organisation has at most one, so no organisation can hold every slot and
+/// have the others refused.
+struct Slots {
+    all: Arc<Semaphore>,
+    tenants: Arc<Mutex<HashSet<TenantId>>>,
+}
+
+/// One export's place in [`Slots`], given back when the last share of it drops.
+pub(crate) struct Slot {
+    tenant: TenantId,
+    tenants: Arc<Mutex<HashSet<TenantId>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Slots {
+    fn new(max: usize) -> Self {
+        Self { all: Arc::new(Semaphore::new(max)), tenants: Arc::default() }
+    }
+
+    /// A slot for `tenant`, or the refusal that says which limit is reached.
+    fn take(&self, tenant: TenantId) -> Result<Slot, ApiError> {
+        let mut tenants = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+        if tenants.contains(&tenant) {
+            return Err(busy("another session export of your organization is running: try again when it ends"));
+        }
+        let permit = self
+            .all
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy("too many session exports are running now: try again in a moment"))?;
+        tenants.insert(tenant);
+        Ok(Slot { tenant, tenants: self.tenants.clone(), _permit: permit })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.tenants.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.tenant);
+    }
 }
 
 /// The portal export route, `GET` only like the console's.
@@ -100,7 +138,7 @@ fn stamped(result: Result<Response, ApiError>, stated: String) -> Response {
 /// sessions — at a redaction level.
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/sessions/{session_id}/export",
+    path = "/sessions/{session_id}/export",
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), SessionExportQuery),
     responses(
@@ -110,7 +148,7 @@ fn stamped(result: Result<Response, ApiError>, stated: String) -> Response {
         (status = 404, description = "No session carries this id (`session_not_found`)", body = ApiErrorResponse),
         (status = 413, description = "The document at this level, linked sessions included, is over the export limit (`session_export_too_large`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
-        (status = 503, description = "As many exports as this replica builds at once are under way; retry shortly (`session_export_busy`)", body = ApiErrorResponse),
+        (status = 503, description = "An export of the same organisation is running, or as many exports as this replica builds at once are; retry shortly (`session_export_busy`)", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -124,8 +162,8 @@ pub async fn export_session(
 }
 
 async fn export_console(mut db: TenantConn, session_id: Uuid, level: ExportLevel) -> Result<Response, ApiError> {
-    let permit = Arc::new(EXPORTS_IN_FLIGHT.clone().try_acquire_owned().map_err(|_| busy())?);
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
+    let permit = Arc::new(EXPORTS_IN_FLIGHT.take(tenant_id)?);
     let doc = {
         let mut source = DbSource { conn: db.conn(), tenant_id, level, reader: Reader::Console };
         collect(&mut source, session_id, level, Limits::DEFAULT, &permit).await?
@@ -152,7 +190,7 @@ async fn export_console(mut db: TenantConn, session_id: Uuid, level: ExportLevel
         (status = 404, description = "Session not found or not the caller's to read (`session_not_found`)", body = ApiErrorResponse),
         (status = 413, description = "The document at this level, linked sessions included, is over the export limit (`session_export_too_large`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
-        (status = 503, description = "As many exports as this replica builds at once are under way; retry shortly (`session_export_busy`)", body = ApiErrorResponse),
+        (status = 503, description = "An export of the same organisation is running, or as many exports as this replica builds at once are; retry shortly (`session_export_busy`)", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -170,7 +208,7 @@ pub async fn my_session_export(
         stated.push_str(&format!("&workspace_id={ws}"));
     }
     let result = match export_allowed(hidden) {
-        Ok(()) => export_portal(db, &user, session_id, scope_q.workspace_id, level).await,
+        Ok(()) => export_portal(db, &user, session_id, scope_q.workspace_id.map(WorkspaceId::new), level).await,
         Err(refused) => Err(refused),
     };
     stamped(result, stated)
@@ -190,13 +228,13 @@ async fn export_portal(
     mut db: TenantConn,
     user: &PortalUser,
     session_id: Uuid,
-    workspace_id: Option<Uuid>,
+    workspace_id: Option<WorkspaceId>,
     level: ExportLevel,
 ) -> Result<Response, ApiError> {
-    let permit = Arc::new(EXPORTS_IN_FLIGHT.clone().try_acquire_owned().map_err(|_| busy())?);
-    let scope = PortalDataScope::resolve(db.conn(), user, workspace_id).await?;
+    let tenant_id = db.tenant_id();
+    let permit = Arc::new(EXPORTS_IN_FLIGHT.take(tenant_id)?);
+    let scope = PortalDataScope::resolve(db.conn(), user, workspace_id.map(WorkspaceId::uuid)).await?;
     assert_session_owned(db.conn(), session_id, &scope).await?;
-    let tenant_id = db.tenant_uuid();
     let doc = {
         let mut source = DbSource { conn: db.conn(), tenant_id, level, reader: Reader::Portal(&scope) };
         collect(&mut source, session_id, level, Limits::DEFAULT, &permit).await?
@@ -205,10 +243,9 @@ async fn export_portal(
     respond(doc, session_id, level, permit).await
 }
 
-/// The refusal of a full replica.
-fn busy() -> ApiError {
-    ApiError::service_unavailable("too many session exports are running now: try again in a moment")
-        .code(ApiErrorCode::SessionExportBusy)
+/// The refusal of an export there is no slot for.
+fn busy(why: &str) -> ApiError {
+    ApiError::service_unavailable(why).code(ApiErrorCode::SessionExportBusy)
 }
 
 /// The refusal of a document over the limit at `level`. A lower level is
@@ -291,7 +328,7 @@ pub(crate) enum Reader<'a> {
 /// The database, as `reader` reads it.
 pub(crate) struct DbSource<'a> {
     pub(crate) conn: &'a mut Scoped,
-    pub(crate) tenant_id: Uuid,
+    pub(crate) tenant_id: TenantId,
     pub(crate) level: ExportLevel,
     pub(crate) reader: Reader<'a>,
 }
@@ -369,8 +406,8 @@ pub(crate) struct Staged {
 
 /// `header` and `events` redacted by `redactor` on the blocking pool: the
 /// redactor back, the session as the document carries it and its weight.
-async fn redact_off_the_runtime(
-    permit: &Arc<OwnedSemaphorePermit>,
+async fn redact_off_the_runtime<P: Send + Sync + 'static>(
+    permit: &Arc<P>,
     redactor: ExportRedactor,
     header: SessionExportHeader,
     events: Vec<ConversationEvent>,
@@ -390,12 +427,12 @@ async fn redact_off_the_runtime(
 /// already named — and measured, refused once over `limits.max_bytes`, never
 /// cut; the linked graph walked breadth first, each session once, within
 /// `limits`' depth and count; `linked_truncated` when a bound cut it.
-pub(crate) async fn collect<S: ExportSource>(
+pub(crate) async fn collect<S: ExportSource, P: Send + Sync + 'static>(
     source: &mut S,
     root: Uuid,
     level: ExportLevel,
     limits: Limits,
-    permit: &Arc<OwnedSemaphorePermit>,
+    permit: &Arc<P>,
 ) -> Result<Staged, ApiError> {
     let Some((header, events)) = source.read(root).await? else {
         return Err(ApiError::not_found(SessionNotFound(root).to_string(), ApiErrorCode::SessionNotFound));
@@ -505,8 +542,8 @@ pub(crate) fn document(staged: Staged, told: Told) -> Result<(ExportTraceService
 
 /// `work` on the blocking pool, holding a share of the export's `permit` until
 /// it ends — whatever becomes of the request awaiting it.
-pub(crate) async fn off_the_runtime<T: Send + 'static>(
-    permit: Arc<OwnedSemaphorePermit>,
+pub(crate) async fn off_the_runtime<T: Send + 'static, P: Send + Sync + 'static>(
+    permit: Arc<P>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(move || {
@@ -522,11 +559,11 @@ pub(crate) async fn off_the_runtime<T: Send + 'static>(
 
 /// The export's answer: [`finish`] on the blocking pool under `permit`, sent
 /// as an attachment.
-async fn respond(
+async fn respond<P: Send + Sync + 'static>(
     staged: Staged,
     session_id: Uuid,
     level: ExportLevel,
-    permit: Arc<OwnedSemaphorePermit>,
+    permit: Arc<P>,
 ) -> Result<Response, ApiError> {
     let body = off_the_runtime(permit, move || finish(staged, SESSION_EXPORT_MAX_BYTES)).await??;
     let disposition = format!("attachment; filename=\"session-{session_id}-{}.json\"", level.as_str());
@@ -535,6 +572,14 @@ async fn respond(
         body,
     )
         .into_response())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    // `GET` only. A `HEAD` would run the whole export to send no body,
+    // unaudited (only the `GET` is an audited read): refused.
+    let (schemas, paths, export) = routes!(export_session);
+    OpenApiRouter::new().routes((schemas, paths, export.head(refuse_head)))
 }
 
 #[cfg(test)]
@@ -748,6 +793,34 @@ mod tests {
         assert!(doc.linked_truncated);
     }
 
+    /// An organisation holds one slot at most, so the next one still finds
+    /// one; the replica's own limit holds after that, and a slot given back
+    /// serves both again.
+    #[test]
+    fn an_organisation_never_holds_every_slot() {
+        let slots = Slots::new(2);
+        let [a, b, c] = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)].map(TenantId::from_row);
+        let refused = |tenant| {
+            let e = slots.take(tenant).err().expect("refused");
+            assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, ApiErrorCode::SessionExportBusy));
+            e.message
+        };
+        let first = Arc::new(slots.take(a).expect("a slot"));
+        assert!(refused(a).contains("your organization"));
+        let second = slots.take(b).expect("another organisation is served");
+        assert!(refused(c).contains("too many"), "the replica is full");
+        // A share still held keeps the slot.
+        let share = first.clone();
+        drop(first);
+        assert!(refused(a).contains("your organization"));
+        drop(share);
+        let again = slots.take(a).expect("given back");
+        drop((second, again));
+        // A refusal took nothing.
+        let _c = slots.take(c).expect("a slot");
+        let _b = slots.take(b).expect("both are free");
+    }
+
     /// The permit outlives a request that is dropped while its work runs:
     /// the replica's cap counts the work, not the connection.
     #[tokio::test]
@@ -792,7 +865,7 @@ mod tests {
     /// A refusal names the level the export ran at, like a success does.
     #[test]
     fn every_answer_states_its_query_for_the_audit_row() {
-        for result in [Ok(().into_response()), Err(too_large(ExportLevel::Full, 1)), Err(busy())] {
+        for result in [Ok(().into_response()), Err(too_large(ExportLevel::Full, 1)), Err(busy("full"))] {
             let response = stamped(result, "level=redacted".into());
             let stated = response.extensions().get::<AuditedQuery>().map(|q| q.0.clone());
             assert_eq!(stated.as_deref(), Some("level=redacted"));

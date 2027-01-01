@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use streamscope_core::pricing::{Currency, FxTable, PricingSettings};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::{ApiError, ApiErrorResponse};
 use crate::db::tenant::{Scoped, TenantConn};
@@ -71,7 +73,7 @@ pub struct UpdatePricingSettingsRequest {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/settings/pricing",
+    path = "/settings/pricing",
     tag = "Pricing",
     responses(
         (status = 200, description = "Current accounting settings", body = PricingSettingsResponse),
@@ -90,7 +92,7 @@ pub async fn get_pricing_settings(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/settings/pricing",
+    path = "/settings/pricing",
     tag = "Pricing",
     request_body = UpdatePricingSettingsRequest,
     responses(
@@ -106,7 +108,7 @@ pub async fn update_pricing_settings(
     axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
     Json(body): Json<UpdatePricingSettingsRequest>,
 ) -> Result<Json<PricingSettingsResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
 
     // Validate before writing: a currency we cannot name must not be stored,
     // because everything downstream would then have to decide what to do with
@@ -166,7 +168,7 @@ pub async fn update_pricing_settings(
     // rather than replaying the window.
     if before.accounting_currency != current.accounting_currency {
         sqlx::query("DELETE FROM usage_counters WHERE tenant_id = $1 AND metric = $2")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(streamscope_core::usage::UsageMetric::BudgetMicros.as_str())
             .execute(&mut *tx)
             .await
@@ -259,4 +261,10 @@ async fn currencies_in_use(conn: &mut Scoped) -> Result<Vec<String>, ApiError> {
     })?;
     let set: BTreeSet<String> = rows.into_iter().filter_map(|r| r.try_get(0).ok()).collect();
     Ok(set.into_iter().collect())
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_pricing_settings, update_pricing_settings))
 }

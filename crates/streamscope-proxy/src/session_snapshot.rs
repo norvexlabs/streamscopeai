@@ -54,6 +54,7 @@ pub fn load_snapshot(data_dir: &str, detector: &SessionDetector) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use streamscope_core::ids::{CredentialId, UserId};
     use streamscope_core::proxy::session_detector::{LinkHash, SessionInfo};
     use uuid::Uuid;
 
@@ -71,10 +72,10 @@ mod tests {
     fn roundtrip_snapshot() {
         let dir = data_dir();
         let data_dir = dir.to_str().unwrap();
-        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user, key) = (UserId::new(Uuid::new_v4()), Some(CredentialId::new(Uuid::new_v4())));
         let source = detector();
         let hashes = [LinkHash::of("h1"), LinkHash::of("h2")];
-        let info = source.detect(user, key, Uuid::nil(), &hashes, hashes.first().copied(), Some("cs1"));
+        let info = source.detect(user, key, streamscope_core::config::TenantId::from_config(Uuid::nil()), &hashes, hashes.first().copied(), Some("cs1"));
         let request = Uuid::new_v4();
         source.record(user, key, request, &info, &hashes, Some("cs1"));
 
@@ -84,7 +85,7 @@ mod tests {
         assert_eq!(restored.held_bytes(), source.held_bytes());
         // The restored turn is the one the next turn continues.
         let next: SessionInfo =
-            restored.detect(user, key, Uuid::nil(), &[hashes[0], hashes[1], LinkHash::of("h3")], Some(hashes[0]), Some("cs1"));
+            restored.detect(user, key, streamscope_core::config::TenantId::from_config(Uuid::nil()), &[hashes[0], hashes[1], LinkHash::of("h3")], Some(hashes[0]), Some("cs1"));
         assert_eq!((next.session_id, next.parent_request_id, next.turn_number, next.is_baseline), (info.session_id, Some(request), 1, false));
     }
 

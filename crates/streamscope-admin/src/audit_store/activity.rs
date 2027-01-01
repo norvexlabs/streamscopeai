@@ -24,7 +24,7 @@ use crate::audit_store::AuditScope;
 use crate::audit_store::asking::{self, ARGUMENTS_HASH, AskedCall, Asking, CALLED_NAME, Called, Fit, SMALL_VALUE, asked_shortly_before, may_run};
 use crate::audit_store::failures::{FailureClass, class_column};
 use crate::audit_store::filters::DECISION_CALL_SQL;
-use crate::audit_store::sessions::{alerts_shown, shown_finding, stored_badge_codes};
+use crate::audit_store::sessions::{LINK_KINDS, OTHER_ROLE, UPWARD_ROLES, alerts_shown, shown_finding, stored_badge_codes};
 use crate::audit_store::timeline::RawJson;
 use crate::db::tenant::Scoped;
 use crate::routes::audit::Found as StoredFinding;
@@ -719,6 +719,72 @@ fn clients_of(events: &[ActivityEvent], requests: &HashSet<Uuid>) -> HashMap<Uui
         .collect()
 }
 
+/// Admits the session `s`: one of the person `$2`, or one of the user `$3` and the
+/// workspaces `$4`, each `NULL` for any (`AuditScope::turns_view`).
+const ADMITTED: &str = "(s.user_id = $2 \
+     OR (($3::uuid IS NULL OR s.user_id = $3) AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4))))";
+
+/// How many links up a session's ancestors are looked for.
+const MAX_LINKS_UP: usize = 8;
+
+/// For each of `among` that works for another session, as its sub-agent or as what its
+/// sub-agent went on in after a compaction, the nearest session above it that is among them
+/// too: one between the two can have no request in the answer. What a session that is no
+/// sub-agent goes on in is a conversation of its own, as in the sessions list. The walk goes
+/// through sessions the reader may see alone, so it never tells of another one.
+///
+/// Each step of the lookup is fenced (`OFFSET 0`) and given its key by the step before,
+/// as the sessions list's folds are: a plain join is free to start at the links, and
+/// on tables not analysed yet reads every one of the tenant's.
+async fn parents_among(conn: &mut Scoped, among: &HashSet<Uuid>, scope: Option<&AuditScope>) -> sqlx::Result<HashMap<Uuid, Uuid>> {
+    let view = scope.map(AuditScope::turns_view);
+    let sql = format!(
+        "SELECT c.id, pm.session_id, cm.role = 'child' FROM unnest($1::uuid[]) AS c(id) \
+         CROSS JOIN LATERAL (SELECT cm.relation_id, cm.role FROM cross_session_relation_members cm \
+           WHERE cm.session_id = c.id AND cm.role IN {UPWARD_ROLES} OFFSET 0) cm \
+         CROSS JOIN LATERAL (SELECT 1 FROM cross_session_relations r \
+           WHERE r.id = cm.relation_id AND r.kind IN {LINK_KINDS} OFFSET 0) r \
+         CROSS JOIN LATERAL (SELECT pm.session_id FROM cross_session_relation_members pm \
+           WHERE pm.relation_id = cm.relation_id AND pm.role = {OTHER_ROLE} OFFSET 0) pm \
+         CROSS JOIN LATERAL (SELECT 1 FROM sessions s WHERE s.session_id = pm.session_id AND {ADMITTED} OFFSET 0) ps \
+         ORDER BY cm.role = 'child'"
+    );
+    let mut parents = HashMap::new();
+    // Each session still without one, and how far up its walk is.
+    let mut walks: Vec<(Uuid, Uuid)> = among.iter().map(|id| (*id, *id)).collect();
+    for _ in 0..MAX_LINKS_UP {
+        if walks.is_empty() {
+            break;
+        }
+        // Should a session have two links, that of a sub-agent comes last and is kept.
+        let above: HashMap<Uuid, (Uuid, bool)> = sqlx::query_as::<_, (Uuid, Uuid, bool)>(sqlx::AssertSqlSafe(&*sql))
+            .bind(walks.iter().map(|(_, at)| *at).collect::<Vec<_>>())
+            .bind(view.as_ref().and_then(|v| v.person))
+            .bind(view.as_ref().and_then(|v| v.user))
+            .bind(view.as_ref().and_then(|v| v.workspaces.clone()))
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|(id, parent, spawned)| (id, (parent, spawned)))
+            .collect();
+        walks = walks
+            .into_iter()
+            .filter_map(|(session, at)| {
+                let (parent, spawned) = *above.get(&at)?;
+                if !spawned || !among.contains(&parent) {
+                    return Some((session, parent));
+                }
+                // A loop of links can lead back to the session itself.
+                if parent != session {
+                    parents.insert(session, parent);
+                }
+                None
+            })
+            .collect();
+    }
+    Ok(parents)
+}
+
 /// The first message of each session the events name. A confined reader gets
 /// those of their own sessions and of the sessions its scope admits, as the
 /// session list shows them.
@@ -734,26 +800,21 @@ async fn titles(conn: &mut Scoped, events: &[ActivityEvent], scope: Option<&Audi
         "SELECT s.session_id, left(s.first_user_prompt, 600) AS first_user_prompt, \
                 {finding} AS finding \
          FROM sessions s \
-         WHERE s.session_id = ANY($1) \
-           AND (s.user_id = $2 \
-                OR (($3::uuid IS NULL OR s.user_id = $3) AND ($4::uuid[] IS NULL OR s.workspace_id = ANY($4))))",
+         WHERE s.session_id = ANY($1) AND {ADMITTED}",
         finding = shown_finding("s", alerts_shown(scope)),
     );
-    let found: Vec<(Uuid, Option<String>, Option<StoredFinding>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let mut found: Vec<ActivitySession> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
     .bind(ids)
     .bind(view.as_ref().and_then(|v| v.person))
     .bind(view.as_ref().and_then(|v| v.user))
     .bind(view.and_then(|v| v.workspaces))
     .fetch_all(&mut *conn)
     .await?;
-    Ok(found
-        .into_iter()
-        .map(|(session_id, first_user_prompt, finding)| ActivitySession {
-            session_id,
-            first_user_prompt,
-            finding,
-        })
-        .collect())
+    let mut parents = parents_among(conn, &found.iter().map(|s| s.session_id).collect(), scope).await?;
+    for session in &mut found {
+        session.parent_session_id = parents.remove(&session.session_id);
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

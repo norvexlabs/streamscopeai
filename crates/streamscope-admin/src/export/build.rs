@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use streamscope_core::ids::WorkspaceId;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -42,7 +43,7 @@ impl Console {
 
 /// What to build.
 pub struct Wanted<'a> {
-    pub tenant_id: Uuid,
+    pub tenant_id: TenantId,
     pub session_id: Uuid,
     pub workspace_id: Uuid,
     pub destination_id: Uuid,
@@ -57,7 +58,7 @@ pub struct Wanted<'a> {
 /// What every span of a session says of where it comes from. Its ids stay in
 /// clear at every level: the session can be found again in the console, by
 /// who may open it.
-fn about(console: &Console, session: Uuid, workspace: Uuid) -> Vec<(&'static str, String)> {
+fn about(console: &Console, session: Uuid, workspace: WorkspaceId) -> Vec<(&'static str, String)> {
     let mut about = vec![("streamscope.workspace_id", workspace.to_string())];
     if let Some(url) = console.session(session) {
         about.push(("streamscope.session_url", url));
@@ -98,11 +99,12 @@ impl ExportSource for Source<'_> {
             ApiError::internal("Failed to export session")
         })?;
         let Some(facts) = facts.filter(|f| !f.by_agent) else { return Ok(None) };
-        let Some(level) = self.wanted.rules.linked_level(facts.workspace_id, self.wanted.destination_id, level) else {
+        let workspace = WorkspaceId::new(facts.workspace_id);
+        let Some(level) = self.wanted.rules.linked_level(workspace, self.wanted.destination_id, level) else {
             return Ok(None);
         };
         self.reading.insert(id, (facts.workspace_id, level));
-        Ok(Some(Admitted { level, about: about(self.wanted.console, id, facts.workspace_id) }))
+        Ok(Some(Admitted { level, about: about(self.wanted.console, id, workspace) }))
     }
 
     fn redactor(&self, level: ExportLevel) -> ExportRedactor {
@@ -118,7 +120,7 @@ pub async fn build(pool: &Db, wanted: Wanted<'_>) -> Result<(ExportTraceServiceR
         .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
     let permit = BUILDING.clone().acquire_owned().await.map_err(|_| ApiError::internal("Failed to export session"))?;
     let permit = Arc::new(permit);
-    let mut db = pool.tenant(TenantId::from_row(wanted.tenant_id)).await.map_err(|e| {
+    let mut db = pool.tenant(wanted.tenant_id).await.map_err(|e| {
         tracing::error!("export: a connection: {e}");
         crate::routes::db_read_error(&e, "Failed to export session")
     })?;
@@ -139,7 +141,7 @@ pub async fn build(pool: &Db, wanted: Wanted<'_>) -> Result<(ExportTraceServiceR
     };
     drop(db);
     let told = Told {
-        about: about(wanted.console, wanted.session_id, wanted.workspace_id),
+        about: about(wanted.console, wanted.session_id, WorkspaceId::new(wanted.workspace_id)),
         reasons: wanted.reasons,
         project: Some(project),
         hold: wanted.hold,

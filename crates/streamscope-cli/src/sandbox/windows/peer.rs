@@ -180,7 +180,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let guard = match listener.local_addr().unwrap() {
             std::net::SocketAddr::V4(a) => a,
-            other => panic!("{other}"),
+            other @ std::net::SocketAddr::V6(_) => panic!("{other}"),
         };
         let client = std::net::TcpStream::connect(guard).unwrap();
         let (_server, peer) = listener.accept().unwrap();

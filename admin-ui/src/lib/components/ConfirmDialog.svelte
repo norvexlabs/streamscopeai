@@ -93,12 +93,10 @@
         </div>
       {/if}
       <div class="flex justify-end gap-2 pt-2">
-        <button onclick={oncancel}
-          class="px-4 py-1.5 text-sm rounded-lg border border-(--border) text-(--text-secondary) hover:text-(--text-primary) transition-colors">
+        <button type="button" onclick={oncancel} class="btn-secondary">
           {cancelLabel}
         </button>
-        <button data-testid="confirm-ok" onclick={onconfirm} disabled={!requireOk}
-          class="px-4 py-1.5 text-sm rounded-lg font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed {destructive ? 'bg-(--error) hover:bg-(--error)/85 text-(--error-fg)' : 'bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg)'}">
+        <button type="button" data-testid="confirm-ok" onclick={onconfirm} disabled={!requireOk} class={destructive ? 'btn-danger' : 'btn-primary'}>
           {confirmLabel}
         </button>
       </div>

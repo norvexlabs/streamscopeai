@@ -12,9 +12,9 @@
   import { pthref } from '#lib/tenant.js';
   import { m } from '#lib/paraglide/messages.js';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import AskForm from '#lib/components/portal/AskForm.svelte';
   import MyRequestsCard from '#lib/components/portal/MyRequestsCard.svelte';
@@ -40,7 +40,7 @@
     if (!ws) return;
     const { data: body, error: err } = await portalApi.GET('/api/v1/portal/access', { params: { query: { workspace_id: ws } } });
     if (read !== reads) return;
-    error = err ? extractError(err, m.portal_my_access_err()) : '';
+    error = err ? extractError(err) : '';
     if (body) access = body;
   }
   $effect(() => {
@@ -112,7 +112,7 @@
   {#if !workspaceId}
     <EmptyState title={m.nav_portal_my_access()} body={m.portal_my_access_no_ws()} />
   {:else}
-    {#if error}<FormError message={error} />{/if}
+    {#if error}<ReadFailure title={m.portal_my_access_err()} {error} onretry={() => void load(workspaceId)} />{/if}
     {#if access}
       <div class="card divide-y divide-(--border)">
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">

@@ -52,11 +52,12 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures::StreamExt;
 use streamscope_core::api::sse::SseDecoder;
+use streamscope_core::config::TenantId;
 use streamscope_core::config::mcp::McpUpstreamServer;
 use streamscope_core::mcp::header_inputs::UpstreamAuth;
 use tokio::sync::oneshot;
 use tokio_util::codec::Decoder;
-use uuid::Uuid;
+use streamscope_core::ids::{McpAccount, UpstreamId};
 
 /// Recover a poisoned `std::sync::Mutex` guard. The locks below protect
 /// short-held simple state (no invariants kept across `.await` points), so
@@ -88,17 +89,17 @@ pub trait UpstreamEventSink: Send + Sync + 'static {
     fn on_event(&self, payload: serde_json::Value, client_session: Option<&str>);
 }
 
-/// Identity of a legacy-SSE session — one per (tenant, user, upstream,
-/// agent-side `Mcp-Session-Id`) tuple. The `user_id` term is load-bearing:
+/// Identity of a legacy-SSE session — one per (tenant, account, upstream,
+/// agent-side `Mcp-Session-Id`) tuple. The `account` term is load-bearing:
 /// it stops user B from spoofing user A's `Mcp-Session-Id` and stealing
 /// (or being attributed for) A's upstream session. Within the same user
 /// the agent_session_id splits failure domains across concurrent agent
 /// sessions on the same upstream.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct SessionKey {
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
-    pub upstream_id: Uuid,
+    pub tenant_id: TenantId,
+    pub account: McpAccount,
+    pub upstream_id: UpstreamId,
     pub agent_session_id: String,
     /// The address the connection is to. A server that moved is reached on
     /// another one: this one is never given what is meant for the new address.
@@ -109,8 +110,8 @@ pub struct SessionKey {
 impl std::fmt::Debug for SessionKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionKey")
-            .field("tenant_id", &self.tenant_id)
-            .field("user_id", &self.user_id)
+            .field("tenant_id", &self.tenant_id.uuid())
+            .field("user_id", &self.account)
             .field("upstream_id", &self.upstream_id)
             .field("agent_session_id", &self.agent_session_id)
             .finish_non_exhaustive()
@@ -800,6 +801,7 @@ impl LegacySseSessionMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn resolve_endpoint_absolute_only_on_the_same_origin() {
@@ -855,9 +857,9 @@ mod tests {
     fn session() -> Arc<LegacySseSession> {
         Arc::new(LegacySseSession {
             key: SessionKey {
-                tenant_id: Uuid::nil(),
-                user_id: Uuid::nil(),
-                upstream_id: Uuid::nil(),
+                tenant_id: TenantId::from_config(Uuid::nil()),
+                account: McpAccount::new(Uuid::nil()),
+                upstream_id: UpstreamId::new(Uuid::nil()),
                 agent_session_id: "agent-1".into(),
                 url: "http://x.example/sse".into(),
             },

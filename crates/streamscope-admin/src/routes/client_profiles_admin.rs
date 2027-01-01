@@ -6,7 +6,7 @@
 //!
 //! * `GET    /api/v1/admin/client-profiles`        — list (paginated).
 //! * `GET    /api/v1/admin/client-profiles/{id}`   — read one.
-//! * `PUT    /api/v1/admin/client-profiles/{id}`   — replace; flips
+//! * `PATCH  /api/v1/admin/client-profiles/{id}`   — change; flips
 //!   `is_builtin = false` so seed sync stops overwriting.
 //! * `POST   /api/v1/admin/client-profiles/{id}/actions/reset` — re-load from
 //!   disk, restoring `is_builtin = true` and clearing any suppression.
@@ -30,40 +30,46 @@
 
 use axum::extract::{Path, Query};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::middleware::AuditDiffSink;
 use crate::seed_loader::SeedLoader;
-use streamscope_client_templates::ClientProfile;
+use streamscope_client_templates::{ClientProfile, ClientProfileTemplate};
 
 use super::{
     ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, ResetImpact,
 };
 
-#[derive(Serialize, ToSchema)]
-pub struct ClientProfileListResponse {
-    pub items: Vec<ClientProfile>,
-    pub limit: i64,
-    pub offset: i64,
-    pub has_more: bool,
-}
-
-impl From<OffsetPage<ClientProfile>> for ClientProfileListResponse {
-    fn from(p: OffsetPage<ClientProfile>) -> Self {
-        Self { items: p.items, limit: p.limit, offset: p.offset, has_more: p.has_more }
-    }
+/// Body for `PATCH /api/v1/admin/client-profiles/{id}`: what to change. An absent
+/// field is left as it is.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateClientProfile {
+    pub label: Option<String>,
+    /// The empty text clears it.
+    pub homepage: Option<String>,
+    pub supports_llm: Option<bool>,
+    pub supports_mcp: Option<bool>,
+    /// `null` clears it.
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<String>)]
+    pub launch_command: Option<Option<String>>,
+    /// The whole list, in order.
+    pub templates: Option<Vec<ClientProfileTemplate>>,
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/client-profiles",
+    path = "/client-profiles",
     tag = "Client Profiles",
     operation_id = "admin_list_client_profiles",
     params(PageQuery),
     responses(
-        (status = 200, description = "Per-tenant client_profiles snapshot", body = ClientProfileListResponse),
+        (status = 200, description = "Per-tenant client_profiles snapshot", body = OffsetPage<ClientProfile>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -71,18 +77,16 @@ impl From<OffsetPage<ClientProfile>> for ClientProfileListResponse {
 pub async fn list(
     mut db: TenantConn,
     Query(page): Query<PageQuery>,
-) -> Result<Json<ClientProfileListResponse>, ApiError> {
+) -> Result<Json<OffsetPage<ClientProfile>>, ApiError> {
     let (limit, offset) = page.resolve();
     let all = load_snapshot(db.conn()).await?;
-    let total = all.len() as i64;
-    let items: Vec<ClientProfile> = all.into_iter().skip(offset as usize).take(limit as usize).collect();
-    let has_more = offset + (items.len() as i64) < total;
-    Ok(Json(ClientProfileListResponse { items, limit, offset, has_more }))
+    let items = all.into_iter().skip(offset as usize).take(limit as usize + 1).collect();
+    Ok(Json(OffsetPage::from_overfetched(items, limit, offset)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/client-profiles/{id}",
+    path = "/client-profiles/{id}",
     tag = "Client Profiles",
     operation_id = "admin_get_client_profile",
     params(("id" = String, Path, description = "Profile id (e.g. 'claude-code')")),
@@ -106,7 +110,7 @@ pub async fn get_one(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/client-profiles",
+    path = "/client-profiles",
     tag = "Client Profiles",
     operation_id = "admin_create_client_profile",
     request_body = ClientProfile,
@@ -139,7 +143,7 @@ pub async fn create(
     }
     // A static route segment under `/client-profiles` outranks `{id}` in the
     // matcher, so a profile named after one could be created and then never
-    // updated or deleted — every later PUT/DELETE would hit the static route
+    // updated or deleted — every later PATCH/DELETE would hit the static route
     // and 405. Refuse the collision instead of stranding the row.
     if RESERVED_PROFILE_IDS.contains(&body.id.as_str()) {
         return Err(ApiError::bad_request(format!(
@@ -151,7 +155,7 @@ pub async fn create(
     validate_templates(&body)?;
     body.builtin = false;
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let templates = templates_json(&body)?;
     // Insert a new user profile (one statement, no lock). A suppressed row with
     // the same key is resurrected as a user profile; a live row is a 409 (the
@@ -167,7 +171,7 @@ pub async fn create(
          WHERE client_profiles.suppressed \
          RETURNING seeded",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&body.id)
     .bind(&body.label)
     .bind(&body.homepage)
@@ -196,12 +200,12 @@ pub async fn create(
 }
 
 #[utoipa::path(
-    put,
-    path = "/api/v1/admin/client-profiles/{id}",
+    patch,
+    path = "/client-profiles/{id}",
     tag = "Client Profiles",
     operation_id = "admin_update_client_profile",
     params(("id" = String, Path, description = "Profile id")),
-    request_body = ClientProfile,
+    request_body = UpdateClientProfile,
     responses(
         (status = 200, description = "Updated profile", body = ClientProfile),
         (status = 400, description = "Template body invalid for its format", body = ApiErrorResponse),
@@ -213,54 +217,67 @@ pub async fn create(
 pub async fn update(
     mut db: TenantConn,
     Path(id): Path<String>,
-    Json(mut body): Json<ClientProfile>,
+    Json(body): Json<UpdateClientProfile>,
 ) -> Result<Json<ClientProfile>, ApiError> {
-    if body.id != id {
-        return Err(ApiError::bad_request("path id and body id must match")
-            .code(ApiErrorCode::ValidationFailed));
-    }
-    // Validate every template renders to syntactically valid output for its
-    // declared format. We feed a placeholder dictionary that resolves every
-    // documented variable to a stable test value so admin edits fail fast.
-    validate_templates(&body)?;
-
-    body.builtin = false; // any save flips off the builtin flag
-    let tenant_id = db.tenant_uuid();
-    let templates = templates_json(&body)?;
-    // Single-statement update of this profile's row (flips `is_builtin=false`).
-    // A suppressed (deleted) row is not addressable → 404, matching the old
-    // blob behaviour where a deleted profile wasn't present.
-    let updated: Option<(bool,)> = sqlx::query_as(
-        "UPDATE client_profiles SET \
-           label = $3, homepage = $4, supports_llm = $5, supports_mcp = $6, \
-           launch_command = $7, templates = $8, is_builtin = false, updated_at = now() \
-         WHERE tenant_id = $1 AND profile_key = $2 AND NOT suppressed \
-         RETURNING seeded",
-    )
-    .bind(tenant_id)
-    .bind(&id)
-    .bind(&body.label)
-    .bind(&body.homepage)
-    .bind(body.supports_llm)
-    .bind(body.supports_mcp)
-    .bind(&body.launch_command)
-    .bind(&templates)
-    .fetch_optional(db.conn())
-    .await
-    .map_err(|e| {
+    let failed = |e: sqlx::Error| {
         tracing::error!("client_profiles update: {e}");
         ApiError::internal("internal error")
-    })?;
-    let Some((seeded,)) = updated else {
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    // Locked while it is read and written: what is checked below is what is stored,
+    // whoever else changes another field of it. A deleted (suppressed) one is not there.
+    let row: Option<ClientProfileRow> = sqlx::query_as(
+        "SELECT profile_key, label, homepage, supports_llm, supports_mcp, launch_command, templates, is_builtin, seeded \
+         FROM client_profiles WHERE profile_key = $1 AND NOT suppressed FOR UPDATE",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let Some(mut row) = row else {
         return Err(ApiError::not_found("client profile not found", ApiErrorCode::ClientProfileNotFound));
     };
-    body.seeded = seeded;
-    Ok(Json(body))
+    if let Some(templates) = body.templates {
+        row.templates = serde_json::to_value(templates).map_err(|e| {
+            tracing::error!("client_profiles serialise templates: {e}");
+            ApiError::internal("internal error")
+        })?;
+    }
+    let mut profile = row.into_profile().map_err(|e| {
+        tracing::error!("client_profiles read: {e}");
+        ApiError::internal("internal error")
+    })?;
+    profile.label = body.label.unwrap_or(profile.label);
+    profile.homepage = body.homepage.unwrap_or(profile.homepage);
+    profile.supports_llm = body.supports_llm.unwrap_or(profile.supports_llm);
+    profile.supports_mcp = body.supports_mcp.unwrap_or(profile.supports_mcp);
+    profile.launch_command = body.launch_command.unwrap_or(profile.launch_command);
+    // The whole of it: a template is right or wrong with what is around it.
+    validate_templates(&profile)?;
+    profile.builtin = false; // any save flips off the builtin flag
+    sqlx::query(
+        "UPDATE client_profiles SET \
+           label = $2, homepage = $3, supports_llm = $4, supports_mcp = $5, \
+           launch_command = $6, templates = $7, is_builtin = false, updated_at = now() \
+         WHERE profile_key = $1",
+    )
+    .bind(&id)
+    .bind(&profile.label)
+    .bind(&profile.homepage)
+    .bind(profile.supports_llm)
+    .bind(profile.supports_mcp)
+    .bind(&profile.launch_command)
+    .bind(templates_json(&profile)?)
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(profile))
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/client-profiles/{id}/actions/reset",
+    path = "/client-profiles/{id}/actions/reset",
     tag = "Client Profiles",
     operation_id = "admin_reset_client_profile",
     params(("id" = String, Path, description = "Profile id")),
@@ -317,7 +334,7 @@ pub async fn reset(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/client-profiles/actions/reset",
+    path = "/client-profiles/actions/reset",
     tag = "Client Profiles",
     operation_id = "admin_reset_client_profiles",
     responses(
@@ -482,7 +499,7 @@ pub struct PlaceholderReference {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/client-profiles/placeholders",
+    path = "/client-profiles/placeholders",
     tag = "Client Profiles",
     operation_id = "admin_client_profile_placeholders",
     responses(
@@ -584,7 +601,7 @@ pub struct ClientProfilePreview {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/client-profiles/actions/preview",
+    path = "/client-profiles/actions/preview",
     tag = "Client Profiles",
     operation_id = "admin_preview_client_profile",
     request_body = ClientProfile,
@@ -654,7 +671,7 @@ pub async fn preview(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/client-profiles/{id}",
+    path = "/client-profiles/{id}",
     tag = "Client Profiles",
     operation_id = "admin_delete_client_profile",
     params(("id" = String, Path, description = "Profile id")),
@@ -707,7 +724,7 @@ pub async fn delete(
 // ---------------------------------------------------------------------------
 
 /// Ids that collide with a static route segment mounted under
-/// `/client-profiles`. Keep in sync with the routes in `routes/mod.rs`.
+/// `/client-profiles`. Keep in sync with [`admin_api`].
 const RESERVED_PROFILE_IDS: [&str; 2] = ["placeholders", "actions"];
 
 /// One `client_profiles` row (`templates` is the nested `Vec` as JSONB).
@@ -809,4 +826,18 @@ fn validate_templates(profile: &ClientProfile) -> Result<(), ApiError> {
         };
         ApiError::bad_request(e.to_string()).code(code)
     })
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        // Client profiles — admin override surface for portal quickstart templates.
+        .routes(routes!(placeholders))
+        .routes(routes!(preview))
+        .routes(routes!(list, create))
+        .routes(routes!(get_one, update, delete))
+        .routes(routes!(reset))
+        // Collection reset — the only way back to a builtin the operator
+        // deleted, since a suppressed row is filtered out of every read.
+        .routes(routes!(reset_all))
 }

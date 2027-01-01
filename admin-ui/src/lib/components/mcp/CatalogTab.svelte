@@ -1,30 +1,37 @@
 <script lang="ts">
+  // The servers that can be adopted in one step, read whole and filtered here.
   import { m } from '#lib/paraglide/messages.js';
-  import RichText from '#lib/components/RichText.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
+  import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages, restoredText } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
+  import { onRefresh } from '#lib/hooks.svelte.js';
+  import { LatestRead } from '#lib/latestRead.js';
+  import { declaredInputs } from '#lib/mcp/headerInputs.js';
+  import { catalogFacts, displayName } from '#lib/mcp/serverJson.js';
+  import { thref } from '#lib/tenant.js';
+  import { toast } from '#lib/toast.svelte.js';
+  import { onMount } from 'svelte';
   import CatalogCard from '#lib/components/CatalogCard.svelte';
-  import Icon from '#lib/components/Icon.svelte';
-  import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
-  import FilterInput from '#lib/components/FilterInput.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
-  import Spinner from '#lib/components/Spinner.svelte';
+  import FilterInput from '#lib/components/FilterInput.svelte';
+  import Icon from '#lib/components/Icon.svelte';
   import Modal from '#lib/components/Modal.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import RichText from '#lib/components/RichText.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
+  import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
+  import FilterBar from '#lib/components/filter/FilterBar.svelte';
+  import FilterField from '#lib/components/filter/FilterField.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import CatalogAdoptModal from '#lib/components/mcp/CatalogAdoptModal.svelte';
   import CatalogEntryEditModal from '#lib/components/mcp/CatalogEntryEditModal.svelte';
   import CatalogLinks from '#lib/components/mcp/CatalogLinks.svelte';
-  import SelectInput from '#lib/components/forms/SelectInput.svelte';
-  import { toast } from '#lib/toast.svelte.js';
-  import { authKind, catalogFacts, displayName, type AuthKind } from '#lib/mcp/serverJson.js';
-  import { declaredInputs } from '#lib/mcp/headerInputs.js';
-  import { page } from '$app/state';
-  import { thref } from '#lib/tenant.js';
-  import { onMount } from 'svelte';
 
   type CatalogEntry = components['schemas']['McpCatalogEntry'];
+  type AuthKind = CatalogEntry['auth_kind'];
 
   /** What the last check of the server found; a value it does not know is shown as it is. */
   function livenessLabel(liveness: string): string {
@@ -33,9 +40,8 @@
     return liveness;
   }
 
-  // Adopting writes an upstream, an endpoint and a route, which the page holds
-  // for its other tabs: it re-reads them. `configureOauth` names the upstream
-  // when a per_user_oauth server was adopted without its client.
+  // `configureOauth` names the upstream when a per_user_oauth server was adopted
+  // without its client: the page opens its form.
   let { onAdopted }: { onAdopted: (configureOauth: string | null) => void } = $props();
 
   let entries = $state<CatalogEntry[]>([]);
@@ -48,8 +54,6 @@
 
   let selected = $state<CatalogEntry | null>(null);
   let adopting = $state<CatalogEntry | null>(null);
-  let pendingDelete = $state<CatalogEntry | null>(null);
-  let pendingReset = $state(false);
   // Edit/create: `editorOpen` gates the modal; `editing` null → create.
   let editorOpen = $state(false);
   let editing = $state<CatalogEntry | null>(null);
@@ -64,28 +68,31 @@
   };
 
   function authBadge(entry: CatalogEntry): { label: string; color: TagColor } {
-    return AUTH_LABELS[authKind(entry.server_json)];
+    return AUTH_LABELS[entry.auth_kind];
   }
 
   const view = (entry: CatalogEntry) => catalogFacts(entry.server_json);
 
+  const reads = new LatestRead();
   async function load() {
-    loading = true;
-    error = '';
+    const landed = reads.begin('catalog');
     try {
       // One that only runs on a developer's machine is in the MCP library.
-      entries = await fetchAllPages((offset, limit) =>
+      const rows = await fetchAllPages<CatalogEntry>((offset, limit) =>
         adminApi.GET('/api/v1/admin/mcp/catalog', { params: { query: { runs: 'remote', offset, limit } } }));
-    } catch (e) {
-      error = extractError(e, m.mcp_catalog_load_failed());
-    } finally {
-      loading = false;
+      if (!landed()) return;
+      entries = rows;
+      error = '';
+    } catch (e: unknown) {
+      if (!landed()) return;
+      error = extractError(e);
     }
+    loading = false;
   }
-
   onMount(() => {
     void load();
   });
+  onRefresh(load);
 
   function openAdopt(entry: CatalogEntry) {
     selected = null;
@@ -112,10 +119,13 @@
     await load();
   }
 
-  async function confirmDelete() {
-    const entry = pendingDelete;
-    if (!entry) return;
-    pendingDelete = null;
+  async function remove(entry: CatalogEntry) {
+    if (!(await ask({
+      title: m.mcp_catalog_remove(),
+      message: m.mcp_catalog_remove_confirm({ name: displayName(entry.server_json) }),
+      confirmLabel: m.common_remove(),
+      destructive: true,
+    }))) return;
     selected = null;
     const { error: err } = await adminApi.DELETE('/api/v1/admin/mcp/catalog/{id}', {
       params: { path: { id: entry.id } },
@@ -128,8 +138,13 @@
     await load();
   }
 
-  async function confirmReset() {
-    pendingReset = false;
+  async function reset() {
+    if (!(await ask({
+      title: m.mcp_catalog_reset(),
+      message: m.mcp_catalog_reset_confirm(),
+      confirmLabel: m.common_reset(),
+      destructive: true,
+    }))) return;
     const { data, error: err } = await adminApi.POST('/api/v1/admin/mcp/catalog/actions/reset', {});
     if (err) {
       toast.error(m.mcp_catalog_reset_failed(), { body: extractError(err) });
@@ -153,7 +168,7 @@
     return entries.filter((e) => {
       const v = view(e);
       if (category && v.category !== category) return false;
-      if (authMode && authKind(e.server_json) !== authMode) return false;
+      if (authMode && e.auth_kind !== authMode) return false;
       if (q) {
         const hay = `${e.server_json.name} ${v.title} ${v.description} ${v.category ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -166,73 +181,56 @@
   function adoptedNames(entry: CatalogEntry): string {
     return entry.adopted_upstreams.map((u) => u.name).join(', ');
   }
-
 </script>
 
-<div class="card">
-  <!-- Header -->
-  <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
-    <div>
-      <h3 class="text-lg font-semibold text-(--text-primary)">{m.mcp_catalog_title()}</h3>
-      <p class="text-sm text-(--text-secondary) mt-1">
-        <RichText text={m.mcp_catalog_help()} links={{ library: thref(page.params.slug ?? '', '/skills?tab=mcp') }} />
-      </p>
-    </div>
-    <div class="ml-4 flex shrink-0 items-center gap-2">
-      <button
-        type="button"
-        class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium"
-        onclick={() => (pendingReset = true)}
-      >
-        {m.mcp_catalog_reset()}
-      </button>
-      <button
-        type="button"
-        data-testid="catalog-import"
-        class="px-4 py-2 border border-(--border) text-(--text-secondary) hover:bg-(--bg-primary) rounded-lg text-sm font-medium"
-        onclick={() => openCreate(true)}
-      >
-        {m.mcp_catalog_import()}
-      </button>
-      <button
-        type="button"
-        data-testid="catalog-new"
-        class="btn-primary"
-        onclick={() => openCreate(false)}
-      >
-        {m.mcp_catalog_new()}
-      </button>
+<div class="space-y-4">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <p class="grow basis-80 max-w-3xl text-sm text-(--text-secondary)">
+      <RichText text={m.mcp_catalog_help()} links={{ library: thref(page.params.slug ?? '', '/skills?tab=mcp') }} />
+    </p>
+    <div class="flex shrink-0 items-center gap-2">
+      <button type="button" class="btn-secondary" onclick={() => void reset()}>{m.mcp_catalog_reset()}</button>
+      <button type="button" data-testid="catalog-import" class="btn-secondary" onclick={() => openCreate(true)}>{m.mcp_catalog_import()}</button>
+      <button type="button" data-testid="catalog-new" class="btn-primary" onclick={() => openCreate(false)}>{m.mcp_catalog_new()}</button>
     </div>
   </div>
 
-  <!-- Toolbar -->
-  <div class="flex flex-wrap items-center gap-3 px-6 py-4 border-b border-(--border)">
-    <div class="min-w-[16rem] flex-1">
+  <FilterBar
+    dirty={query !== '' || category !== '' || authMode !== ''}
+    onclear={() => {
+      query = '';
+      category = '';
+      authMode = '';
+    }}
+  >
+    <div class="min-w-64 flex-1">
       <FilterInput
         bind:value={query}
         placeholder={m.mcp_catalog_search()}
         matchInfo={m.mcp_catalog_matches({ shown: filtered.length, total: entries.length })}
       />
     </div>
-    <SelectInput bind:value={category} fluid={false}>
-      <option value="">{m.mcp_catalog_all_categories()}</option>
-      {#each categories as c}
-        <option value={c}>{c}</option>
-      {/each}
-    </SelectInput>
-    <SelectInput bind:value={authMode} fluid={false}>
-      <option value="">{m.mcp_catalog_all_auth()}</option>
-      <option value="none">{m.mcp_auth_none()}</option>
-      <option value="key">{m.common_api_key()}</option>
-      <option value="headers">{m.common_headers()}</option>
-      <option value="oauth">OAuth</option>
-    </SelectInput>
-  </div>
+    <FilterField label={m.mcp_entry_category()} class="min-w-40">
+      <SelectInput bind:value={category}>
+        <option value="">{m.mcp_catalog_all_categories()}</option>
+        {#each categories as c (c)}<option value={c}>{c}</option>{/each}
+      </SelectInput>
+    </FilterField>
+    <FilterField label={m.mcp_sign_in()} class="min-w-40">
+      <SelectInput bind:value={authMode}>
+        <option value="">{m.mcp_catalog_all_auth()}</option>
+        <option value="none">{m.mcp_auth_none()}</option>
+        <option value="key">{m.common_api_key()}</option>
+        <option value="headers">{m.common_headers()}</option>
+        <option value="oauth">OAuth</option>
+      </SelectInput>
+    </FilterField>
+  </FilterBar>
 
-  {#if loading}
-    <div class="flex justify-center py-12"><Spinner /></div>
-  {:else if error}
-    <FormError message={error} class="m-4" />
+  {#if error}
+    <ReadFailure title={m.mcp_catalog_load_failed()} {error} onretry={() => void load()} />
+  {:else if loading}
+    <Skeleton variant="card" count={4} />
   {:else if filtered.length === 0}
     <EmptyState
       title={entries.length === 0 ? m.mcp_catalog_empty() : m.mcp_catalog_no_match()}
@@ -245,7 +243,7 @@
       {/snippet}
     </EmptyState>
   {:else}
-    <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each filtered as entry (entry.id)}
         {const ab = $derived(authBadge(entry))}
         {const v = $derived(view(entry))}
@@ -319,9 +317,9 @@
       {#each v.remotes as r, ri (ri)}
         {const inputs = $derived(declaredInputs(r))}
         <div class="space-y-1">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
+          <h4 class="text-xs font-medium text-(--text-secondary)">
             {m.mcp_endpoint()}{v.remotes.length > 1 ? ` ${ri + 1}` : ''} · {r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP' /* i18n-ok: the name of a transport */}
-          </div>
+          </h4>
           <code class="block break-all rounded-sm bg-(--bg-primary) px-2 py-1 text-xs text-(--text-primary)">{r.url}</code>
           {#if inputs.length > 0}
             <ul class="space-y-0.5 text-xs">
@@ -346,9 +344,9 @@
 
       {#if v.scopes.length > 0}
         <div class="space-y-1">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_catalog_scopes()}</div>
+          <h4 class="text-xs font-medium text-(--text-secondary)">{m.mcp_catalog_scopes()}</h4>
           <div class="flex flex-wrap gap-1">
-            {#each v.scopes as scope}
+            {#each v.scopes as scope, i (i)}
               <code class="rounded-sm bg-(--bg-primary) px-1.5 py-0.5 text-xs text-(--text-secondary)">{scope}</code>
             {/each}
           </div>
@@ -357,11 +355,11 @@
 
       {#if v.tools.length > 0}
         <div class="space-y-1">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
+          <h4 class="text-xs font-medium text-(--text-secondary)">
             {m.mcp_tools_count({ count: v.tools.length })}
-          </div>
+          </h4>
           <ul class="max-h-60 space-y-1 overflow-y-auto">
-            {#each v.tools as tool}
+            {#each v.tools as tool, i (i)}
               <li class="rounded-sm border border-(--border) px-2 py-1">
                 <span class="font-mono text-xs text-(--text-primary)">{tool.name}</span>
                 {#if tool.description}
@@ -380,14 +378,14 @@
   {#snippet footer()}
     <button
       type="button"
-      class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--error-text) hover:bg-(--error-bg)"
-      onclick={() => (pendingDelete = selected)}
+      class="btn-secondary text-(--error-text)"
+      onclick={() => selected && void remove(selected)}
     >
       {m.mcp_catalog_remove()}
     </button>
     <button
       type="button"
-      class="rounded-lg border border-(--border) px-3 py-2 text-sm text-(--text-secondary) hover:bg-(--bg-primary)"
+      class="btn-secondary"
       data-testid="catalog-edit"
       onclick={() => selected && openEdit(selected)}
     >
@@ -395,7 +393,7 @@
     </button>
     <button
       type="button"
-      class="btn-primary px-3"
+      class="btn-primary"
       data-testid="catalog-adopt"
       onclick={() => selected && openAdopt(selected)}
     >
@@ -423,26 +421,4 @@
     editing = null;
   }}
   onsaved={onEntrySaved}
-/>
-
-<ConfirmDialog
-  open={pendingDelete !== null}
-  title={m.mcp_catalog_remove()}
-  message={pendingDelete
-    ? m.mcp_catalog_remove_confirm({ name: displayName(pendingDelete.server_json) })
-    : ''}
-  confirmLabel={m.common_remove()}
-  destructive
-  onconfirm={confirmDelete}
-  oncancel={() => (pendingDelete = null)}
-/>
-
-<ConfirmDialog
-  open={pendingReset}
-  title={m.mcp_catalog_reset()}
-  message={m.mcp_catalog_reset_confirm()}
-  confirmLabel={m.common_reset()}
-  destructive
-  onconfirm={confirmReset}
-  oncancel={() => (pendingReset = false)}
 />

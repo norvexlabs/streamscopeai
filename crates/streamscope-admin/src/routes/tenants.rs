@@ -17,17 +17,19 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::AdminState;
-use crate::db::tenant::{TenantConn, TenantId};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::db::Global;
 use crate::authz::source_address::{Administration, Caller};
 use crate::routes::admin_auth::{admin_account_columns, hash_password, validate_slug, AdminAccountResponse};
@@ -40,6 +42,20 @@ use crate::routes::admin_auth::{admin_account_columns, hash_password, validate_s
 pub struct CreateTenantRequest {
     pub name: String,
     pub slug: String,
+    /// The address of its first administrator. The tenant is created with an
+    /// invite for them, or not at all; the answer carries the link.
+    pub admin_email: Option<String>,
+}
+
+/// A tenant just created.
+#[derive(Serialize, ToSchema)]
+pub struct TenantCreatedResponse {
+    #[serde(flatten)]
+    #[schema(inline)]
+    pub tenant: TenantResponse,
+    /// The invite of the first administrator, when `admin_email` named one.
+    /// Its link is shown once, never stored.
+    pub invite: Option<InviteCreatedResponse>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -77,6 +93,27 @@ pub struct CreateInviteRequest {
     pub emergency: bool,
 }
 
+/// Whether an invite can still be accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteStatus {
+    Pending,
+    /// The account was created.
+    Used,
+    /// Not accepted in time.
+    Expired,
+}
+
+impl InviteStatus {
+    fn at(now: chrono::DateTime<Utc>, used: bool, expires_at: chrono::DateTime<Utc>) -> Self {
+        match (used, expires_at > now) {
+            (true, _) => Self::Used,
+            (false, true) => Self::Pending,
+            (false, false) => Self::Expired,
+        }
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct InviteResponse {
     pub id: Uuid,
@@ -84,7 +121,7 @@ pub struct InviteResponse {
     pub email: Option<String>,
     pub expires_at: chrono::DateTime<Utc>,
     pub created_at: chrono::DateTime<Utc>,
-    pub used: bool,
+    pub status: InviteStatus,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -117,13 +154,13 @@ pub struct AcceptInviteRequest {
 // Router
 // ---------------------------------------------------------------------------
 
-pub fn tenant_router() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/", post(create_tenant).get(list_tenants))
-        .route("/{slug}", get(get_tenant).patch(update_tenant).delete(delete_tenant))
-        .route("/{slug}/invites", post(create_invite).get(list_invites))
-        .route("/{slug}/invites/{id}", delete(revoke_invite))
-        .route("/{slug}/admins", get(list_tenant_admins))
+pub fn tenant_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(create_tenant, list_tenants))
+        .routes(routes!(get_tenant, update_tenant, delete_tenant))
+        .routes(routes!(create_invite, list_invites))
+        .routes(routes!(revoke_invite))
+        .routes(routes!(list_tenant_admins))
 }
 
 /// Public invite routes (no auth required).
@@ -139,12 +176,12 @@ pub fn invite_router() -> Router<Arc<AdminState>> {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/tenants",
+    path = "/",
     tag = "Tenants",
     request_body = CreateTenantRequest,
     responses(
-        (status = 201, description = "Tenant created", body = TenantResponse),
-        (status = 400, description = "Bad request (invalid slug or name)", body = ApiErrorResponse),
+        (status = 201, description = "Tenant created, with the invite of its first administrator when `admin_email` named one", body = TenantCreatedResponse),
+        (status = 400, description = "Bad request (invalid slug, name or administrator address)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 409, description = "Tenant slug already exists", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -154,13 +191,11 @@ pub fn invite_router() -> Router<Arc<AdminState>> {
 pub(crate) async fn create_tenant(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<CreateTenantRequest>,
-) -> Result<(StatusCode, Json<TenantResponse>), ApiError> {
+) -> Result<(StatusCode, Json<TenantCreatedResponse>), ApiError> {
     // Validate slug.
     validate_slug(&req.slug).map_err(|msg| ApiError::bad_request(msg).code(ApiErrorCode::TenantSlugInvalid))?;
 
-    if req.name.is_empty() {
-        return Err(ApiError::bad_request("name is required"));
-    }
+    let name = super::given_name(&req.name)?;
 
     // The tenant row and its auth config are provisioned together: a tenant
     // with no `tenant_auth_configs` row cannot be logged into. Both writes
@@ -171,7 +206,15 @@ pub(crate) async fn create_tenant(
     // tenant before its row exists — that scoping is what lets the RLS WITH
     // CHECK on `tenant_auth_configs` accept the child insert below.
     let new_tenant = TenantId::mint();
-    let new_id = new_tenant.as_uuid();
+    // Settled before anything is written: an address that is none, or a console
+    // address nobody configured, refuses the whole creation.
+    let first_admin = match req.admin_email.as_deref().map(super::normalize_email) {
+        Some(email) => {
+            super::require_address(&email)?;
+            Some((email, invite_origin(&state.db, new_tenant).await?))
+        }
+        None => None,
+    };
     let mut tx = state.db.begin_tenant(new_tenant).await.map_err(|e| {
         tracing::error!("create tenant begin tx: {e}");
         ApiError::internal("internal error")
@@ -182,8 +225,8 @@ pub(crate) async fn create_tenant(
         "INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3) \
          RETURNING id, name, slug, is_active, created_at, updated_at",
     )
-    .bind(new_id)
-    .bind(&req.name)
+    .bind(new_tenant.as_uuid())
+    .bind(name)
     .bind(&req.slug)
     .fetch_one(&mut *tx)
     .await
@@ -216,6 +259,13 @@ pub(crate) async fn create_tenant(
         ApiError::internal("internal error")
     })?;
 
+    let invite = match first_admin {
+        Some((email, origin)) => Some(
+            store_invite(&mut tx, new_tenant, crate::authz::AdminRole::ADMIN, Some(&email), false, INVITE_HOURS_MAX, &origin).await?,
+        ),
+        None => None,
+    };
+
     tx.commit().await.map_err(|e| {
         tracing::error!("create tenant commit: {e}");
         ApiError::internal("internal error")
@@ -228,14 +278,13 @@ pub(crate) async fn create_tenant(
     // runs to completion (`run_to_completion_mw`).
     crate::seed_scripts::finish_new_tenant(&state.db, new_tenant).await;
 
-
     tracing::info!(slug = %req.slug, tenant_id = %tenant.id, "tenant created");
-    Ok((StatusCode::CREATED, Json(tenant)))
+    Ok((StatusCode::CREATED, Json(TenantCreatedResponse { tenant, invite })))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tenants",
+    path = "/",
     tag = "Tenants",
     params(PageQuery),
     responses(
@@ -275,7 +324,7 @@ pub(crate) async fn list_tenants(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tenants/{slug}",
+    path = "/{slug}",
     tag = "Tenants",
     params(("slug" = String, Path, description = "Tenant slug")),
     responses(
@@ -325,7 +374,7 @@ pub(crate) async fn get_tenant(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/tenants/{slug}",
+    path = "/{slug}",
     tag = "Tenants",
     params(("slug" = String, Path, description = "Tenant slug")),
     request_body = UpdateTenantRequest,
@@ -349,6 +398,7 @@ pub(crate) async fn update_tenant(
             .code(ApiErrorCode::TenantSystemImmutable));
     }
 
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
     let row = sqlx::query_as::<_, TenantResponse>(
         "UPDATE tenants SET \
             name = COALESCE($2, name), \
@@ -358,7 +408,7 @@ pub(crate) async fn update_tenant(
          RETURNING id, name, slug, is_active, created_at, updated_at",
     )
     .bind(&slug)
-    .bind(&req.name)
+    .bind(name)
     .bind(req.is_active)
     .fetch_optional(state.db.global(Global::TenantRegistry))
     .await
@@ -374,7 +424,7 @@ pub(crate) async fn update_tenant(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/tenants/{slug}",
+    path = "/{slug}",
     tag = "Tenants",
     params(("slug" = String, Path, description = "Tenant slug")),
     responses(
@@ -412,7 +462,8 @@ pub(crate) async fn delete_tenant(
         return Err(ApiError::not_found("tenant not found", ApiErrorCode::TenantNotFound));
     };
 
-    let mut tx = state.db.begin_tenant(TenantId::from_row(tenant_id)).await.map_err(db_err)?;
+    let tenant_id = TenantId::from_row(tenant_id);
+    let mut tx = state.db.begin_tenant(tenant_id).await.map_err(db_err)?;
 
     // Partitioned tables aren't pulled in by the tenants CASCADE — delete
     // explicitly, before the tenant row.
@@ -422,7 +473,7 @@ pub(crate) async fn delete_tenant(
 
     // Delete tenant row — cascades to all FK-constrained tables.
     sqlx::query("DELETE FROM tenants WHERE id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -438,9 +489,53 @@ pub(crate) async fn delete_tenant(
 // Invite management (super-admin only)
 // ---------------------------------------------------------------------------
 
+/// The longest an invite stays open, and what one gets unless it says less.
+const INVITE_HOURS_MAX: i64 = 168;
+
+/// Where an invite's link points. The resolver takes a connection of its own, so
+/// it is asked before one is held.
+async fn invite_origin(db: &crate::db::Db, tenant_id: TenantId) -> Result<String, ApiError> {
+    crate::tenant_public_url::resolve_public_url(db, tenant_id, crate::tenant_public_url::PublicUrlKey::Admin).await
+}
+
+/// Writes an invite and answers its link, the only time the token exists in clear.
+async fn store_invite(
+    conn: &mut Scoped,
+    tenant_id: TenantId,
+    role: &str,
+    email: Option<&str>,
+    emergency: bool,
+    expires_hours: i64,
+    origin: &str,
+) -> Result<InviteCreatedResponse, ApiError> {
+    let token = base64_url_encode(&rand::random::<[u8; 32]>());
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let token_hash = hex::encode(hasher.finalize());
+
+    let (id, role, email, expires_at): (Uuid, String, Option<String>, chrono::DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO tenant_invites (tenant_id, token_hash, role, email, is_emergency, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(hours => $6)) \
+         RETURNING id, role, email, expires_at",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(&token_hash)
+    .bind(role)
+    .bind(email)
+    .bind(emergency)
+    .bind(expires_hours as i32)
+    .fetch_one(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("create invite: {e}");
+        ApiError::internal("internal error")
+    })?;
+    Ok(InviteCreatedResponse { id, invite_url: format!("{origin}/invite/{token}"), token, role, email, expires_at })
+}
+
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/tenants/{slug}/invites",
+    path = "/{slug}/invites",
     tag = "Invites",
     params(("slug" = String, Path, description = "Tenant slug")),
     request_body = CreateInviteRequest,
@@ -472,27 +567,12 @@ pub(crate) async fn create_invite(
     let role = crate::authz::AdminRole::parse_strict(req.role.as_deref().unwrap_or(crate::authz::AdminRole::ADMIN))
         .ok_or_else(|| ApiError::bad_request("invalid invite role").code(ApiErrorCode::ValidationFailed))?
         .as_str();
-    let expires_hours = req.expires_in_hours.unwrap_or(168).clamp(1, 168);
+    let expires_hours = req.expires_in_hours.unwrap_or(INVITE_HOURS_MAX).clamp(1, INVITE_HOURS_MAX);
 
-    // Generate random token (32 bytes, URL-safe base64).
-    let token_bytes: [u8; 32] = rand::random();
-    let token = base64_url_encode(&token_bytes);
+    // An address nobody configured refuses the invite here, with nothing stored.
+    let origin = invite_origin(&state.db, tenant_id).await?;
 
-    // Store SHA-256 hash of token (plaintext never stored).
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    let token_hash = hex::encode(hasher.finalize());
-
-    // Before a connection is held: the resolver takes its own. An address nobody
-    // configured refuses the invite here, with nothing stored.
-    let origin = crate::tenant_public_url::resolve_public_url(
-        &state.db,
-        tenant_id,
-        crate::tenant_public_url::PublicUrlKey::Admin,
-    )
-    .await?;
-
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("create invite TenantConn: {e}");
@@ -511,7 +591,7 @@ pub(crate) async fn create_invite(
             "SELECT COUNT(*) FROM tenant_invites \
              WHERE tenant_id = $1 AND is_emergency = true AND used_by IS NULL AND expires_at > NOW()",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_one(db.conn())
         .await
         .unwrap_or(0);
@@ -522,7 +602,7 @@ pub(crate) async fn create_invite(
 
         // Reset tenant auth_mode to 'internal' (preserve OIDC config).
         sqlx::query("UPDATE tenant_auth_configs SET auth_mode = 'internal', updated_at = NOW() WHERE tenant_id = $1")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .execute(db.conn())
             .await
             .map_err(|e| {
@@ -536,44 +616,16 @@ pub(crate) async fn create_invite(
         tracing::warn!(slug = %slug, "emergency invite: tenant auth mode reset to internal");
     }
 
-    let row: (Uuid, String, Option<String>, chrono::DateTime<Utc>, chrono::DateTime<Utc>) =
-        sqlx::query_as(
-            "INSERT INTO tenant_invites (tenant_id, token_hash, role, email, is_emergency, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(hours => $6)) \
-             RETURNING id, role, email, expires_at, created_at",
-        )
-        .bind(tenant_id)
-        .bind(&token_hash)
-        .bind(role)
-        .bind(&req.email)
-        .bind(req.emergency)
-        .bind(expires_hours as i32)
-        .fetch_one(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("create invite: {e}");
-            ApiError::internal("internal error")
-        })?;
-
-    let invite_url = format!("{origin}/invite/{token}");
+    let invite =
+        store_invite(db.conn(), tenant_id, role, req.email.as_deref(), req.emergency, expires_hours, &origin).await?;
 
     tracing::info!(slug = %slug, role, "invite created");
-    Ok((
-        StatusCode::CREATED,
-        Json(InviteCreatedResponse {
-            id: row.0,
-            token,
-            invite_url,
-            role: row.1,
-            email: row.2,
-            expires_at: row.3,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(invite)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tenants/{slug}/invites",
+    path = "/{slug}/invites",
     tag = "Invites",
     params(("slug" = String, Path, description = "Tenant slug"), PageQuery),
     responses(
@@ -592,7 +644,7 @@ pub(crate) async fn list_invites(
 ) -> Result<Json<TotalPage<InviteResponse>>, ApiError> {
     let (tenant_id, _) = crate::routes::admin_auth::resolve_tenant_slug(&state.db, &slug).await?;
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("list invites TenantConn: {e}");
@@ -620,6 +672,7 @@ pub(crate) async fn list_invites(
         ApiError::internal("internal error")
     })?;
 
+    let now = Utc::now();
     let invites: Vec<InviteResponse> = rows.into_iter().map(|(id, role, email, expires_at, created_at, used_by)| {
         InviteResponse {
             id,
@@ -627,7 +680,7 @@ pub(crate) async fn list_invites(
             email,
             expires_at,
             created_at,
-            used: used_by.is_some(),
+            status: InviteStatus::at(now, used_by.is_some(), expires_at),
         }
     }).collect();
 
@@ -636,7 +689,7 @@ pub(crate) async fn list_invites(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/tenants/{slug}/invites/{id}",
+    path = "/{slug}/invites/{id}",
     tag = "Invites",
     params(
         ("slug" = String, Path, description = "Tenant slug"),
@@ -657,7 +710,7 @@ pub(crate) async fn revoke_invite(
 ) -> Result<Json<ActionResponse>, ApiError> {
     let (tenant_id, _) = crate::routes::admin_auth::resolve_tenant_slug(&state.db, &slug).await?;
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("revoke invite TenantConn: {e}");
@@ -686,7 +739,7 @@ pub(crate) async fn revoke_invite(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/tenants/{slug}/admins",
+    path = "/{slug}/admins",
     tag = "Tenants",
     params(("slug" = String, Path, description = "Tenant slug"), PageQuery),
     responses(
@@ -705,7 +758,7 @@ pub(crate) async fn list_tenant_admins(
 ) -> Result<Json<TotalPage<AdminAccountResponse>>, ApiError> {
     let (tenant_id, _) = crate::routes::admin_auth::resolve_tenant_slug(&state.db, &slug).await?;
 
-    let mut db = TenantConn::acquire(&state.db, TenantId::from_row(tenant_id))
+    let mut db = TenantConn::acquire(&state.db, tenant_id)
         .await
         .map_err(|e| {
             tracing::error!("list tenant admins TenantConn: {e}");
@@ -749,6 +802,7 @@ pub(crate) async fn list_tenant_admins(
     responses(
         (status = 200, description = "Invite info (valid or invalid)", body = InviteInfoResponse),
         (status = 403, description = "Administration is not allowed from this network address", body = ApiErrorResponse),
+        (status = 500, description = "The invite could not be read", body = ApiErrorResponse),
     ),
 )]
 pub(crate) async fn get_invite_info(
@@ -773,17 +827,18 @@ pub(crate) async fn get_invite_info(
 
     // The invite names its tenant by its token alone (`resolve_invite`: the
     // hash is unique across tenants); it is then read under that tenant's scope.
-    let tenants: Vec<(Uuid,)> = sqlx::query_as("SELECT t.id FROM tenants t WHERE t.id = (SELECT resolve_invite($1))")
+    let resolved: Result<Vec<(Uuid,)>, _> = sqlx::query_as("SELECT t.id FROM tenants t WHERE t.id = (SELECT resolve_invite($1))")
         .bind(&token_hash)
         .fetch_all(state.db.global(Global::PreAuth))
-        .await
-        .unwrap_or_default();
-    state.address_policy.admit(invite_administration(&tenants), caller)?;
+        .await;
+    // The address is judged first: a refused one learns nothing, a failed read included.
+    state.address_policy.admit(invite_administration(resolved.as_deref().unwrap_or_default()), caller)?;
+    let tenants = resolved.map_err(unread)?;
 
     let mut row: Option<InviteInfoRow> = None;
     for (tid,) in &tenants {
-        if let Ok(mut db) = TenantConn::acquire(&state.db, TenantId::from_row(*tid)).await
-            && let Ok(Some(r)) = sqlx::query_as::<_, InviteInfoRow>(
+        let mut db = TenantConn::acquire(&state.db, TenantId::from_row(*tid)).await.map_err(unread)?;
+        row = sqlx::query_as::<_, InviteInfoRow>(
                 "SELECT t.name AS tenant_name, t.slug AS tenant_slug, i.role, i.email, i.expires_at, i.used_by \
                  FROM tenant_invites i JOIN tenants t ON t.id = i.tenant_id \
                  WHERE i.token_hash = $1",
@@ -791,8 +846,8 @@ pub(crate) async fn get_invite_info(
             .bind(&token_hash)
             .fetch_optional(db.conn())
             .await
-        {
-            row = Some(r);
+            .map_err(unread)?;
+        if row.is_some() {
             break;
         }
     }
@@ -815,11 +870,17 @@ pub(crate) async fn get_invite_info(
     }))
 }
 
+/// "Not valid" is said only of an invite that was read.
+fn unread(e: impl std::fmt::Display) -> ApiError {
+    tracing::error!("read invite: {e}");
+    ApiError::internal("failed to read the invite")
+}
+
 /// What an invite administers, from the tenant its token resolved to. A token
 /// that resolves to none is judged as an organisation's, so a refused address
 /// is not told which tokens exist.
 fn invite_administration(tenants: &[(Uuid,)]) -> Administration {
-    tenants.first().map_or(Administration::Organisation, |(id,)| Administration::of_tenant(*id))
+    tenants.first().map_or(Administration::Organisation, |(id,)| Administration::of_tenant(TenantId::from_row(*id)))
 }
 
 /// Accept an invite: create admin account atomically.
@@ -864,36 +925,28 @@ pub(crate) async fn accept_invite(
     let token_hash = hash_token(&token);
 
     // The invite's tenant, from its token alone (`resolve_invite`).
-    let tenants: Vec<(Uuid,)> =
+    let resolved: Result<Vec<(Uuid,)>, _> =
         sqlx::query_as("SELECT t.id FROM tenants t WHERE t.is_active AND t.id = (SELECT resolve_invite($1))")
         .bind(&token_hash)
         .fetch_all(state.db.global(Global::PreAuth))
-        .await
-        .map_err(|e| {
-            tracing::error!("accept invite tenant list: {e}");
-            ApiError::internal("internal error")
-        })?;
-    let admitted = state.address_policy.admit(invite_administration(&tenants), caller)?;
+        .await;
+    // The address is judged first: a refused one learns nothing, a failed read included.
+    let admitted = state.address_policy.admit(invite_administration(resolved.as_deref().unwrap_or_default()), caller)?;
+    let tenants = resolved.map_err(unread)?;
 
     let mut invite_row: Option<(Uuid, Uuid, String, Option<String>)> = None;
     for (tid,) in &tenants {
-        let Ok(mut db) = TenantConn::acquire(&state.db, TenantId::from_row(*tid)).await else {
-            continue;
-        };
-        match sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
+        let mut db = TenantConn::acquire(&state.db, TenantId::from_row(*tid)).await.map_err(unread)?;
+        invite_row = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
             "SELECT id, tenant_id, role, email FROM tenant_invites \
              WHERE token_hash = $1 AND used_by IS NULL AND expires_at > NOW()",
         )
         .bind(&token_hash)
         .fetch_optional(db.conn())
         .await
-        {
-            Ok(Some(r)) => {
-                invite_row = Some(r);
-                break;
-            }
-            Ok(None) => continue,
-            Err(_) => continue,
+        .map_err(unread)?;
+        if invite_row.is_some() {
+            break;
         }
     }
 
@@ -915,7 +968,8 @@ pub(crate) async fn accept_invite(
 
     // One tenant-scoped transaction for atomic invite claim + account creation:
     // concurrent accepts of the same invite cannot leave an orphaned account.
-    let mut tx = state.db.begin_tenant(TenantId::from_row(tenant_id)).await.map_err(|e| {
+    let tenant_id = TenantId::from_row(tenant_id);
+    let mut tx = state.db.begin_tenant(tenant_id).await.map_err(|e| {
         tracing::error!("accept invite begin tx: {e}");
         ApiError::internal("internal error")
     })?;
@@ -955,14 +1009,15 @@ pub(crate) async fn accept_invite(
 
     // Step 2: Create admin account inside the same transaction.
     let account = sqlx::query_as::<_, AdminAccountResponse>(
-        concat!("INSERT INTO admin_accounts (email, password_hash, role, auth_source, tenant_id, last_login) \
-         VALUES ($1, $2, $3, 'local', $4, NOW()) \
+        concat!("INSERT INTO admin_accounts (email, password_hash, role, auth_source, tenant_id, last_login, last_seen_version) \
+         VALUES ($1, $2, $3, 'local', $4, NOW(), $5) \
          RETURNING ", admin_account_columns!()),
     )
     .bind(&req.email)
     .bind(&password_hash)
     .bind(&role)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
+    .bind(super::changelog::APP_VERSION)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -1007,7 +1062,7 @@ pub(crate) async fn accept_invite(
 
     // The tenant slug lets the frontend scope the session cookie to /t/<slug>.
     let tenant_slug: String = sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .fetch_one(state.db.global(Global::TenantRegistry))
         .await
         .map_err(|e| {
@@ -1021,6 +1076,7 @@ pub(crate) async fn accept_invite(
         StatusCode::CREATED,
         Json(AcceptInviteResponse {
             token,
+            expires_in: super::admin_auth::session_seconds(),
             user: account,
             tenant_slug,
         }),
@@ -1030,6 +1086,8 @@ pub(crate) async fn accept_invite(
 #[derive(Serialize, ToSchema)]
 pub struct AcceptInviteResponse {
     pub token: String,
+    /// How long the session lasts, in seconds: the life of its cookie.
+    pub expires_in: i64,
     pub user: super::admin_auth::AdminAccountResponse,
     pub tenant_slug: String,
 }

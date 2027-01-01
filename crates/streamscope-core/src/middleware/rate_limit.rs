@@ -45,7 +45,9 @@
 
 use crate::auth::member_limits::member_scope_id;
 use crate::auth::{RateLimitConfig, UserContext};
+use crate::config::TenantId;
 use crate::error::AppError;
+use crate::ids::{KeyId, UserId, WorkspaceId};
 use crate::usage::{
     BUDGET_UNITS_PER_CURRENCY_UNIT, UsageMetric, UsageScope, UsageScopeKind, UsageTracker, UsageWindowKind,
 };
@@ -180,7 +182,7 @@ fn buckets(user: &UserContext) -> Vec<(UsageScopeKind, Uuid, &RateLimitConfig)> 
     }
     out.push((UsageScopeKind::Workspace, user.workspace_id, &user.rate_limit));
     if let Some(member) = &user.user_rate_override {
-        out.push((UsageScopeKind::User, member_scope_id(user.workspace_id, user.user_id), member));
+        out.push((UsageScopeKind::User, member_scope_id(user.workspace(), user.user()), member));
     }
     if let (Some(kb), Some(key_id)) = (&user.key_budget, user.key_id) {
         out.push((UsageScopeKind::Key, key_id, kb));
@@ -423,17 +425,17 @@ pub fn to_budget_units(amount: f64) -> u64 {
 /// row from being created for every uncapped tenant / user / key, and matches
 /// the per-user TPM gating in [`update_token_usage`]. The cumulative is
 /// reported up on the next heartbeat (see [`crate::usage`]).
-// Four scope ids, each paired with whether its bucket is enforced. Bundling
-// them into a struct would only move the same fields behind a name the two
-// production call sites (a `RequestMeta`, a `UserContext`) would have to build.
+// Four scope ids, each with whether its bucket is enforced. Each id is a type of
+// its own, so none can take another's place; a struct would add only a name the
+// two production call sites (a `RequestMeta`, a `UserContext`) have to build.
 #[expect(clippy::too_many_arguments)]
 pub fn update_budget_usage(
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     tenant_capped: bool,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
     user_override: bool,
-    key_id: Option<Uuid>,
+    key_id: Option<KeyId>,
     cost: f64,
     usage: &UsageTracker,
 ) {
@@ -448,18 +450,18 @@ pub fn update_budget_usage(
 
     let mut scopes = Vec::with_capacity(4);
     if tenant_capped {
-        scopes.push((UsageScopeKind::Tenant, tenant_id));
+        scopes.push((UsageScopeKind::Tenant, tenant_id.uuid()));
     }
-    scopes.push((UsageScopeKind::Workspace, workspace_id));
+    scopes.push((UsageScopeKind::Workspace, workspace_id.uuid()));
     if user_override {
         scopes.push((UsageScopeKind::User, member_scope_id(workspace_id, user_id)));
     }
     if let Some(key_id) = key_id {
-        scopes.push((UsageScopeKind::Key, key_id));
+        scopes.push((UsageScopeKind::Key, key_id.uuid()));
     }
     for (scope_kind, scope_id) in scopes {
         let scope = UsageScope {
-            tenant_id,
+            tenant_id: tenant_id.uuid(),
             scope_kind,
             scope_id,
             metric: UsageMetric::BudgetMicros,
@@ -479,9 +481,9 @@ pub fn update_budget_usage(
 /// applies the exempt / cap-0 skip). The cumulative is reported up on the next
 /// usage-sync tick (see [`crate::usage`]).
 pub fn update_token_usage(
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
     rate_override: bool,
     total_tokens: u32,
     usage: &UsageTracker,
@@ -491,13 +493,13 @@ pub fn update_token_usage(
     }
     let now_ms = crate::usage::now_ms();
 
-    let mut scopes = vec![(UsageScopeKind::Workspace, workspace_id)];
+    let mut scopes = vec![(UsageScopeKind::Workspace, workspace_id.uuid())];
     if rate_override {
         scopes.push((UsageScopeKind::User, member_scope_id(workspace_id, user_id)));
     }
     for (scope_kind, scope_id) in scopes {
         let scope = UsageScope {
-            tenant_id,
+            tenant_id: tenant_id.uuid(),
             scope_kind,
             scope_id,
             metric: UsageMetric::TokensPerMinute,
@@ -512,7 +514,19 @@ mod tests {
     use std::assert_matches;
     use crate::auth::RateLimitConfig;
 
-    fn ctx(workspace_id: Uuid, user_id: Uuid, ws: RateLimitConfig, ovr: Option<RateLimitConfig>) -> UserContext {
+    fn a_workspace(n: u128) -> WorkspaceId {
+        WorkspaceId::new(Uuid::from_u128(n))
+    }
+
+    fn a_user(n: u128) -> UserId {
+        UserId::new(Uuid::from_u128(n))
+    }
+
+    fn a_key(n: u128) -> KeyId {
+        KeyId::new(Uuid::from_u128(n))
+    }
+
+    fn ctx(workspace: WorkspaceId, user: UserId, ws: RateLimitConfig, ovr: Option<RateLimitConfig>) -> UserContext {
         UserContext {
             inline_ai: false,
             qos_class_id: None,
@@ -520,7 +534,7 @@ mod tests {
             made_by_other: false,
             service_principal: false,
             provenance: Default::default(),
-            user_id,
+            user_id: user.uuid(),
             tenant_id: Uuid::nil(),
             email: None,
             display_name: None,
@@ -534,7 +548,7 @@ mod tests {
             key_id: None,
             app_id: None,
             session_id: None,
-            workspace_id,
+            workspace_id: workspace.uuid(),
             allowed_provider_ids: Vec::new(),
             allowed_virtual_server_ids: Vec::new(),
             allowed_a2a_agent_ids: Vec::new(),
@@ -549,9 +563,9 @@ mod tests {
     }
 
     /// Context with an uncapped workspace plus a per-key budget bucket.
-    fn key_budget_ctx(key_id: Uuid, kb: RateLimitConfig) -> UserContext {
-        let mut u = ctx(Uuid::from_u128(100), Uuid::from_u128(101), RateLimitConfig::unlimited(), None);
-        u.key_id = Some(key_id);
+    fn key_budget_ctx(key_id: KeyId, kb: RateLimitConfig) -> UserContext {
+        let mut u = ctx(a_workspace(100), a_user(101), RateLimitConfig::unlimited(), None);
+        u.key_id = Some(key_id.uuid());
         u.key_budget = Some(kb);
         u
     }
@@ -559,7 +573,7 @@ mod tests {
     #[test]
     fn a_refusal_without_increment_refuses_at_the_cap_and_counts_nothing() {
         let usage = UsageTracker::new();
-        let u = ctx(Uuid::from_u128(1), Uuid::from_u128(2), rpm(2), None);
+        let u = ctx(a_workspace(1), a_user(2), rpm(2), None);
         // Under the cap it passes, any number of times, counting nothing.
         for _ in 0..5 {
             assert!(refuse_over_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
@@ -574,7 +588,7 @@ mod tests {
     #[test]
     fn workspace_cap_enforced_then_rejects() {
         let usage = UsageTracker::new();
-        let u = ctx(Uuid::from_u128(1), Uuid::from_u128(2), rpm(2), None);
+        let u = ctx(a_workspace(1), a_user(2), rpm(2), None);
         // Two requests within the window pass, the third is rejected.
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
@@ -585,7 +599,7 @@ mod tests {
     fn uncapped_workspace_never_rejects() {
         let usage = UsageTracker::new();
         // A workspace with no configured cap: unlimited() bucket → never rejects.
-        let u = ctx(Uuid::from_u128(3), Uuid::from_u128(4), RateLimitConfig::unlimited(), None);
+        let u = ctx(a_workspace(3), a_user(4), RateLimitConfig::unlimited(), None);
         for _ in 0..50 {
             assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         }
@@ -596,7 +610,7 @@ mod tests {
         let usage = UsageTracker::new();
         // Workspace allows 10, but the member limit allows only 2 → the member
         // bucket binds first.
-        let u = ctx(Uuid::from_u128(5), Uuid::from_u128(6), rpm(10), Some(rpm(2)));
+        let u = ctx(a_workspace(5), a_user(6), rpm(10), Some(rpm(2)));
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         assert_matches!(check_rate_limit(&u, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
@@ -609,8 +623,8 @@ mod tests {
         // 2nd request; the member bucket (under its limit) must NOT have been
         // incremented by the rejected request — so once the workspace cap is
         // lifted the same member still has exactly 4 left.
-        let ws_id = Uuid::from_u128(7);
-        let user_id = Uuid::from_u128(8);
+        let ws_id = a_workspace(7);
+        let user_id = a_user(8);
         let u = ctx(ws_id, user_id, rpm(1), Some(rpm(5)));
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok()); // ws=1, member=1
         assert_matches!(check_rate_limit(&u, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. })); // ws over → reject
@@ -626,9 +640,9 @@ mod tests {
     #[test]
     fn a_members_usage_in_one_workspace_never_counts_in_another() {
         let usage = UsageTracker::new();
-        let user_id = Uuid::from_u128(30);
-        let in_a = ctx(Uuid::from_u128(31), user_id, RateLimitConfig::unlimited(), Some(rpm(2)));
-        let in_b = ctx(Uuid::from_u128(32), user_id, RateLimitConfig::unlimited(), Some(rpm(2)));
+        let user_id = a_user(30);
+        let in_a = ctx(a_workspace(31), user_id, RateLimitConfig::unlimited(), Some(rpm(2)));
+        let in_b = ctx(a_workspace(32), user_id, RateLimitConfig::unlimited(), Some(rpm(2)));
         assert!(check_rate_limit(&in_a, &usage, RateSurface::Llm).is_ok());
         assert!(check_rate_limit(&in_a, &usage, RateSurface::Llm).is_ok());
         assert_matches!(check_rate_limit(&in_a, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
@@ -637,7 +651,7 @@ mod tests {
         assert_matches!(check_rate_limit(&in_b, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
 
         // Budget and tokens follow the same key.
-        update_budget_usage(Uuid::nil(), false, in_a.workspace_id, user_id, true, None, 3.0, &usage);
+        update_budget_usage(TenantId::from_config(Uuid::nil()), false, in_a.workspace(), user_id, true, None, 3.0, &usage);
         let mut budget_b = in_b.clone();
         budget_b.user_rate_override = Some(RateLimitConfig::budget_only(1.0, 0.0, false));
         assert!(check_budget(&budget_b, &usage, crate::pricing::Currency::USD).is_ok());
@@ -651,7 +665,7 @@ mod tests {
     #[test]
     fn a_raised_member_limit_never_lifts_the_pool() {
         let usage = UsageTracker::new();
-        let u = ctx(Uuid::from_u128(40), Uuid::from_u128(41), rpm(2), Some(rpm(100)));
+        let u = ctx(a_workspace(40), a_user(41), rpm(2), Some(rpm(100)));
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         assert_matches!(check_rate_limit(&u, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
@@ -662,11 +676,11 @@ mod tests {
     #[test]
     fn a_member_budget_blocks_at_the_cap_and_not_before() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(50), Uuid::from_u128(51));
+        let (ws, user) = (a_workspace(50), a_user(51));
         let u = ctx(ws, user, RateLimitConfig::unlimited(), Some(RateLimitConfig::budget_only(1.0, 0.0, false)));
-        update_budget_usage(Uuid::nil(), false, ws, user, true, None, 0.999_999, &usage);
+        update_budget_usage(TenantId::from_config(Uuid::nil()), false, ws, user, true, None, 0.999_999, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-        update_budget_usage(Uuid::nil(), false, ws, user, true, None, 0.000_001, &usage);
+        update_budget_usage(TenantId::from_config(Uuid::nil()), false, ws, user, true, None, 0.000_001, &usage);
         assert_matches!(check_budget(&u, &usage, crate::pricing::Currency::USD), Err(AppError::BudgetExceeded { .. }));
     }
 
@@ -676,7 +690,7 @@ mod tests {
     fn a_person_at_their_own_limit_is_told_how_to_ask() {
         let refusal = |pool, own, program| {
             let usage = UsageTracker::new();
-            let mut u = ctx(Uuid::from_u128(60), Uuid::from_u128(61), pool, own);
+            let mut u = ctx(a_workspace(60), a_user(61), pool, own);
             u.service_principal = program;
             assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
             check_rate_limit(&u, &usage, RateSurface::Llm).unwrap_err().to_string()
@@ -690,36 +704,36 @@ mod tests {
     #[test]
     fn per_key_budget_blocks_when_over_cap() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(20);
+        let key_id = a_key(20);
         // $1/day per-key cap; accrue $1.50 to the key scope → over cap → blocks.
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(1.0, 0.0, false));
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 1.5, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 1.5, &usage);
         assert_matches!(check_budget(&u, &usage, crate::pricing::Currency::USD), Err(AppError::BudgetExceeded { .. }));
     }
 
     #[test]
     fn per_key_alert_only_never_blocks() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(21);
+        let key_id = a_key(21);
         // Same $1/day cap, but alert-only → over-cap does not block.
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(1.0, 0.0, true));
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 5.0, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 5.0, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
     }
 
     #[test]
     fn uncapped_key_accrues_no_key_scope() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(22);
+        let key_id = a_key(22);
         // No per-key budget configured → caller passes None → no key-scope counter.
-        let mut u = ctx(Uuid::from_u128(102), Uuid::from_u128(103), RateLimitConfig::unlimited(), None);
-        u.key_id = Some(key_id);
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, None, 9.0, &usage);
+        let mut u = ctx(a_workspace(102), a_user(103), RateLimitConfig::unlimited(), None);
+        u.key_id = Some(key_id.uuid());
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, None, 9.0, &usage);
         let key_scope = UsageScope {
             tenant_id: u.tenant_id,
             scope_kind: UsageScopeKind::Key,
-            scope_id: key_id,
+            scope_id: key_id.uuid(),
             metric: UsageMetric::BudgetMicros,
         };
         assert_eq!(usage.estimate(key_scope, UsageWindowKind::Daily, crate::usage::now_ms()), 0);
@@ -728,12 +742,12 @@ mod tests {
     #[test]
     fn no_override_accrues_no_user_scope() {
         let usage = UsageTracker::new();
-        let ws_id = Uuid::from_u128(110);
-        let user_id = Uuid::from_u128(111);
+        let ws_id = a_workspace(110);
+        let user_id = a_user(111);
         // No member limit → the member budget counter must not be created
         // (it would never be read — only the workspace bucket is enforced).
         let u = ctx(ws_id, user_id, RateLimitConfig::unlimited(), None);
-        update_budget_usage(u.tenant_id, false, ws_id, user_id, false, None, 9.0, &usage);
+        update_budget_usage(u.tenant(), false, ws_id, user_id, false, None, 9.0, &usage);
         let user_scope = UsageScope {
             tenant_id: u.tenant_id,
             scope_kind: UsageScopeKind::User,
@@ -745,7 +759,7 @@ mod tests {
         let ws_scope = UsageScope {
             tenant_id: u.tenant_id,
             scope_kind: UsageScopeKind::Workspace,
-            scope_id: ws_id,
+            scope_id: ws_id.uuid(),
             metric: UsageMetric::BudgetMicros,
         };
         assert_eq!(
@@ -763,15 +777,15 @@ mod tests {
         let usage = UsageTracker::new();
         let cap = RateLimitConfig::budget_only(1.0, 0.0, false);
         let mut spender = ctx(
-            Uuid::from_u128(200),
-            Uuid::from_u128(201),
+            a_workspace(200),
+            a_user(201),
             RateLimitConfig::unlimited(),
             None,
         );
         spender.tenant_budget = Some(cap.clone());
         let mut neighbour = ctx(
-            Uuid::from_u128(202),
-            Uuid::from_u128(203),
+            a_workspace(202),
+            a_user(203),
             RateLimitConfig::unlimited(),
             None,
         );
@@ -781,10 +795,10 @@ mod tests {
 
         assert!(check_budget(&neighbour, &usage, crate::pricing::Currency::USD).is_ok());
         update_budget_usage(
-            spender.tenant_id,
+            spender.tenant(),
             true,
-            spender.workspace_id,
-            spender.user_id,
+            spender.workspace(),
+            spender.user(),
             false,
             None,
             1.5,
@@ -803,13 +817,13 @@ mod tests {
     fn uncapped_tenant_accrues_no_tenant_scope() {
         let usage = UsageTracker::new();
         let u = ctx(
-            Uuid::from_u128(210),
-            Uuid::from_u128(211),
+            a_workspace(210),
+            a_user(211),
             RateLimitConfig::unlimited(),
             None,
         );
         assert!(u.tenant_budget.is_none());
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, None, 9.0, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, None, 9.0, &usage);
         let tenant_scope = UsageScope {
             tenant_id: u.tenant_id,
             scope_kind: UsageScopeKind::Tenant,
@@ -828,25 +842,25 @@ mod tests {
     fn tenant_cap_in_alert_only_mode_never_blocks() {
         let usage = UsageTracker::new();
         let mut u = ctx(
-            Uuid::from_u128(220),
-            Uuid::from_u128(221),
+            a_workspace(220),
+            a_user(221),
             RateLimitConfig::unlimited(),
             None,
         );
         u.tenant_budget = Some(RateLimitConfig::budget_only(1.0, 0.0, true));
-        update_budget_usage(u.tenant_id, true, u.workspace_id, u.user_id, false, None, 5.0, &usage);
+        update_budget_usage(u.tenant(), true, u.workspace(), u.user(), false, None, 5.0, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
     }
 
     #[test]
     fn cap_below_the_counter_resolution_is_treated_as_uncapped() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(120);
+        let key_id = a_key(120);
         // A cap under one micro-dollar rounds to 0 units — must NOT block every
         // request, since `spent >= 0` is true before any spend at all.
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.0000004, 0.0, false));
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 0.01, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 0.01, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
     }
 
@@ -857,15 +871,15 @@ mod tests {
     #[test]
     fn a_sub_cent_request_accrues() {
         let usage = UsageTracker::new();
-        let ws_id = Uuid::from_u128(130);
-        let user_id = Uuid::from_u128(131);
+        let ws_id = a_workspace(130);
+        let user_id = a_user(131);
         let u = ctx(ws_id, user_id, RateLimitConfig::unlimited(), None);
         // 1k prompt tokens at $3/1M.
-        update_budget_usage(u.tenant_id, false, ws_id, user_id, false, None, 0.003, &usage);
+        update_budget_usage(u.tenant(), false, ws_id, user_id, false, None, 0.003, &usage);
         let ws_scope = UsageScope {
             tenant_id: u.tenant_id,
             scope_kind: UsageScopeKind::Workspace,
-            scope_id: ws_id,
+            scope_id: ws_id.uuid(),
             metric: UsageMetric::BudgetMicros,
         };
         assert_eq!(
@@ -879,25 +893,25 @@ mod tests {
     #[test]
     fn sub_cent_requests_accumulate_until_the_cap_trips() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(140);
+        let key_id = a_key(140);
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.10, 0.0, false));
         for _ in 0..33 {
             assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-            update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 0.003, &usage);
+            update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 0.003, &usage);
         }
         // 33 × $0.003 = $0.099 — still under the $0.10 cap.
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 0.003, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 0.003, &usage);
         assert_matches!(check_budget(&u, &usage, crate::pricing::Currency::USD), Err(AppError::BudgetExceeded { .. }));
     }
 
     /// One use: the requests counted in the workspace and member buckets.
-    fn requests_counted(usage: &UsageTracker, ws: Uuid, user: Uuid) -> (u64, u64) {
+    fn requests_counted(usage: &UsageTracker, ws: WorkspaceId, user: UserId) -> (u64, u64) {
         let of = |scope_kind, scope_id| {
             let scope = UsageScope { tenant_id: Uuid::nil(), scope_kind, scope_id, metric: UsageMetric::RequestsPerMinute };
             usage.estimate(scope, UsageWindowKind::Minute, crate::usage::now_ms())
         };
-        (of(UsageScopeKind::Workspace, ws), of(UsageScopeKind::User, member_scope_id(ws, user)))
+        (of(UsageScopeKind::Workspace, ws.uuid()), of(UsageScopeKind::User, member_scope_id(ws, user)))
     }
 
     /// Over a limit, a workspace that uses spare capacity is told which limit
@@ -906,7 +920,7 @@ mod tests {
     #[test]
     fn a_request_over_its_limit_is_named_and_not_counted_where_spare_capacity_is_used() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(80), Uuid::from_u128(81));
+        let (ws, user) = (a_workspace(80), a_user(81));
         let rpm = |n| RateLimitConfig { requests_per_minute: n, ..RateLimitConfig::unlimited() };
         let u = ctx(ws, user, rpm(100), Some(rpm(2)));
         for _ in 0..2 {
@@ -941,13 +955,13 @@ mod tests {
     #[test]
     fn a_request_over_its_token_limit_alone_is_not_counted_either() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(82), Uuid::from_u128(83));
+        let (ws, user) = (a_workspace(82), a_user(83));
         let pool = RateLimitConfig { requests_per_minute: 10, tokens_per_minute: 50, ..RateLimitConfig::unlimited() };
         let u = ctx(ws, user, pool, None);
-        update_token_usage(u.tenant_id, ws, user, false, 49, &usage);
+        update_token_usage(u.tenant(), ws, user, false, 49, &usage);
         assert_eq!(admit_llm(&u, &usage, true).expect("one token under"), None);
         assert_eq!(requests_counted(&usage, ws, user).0, 1);
-        update_token_usage(u.tenant_id, ws, user, false, 1, &usage);
+        update_token_usage(u.tenant(), ws, user, false, 1, &usage);
         let over = admit_llm(&u, &usage, true).expect("goes on").expect("at the cap");
         assert_eq!(over.bucket, LimitBucket::Workspace);
         assert_matches!(over.refusal(), AppError::RateLimited { surface: None, .. });
@@ -963,11 +977,11 @@ mod tests {
     #[test]
     fn a_member_tpm_cap_refuses_at_the_cap_and_not_before() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(60), Uuid::from_u128(61));
+        let (ws, user) = (a_workspace(60), a_user(61));
         let u = ctx(ws, user, RateLimitConfig::unlimited(), Some(tpm(100)));
-        update_token_usage(u.tenant_id, ws, user, true, 99, &usage);
+        update_token_usage(u.tenant(), ws, user, true, 99, &usage);
         assert!(check_tpm_limit(&u, &usage).is_ok());
-        update_token_usage(u.tenant_id, ws, user, true, 1, &usage);
+        update_token_usage(u.tenant(), ws, user, true, 1, &usage);
         assert_matches!(
             check_tpm_limit(&u, &usage),
             Err(AppError::RateLimited { bucket: Some(LimitBucket::Member), .. })
@@ -979,8 +993,8 @@ mod tests {
     #[test]
     fn tpm_zero_and_exempt_never_refuse_and_the_pool_names_itself() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(62), Uuid::from_u128(63));
-        update_token_usage(Uuid::nil(), ws, user, false, 1_000, &usage);
+        let (ws, user) = (a_workspace(62), a_user(63));
+        update_token_usage(TenantId::from_config(Uuid::nil()), ws, user, false, 1_000, &usage);
         assert!(check_tpm_limit(&ctx(ws, user, tpm(0), None), &usage).is_ok());
         let exempt = RateLimitConfig { exempt: true, ..tpm(10) };
         assert!(check_tpm_limit(&ctx(ws, user, exempt, None), &usage).is_ok());
@@ -995,17 +1009,17 @@ mod tests {
     #[test]
     fn token_usage_accrues_where_it_is_enforced() {
         let usage = UsageTracker::new();
-        let (ws, user) = (Uuid::from_u128(64), Uuid::from_u128(65));
+        let (ws, user) = (a_workspace(64), a_user(65));
         let now = crate::usage::now_ms();
         let scope = |kind, id| UsageScope { tenant_id: Uuid::nil(), scope_kind: kind, scope_id: id, metric: UsageMetric::TokensPerMinute };
-        let pool = scope(UsageScopeKind::Workspace, ws);
+        let pool = scope(UsageScopeKind::Workspace, ws.uuid());
         let member = scope(UsageScopeKind::User, member_scope_id(ws, user));
-        update_token_usage(Uuid::nil(), ws, user, false, 0, &usage);
+        update_token_usage(TenantId::from_config(Uuid::nil()), ws, user, false, 0, &usage);
         assert_eq!(usage.estimate(pool, UsageWindowKind::Minute, now), 0);
-        update_token_usage(Uuid::nil(), ws, user, false, 7, &usage);
+        update_token_usage(TenantId::from_config(Uuid::nil()), ws, user, false, 7, &usage);
         assert_eq!(usage.estimate(pool, UsageWindowKind::Minute, now), 7);
         assert_eq!(usage.estimate(member, UsageWindowKind::Minute, now), 0);
-        update_token_usage(Uuid::nil(), ws, user, true, 5, &usage);
+        update_token_usage(TenantId::from_config(Uuid::nil()), ws, user, true, 5, &usage);
         assert_eq!(usage.estimate(pool, UsageWindowKind::Minute, now), 12);
         assert_eq!(usage.estimate(member, UsageWindowKind::Minute, now), 5);
     }
@@ -1015,11 +1029,11 @@ mod tests {
     #[test]
     fn a_monthly_budget_blocks_at_the_cap_and_not_before() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(70);
+        let key_id = a_key(70);
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.0, 2.0, false));
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 1.999_999, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 1.999_999, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 0.000_001, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 0.000_001, &usage);
         assert_matches!(
             check_budget(&u, &usage, crate::pricing::Currency::USD),
             Err(AppError::BudgetExceeded { bucket: LimitBucket::Key, .. })
@@ -1045,9 +1059,9 @@ mod tests {
     #[test]
     fn a_zero_budget_never_blocks() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(72);
+        let key_id = a_key(72);
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.0, 0.0, false));
-        update_budget_usage(u.tenant_id, false, u.workspace_id, u.user_id, false, Some(key_id), 50.0, &usage);
+        update_budget_usage(u.tenant(), false, u.workspace(), u.user(), false, Some(key_id), 50.0, &usage);
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
     }
 
@@ -1056,7 +1070,7 @@ mod tests {
     #[test]
     fn a_monthly_cap_below_the_resolution_is_no_cap() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(71);
+        let key_id = a_key(71);
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.0, 0.000_000_4, false));
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
     }
@@ -1080,7 +1094,7 @@ mod tests {
             assert_eq!(json, bucket.as_str());
         }
         let usage = UsageTracker::new();
-        let u = ctx(Uuid::from_u128(72), Uuid::from_u128(73), RateLimitConfig::unlimited(), Some(rpm(1)));
+        let u = ctx(a_workspace(72), a_user(73), RateLimitConfig::unlimited(), Some(rpm(1)));
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         match check_rate_limit(&u, &usage, RateSurface::Llm) {
             Err(AppError::RateLimited { message, bucket, surface, .. }) => {
@@ -1115,9 +1129,9 @@ mod tests {
                 let usage = UsageTracker::new();
                 let cap = surface_rpm(surface, 3);
                 let u = if member {
-                    ctx(Uuid::from_u128(80), Uuid::from_u128(81), RateLimitConfig::unlimited(), Some(cap))
+                    ctx(a_workspace(80), a_user(81), RateLimitConfig::unlimited(), Some(cap))
                 } else {
-                    ctx(Uuid::from_u128(80), Uuid::from_u128(81), cap, None)
+                    ctx(a_workspace(80), a_user(81), cap, None)
                 };
                 for i in 0..3 {
                     assert!(check_rate_limit(&u, &usage, surface).is_ok(), "{surface:?} member={member} #{i}");
@@ -1141,7 +1155,7 @@ mod tests {
             cfg.requests_per_minute = 2;
             cfg.requests_per_minute_mcp = 2;
             cfg.requests_per_minute_a2a = 2;
-            let u = ctx(Uuid::from_u128(90), Uuid::from_u128(91), RateLimitConfig::unlimited(), Some(cfg));
+            let u = ctx(a_workspace(90), a_user(91), RateLimitConfig::unlimited(), Some(cfg));
             assert!(check_rate_limit(&u, &usage, exhausted).is_ok());
             assert!(check_rate_limit(&u, &usage, exhausted).is_ok());
             assert_matches!(check_rate_limit(&u, &usage, exhausted), Err(AppError::RateLimited { .. }));
@@ -1158,7 +1172,7 @@ mod tests {
     #[test]
     fn an_uncapped_surface_is_unlimited_beside_a_capped_one() {
         let usage = UsageTracker::new();
-        let u = ctx(Uuid::from_u128(92), Uuid::from_u128(93), surface_rpm(RateSurface::Mcp, 1), None);
+        let u = ctx(a_workspace(92), a_user(93), surface_rpm(RateSurface::Mcp, 1), None);
         for _ in 0..50 {
             assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
             assert!(check_rate_limit(&u, &usage, RateSurface::A2a).is_ok());
@@ -1184,7 +1198,7 @@ mod tests {
     #[test]
     fn a_budget_check_holds_its_counter_and_refuses_on_the_learned_total() {
         let usage = UsageTracker::new();
-        let key_id = Uuid::from_u128(94);
+        let key_id = a_key(94);
         let u = key_budget_ctx(key_id, RateLimitConfig::budget_only(0.0, 2.0, false));
         assert!(check_budget(&u, &usage, crate::pricing::Currency::USD).is_ok());
         let report = usage.drain_report(crate::usage::now_ms());

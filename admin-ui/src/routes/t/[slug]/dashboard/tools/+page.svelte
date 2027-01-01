@@ -99,7 +99,7 @@
   usePeriodicLoad(async () => {
     try {
       const appsList = await fetchAllPages<AppInfo>((offset, limit) =>
-        adminApi.GET('/api/v1/admin/analytics/apps', { params: { query: { offset, limit } } }));
+        adminApi.GET('/api/v1/admin/apps', { params: { query: { offset, limit } } }));
       appRegistry = new Map(appsList.map(a => [a.id, a]));
     } catch (e) {
       toast.error(extractError(e));

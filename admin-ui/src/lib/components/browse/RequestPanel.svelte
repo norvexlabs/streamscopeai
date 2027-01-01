@@ -12,6 +12,7 @@
   import AuditRowDetail from '#lib/components/audit/AuditRowDetail.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -101,8 +102,10 @@
               <AuditRowDetail {row} apps={options.apps} qosClassNames={options.qosClassNames} onfilteruser={ofUser} ondiff={(d) => (diff = d)} />
             </div>
           {/key}
+        {:else if request.gone}
+          <EmptyState title={m.audit_request_gone_title()} body={m.activity_detail_gone()} />
         {:else if request.problem}
-          <EmptyState title={request.problem} />
+          <div class="p-5"><ReadFailure title={m.activity_detail_err()} error={request.problem} onretry={() => id && void request.read(id, 'all', workspaceId)} /></div>
         {:else}
           <div class="p-5"><Skeleton variant="text" count={8} /></div>
         {/if}

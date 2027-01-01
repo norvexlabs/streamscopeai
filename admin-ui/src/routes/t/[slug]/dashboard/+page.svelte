@@ -3,24 +3,24 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { adminApi } from '#lib/api-client.js';
 	import { thref } from '#lib/tenant.js';
-	import { requestHref } from '#lib/deeplinks.js';
 	import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
 	import type { PageProps } from './$types';
 
-	let { params }: PageProps = $props();
+	let { params, data }: PageProps = $props();
 
 	let slug = $derived(params.slug);
 	import type { components } from '#lib/generated/api-types.js';
 	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery } from '#lib/scope.svelte.js';
 	import { usePeriodicLoad } from '#lib/hooks.svelte.js';
 	import { LatestRead, readFailure } from '#lib/latestRead.js';
-	import { formatCount, formatCost, formatShare, formatSpend, formatTokens, localeTag } from '#lib/formatters.js';
+	import { formatCount, formatCost, formatShare, formatShortAgo, formatSpend, formatTokens } from '#lib/formatters.js';
 	import { amountBeside } from '#lib/spend.js';
 	import { periodChange, rateChange } from '#lib/periodChange.js';
 	import { callRow } from '#lib/callList.js';
 	import Callout from '#lib/components/Callout.svelte';
 	import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
-	import Panel from '#lib/components/dashboard/Panel.svelte';
+	import SetupCard from '#lib/components/dashboard/SetupCard.svelte';
+	import NotificationsPanel from '#lib/components/dashboard/NotificationsPanel.svelte';
 	import AttentionStrip, { type AttentionItem } from '#lib/components/dashboard/AttentionStrip.svelte';
 	import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
 	import type { StatSpark } from '#lib/components/dashboard/statCard.js';
@@ -41,19 +41,19 @@
 	type NotificationItem = components['schemas']['NotificationItem'];
 	type BreakdownEntry = components['schemas']['BreakdownEntry'];
 	type McpInvocationCount = components['schemas']['McpInvocationCount'];
-	type McpUpstreamRow = components['schemas']['McpUpstreamServerRow'];
 	type A2aBreakdownItem = components['schemas']['A2aBreakdownItem'];
 	type UpstreamSparkline = components['schemas']['UpstreamSparkline'];
 	type AttentionResponse = components['schemas']['AttentionResponse'];
 
 	let attention = $state<AttentionResponse | null>(null);
+	// Ended on this page: the counts read before still say it is open.
+	let setupEnded = $state(false);
 	let attentionError = $state('');
 	let timeseries = $state<CrossTimeseriesResponse | null>(null);
 	let notifications = $state<NotificationItem[]>([]);
 	let topLlmUpstreams = $state<BreakdownEntry[]>([]);
 	let topMcpUpstreams = $state<McpInvocationCount[]>([]);
 	let topA2aAgents = $state<A2aBreakdownItem[]>([]);
-	let mcpUpstreamLookup = $state<Record<string, McpUpstreamRow>>({});
 	let llmSparklines = $state<Record<string, number[]>>({});
 	let mcpSparklines = $state<Record<string, number[]>>({});
 	let a2aSparklines = $state<Record<string, number[]>>({});
@@ -97,7 +97,7 @@
 		// no longer inflates the attention counts.
 		const params = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
 		const settled = reads.begin(params);
-		const [att, ts, er, llm, mcp, mcpServers, a2a, llmSpark, mcpSpark, a2aSpark, cacheRes, totalsRes, spendRes] = await Promise.all([
+		const [att, ts, er, llm, mcp, a2a, llmSpark, mcpSpark, a2aSpark, cacheRes, totalsRes, spendRes] = await Promise.all([
 			adminApi.GET('/api/v1/admin/analytics/cross/attention', {
 				params: { query: { ...params, expiry_window_days: KEY_EXPIRY_WINDOW_DAYS } },
 			}),
@@ -111,9 +111,6 @@
 			}),
 			adminApi.GET('/api/v1/admin/mcp/dashboard/by-upstream', {
 				params: { query: { ...params, limit: 4 } },
-			}),
-			adminApi.GET('/api/v1/admin/mcp/upstream-servers', {
-				params: { query: { limit: 200 } },
 			}),
 			adminApi.GET('/api/v1/admin/a2a/dashboard/by-agent', {
 				params: { query: { ...params, limit: 4 } },
@@ -150,7 +147,6 @@
 		mcpError = readFailure([mcp], read.kept);
 		a2aError = readFailure([a2a], read.kept);
 		// Names only: without one, a row shows its id.
-		if (mcpServers.data) mcpUpstreamLookup = Object.fromEntries(mcpServers.data.items.map((row) => [row.id, row]));
 		const byKey = (rows: UpstreamSparkline[] | undefined) => rows && Object.fromEntries(rows.map((r) => [r.key, r.buckets]));
 		llmSparklines = read.settle(byKey(llmSpark.data?.upstreams), llmSparklines, {});
 		llmBucketStarts = read.settle(llmSpark.data?.bucket_starts, llmBucketStarts, []);
@@ -358,11 +354,12 @@
 		})),
 	);
 
+	const setupShown = $derived(!!attention?.setup_open && !setupEnded && data.user?.role !== 'read_only');
 	const attentionItems = $derived.by((): AttentionItem[] => {
 		const a = attention;
 		const items: AttentionItem[] = [
 			{ label: m.dash_ov_found(), count: a?.alerts.total, severity: alertsSeverity, detail: alertsSubtitle, icon: 'alert', href: alertsHref },
-			{ label: m.dash_ov_access(), period: m.dash_now(), count: a?.access_requests.pending, severity: a && a.access_requests.pending > 0 ? 'warning' : 'ok', detail: a?.access_requests.oldest ? m.dash_ov_oldest({ ago: formatRelTime(a.access_requests.oldest) }) : undefined, icon: 'bell', href: thref(slug, '/access-requests') },
+			{ label: m.dash_ov_access(), period: m.dash_now(), count: a?.access_requests.pending, severity: a && a.access_requests.pending > 0 ? 'warning' : 'ok', detail: a?.access_requests.oldest ? m.dash_ov_oldest({ ago: formatShortAgo(a.access_requests.oldest) }) : undefined, icon: 'bell', href: thref(slug, '/access-requests') },
 			{ label: m.dash_ov_upstream(), period: m.dash_now(), count: upstreams?.count, severity: upstreams?.severity ?? 'ok', detail: upstreams?.subtitle, icon: 'edge', href: thref(slug, upstreams?.href ?? '/dashboard/servers') },
 			{ label: m.dash_ov_blocked_tools(), count: a?.blocked.total, severity: blockedSeverity, detail: blockedSubtitle, icon: 'blocked', href: a ? thref(slug, drillHref(a.blocked.drill_down)) : undefined },
 			{ label: m.common_guardrail(), count: a?.guardrail.total, severity: guardrailSeverity, detail: guardrailSubtitle, icon: 'shield', href: a ? thref(slug, drillHref(a.guardrail.drill_down)) : undefined },
@@ -393,68 +390,6 @@
 	const spark = (values: number[] | undefined, partialLast: boolean, name: string) =>
 		values ? { values, partialLast, title: m.dash_ov_spark({ name }) } : undefined;
 
-	function formatRelTime(iso: string): string {
-		const d = new Date(iso);
-		const diffMs = Date.now() - d.getTime();
-		const mins = Math.floor(diffMs / 60000);
-		if (mins < 1) return m.dash_ago_now();
-		if (mins < 60) return m.dash_ago_minutes({ count: mins });
-		const hrs = Math.floor(mins / 60);
-		if (hrs < 24) return m.dash_ago_hours({ count: hrs });
-		return d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
-	}
-
-	// Severity → token-based dot colour (0 info, 1 warning, 2 critical).
-	function severityDot(sev: number): string {
-		if (sev >= 2) return 'bg-(--error)';
-		if (sev === 1) return 'bg-(--warning)';
-		return 'bg-(--accent)';
-	}
-	function severityLabel(sev: number): string {
-		return sev >= 2 ? m.dash_ov_sev_critical() : sev === 1 ? m.dash_ov_sev_warning() : m.dash_ov_sev_info();
-	}
-
-	// Deep-link a notification to where the operator acts on it.
-	function notificationHrefFor(n: NotificationItem): string {
-		if (n.kind === 'access_requested') return thref(slug, '/access-requests');
-		switch (n.target_kind) {
-			case 'session':
-				return n.target_id ? thref(slug, `/sessions/${n.target_id}`) : thref(slug, '/sessions');
-			// Keys and users are both managed on the /users inventory page (no
-			// per-user / per-key detail route); workspaces have a detail page. A
-			// key coming due opens the list the "Expiring keys" tile opens.
-			case 'api_key':
-			case 'automation_key':
-				if (n.kind === 'key_maker_left') return makerLeftHref;
-				return n.kind === 'credential_expiring' ? expiringHref : thref(slug, '/users');
-			case 'user':
-				return thref(slug, '/users');
-			case 'workspace':
-				return n.target_id ? thref(slug, `/workspaces/${n.target_id}`) : thref(slug, '/workspaces');
-			// Upstream-health alarm: the upstream servers are managed on the LLM
-			// gateways page (no per-server detail route — target_id is informational).
-			case 'upstream_server':
-				return thref(slug, '/gateways/llm');
-			// An MCP server every call fails on: its settings are on the MCP
-			// page's upstream tab, where its card names what is missing.
-			case 'mcp_upstream_server':
-				return thref(slug, '/gateways/mcp?tab=upstream-servers');
-			// What a detector found: the latest request it found it in.
-			case 'guardrail':
-				return thref(slug, n.target_id ? requestHref(n.target_id) : '/dashboard/guardrail');
-			// A model of the experts fails: both defaults are set where they are defined.
-			case 'agent_experts':
-			case 'expert_questions':
-				return thref(slug, '/experts?tab=experts');
-			// Org-total budget ceiling: the scope IS the tenant, so there is no
-			// per-row detail to open — the cap is edited on the settings page's
-			// Budget tab, which the `?tab=` deep-link selects directly.
-			case 'tenant':
-				return thref(slug, '/settings?tab=budget');
-			default:
-				return thref(slug, '/dashboard');
-		}
-	}
 </script>
 
 <DashboardScaffold title={m.common_overview()} subtitle={m.dash_ov_subtitle()}>
@@ -463,7 +398,10 @@
 	     panel of the page; an item that is not about the period says what it covers
 	     instead (keys expiring ahead, the current budget day/month, upstream health
 	     now). -->
-	<AttentionStrip items={attentionItems} {loading} class="mb-4" />
+	{#if setupShown}
+		<SetupCard {slug} onfinished={() => (setupEnded = true)} />
+	{/if}
+	<AttentionStrip items={attentionItems} {loading} setupOpen={setupShown} class="mb-4" />
 	<FormError message={attentionError} class="mb-4" />
 
 	<FormError message={overviewError} class="mb-4" />
@@ -533,38 +471,7 @@
 		{/if}
 		<!-- Budget crossings, major session alerts, expiring keys… of the picked
 		     workspaces, newest first. -->
-		<Panel
-			title={m.dash_ov_notifications()}
-			subtitle={m.dash_ov_notifications_sub()}
-			flush
-			loading={loading && notifications.length === 0}
-			error={notificationsError}
-			empty={!loading && notifications.length === 0}
-			emptyMessage={m.dash_ov_notifications_none()}
-		>
-			<ul class="divide-y divide-(--border)">
-				{#each notifications as n (n.id)}
-					<li>
-						<a
-							href={notificationHrefFor(n)}
-							class="flex items-center gap-3 px-4 py-2 hover:bg-(--bg-elevated) transition-colors"
-						>
-							<span
-								class="w-2 h-2 rounded-full shrink-0 {severityDot(n.severity)}"
-								title={severityLabel(n.severity)}
-							></span>
-							<span class="text-xs text-(--text-secondary) tabular-nums w-16 shrink-0">
-								{formatRelTime(n.created_at)}
-							</span>
-							<span class="flex-1 min-w-0">
-								<span class="block text-[13px] leading-5 text-(--text-primary) truncate">{n.title}</span>
-								<span class="block text-[11px] leading-4 text-(--text-secondary) truncate">{n.summary}</span>
-							</span>
-						</a>
-					</li>
-				{/each}
-			</ul>
-		</Panel>
+		<NotificationsPanel {slug} items={notifications} {loading} error={notificationsError} emptyMessage={m.dash_ov_notifications_none()} />
 	</div>
 
 	<!-- Where requests go, one list per protocol -->
@@ -604,9 +511,9 @@
 			getKey={(u) => u.key}
 			getValue={(u) => u.call_count}
 			getRow={(u) => ({
-				label: mcpUpstreamLookup[u.key]?.name ?? u.key.slice(0, 8),
+				label: u.name ?? u.key.slice(0, 8),
 				...callRow({ calls: u.call_count, errors: u.error_count, p95_ms: u.p95_latency_ms }, 'count'),
-				spark: spark(mcpSparklines[u.key], partialLastMcp, mcpUpstreamLookup[u.key]?.name ?? u.key),
+				spark: spark(mcpSparklines[u.key], partialLastMcp, u.name ?? u.key),
 				href: drillLink(u.drill_down),
 				mono: true,
 				barColor: 'var(--chart-3)',

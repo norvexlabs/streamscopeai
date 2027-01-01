@@ -5,6 +5,8 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
   import { profileLists } from '#lib/scope.svelte.js';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import Skeleton from '#lib/components/Skeleton.svelte';
 
   let { selected = $bindable() }: { selected: Set<string> } = $props();
 
@@ -16,8 +18,12 @@
 </script>
 
 <fieldset class="space-y-1" data-testid="local-server-profiles">
-  <legend class="block text-sm font-medium text-(--text-primary)">{m.skills_approve_profiles()}</legend>
-  {#if profileLists.skillsMcp.length === 0}
+  <legend class="mb-1 block text-xs font-medium text-(--text-secondary)">{m.skills_approve_profiles()}</legend>
+  {#if profileLists.error('skills_mcp')}
+    <ReadFailure title={m.skills_profiles_unread()} error={profileLists.error('skills_mcp')} onretry={() => void profileLists.load('skills_mcp')} />
+  {:else if !profileLists.loaded('skills_mcp')}
+    <Skeleton variant="row" />
+  {:else if profileLists.skillsMcp.length === 0}
     <p class="text-xs text-(--text-secondary)">{m.skills_approve_no_profile()}</p>
   {:else}
     <div class="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-(--border) p-2">

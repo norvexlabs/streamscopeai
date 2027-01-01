@@ -13,12 +13,15 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
-use super::expert_questions::{self, ExpertQuestion, ExpertQuestionSettings, ExpertUse};
+use super::profile_catalog::{self, Catalog, CatalogProfiles, CatalogUses, ProfileUse};
+use super::expert_questions::{self, ExpertQuestion, ExpertQuestionSettings};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery, TotalPage};
 use crate::AdminState;
 use crate::agent::experts::{default_snippet_keys, ExpertInput, ExpertOutput, EXPERT_COLORS};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
 // Valid scopes per phase.
 const VALID_REQUEST_SCOPES: &[&str] = &["global", "system_prompt", "messages", "tools"];
@@ -27,7 +30,10 @@ const VALID_PHASES: &[&str] = &["request", "response"];
 
 // ─── Programs ───
 
+/// A new program of the catalog. It runs nowhere until a transform profile switches
+/// it on (`PATCH /api/v1/admin/profiles/{id}/transform`).
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProgramRequest {
     pub name: String,
     pub description: Option<String>,
@@ -38,8 +44,6 @@ pub struct CreateProgramRequest {
     pub scope: String,
     #[serde(default = "default_priority")]
     pub priority: i32,
-    #[serde(default)]
-    pub enabled: bool,
     #[serde(default)]
     pub model_filter: Option<String>,
     #[serde(default)]
@@ -53,16 +57,21 @@ pub struct CreateProgramRequest {
     /// `"span"` requires a non-blank `trigger_regex`.
     #[serde(default)]
     pub match_mode: Option<String>,
-    /// Transform profile scope. Omitted/`null` → **shared** (runs for every
-    /// profile's effective set — the baseline). A profile id → **specific** to
-    /// that transform profile.
-    #[serde(default)]
-    pub profile_id: Option<uuid::Uuid>,
 }
 
 fn default_phase() -> String {
     "request".to_string()
 }
+/// Each phase has its own scopes.
+fn check_scope(phase: &str, scope: &str) -> Result<(), ApiError> {
+    let valid = if phase == "response" { VALID_RESPONSE_SCOPES } else { VALID_REQUEST_SCOPES };
+    if valid.contains(&scope) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(format!("invalid scope '{scope}' for phase '{phase}', must be one of: {}", valid.join(", ")))
+        .code(ApiErrorCode::TransformScopeInvalid))
+}
+
 fn default_scope() -> String {
     "global".to_string()
 }
@@ -73,67 +82,6 @@ fn default_priority() -> i32 {
 /// Validate an optional `trigger_regex`: a blank value is normalized to `None`;
 /// a non-blank value must compile against the `regex` crate (the same engine the
 /// proxy's fast-find uses) or the request is rejected.
-/// Replace a profile's own transform programs with a fresh copy of the builtin
-/// seed set (the "seed" content adapter — used by reset-to-seed and
-/// create-from-seed). `as_default = true` keeps the original program names and
-/// `is_builtin = true` (the pristine shared base, for resetting the Default
-/// profile); `false` suffixes each name with the profile id and sets
-/// `is_builtin = false` (independent copies — the `(tenant_id, name)` uniqueness
-/// forbids reusing the Default's names). Returns the count written.
-pub(crate) async fn seed_programs_onto_profile(
-    conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
-    profile_id: uuid::Uuid,
-    as_default: bool,
-) -> Result<i64, ApiError> {
-    let loader = crate::seed_loader::SeedLoader::new();
-    sqlx::query("DELETE FROM transform_programs WHERE tenant_id = $1 AND profile_id = $2")
-        .bind(tenant_id)
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("clear programs for seed: {e}");
-            ApiError::internal("failed to seed transform programs")
-        })?;
-    let suffix = format!(" ({})", &profile_id.simple().to_string()[..8]);
-    let mut count = 0i64;
-    for script in loader.load_scripts() {
-        let name = if as_default {
-            script.name.clone()
-        } else {
-            format!("{}{}", script.name, suffix)
-        };
-        sqlx::query(
-            "INSERT INTO transform_programs (tenant_id, name, description, source, phase, scope, priority, enabled, model_filter, app_filter, trigger_regex, match_mode, is_builtin, profile_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
-             ON CONFLICT (tenant_id, name) DO NOTHING",
-        )
-        .bind(tenant_id)
-        .bind(&name)
-        .bind(&script.description)
-        .bind(&script.source)
-        .bind(&script.phase)
-        .bind(&script.scope)
-        .bind(script.priority)
-        .bind(script.enabled)
-        .bind(&script.model_filter)
-        .bind(&script.app_filter)
-        .bind(&script.trigger_regex)
-        .bind(&script.match_mode)
-        .bind(as_default)
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("seed program onto profile: {e}");
-            ApiError::internal("failed to seed transform programs")
-        })?;
-        count += 1;
-    }
-    Ok(count)
-}
-
 pub(crate) fn validate_trigger_regex(raw: Option<&str>) -> Result<Option<String>, ApiError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -182,17 +130,26 @@ pub struct ProgramResponse {
     pub scope: String,
     pub priority: i32,
     pub version: i32,
-    pub enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub model_filter: Option<String>,
     pub app_filter: Option<String>,
     pub trigger_regex: Option<String>,
     pub match_mode: Option<String>,
-    /// Transform profile scope. `None` → shared (the baseline); `Some` →
-    /// specific to that transform profile.
-    pub profile_id: Option<uuid::Uuid>,
+    /// As the release ships it: a change makes it the tenant's own.
+    pub is_builtin: bool,
+    /// It came with a release, changed since or not.
+    pub seeded: bool,
+    /// The transform profiles that run it, inherited from the Default included.
+    #[sqlx(skip)]
+    pub used_by: Vec<ProfileUse>,
+    /// A release brought it lately, and no profile says anything of it yet.
+    #[sqlx(skip)]
+    pub new: bool,
 }
+
+const PROGRAM_COLUMNS: &str = "id, name, description, source, phase, scope, priority, version, created_at, updated_at, \
+     model_filter, app_filter, trigger_regex, match_mode, is_builtin, seeded";
 
 #[derive(Serialize, ToSchema)]
 pub struct CreateProgramResponse {
@@ -231,7 +188,7 @@ pub struct TestProgramResponse {
 /// frontmatter loader at `seed_loader::SnippetEntry`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PromptSnippet {
-    /// Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`).
+    /// Stable key: the input or the output it explains (e.g. `session`, `alert`).
     pub key: String,
     /// Human-readable label shown in the admin UI.
     pub label: String,
@@ -241,6 +198,10 @@ pub struct PromptSnippet {
     /// (and user-edited builtins) set this false so seeds don't overwrite them.
     #[serde(default)]
     pub is_builtin: bool,
+    /// The names of the experts whose prompt carries it.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub used_by: Vec<String>,
 }
 
 // ─── Expert response types ───
@@ -251,14 +212,12 @@ pub struct ExpertResponse {
     pub axis: String,
     pub description: Option<String>,
     pub prompt: String,
-    pub enabled: bool,
     pub is_builtin: bool,
     pub last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub sessions_analyzed: i64,
     pub input_types: Vec<String>,
     pub output_types: Vec<String>,
     pub model_override: Option<String>,
-    pub prompt_snippets: Vec<String>,
     pub color: Option<String>,
     /// Whether this expert pools into merged analysis calls with shape-compatible
     /// experts; `false` = always analyzed by its own solo call.
@@ -266,8 +225,13 @@ pub struct ExpertResponse {
     /// What it asks a decision model; `null` for an expert that runs a prompt.
     #[schema(required)]
     pub question: Option<ExpertQuestion>,
-    /// The profiles that use it. While one does, it cannot be deleted or switched off.
-    pub used_by: Vec<ExpertUse>,
+    /// The expert profiles that run it, inherited from the Default included. One
+    /// that a profile switches on cannot be deleted.
+    pub used_by: Vec<ProfileUse>,
+    /// A release brought it lately, and no profile says anything of it yet.
+    pub new: bool,
+    /// It came with a release, changed since or not.
+    pub seeded: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -281,9 +245,11 @@ pub struct CreateExpertResponse {
 #[derive(Serialize, ToSchema)]
 pub struct AgentStatusResponse {
     pub enabled: bool,
-    pub model: String,
+    /// The default LLM of the experts; none until one is chosen.
+    pub model: Option<String>,
     pub interval_secs: u64,
     pub last_cycle_at: Option<String>,
+    /// The experts at least one profile runs.
     pub expert_count: i64,
 }
 
@@ -357,21 +323,23 @@ pub struct ExpertDashboardEntry {
     pub id: uuid::Uuid,
     pub axis: String,
     pub description: Option<String>,
-    pub enabled: bool,
+    /// At least one expert profile runs it.
+    pub running: bool,
     pub sessions_analyzed: i64,
     pub last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub input_types: Vec<String>,
     pub output_types: Vec<String>,
     pub model_override: Option<String>,
     pub color: Option<String>,
-    pub prompt_snippets: Option<Vec<String>>,
     pub alert_counts: AlertCounts,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct AgentMetrics {
     pub enabled: bool,
-    pub model: String,
+    /// The experts' default LLM; `null`: none is chosen, and they wait.
+    #[schema(required)]
+    pub model: Option<String>,
     pub interval_secs: u64,
     pub last_cycle_at: Option<String>,
     pub requests: i64,
@@ -424,7 +392,7 @@ fn not_checked(reason: &str) -> ApiError {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/transforms/programs",
+    path = "/programs",
     tag = "Transforms",
     request_body = CreateProgramRequest,
     responses(
@@ -446,15 +414,8 @@ pub async fn create_program(
         return Err(ApiError::bad_request(format!("invalid phase '{}', must be one of: {}", req.phase, VALID_PHASES.join(", ")))
             .code(ApiErrorCode::TransformPhaseInvalid));
     }
-    // Validate scope (phase-dependent)
-    let valid_scopes = match req.phase.as_str() {
-        "response" => VALID_RESPONSE_SCOPES,
-        _ => VALID_REQUEST_SCOPES,
-    };
-    if !valid_scopes.contains(&req.scope.as_str()) {
-        return Err(ApiError::bad_request(format!("invalid scope '{}' for phase '{}', must be one of: {}", req.scope, req.phase, valid_scopes.join(", ")))
-            .code(ApiErrorCode::TransformScopeInvalid));
-    }
+    let name = super::given_name(&req.name)?;
+    check_scope(&req.phase, &req.scope)?;
 
     within_size(&req.source)?;
 
@@ -469,45 +430,21 @@ pub async fn create_program(
     let trigger_regex = validate_trigger_regex(req.trigger_regex.as_deref())?;
     let match_mode = validate_match_mode(req.match_mode.as_deref(), trigger_regex.as_deref())?;
 
-    // A program belongs to a profile (profile_id is NOT NULL). An explicit
-    // profile must exist in this tenant; with none given the program lands on the
-    // Default transform profile (the shared base).
     let tenant_uuid = db.tenant_uuid();
-    let profile_id = match req.profile_id {
-        Some(pid) => {
-            super::profiles::ensure_profile_exists(
-                db.conn(),
-                pid,
-                streamscope_core::config::ProfileKind::Transform,
-            )
-            .await?;
-            pid
-        }
-        None => super::profiles::default_profile_id(
-            db.conn(),
-            tenant_uuid,
-            streamscope_core::config::ProfileKind::Transform,
-        )
-        .await?
-        .ok_or_else(|| ApiError::internal("no default transform profile"))?,
-    };
-
     let row = sqlx::query_as::<_, (uuid::Uuid, chrono::DateTime<chrono::Utc>)>(
-        "INSERT INTO transform_programs (name, description, source, phase, scope, priority, enabled, model_filter, app_filter, trigger_regex, match_mode, profile_id, tenant_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id, created_at",
+        "INSERT INTO transform_programs (name, description, source, phase, scope, priority, model_filter, app_filter, trigger_regex, match_mode, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id, created_at",
     )
-    .bind(&req.name)
+    .bind(name)
     .bind(&req.description)
     .bind(&req.source)
     .bind(&req.phase)
     .bind(&req.scope)
     .bind(req.priority)
-    .bind(req.enabled)
     .bind(model_filter)
     .bind(app_filter)
     .bind(&trigger_regex)
     .bind(&match_mode)
-    .bind(profile_id)
     .bind(tenant_uuid)
     .fetch_one(db.conn())
     .await
@@ -525,36 +462,26 @@ pub async fn create_program(
         StatusCode::CREATED,
         Json(CreateProgramResponse {
             id: row.0,
-            name: req.name.clone(),
+            name: name.to_string(),
             created_at: row.1,
         }),
     ))
 }
 
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ProgramListQuery {
-    /// Maximum number of items to return. Default 50, capped at the platform max.
-    #[serde(default)]
-    pub limit: Option<i64>,
-    /// Number of items to skip from the beginning. Default 0.
-    #[serde(default)]
-    pub offset: Option<i64>,
-    /// Filter to one transform profile's own programs. Omit for all programs
-    /// across every profile.
-    #[serde(default)]
-    pub profile_id: Option<uuid::Uuid>,
-    /// When true, return only the **Default** profile's programs (the shared
-    /// base). Ignored when `profile_id` is set.
-    #[serde(default)]
-    pub shared_only: Option<bool>,
+/// Fill in which profiles run each program.
+async fn state_uses(conn: &mut Scoped, tenant_id: TenantId, programs: &mut [ProgramResponse]) -> Result<(), ApiError> {
+    let mut uses = CatalogUses::load(conn, tenant_id, Catalog::Programs).await?;
+    for program in programs {
+        (program.used_by, program.new) = uses.take(program.id);
+    }
+    Ok(())
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/transforms/programs",
+    path = "/programs",
     tag = "Transforms",
-    params(ProgramListQuery),
+    params(PageQuery),
     responses(
         (status = 200, description = "Paginated list of transform programs", body = TotalPage<ProgramResponse>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -564,63 +491,37 @@ pub struct ProgramListQuery {
 )]
 pub async fn list_programs(
     mut db: TenantConn,
-    Query(q): Query<ProgramListQuery>,
+    Query(page): Query<PageQuery>,
 ) -> Result<Json<TotalPage<ProgramResponse>>, ApiError> {
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    let offset = crate::routes::resolve_offset(q.offset);
+    let (limit, offset) = page.resolve();
+    let tenant_id = db.tenant_id();
 
-    // Default-as-base: `profile_id=P` → P's own programs; `shared_only` → the
-    // Default profile's programs (the shared base); neither → all programs.
-    // profile_id wins over shared_only when both are set. $1 = profile filter
-    // (NULL ⇒ no filter), shared by COUNT and the page.
-    let tenant_uuid = db.tenant_uuid();
-    let profile_filter: Option<uuid::Uuid> = if let Some(pid) = q.profile_id {
-        Some(pid)
-    } else if q.shared_only.unwrap_or(false) {
-        super::profiles::default_profile_id(
-            db.conn(),
-            tenant_uuid,
-            streamscope_core::config::ProfileKind::Transform,
-        )
-        .await?
-    } else {
-        None
-    };
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transform_programs WHERE NOT suppressed")
+        .fetch_one(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("count programs: {e}");
+            ApiError::internal("internal error")
+        })?;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transform_programs \
-         WHERE ($1::uuid IS NULL OR profile_id = $1) AND NOT suppressed",
-    )
-    .bind(profile_filter)
-    .fetch_one(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("count programs: {e}");
-        ApiError::internal("internal error")
-    })?;
-
-    let rows: Vec<ProgramResponse> = sqlx::query_as::<_, ProgramResponse>(
-        "SELECT id, name, description, source, phase, scope, priority, version, enabled, created_at, updated_at, model_filter, app_filter, trigger_regex, match_mode, profile_id \
-         FROM transform_programs \
-         WHERE ($1::uuid IS NULL OR profile_id = $1) AND NOT suppressed \
-         ORDER BY priority, name LIMIT $2 OFFSET $3",
-    )
-    .bind(profile_filter)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("list programs: {e}");
-        ApiError::internal("internal error")
-    })?;
+    let sql = format!("SELECT {PROGRAM_COLUMNS} FROM transform_programs WHERE NOT suppressed ORDER BY priority, name LIMIT $1 OFFSET $2");
+    let mut rows: Vec<ProgramResponse> = sqlx::query_as::<_, ProgramResponse>(sqlx::AssertSqlSafe(&*sql))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("list programs: {e}");
+            ApiError::internal("internal error")
+        })?;
+    state_uses(db.conn(), tenant_id, &mut rows).await?;
 
     Ok(Json(TotalPage::new(rows, limit, offset, total)))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/transforms/programs/{id}",
+    path = "/programs/{id}",
     tag = "Transforms",
     params(("id" = Uuid, Path, description = "Program ID")),
     responses(
@@ -635,10 +536,8 @@ pub async fn get_program(
     mut db: TenantConn,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<ProgramResponse>, ApiError> {
-    let row: Option<ProgramResponse> = sqlx::query_as::<_, ProgramResponse>(
-        "SELECT id, name, description, source, phase, scope, priority, version, enabled, created_at, updated_at, model_filter, app_filter, trigger_regex, match_mode, profile_id \
-         FROM transform_programs WHERE id = $1 AND NOT suppressed",
-    )
+    let sql = format!("SELECT {PROGRAM_COLUMNS} FROM transform_programs WHERE id = $1 AND NOT suppressed");
+    let row: Option<ProgramResponse> = sqlx::query_as::<_, ProgramResponse>(sqlx::AssertSqlSafe(&*sql))
     .bind(id)
     .fetch_optional(db.conn())
     .await
@@ -648,12 +547,17 @@ pub async fn get_program(
     })?;
 
     match row {
-        Some(program) => Ok(Json(program)),
+        Some(mut program) => {
+            let tenant_id = db.tenant_id();
+            state_uses(db.conn(), tenant_id, std::slice::from_mut(&mut program)).await?;
+            Ok(Json(program))
+        }
         None => Err(ApiError::not_found("program not found", ApiErrorCode::TransformNotFound)),
     }
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProgramRequest {
     pub name: Option<String>,
     /// Absent leaves it; `null` clears it.
@@ -664,7 +568,6 @@ pub struct UpdateProgramRequest {
     pub phase: Option<String>,
     pub scope: Option<String>,
     pub priority: Option<i32>,
-    pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "crate::routes::double_option::null_as_blank")]
     pub model_filter: Option<String>,
     #[serde(default, deserialize_with = "crate::routes::double_option::null_as_blank")]
@@ -673,22 +576,16 @@ pub struct UpdateProgramRequest {
     pub trigger_regex: Option<String>,
     #[serde(default, deserialize_with = "crate::routes::double_option::null_as_blank")]
     pub match_mode: Option<String>,
-    /// Transform profile scope (tri-state PATCH): absent → unchanged; `null` →
-    /// **shared** (the Default transform profile, the base every profile reads);
-    /// a profile id → **specific** to that transform profile.
-    #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
-    #[schema(value_type = Option<uuid::Uuid>)]
-    pub profile_id: Option<Option<uuid::Uuid>>,
 }
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/transforms/programs/{id}",
+    path = "/programs/{id}",
     tag = "Transforms",
     params(("id" = Uuid, Path, description = "Program ID")),
     request_body = UpdateProgramRequest,
     responses(
-        (status = 200, description = "Program updated", body = StatusMessageResponse),
+        (status = 200, description = "Program updated", body = ProgramResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 404, description = "Program not found", body = ApiErrorResponse),
@@ -702,39 +599,45 @@ pub async fn update_program(
     mut db: TenantConn,
     Path(id): Path<uuid::Uuid>,
     Json(req): Json<UpdateProgramRequest>,
-) -> Result<Json<StatusMessageResponse>, ApiError> {
+) -> Result<Json<ProgramResponse>, ApiError> {
     // Validate phase if provided
     if let Some(phase) = &req.phase
         && !VALID_PHASES.contains(&phase.as_str()) {
             return Err(ApiError::bad_request(format!("invalid phase '{}', must be one of: {}", phase, VALID_PHASES.join(", ")))
                 .code(ApiErrorCode::TransformPhaseInvalid));
         }
-    // Validate scope if provided (phase-dependent — use provided phase, or fetch existing from DB)
-    if let Some(scope) = &req.scope {
-        let phase_str = if let Some(p) = &req.phase {
-            p.clone()
-        } else {
-            // Fetch existing phase from DB for validation
-            let existing: Option<(String,)> = sqlx::query_as(
-                "SELECT phase FROM transform_programs WHERE id = $1 AND NOT suppressed",
-            )
-            .bind(id)
-            .fetch_optional(db.conn())
-            .await
-            .map_err(|e| {
-                tracing::error!("fetch program phase: {e}");
-                ApiError::internal("internal error")
-            })?;
-            existing.map(|(p,)| p).unwrap_or_else(|| "request".to_string())
-        };
-        let valid_scopes = match phase_str.as_str() {
-            "response" => VALID_RESPONSE_SCOPES,
-            _ => VALID_REQUEST_SCOPES,
-        };
-        if !valid_scopes.contains(&scope.as_str()) {
-            return Err(ApiError::bad_request(format!("invalid scope '{}' for phase '{}', must be one of: {}", scope, phase_str, valid_scopes.join(", ")))
-                .code(ApiErrorCode::TransformScopeInvalid));
+    let name = req.name.as_deref().map(super::given_name).transpose()?;
+    // The seed finds a supplied program by its name: under another one, a release or
+    // Restore built-in would add it a second time.
+    if let Some(name) = name {
+        let supplied: Option<bool> =
+            sqlx::query_scalar("SELECT seeded AND name <> $2 FROM transform_programs WHERE id = $1 AND NOT suppressed")
+                .bind(id)
+                .bind(name)
+                .fetch_optional(db.conn())
+                .await
+                .map_err(|e| {
+                    tracing::error!("fetch program name: {e}");
+                    ApiError::internal("internal error")
+                })?;
+        if supplied == Some(true) {
+            return Err(ApiError::bad_request("a built-in program keeps its name: to use another one, create a program with its code")
+                .code(ApiErrorCode::ValidationFailed));
         }
+    }
+    // The scope is checked against the phase it will be stored with, whichever of the two changes.
+    if req.scope.is_some() || req.phase.is_some() {
+        let (phase, scope): (String, String) =
+            sqlx::query_as("SELECT phase, scope FROM transform_programs WHERE id = $1 AND NOT suppressed")
+                .bind(id)
+                .fetch_optional(db.conn())
+                .await
+                .map_err(|e| {
+                    tracing::error!("fetch program phase: {e}");
+                    ApiError::internal("internal error")
+                })?
+                .ok_or_else(|| ApiError::not_found("program not found", ApiErrorCode::TransformNotFound))?;
+        check_scope(req.phase.as_deref().unwrap_or(&phase), req.scope.as_deref().unwrap_or(&scope))?;
     }
 
     // Validate new source if provided
@@ -777,73 +680,42 @@ pub async fn update_program(
         Some(_) => Some(String::new()),
     };
 
-    // Resolve the optional profile move (tri-state via double-option): absent ⇒
-    // unchanged; `null` ⇒ shared, i.e. the Default profile (`profile_id` is NOT
-    // NULL); a profile id ⇒ that profile (validated in-tenant).
-    let (profile_present, profile_target): (bool, Option<uuid::Uuid>) = match req.profile_id {
-        None => (false, None),
-        Some(None) => {
-            let tenant_uuid = db.tenant_uuid();
-            let default_id = super::profiles::default_profile_id(
-                db.conn(),
-                tenant_uuid,
-                streamscope_core::config::ProfileKind::Transform,
-            )
-            .await?
-            .ok_or_else(|| ApiError::internal("no default transform profile"))?;
-            (true, Some(default_id))
-        }
-        Some(Some(pid)) => {
-            super::profiles::ensure_profile_exists(
-                db.conn(),
-                pid,
-                streamscope_core::config::ProfileKind::Transform,
-            )
-            .await?;
-            (true, Some(pid))
-        }
-    };
-
-    let result = sqlx::query(
+    let sql = format!(
         "UPDATE transform_programs SET \
          name = COALESCE($2, name), \
-         description = CASE WHEN $15 THEN $3 ELSE description END, \
+         description = CASE WHEN $12 THEN $3 ELSE description END, \
          source = COALESCE($4, source), \
          phase = COALESCE($5, phase), \
          scope = COALESCE($6, scope), \
          priority = COALESCE($7, priority), \
-         enabled = COALESCE($8, enabled), \
-         model_filter = CASE WHEN $9 = '' THEN NULL WHEN $9 IS NOT NULL THEN $9 ELSE model_filter END, \
-         app_filter = CASE WHEN $10 = '' THEN NULL WHEN $10 IS NOT NULL THEN $10 ELSE app_filter END, \
-         trigger_regex = CASE WHEN $11 = '' THEN NULL WHEN $11 IS NOT NULL THEN $11 ELSE trigger_regex END, \
-         match_mode = CASE WHEN $12 = '' THEN NULL WHEN $12 IS NOT NULL THEN $12 ELSE match_mode END, \
-         profile_id = CASE WHEN $13 THEN $14 ELSE profile_id END, \
+         model_filter = CASE WHEN $8 = '' THEN NULL WHEN $8 IS NOT NULL THEN $8 ELSE model_filter END, \
+         app_filter = CASE WHEN $9 = '' THEN NULL WHEN $9 IS NOT NULL THEN $9 ELSE app_filter END, \
+         trigger_regex = CASE WHEN $10 = '' THEN NULL WHEN $10 IS NOT NULL THEN $10 ELSE trigger_regex END, \
+         match_mode = CASE WHEN $11 = '' THEN NULL WHEN $11 IS NOT NULL THEN $11 ELSE match_mode END, \
          version = version + CASE WHEN $4 IS NOT NULL THEN 1 ELSE 0 END, \
          is_builtin = false, \
          updated_at = now() \
          WHERE id = $1 AND NOT suppressed \
          AND NOT ( \
-           ($11::text IS NOT NULL OR $12::text IS NOT NULL) \
-           AND (CASE WHEN $12 = '' THEN NULL WHEN $12 IS NOT NULL THEN $12 ELSE match_mode END) IS NOT DISTINCT FROM 'span' \
-           AND (CASE WHEN $11 = '' THEN NULL WHEN $11 IS NOT NULL THEN $11 ELSE trigger_regex END) IS NULL \
-         )",
-    )
+           ($10::text IS NOT NULL OR $11::text IS NOT NULL) \
+           AND (CASE WHEN $11 = '' THEN NULL WHEN $11 IS NOT NULL THEN $11 ELSE match_mode END) IS NOT DISTINCT FROM 'span' \
+           AND (CASE WHEN $10 = '' THEN NULL WHEN $10 IS NOT NULL THEN $10 ELSE trigger_regex END) IS NULL \
+         ) RETURNING {PROGRAM_COLUMNS}"
+    );
+    let changed: Option<ProgramResponse> = sqlx::query_as::<_, ProgramResponse>(sqlx::AssertSqlSafe(&*sql))
     .bind(id)
-    .bind(&req.name)
+    .bind(name)
     .bind(req.description.as_ref().and_then(|d| d.as_deref()))
     .bind(&req.source)
     .bind(&req.phase)
     .bind(&req.scope)
     .bind(req.priority)
-    .bind(req.enabled)
     .bind(&req.model_filter)
     .bind(&req.app_filter)
     .bind(&trigger_bind)
     .bind(&match_mode_bind)
-    .bind(profile_present)
-    .bind(profile_target)
-    .bind(req.description.is_some()) // $15
-    .execute(db.conn())
+    .bind(req.description.is_some())
+    .fetch_optional(db.conn())
     .await
     .map_err(|e| {
         if super::is_unique_violation(&e) {
@@ -856,7 +728,7 @@ pub async fn update_program(
         ApiError::internal("internal error")
     })?;
 
-    if result.rows_affected() == 0 {
+    let Some(mut changed) = changed else {
         // The UPDATE refuses a write that names the trigger or the mode and would
         // leave a span program without its trigger — checked against the row it
         // locks, so a concurrent edit cannot slip one past (the table's
@@ -878,23 +750,21 @@ pub async fn update_program(
         } else {
             ApiError::not_found("program not found", ApiErrorCode::TransformNotFound)
         });
-    }
-
-
-    Ok(Json(StatusMessageResponse {
-        status: "updated".into(),
-        message: None,
-    }))
+    };
+    let tenant_id = db.tenant_id();
+    state_uses(db.conn(), tenant_id, std::slice::from_mut(&mut changed)).await?;
+    Ok(Json(changed))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/transforms/programs/{id}",
+    path = "/programs/{id}",
     tag = "Transforms",
     params(("id" = Uuid, Path, description = "Program ID")),
     responses(
         (status = 200, description = "Program deleted", body = ActionResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 409, description = "A transform profile switches the program on, which the message names (`transform_in_use`)", body = ApiErrorResponse),
         (status = 404, description = "Program not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -904,6 +774,14 @@ pub async fn delete_program(
     mut db: TenantConn,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("delete program: {e}");
+        ApiError::internal("internal error")
+    };
+    let tenant_id = db.tenant_id();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Programs).await?;
+    profile_catalog::release(&mut tx, tenant_id, Catalog::Programs, id).await?;
     // A row that came from the seed — edited or not — is soft-deleted
     // (suppressed) so seed-sync won't resurrect it on restart; a user-created
     // program is hard-deleted. The row decides, in the one statement that acts
@@ -917,17 +795,41 @@ pub async fn delete_program(
          SELECT (SELECT count(*) FROM hidden) + (SELECT count(*) FROM removed)",
     )
     .bind(id)
-    .fetch_one(db.conn())
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("delete program: {e}");
-        ApiError::internal("internal error")
-    })?;
+    .map_err(failed)?;
     if acted == 0 {
         return Err(ApiError::not_found("program not found", ApiErrorCode::TransformNotFound));
     }
 
+    tx.commit().await.map_err(failed)?;
+
     Ok(Json(ActionResponse::ok()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/programs/actions/restore-supplied",
+    tag = "Transforms",
+    responses(
+        (status = 200, description = "The supplied programs are as the release ships them; what each profile says of them, and the tenant's own programs, are kept", body = ActionResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn restore_supplied_programs(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("restore supplied programs: {e}");
+        ApiError::internal("failed to restore the supplied programs")
+    };
+    let tenant_id = db.tenant_id();
+    let scripts = crate::seed_loader::SeedLoader::new().load_scripts();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Programs).await?;
+    let restored = crate::seed_scripts::restore_scripts(&mut tx, tenant_id, &scripts).await.map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(ActionResponse::ok().with_impact(super::ActionImpact { items_restored: Some(restored), ..Default::default() })))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -948,7 +850,7 @@ fn within_size(source: &str) -> Result<(), ApiError> {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/transforms/programs/actions/validate",
+    path = "/programs/actions/validate",
     tag = "Transforms",
     request_body = ValidateRequest,
     responses(
@@ -990,7 +892,7 @@ pub struct TestProgramRequest {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/transforms/programs/actions/test",
+    path = "/programs/actions/test",
     tag = "Transforms",
     request_body = TestProgramRequest,
     responses(
@@ -1169,7 +1071,7 @@ fn context_to_json(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/prompt-snippets",
+    path = "/prompt-snippets",
     tag = "Experts",
     params(PageQuery),
     responses(
@@ -1183,18 +1085,31 @@ pub async fn list_prompt_snippets(
     mut db: TenantConn,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<TotalPage<PromptSnippet>>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("list prompt snippets: {e}");
+        ApiError::internal("internal error")
+    };
+    let experts: Vec<(String, Vec<String>, Vec<String>)> =
+        sqlx::query_as("SELECT axis, input_types, output_types FROM agent_experts WHERE NOT suppressed ORDER BY axis")
+            .fetch_all(db.conn())
+            .await
+            .map_err(failed)?;
+    let mut used_by: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (axis, inputs, outputs) in experts {
+        for key in default_snippet_keys(&inputs, &outputs) {
+            used_by.entry(key).or_default().push(axis.clone());
+        }
+    }
     let all: Vec<PromptSnippet> = sqlx::query_as::<_, (String, String, String, bool)>(
         "SELECT snippet_key, label, content, is_builtin FROM prompt_snippets \
          WHERE NOT suppressed ORDER BY snippet_key",
     )
     .fetch_all(db.conn())
     .await
-    .map_err(|e| {
-        tracing::error!("list prompt snippets: {e}");
-        ApiError::internal("internal error")
-    })?
+    .map_err(failed)?
     .into_iter()
     .map(|(key, label, content, is_builtin)| PromptSnippet {
+        used_by: used_by.remove(&key).unwrap_or_default(),
         key,
         label,
         content,
@@ -1221,7 +1136,7 @@ pub struct UpdateSnippetRequest {
 
 #[utoipa::path(
     put,
-    path = "/api/v1/admin/experts/prompt-snippets/{key}",
+    path = "/prompt-snippets/{key}",
     tag = "Experts",
     params(("key" = String, Path, description = "Snippet key")),
     request_body = UpdateSnippetRequest,
@@ -1239,7 +1154,7 @@ pub async fn update_prompt_snippet(
     Path(key): Path<String>,
     Json(req): Json<UpdateSnippetRequest>,
 ) -> Result<Json<StatusMessageResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Single-statement content update of this snippet's row (no blob, no lock).
     // The `FROM` subquery captures the pre-update content (same statement snapshot)
     // for the audit change_diff. 404 when the key doesn't name a live snippet.
@@ -1253,7 +1168,7 @@ pub async fn update_prompt_snippet(
          WHERE s.tenant_id = $1 AND s.snippet_key = $2 AND NOT s.suppressed \
          RETURNING prev.content",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&key)
     .bind(&req.content)
     .fetch_optional(db.conn())
@@ -1278,7 +1193,7 @@ pub async fn update_prompt_snippet(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/experts/prompt-snippets/{key}/actions/restore-default",
+    path = "/prompt-snippets/{key}/actions/restore-default",
     tag = "Experts",
     params(("key" = String, Path, description = "Snippet key")),
     responses(
@@ -1332,7 +1247,7 @@ pub async fn restore_prompt_snippet(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts",
+    path = "/",
     tag = "Experts",
     params(PageQuery),
     responses(
@@ -1360,8 +1275,8 @@ pub async fn list_experts(
         axis: String,
         description: Option<String>,
         prompt: String,
-        enabled: bool,
         is_builtin: bool,
+        seeded: bool,
         last_processed_at: Option<chrono::DateTime<chrono::Utc>>,
         sessions_analyzed: i64,
         input_types: Vec<String>,
@@ -1369,13 +1284,12 @@ pub async fn list_experts(
         model_override: Option<String>,
         created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
-        prompt_snippets: Vec<String>,
         color: Option<String>,
         merge_enabled: bool,
     }
 
     let rows = sqlx::query_as::<_, ExpertRow>(
-        "SELECT id, axis, description, prompt, enabled, is_builtin, last_processed_at, sessions_analyzed, input_types, output_types, model_override, created_at, updated_at, prompt_snippets, color, merge_enabled \
+        "SELECT id, axis, description, prompt, is_builtin, seeded, last_processed_at, sessions_analyzed, input_types, output_types, model_override, created_at, updated_at, color, merge_enabled \
          FROM agent_experts WHERE NOT suppressed ORDER BY axis LIMIT $1 OFFSET $2",
     )
     .bind(limit)
@@ -1387,38 +1301,44 @@ pub async fn list_experts(
         ApiError::internal("internal error")
     })?;
 
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut questions = expert_questions::load_shown(db.conn(), tenant_id).await?;
-    let mut uses = expert_questions::load_uses(db.conn(), tenant_id).await?;
+    let mut uses = CatalogUses::load(db.conn(), tenant_id, Catalog::Experts).await?;
 
     let experts: Vec<ExpertResponse> = rows
         .into_iter()
-        .map(|r| ExpertResponse {
+        .map(|r| {
+            let (used_by, new) = uses.take(r.id);
+            ExpertResponse {
             question: questions.remove(&r.id),
-            used_by: uses.remove(&r.id).unwrap_or_default(),
+            used_by,
+            new,
+            seeded: r.seeded,
             id: r.id,
             axis: r.axis,
             description: r.description,
             prompt: r.prompt,
-            enabled: r.enabled,
             is_builtin: r.is_builtin,
             last_processed_at: r.last_processed_at,
             sessions_analyzed: r.sessions_analyzed,
             input_types: r.input_types,
             output_types: r.output_types,
             model_override: r.model_override,
-            prompt_snippets: r.prompt_snippets,
             color: r.color,
             merge_enabled: r.merge_enabled,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            }
         })
         .collect();
 
     Ok(Json(TotalPage::new(experts, limit, offset, total)))
 }
 
+/// A new expert of the catalog. It runs nowhere until an expert profile switches it
+/// on (`PATCH /api/v1/admin/profiles/{id}/expert`).
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateExpertRequest {
     pub axis: String,
     pub description: Option<String>,
@@ -1430,12 +1350,9 @@ pub struct CreateExpertRequest {
     /// `model_override` or snippets.
     #[serde(default)]
     pub question: Option<ExpertQuestionSettings>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
     pub input_types: Option<Vec<String>>,
     pub output_types: Option<Vec<String>>,
     pub model_override: Option<String>,
-    pub prompt_snippets: Option<Vec<String>>,
     pub color: Option<String>,
     /// Pool into merged analysis calls with shape-compatible experts (default
     /// true); `false` = always a solo call.
@@ -1475,7 +1392,7 @@ fn default_true() -> bool {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/experts",
+    path = "/",
     tag = "Experts",
     request_body = CreateExpertRequest,
     responses(
@@ -1501,7 +1418,7 @@ pub async fn create_expert(
         asks,
         req.input_types.as_deref(),
         req.output_types.as_deref(),
-        !req.prompt.is_empty() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+        !req.prompt.is_empty() || req.model_override.is_some(),
     )?;
     let axis = if asks { expert_questions::valid_name(&req.axis)? } else { req.axis };
 
@@ -1509,9 +1426,6 @@ pub async fn create_expert(
     let default_outputs = if asks { Vec::new() } else { vec![ExpertOutput::Alert.as_str().to_string()] };
     let input_types = req.input_types.as_ref().unwrap_or(&default_inputs);
     let output_types = req.output_types.as_ref().unwrap_or(&default_outputs);
-
-    // Auto-populate prompt_snippets from input/output types if not provided
-    let prompt_snippets = req.prompt_snippets.unwrap_or_else(|| default_snippet_keys(input_types, output_types));
 
     // Auto-assign color from palette if not provided
     let color = if let Some(c) = req.color {
@@ -1539,23 +1453,21 @@ pub async fn create_expert(
         tracing::error!("create expert: {e}");
         ApiError::internal("internal error")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
     let row = sqlx::query_as::<_, (uuid::Uuid,)>(
-        "INSERT INTO agent_experts (axis, description, prompt, enabled, is_builtin, input_types, output_types, model_override, prompt_snippets, color, merge_enabled, tenant_id) \
-         VALUES ($1, $2, $3, $4, false, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        "INSERT INTO agent_experts (axis, description, prompt, is_builtin, input_types, output_types, model_override, color, merge_enabled, tenant_id) \
+         VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
     .bind(&axis)
     .bind(&req.description)
     .bind(&req.prompt)
-    .bind(req.enabled)
     .bind(input_types)
     .bind(output_types)
     .bind(model_override)
-    .bind(&prompt_snippets)
     .bind(&color)
     .bind(req.merge_enabled)
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_one(&mut *tx)
     .await;
     let row = match row {
@@ -1584,11 +1496,20 @@ pub async fn create_expert(
     ))
 }
 
+/// The experts at least one profile runs.
+pub(crate) async fn running_experts(conn: &mut Scoped, tenant_id: TenantId) -> Result<std::collections::BTreeSet<uuid::Uuid>, ApiError> {
+    let profiles = CatalogProfiles::load(conn, tenant_id, Catalog::Experts).await.map_err(|e| {
+        tracing::error!("running experts: {e}");
+        ApiError::internal("failed to load the experts")
+    })?;
+    Ok(profiles.runs_somewhere())
+}
+
 /// The refusal of a second expert of one name. A shipped expert that was deleted
 /// keeps its name, and nobody sees it: the message says so.
-async fn name_taken(conn: &mut Scoped, tenant_id: uuid::Uuid, axis: &str) -> Result<ApiError, ApiError> {
+async fn name_taken(conn: &mut Scoped, tenant_id: TenantId, axis: &str) -> Result<ApiError, ApiError> {
     let deleted: Option<bool> = sqlx::query_scalar("SELECT suppressed FROM agent_experts WHERE tenant_id = $1 AND axis = $2")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(axis)
         .fetch_optional(conn)
         .await
@@ -1605,20 +1526,19 @@ async fn name_taken(conn: &mut Scoped, tenant_id: uuid::Uuid, axis: &str) -> Res
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateExpertRequest {
     /// Absent leaves it; `null` clears it.
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     #[schema(value_type = Option<String>)]
     pub description: Option<Option<String>>,
     pub prompt: Option<String>,
-    pub enabled: Option<bool>,
     pub input_types: Option<Vec<String>>,
     pub output_types: Option<Vec<String>>,
     /// Absent leaves it; `null` clears it, back to the expert profile's model.
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     #[schema(value_type = Option<String>)]
     pub model_override: Option<Option<String>>,
-    pub prompt_snippets: Option<Vec<String>>,
     /// Not clearable: an expert without a colour is given one from the palette
     /// at the next start.
     pub color: Option<String>,
@@ -1632,7 +1552,7 @@ pub struct UpdateExpertRequest {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/experts/{id}",
+    path = "/{id}",
     tag = "Experts",
     params(("id" = Uuid, Path, description = "Expert ID")),
     request_body = UpdateExpertRequest,
@@ -1677,10 +1597,10 @@ pub async fn update_expert(
         tracing::error!("update expert: {e}");
         ApiError::internal("internal error")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
     let question = req.question.as_ref().map(expert_questions::settled).transpose()?;
-    let (enabled, locked) = lock_expert(&mut tx, tenant_id, id).await?;
+    let locked = lock_expert(&mut tx, tenant_id, id).await?;
     let asks = locked.is_some();
     let before = expert_questions::audited(&mut tx, tenant_id, id).await?;
     match (&locked, &question) {
@@ -1691,14 +1611,11 @@ pub async fn update_expert(
         }
         (_, None) => {}
     }
-    if enabled && req.enabled == Some(false) {
-        expert_questions::refuse_in_use(&mut tx, tenant_id, id, "be switched off").await?;
-    }
     refuse_mixed_expert(
         asks,
         req.input_types.as_deref(),
         req.output_types.as_deref(),
-        req.prompt.is_some() || req.model_override.is_some() || req.prompt_snippets.is_some(),
+        req.prompt.is_some() || req.model_override.is_some(),
     )?;
 
     // A content edit detaches the expert from seed-sync (is_builtin = false);
@@ -1706,11 +1623,9 @@ pub async fn update_expert(
     // the sync overwrite, so the builtin keeps receiving prompt updates.
     let content_edit = req.description.is_some()
         || req.prompt.is_some()
-        || req.enabled.is_some()
         || req.input_types.is_some()
         || req.output_types.is_some()
         || req.model_override.is_some()
-        || req.prompt_snippets.is_some()
         || req.color.is_some()
         || question.is_some();
 
@@ -1718,14 +1633,12 @@ pub async fn update_expert(
         "UPDATE agent_experts SET \
          description = CASE WHEN $2::boolean THEN $3 ELSE description END, \
          prompt = COALESCE($4, prompt), \
-         enabled = COALESCE($5, enabled), \
-         input_types = COALESCE($6, input_types), \
-         output_types = COALESCE($7, output_types), \
-         model_override = CASE WHEN $8::boolean THEN $9 ELSE model_override END, \
-         prompt_snippets = COALESCE($10, prompt_snippets), \
-         color = CASE WHEN $11::boolean THEN $12 ELSE color END, \
-         merge_enabled = COALESCE($13, merge_enabled), \
-         is_builtin = CASE WHEN $14::boolean THEN false ELSE is_builtin END, \
+         input_types = COALESCE($5, input_types), \
+         output_types = COALESCE($6, output_types), \
+         model_override = CASE WHEN $7::boolean THEN $8 ELSE model_override END, \
+         color = CASE WHEN $9::boolean THEN $10 ELSE color END, \
+         merge_enabled = COALESCE($11, merge_enabled), \
+         is_builtin = CASE WHEN $12::boolean THEN false ELSE is_builtin END, \
          updated_at = now() \
          WHERE id = $1 AND NOT suppressed",
     )
@@ -1733,13 +1646,11 @@ pub async fn update_expert(
     .bind(req.description.is_some())
     .bind(req.description.as_ref().and_then(|v| v.as_deref()))
     .bind(&req.prompt)
-    .bind(req.enabled)
     .bind(&req.input_types)
     .bind(&req.output_types)
     .bind(req.model_override.is_some())
     // A blank override is no override: the agent would send it as the model name.
     .bind(req.model_override.as_ref().and_then(|v| v.as_deref()).map(str::trim).filter(|m| !m.is_empty()))
-    .bind(&req.prompt_snippets)
     .bind(req.color.is_some())
     .bind(&req.color)
     .bind(req.merge_enabled)
@@ -1763,21 +1674,20 @@ pub async fn update_expert(
     }))
 }
 
-/// Take the lock an edit of an expert needs, and return whether it is on and what
-/// it asks; `None` for one that runs a prompt. The expert profiles' lock comes before the
+/// Take the lock an edit of an expert needs, and return what it asks; `None` for one that runs a prompt. The expert profiles' lock comes before the
 /// expert's row, as in every write that needs both.
 async fn lock_expert(
     conn: &mut Scoped,
-    tenant_id: uuid::Uuid,
+    tenant_id: TenantId,
     id: uuid::Uuid,
-) -> Result<(bool, Option<expert_questions::QuestionRow>), ApiError> {
+) -> Result<Option<expert_questions::QuestionRow>, ApiError> {
     // Read first without a lock: an expert never changes from one kind to another.
     if expert_questions::load(conn, tenant_id, id).await?.is_some() {
-        super::expert_profiles::lock_profiles(conn, tenant_id).await?;
+        profile_catalog::lock_profiles(conn, tenant_id, Catalog::Experts).await?;
     }
     let found: Option<bool> =
-        sqlx::query_scalar("SELECT enabled FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE")
-            .bind(tenant_id)
+        sqlx::query_scalar("SELECT true FROM agent_experts WHERE tenant_id = $1 AND id = $2 AND NOT suppressed FOR UPDATE")
+            .bind(tenant_id.as_uuid())
             .bind(id)
             .fetch_optional(&mut *conn)
             .await
@@ -1785,13 +1695,13 @@ async fn lock_expert(
                 tracing::error!("lock expert: {e}");
                 ApiError::internal("internal error")
             })?;
-    let enabled = found.ok_or_else(|| ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound))?;
-    Ok((enabled, expert_questions::load(conn, tenant_id, id).await?))
+    found.ok_or_else(|| ApiError::not_found("expert not found", ApiErrorCode::ExpertNotFound))?;
+    expert_questions::load(conn, tenant_id, id).await
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/experts/{id}",
+    path = "/{id}",
     tag = "Experts",
     params(("id" = Uuid, Path, description = "Expert ID")),
     responses(
@@ -1812,11 +1722,12 @@ pub async fn delete_expert(
         tracing::error!("agent expert delete failed: {e}");
         ApiError::internal("internal error")
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(failed)?;
+    profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Experts).await?;
     lock_expert(&mut tx, tenant_id, id).await?;
     let before = expert_questions::audited(&mut tx, tenant_id, id).await?;
-    expert_questions::refuse_in_use(&mut tx, tenant_id, id, "be deleted").await?;
+    profile_catalog::release(&mut tx, tenant_id, Catalog::Experts, id).await?;
     // A row that came from the seed — edited or not — is soft-deleted
     // (suppressed) so seed-sync won't resurrect it on restart; a user-created
     // expert is hard-deleted. The row decides, in the one statement that acts
@@ -1845,8 +1756,33 @@ pub async fn delete_expert(
 }
 
 #[utoipa::path(
+    post,
+    path = "/actions/restore-supplied",
+    tag = "Experts",
+    responses(
+        (status = 200, description = "The supplied experts are as the release ships them; what each profile says of them, and the tenant's own experts, are kept", body = ActionResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn restore_supplied_experts(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("restore supplied experts: {e}");
+        ApiError::internal("failed to restore the supplied experts")
+    };
+    let tenant_id = db.tenant_id();
+    let experts = crate::seed_loader::SeedLoader::new().load_experts();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    profile_catalog::lock_profiles(&mut tx, tenant_id, Catalog::Experts).await?;
+    let restored = crate::seed_scripts::restore_experts(&mut tx, tenant_id, &experts).await.map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(ActionResponse::ok().with_impact(super::ActionImpact { items_restored: Some(restored), ..Default::default() })))
+}
+
+#[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/agent-status",
+    path = "/agent-status",
     tag = "Experts",
     responses(
         (status = 200, description = "Agent status", body = AgentStatusResponse),
@@ -1883,19 +1819,15 @@ pub async fn agent_status(
     let last_cycle = get("agent_last_cycle_at")
         .and_then(|v| v.as_str().map(|s| s.to_string()));
 
-    let expert_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_experts WHERE enabled = true AND NOT suppressed",
-    )
-    .fetch_one(db.conn())
-    .await
-    .unwrap_or(0);
+    let tenant_id = db.tenant_id();
+    let running = running_experts(db.conn(), tenant_id).await?;
 
     Ok(Json(AgentStatusResponse {
         enabled,
         model,
         interval_secs: interval,
         last_cycle_at: last_cycle,
-        expert_count,
+        expert_count: i64::try_from(running.len()).unwrap_or(i64::MAX),
     }))
 }
 
@@ -1904,7 +1836,7 @@ pub async fn agent_status(
 /// tenant's request never calls another's models.
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/experts/actions/agent-run",
+    path = "/actions/agent-run",
     tag = "Experts",
     responses(
         (status = 200, description = "Agent cycle triggered", body = ActionResponse),
@@ -1917,7 +1849,7 @@ pub async fn trigger_agent_run(
     State(state): State<Arc<AdminState>>,
     db: TenantConn,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tenant = db.tenant_uuid();
+    let tenant = db.tenant_id();
     drop(db); // one connection at a time: the insert runs on the global pool
     crate::leader::insert_agent_trigger(&state.db, tenant).await.map_err(|e| {
         tracing::error!(%tenant, "agent trigger insert failed: {e}");
@@ -1968,7 +1900,7 @@ pub struct CrossSessionIssueQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/cross-session-issues",
+    path = "/cross-session-issues",
     tag = "Experts",
     params(CrossSessionIssueQuery),
     responses(
@@ -2055,7 +1987,7 @@ pub async fn list_cross_session_issues(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/dashboard",
+    path = "/dashboard",
     tag = "Experts",
     params(super::WindowWorkspacesQuery),
     responses(
@@ -2071,7 +2003,7 @@ pub async fn expert_dashboard(
 ) -> Result<Json<ExpertDashboardResponse>, ApiError> {
     let (start_ts, end_ts) = params.time_window().resolve(30)?;
     let workspace_ids = params.workspace_ids();
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let failed = |e: sqlx::Error| {
         tracing::error!("expert dashboard: {e}");
         ApiError::internal("failed to load the expert dashboard")
@@ -2083,8 +2015,8 @@ pub async fn expert_dashboard(
     let by_expert = crate::audit_store::findings::sessions_by_expert(db.conn(), tenant_id, (start_ts, end_ts), &workspace_ids).await.map_err(failed)?;
 
     #[allow(clippy::type_complexity)]
-    let expert_rows: Vec<(uuid::Uuid, String, Option<String>, bool, i64, Option<chrono::DateTime<chrono::Utc>>, Vec<String>, Vec<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, axis, description, enabled, sessions_analyzed, last_processed_at, \
+    let expert_rows: Vec<(uuid::Uuid, String, Option<String>, i64, Option<chrono::DateTime<chrono::Utc>>, Vec<String>, Vec<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, axis, description, sessions_analyzed, last_processed_at, \
          input_types, output_types, model_override \
          FROM agent_experts WHERE NOT suppressed ORDER BY axis",
     )
@@ -2092,29 +2024,29 @@ pub async fn expert_dashboard(
     .await
     .map_err(failed)?;
 
+    let running = running_experts(db.conn(), tenant_id).await?;
     let mut experts = Vec::new();
-    for (id, axis, description, enabled, sessions_analyzed, last_processed_at, input_types, output_types, model_override) in &expert_rows {
+    for (id, axis, description, sessions_analyzed, last_processed_at, input_types, output_types, model_override) in &expert_rows {
         let (major, minor) = by_expert.get(axis).copied().unwrap_or_default();
 
         experts.push(ExpertDashboardEntry {
             id: *id,
             axis: axis.clone(),
             description: description.clone(),
-            enabled: *enabled,
+            running: running.contains(id),
             sessions_analyzed: *sessions_analyzed,
             last_processed_at: *last_processed_at,
             input_types: input_types.clone(),
             output_types: output_types.clone(),
             model_override: model_override.clone(),
             color: None,
-            prompt_snippets: None,
             alert_counts: AlertCounts { major, minor },
         });
     }
 
     // Total sessions analyzed
-    let total_analyzed: i64 = expert_rows.iter().map(|row| row.4).sum();
-    let active_experts = expert_rows.iter().filter(|row| row.3).count();
+    let total_analyzed: i64 = expert_rows.iter().map(|row| row.3).sum();
+    let active_experts = expert_rows.iter().filter(|row| running.contains(&row.0)).count();
 
     // Agent status
     let settings: Vec<(String, serde_json::Value)> = sqlx::query_as(
@@ -2177,9 +2109,8 @@ pub async fn expert_dashboard(
 
 
 /// The tenant's baseline judge model — the Default expert profile's `model`,
-/// falling back to the built-in default for a tenant whose expert profiles have
-/// not been seeded yet.
-pub(crate) async fn default_expert_profile_model(conn: &mut Scoped) -> String {
+/// `None` while no administrator has chosen one.
+pub(crate) async fn default_expert_profile_model(conn: &mut Scoped) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(
         "SELECT model FROM profiles WHERE kind = 'expert' AND is_default",
     )
@@ -2188,7 +2119,6 @@ pub(crate) async fn default_expert_profile_model(conn: &mut Scoped) -> String {
     .ok()
     .flatten()
     .flatten()
-    .unwrap_or_else(|| crate::agent::DEFAULT_AGENT_MODEL.to_string())
 }
 
 // ─── Agent Models ───
@@ -2224,7 +2154,7 @@ static DECISION_MODEL_ROWS: std::sync::LazyLock<String> =
 /// default LLM is the Default profile's `model`, overridable per profile and per expert).
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/experts/agent-models",
+    path = "/agent/models",
     tag = "Experts",
     responses(
         (status = 200, description = "Agent model configuration", body = AgentModelsResponse),
@@ -2309,35 +2239,35 @@ async fn agent_model_entries(
 
 // ─── Router ───
 
-pub fn transforms_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, post};
-
-    axum::Router::new()
-        .route("/programs", post(create_program).get(list_programs))
-        .route(
-            "/programs/{id}",
-            get(get_program).patch(update_program).delete(delete_program),
-        )
-        .route("/programs/actions/validate", post(validate_program))
-        .route("/programs/actions/test", post(test_program))
+pub fn transforms_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(create_program, list_programs))
+        .routes(routes!(get_program, update_program, delete_program))
+        .routes(routes!(restore_supplied_programs))
+        .routes(routes!(validate_program))
+        .routes(routes!(test_program))
 }
 
-pub fn experts_router() -> axum::Router<Arc<AdminState>> {
-    use axum::routing::{get, patch, post, put};
-
-    axum::Router::new()
-        .route("/", get(list_experts).post(create_expert))
-        .route("/{id}", patch(update_expert).delete(delete_expert))
+pub fn experts_router() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_experts, create_expert))
+        .routes(routes!(update_expert, delete_expert))
+        .routes(routes!(restore_supplied_experts))
         // Agent controls (tenant-scoped collection actions)
-        .route("/agent-status", get(agent_status))
-        .route("/actions/agent-run", post(trigger_agent_run))
-        .route("/agent-models", get(get_agent_models))
-        .route("/settings", get(expert_questions::get_expert_settings).patch(expert_questions::update_expert_settings))
-        .route("/dashboard", get(expert_dashboard))
-        .route("/found", get(super::expert_findings::list_found_by_experts))
-        .route("/cross-session-issues", get(list_cross_session_issues))
+        .routes(routes!(agent_status))
+        .routes(routes!(trigger_agent_run))
+        .routes(routes!(expert_questions::get_expert_settings, expert_questions::update_expert_settings))
+        .routes(routes!(expert_dashboard))
+        .routes(routes!(super::expert_findings::list_found_by_experts))
+        .routes(routes!(list_cross_session_issues))
         // Prompt snippets
-        .route("/prompt-snippets", get(list_prompt_snippets))
-        .route("/prompt-snippets/{key}", put(update_prompt_snippet))
-        .route("/prompt-snippets/{key}/actions/restore-default", post(restore_prompt_snippet))
+        .routes(routes!(list_prompt_snippets))
+        .routes(routes!(update_prompt_snippet))
+        .routes(routes!(restore_prompt_snippet))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_agent_models))
 }

@@ -5,54 +5,42 @@
   // (humans + service accounts: Auth page); this page manages keys.
   import { adminApi } from '#lib/api-client.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
-  import type { UserResponse, KeyListItem, UsersKeysDashboardResponse } from '#lib/api-types.js';
+  import type { UserResponse, KeyListItem } from '#lib/api-types.js';
   import { CONFIG_USAGE_WINDOW_DAYS } from '#lib/constants.js';
+  import Page from '#lib/components/page/Page.svelte';
   import UsersManagement, { type KeyOwner } from '#lib/components/UsersManagement.svelte';
   import RevealKeyModal from '#lib/components/RevealKeyModal.svelte';
+  import type { components } from '#lib/generated/api-types.js';
   import { mintedKeySnippet } from '#lib/keySnippets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { formatNumber } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
 
-  interface SaListItem {
-    id: string;
-    email: string;
-    display_name?: string | null;
-    is_active: boolean;
-    is_builtin: boolean;
-    created_at: string;
-  }
+  type ServiceAccount = components['schemas']['ServiceAccountListItem'];
 
   let owners = $state<KeyOwner[]>([]);
   let keys = $state<KeyListItem[]>([]);
-  let dashboardData = $state<UsersKeysDashboardResponse | null>(null);
+  let loading = $state(true);
+  let loadError = $state('');
 
   async function fetchOwners(): Promise<KeyOwner[]> {
     const [humans, saItems] = await Promise.all([
       fetchAllPages<UserResponse>((offset, limit) =>
         adminApi.GET('/api/v1/admin/users', { params: { query: { offset, limit, kind: 'human' } } })),
-      fetchAllPages<SaListItem>((offset, limit) =>
+      fetchAllPages<ServiceAccount>((offset, limit) =>
         adminApi.GET('/api/v1/admin/service-accounts', { params: { query: { offset, limit } } })),
     ]);
-    const sas: KeyOwner[] = saItems.map((sa) => ({
-      id: sa.id,
-      email: sa.email,
-      display_name: sa.display_name ?? null,
-      tenant_id: '',
-      is_active: sa.is_active,
-      created_at: sa.created_at,
-      sso_linked: false,
-      workspaces: [],
-      owner_kind: sa.is_builtin ? ('agent' as const) : ('service' as const),
-    }));
-    const humanOwners: KeyOwner[] = humans.map((u) => ({ ...u, owner_kind: 'user' as const }));
+    const sas = saItems.map((sa): KeyOwner => ({ ...sa, owner_kind: sa.builtin_kind ? 'agent' : 'service' }));
+    const humanOwners = humans.map((u): KeyOwner => ({ ...u, owner_kind: 'user' }));
     return [...humanOwners, ...sas].sort((a, b) => a.email.localeCompare(b.email));
   }
 
+  // A management page: the usage it shows is of a fixed recent window, not of
+  // the dashboard header's period.
   async function fetchAllKeys(): Promise<KeyListItem[]> {
     return fetchAllPages<KeyListItem>((offset, limit) =>
-      adminApi.GET('/api/v1/admin/keys', { params: { query: { offset, limit, plane: 'all' } } }));
+      adminApi.GET('/api/v1/admin/keys', { params: { query: { offset, limit, plane: 'all', usage_days: CONFIG_USAGE_WINDOW_DAYS } } }));
   }
 
   // Only the latest read lands: a refresh read before a save must not put the
@@ -70,44 +58,42 @@
     if (gen === keysGen) keys = k;
   }
 
+  let loads = 0;
   async function loadAll() {
-    const kGen = ++keysGen;
-    const oGen = ++ownersGen;
+    const load = ++loads;
     try {
-      const [o, k] = await Promise.all([fetchOwners(), fetchAllKeys()]);
-      // Each lands only if no re-read of it started since (a save's own).
-      if (oGen === ownersGen) owners = o;
-      if (kGen === keysGen) keys = k;
-    } catch (e) {
-      toast.error(extractError(e));
+      await Promise.all([reloadOwners(), reloadKeys()]);
+      if (load !== loads) return;
+      loadError = '';
+    } catch (e: unknown) {
+      if (load !== loads) return;
+      // Rows on screen stay; with none, the list says why it has nothing to show.
+      if (loading || loadError) loadError = extractError(e);
+      else toast.error(m.keys_page_load_failed(), { body: extractError(e) });
     }
+    loading = false;
+  }
+
+  /** After a change was stored. A failure here is of the read, not of the change. */
+  async function reread(read: () => Promise<void>) {
     try {
-      // Keys is a management page — its usage tile renders over a fixed recent
-      // window (tenant-wide), not the dashboard header lens.
-      const { data } = await adminApi.GET('/api/v1/admin/analytics/users-keys', { params: { query: { days: CONFIG_USAGE_WINDOW_DAYS } } });
-      if (data) dashboardData = data;
-    } catch (e) {
-      toast.error(extractError(e));
+      await read();
+    } catch (e: unknown) {
+      toast.error(m.keys_page_load_failed(), { body: extractError(e) });
     }
   }
 
-  async function handleUserUpdate(id: string, data: { email?: string; display_name?: string }) {
-    const { error: err } = await adminApi.PATCH('/api/v1/admin/users/{id}', { params: { path: { id } }, body: data });
-    if (err) throw new Error(extractError(err, m.keys_page_err_user()));
-    await reloadOwners();
+  async function renameOwner(id: string, name: string | null) {
+    const { error } = await adminApi.PATCH('/api/v1/admin/users/{id}', { params: { path: { id } }, body: { display_name: name } });
+    if (error) throw new Error(extractError(error, m.user_card_err_name()));
+    await reread(reloadOwners);
   }
 
-  // Revoke routes by key family: automation keys live under the owning
-  // service account; gateway keys have their own action.
   async function handleKeyRevoke(key: KeyListItem) {
-    const isAutomation = key.kind === 'ak_admin' || key.kind === 'ak_portal';
-    const { error: err } = isAutomation
-      ? await adminApi.POST('/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/revoke', {
-          params: { path: { id: key.user_id, key_id: key.id } },
-        })
-      : await adminApi.POST('/api/v1/admin/keys/{id}/actions/revoke', { params: { path: { id: key.id } } });
-    if (err) { toast.error(extractError(err, m.portal_keys_err_revoke())); return; }
-    await reloadKeys();
+    const { error: err } = await adminApi.POST('/api/v1/admin/keys/{id}/actions/revoke', { params: { path: { id: key.id } } });
+    if (err) toast.error(m.portal_keys_err_revoke(), { body: extractError(err) });
+    else toast.success(m.portal_keys_toast_revoked());
+    await reread(reloadKeys);
   }
 
   // Rotate a service-account key: ONE transactional server action mints the
@@ -135,7 +121,7 @@
       '/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/rotate',
       { params: { path: { id: key.user_id, key_id: key.id } } },
     );
-    if (err) { toast.error(extractError(err, m.keys_page_err_rotate())); return; }
+    if (err) { toast.error(m.keys_page_err_rotate(), { body: extractError(err) }); return; }
     if (data) {
       rotated = {
         key: data.key,
@@ -144,37 +130,29 @@
         apiBaseUrl: data.api_base_url ?? null,
         workspaceId: key.workspace_id ?? null,
       };
-      await reloadKeys();
+      await reread(reloadKeys);
     }
-  }
-
-  function handleKeyCreate() {
-    void reloadKeys();
   }
 
   usePeriodicLoad(loadAll);
 </script>
 
-<div>
-  <!-- Header -->
-  <div class="flex items-center justify-between mb-6">
-    <div>
-      <h1 class="text-xl font-semibold text-(--text-primary)">{m.common_keys()}</h1>
-      <p class="text-sm text-(--text-secondary) mt-1">{m.keys_page_subtitle({ owners: formatNumber(owners.length), keys: formatNumber(keys.length) })}</p>
-    </div>
-  </div>
-
+<Page
+  title={m.common_keys()}
+  subtitle={loading || loadError ? undefined : m.keys_page_subtitle({ owners: formatNumber(owners.length), keys: formatNumber(keys.length) })}
+>
   <UsersManagement
     {owners}
     {keys}
-    {dashboardData}
-    onUserUpdate={handleUserUpdate}
-    onKeyCreate={handleKeyCreate}
+    {loading}
+    error={loadError}
+    onretry={() => void loadAll()}
+    onRename={renameOwner}
+    onKeysChanged={() => void reread(reloadKeys)}
     onKeyRevoke={handleKeyRevoke}
-    onKeyUpdate={handleKeyCreate}
     onKeyRotate={handleKeyRotate}
   />
-</div>
+</Page>
 
 <RevealKeyModal
   open={!!rotated}

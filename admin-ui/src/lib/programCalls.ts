@@ -50,13 +50,35 @@ export function programSource(call: McpCallShape): string | null {
   return typeof args?.code === 'string' ? args.code : null;
 }
 
-/** The time window that holds the rows of a program's calls, from the program's
- *  own row: a row is stamped near the start or the end of its call, by whichever
- *  gateway served it, so the program's length counts on both sides. */
-export function programWindow(row: { timestamp: string; latency_total_ms?: number | null }): { start: string; end: string } {
-  const at = new Date(row.timestamp).getTime();
-  const around = (row.latency_total_ms ?? 0) + 60_000;
-  return { start: new Date(at - around).toISOString(), end: new Date(at + around).toISOString() };
+interface ResultPart {
+  type?: string;
+  text?: unknown;
+  data?: unknown;
+  mimeType?: unknown;
+  resource?: { text?: unknown };
+}
+
+/** What a call answered: its text, its images (as `data:` addresses) and every
+ *  other part as it came, so that nothing of an answer is left out unsaid. */
+export function resultParts(result: unknown): { text: string; images: string[]; others: unknown[] } {
+  const r = (result ?? {}) as { content?: unknown; contents?: unknown; messages?: unknown };
+  const list = (v: unknown): ResultPart[] => (Array.isArray(v) ? v.filter((p): p is ResultPart => typeof p === 'object' && p !== null) : []);
+  const messages = list(r.messages).flatMap((msg) => {
+    const { content } = msg as { content?: unknown };
+    return Array.isArray(content) ? list(content) : list([content]);
+  });
+  const texts: string[] = [];
+  const images: string[] = [];
+  const others: unknown[] = [];
+  for (const part of [...list(r.content), ...list(r.contents), ...messages]) {
+    const text = part.text ?? part.resource?.text;
+    if (typeof text === 'string') {
+      if (text) texts.push(text);
+    } else if (part.type === 'image' && typeof part.data === 'string' && /^image\/(png|jpeg|gif|webp)$/.test(String(part.mimeType))) {
+      images.push(`data:${part.mimeType};base64,${part.data}`);
+    } else others.push(part);
+  }
+  return { text: texts.join('\n'), images, others };
 }
 
 /** Whether a call ended with an error. */

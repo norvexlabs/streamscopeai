@@ -33,7 +33,8 @@ use streamscope_core::metrics::catalog::MCP_PROGRAM_RESULTS;
 use streamscope_sandbox::program::{self, Answer, Ended, Fault, Step};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
+use streamscope_core::config::TenantId;
+use streamscope_core::ids::McpAccount;
 
 use super::left_row::{Stop, Why};
 use super::tool_search::{Found, Missing, Server, signature};
@@ -79,7 +80,7 @@ struct Capacity {
     count: usize,
     threads: Arc<Semaphore>,
     /// Those with a program now. A person's own is dropped with their last one.
-    people: Mutex<HashMap<(Uuid, Uuid), Weak<Person>>>,
+    people: Mutex<HashMap<(TenantId, McpAccount), Weak<Person>>>,
 }
 
 struct Person {
@@ -111,7 +112,7 @@ impl Capacity {
         })
     }
 
-    fn person(&self, id: (Uuid, Uuid)) -> Arc<Person> {
+    fn person(&self, id: (TenantId, McpAccount)) -> Arc<Person> {
         let mut people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(person) = people.get(&id).and_then(Weak::upgrade) {
             return person;
@@ -127,7 +128,7 @@ impl Capacity {
     }
 
     /// A place, or what the model is told when none came free in time.
-    async fn place(&self, id: (Uuid, Uuid), wait: Duration) -> Result<Place, String> {
+    async fn place(&self, id: (TenantId, McpAccount), wait: Duration) -> Result<Place, String> {
         let person = self.person(id);
         let until = tokio::time::Instant::now() + wait;
         // The person's own first: while they wait for it they hold no place of the gateway's.
@@ -346,7 +347,7 @@ enum End {
 /// `tools` lists what it may call, once it has a place; `call` makes one call, by the name `call`
 /// takes, and gives the answer's JSON or why there is none.
 pub(super) async fn run<F>(
-    person: (Uuid, Uuid),
+    person: (TenantId, McpAccount),
     source: String,
     tools: impl Future<Output = Tools>,
     call: impl Fn(String, Map<String, Value>) -> F,

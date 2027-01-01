@@ -29,6 +29,9 @@
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
   import TextArea from '#lib/components/forms/TextArea.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -99,6 +102,7 @@
   let bkRetention = $state(30);
   let bkSchedule = $state('');
   let savingBackup = $state(false);
+  let backupError = $state('');
 
   // Network edit form. Seeded from the stored override when there is one, else
   // from what the interface is actually doing — so "edit" starts from the truth
@@ -113,6 +117,7 @@
   let netDns = $state('');
   let netRevertSecs = $state(90);
   let savingNetwork = $state(false);
+  let networkError = $state('');
   // Local mirror of the daemon's countdown so the panel ticks without polling
   // every second; it re-reads the real state when it reaches zero.
   let netCountdown = $state(0);
@@ -120,27 +125,29 @@
   let netPending = $derived(network?.pending ?? null);
 
   // Each part of the rest of the page is numbered when its read starts, and
-  // m.appliance_check_now() when it answers: the latest stays, part by part, and a slow
+  // again when it answers: the latest stays, part by part, and a slow
   // part (the offer) never holds the others back.
   let restIssued = 0;
   const restApplied = { updates: 0, backupCfg: 0, backupStatus: 0, network: 0 };
   function landed(part: keyof typeof restApplied, n: number): boolean {
     if (torndown || n < restApplied[part]) return false;
     restApplied[part] = n;
+    unread[part] = '';
     return true;
   }
 
-  // `quiet` suppresses the error toast for reloads the operator did not ask for
-  // (the countdown's own refresh) — a failing poll would otherwise raise a toast
-  // per second.
-  async function loadNetwork(quiet = false) {
+  // Why the latest read of a part failed, said in the part's own place: what was
+  // read before stays on screen under it, and a part never read shows no values.
+  const unread = $state<Record<keyof typeof restApplied, string>>({ updates: '', backupCfg: '', backupStatus: '', network: '' });
+  function refused(part: keyof typeof restApplied, n: number, error: unknown) {
+    if (!torndown && n >= restApplied[part]) unread[part] = extractError(error);
+  }
+
+  async function loadNetwork() {
     const n = ++restIssued;
     const { data, error } = await adminApi.GET('/api/v1/admin/global/appliance/network');
-    if (error) {
-      if (!quiet) toast.error(extractError(error));
-      return;
-    }
-    if (data && landed('network', n)) network = data;
+    if (!data) refused('network', n, error);
+    else if (landed('network', n)) network = data;
   }
 
   $effect(() => {
@@ -160,7 +167,7 @@
       // is open.
       if (netCountdown === 0 && !refreshed) {
         refreshed = true;
-        void loadNetwork(true);
+        void loadNetwork();
       }
     }, 1000);
     return () => clearInterval(id);
@@ -182,11 +189,13 @@
     netGateway6 = source?.gateway6 ?? '';
     netDns = (source ? (source.dns ?? []) : netMode === 'static' ? (live?.dns ?? []) : []).join(', ');
     netRevertSecs = 90;
+    networkError = '';
     editingNetwork = true;
   }
 
   async function saveNetwork() {
     savingNetwork = true;
+    networkError = '';
     const dns = netDns
       .split(',')
       .map((d) => d.trim())
@@ -205,7 +214,7 @@
     });
     savingNetwork = false;
     if (error) {
-      toast.error(extractError(error));
+      networkError = extractError(error);
       return;
     }
     editingNetwork = false;
@@ -268,23 +277,32 @@
   /** The rest of the page: what a job or a reboot may have changed besides the
    *  job and the status. A failed part keeps what is on screen. */
   function readRest() {
+    void readUpdates();
+    void readBackupConfig();
+    void readBackupStatus();
+    void loadNetwork();
+  }
+
+  async function readUpdates() {
     const n = ++restIssued;
-    void adminApi.GET('/api/v1/admin/global/appliance/updates').then(({ data }) => {
-      if (data && landed('updates', n)) updates = data;
-    });
-    void adminApi.GET('/api/v1/admin/global/appliance/backup/config').then(({ data }) => {
-      if (data && landed('backupCfg', n)) backupCfg = data;
-    });
-    readBackupStatus();
-    void loadNetwork(true);
+    const { data, error } = await adminApi.GET('/api/v1/admin/global/appliance/updates');
+    if (!data) refused('updates', n, error);
+    else if (landed('updates', n)) updates = data;
+  }
+
+  async function readBackupConfig() {
+    const n = ++restIssued;
+    const { data, error } = await adminApi.GET('/api/v1/admin/global/appliance/backup/config');
+    if (!data) refused('backupCfg', n, error);
+    else if (landed('backupCfg', n)) backupCfg = data;
   }
 
   /** The backup status alone: what a backup job's end changes. */
-  function readBackupStatus() {
+  async function readBackupStatus() {
     const n = ++restIssued;
-    void adminApi.GET('/api/v1/admin/global/appliance/backup/status').then(({ data }) => {
-      if (data && landed('backupStatus', n)) backupStatus = data;
-    });
+    const { data, error } = await adminApi.GET('/api/v1/admin/global/appliance/backup/status');
+    if (!data) refused('backupStatus', n, error);
+    else if (landed('backupStatus', n)) backupStatus = data;
   }
 
   // -- the one reader -------------------------------------------------------
@@ -351,7 +369,7 @@
     status: readStatus,
     job: readJobLog,
     rest: readRest,
-    backupStatus: readBackupStatus,
+    backupStatus: () => void readBackupStatus(),
     jobRunning: () => job?.state === 'running',
     notice: (n) => {
       if (n.tone === 'error') toast.error(n.text);
@@ -527,6 +545,7 @@
     bkProfile = backupCfg?.profile ?? '';
     bkRetention = backupCfg?.retention_days ?? 30;
     bkSchedule = backupCfg?.schedule ?? '';
+    backupError = '';
     editingBackup = true;
   }
 
@@ -545,12 +564,13 @@
 
   async function saveBackup() {
     savingBackup = true;
+    backupError = '';
     const { error } = await adminApi.PUT('/api/v1/admin/global/appliance/backup/config', {
       body: backupBody(),
     });
     savingBackup = false;
     if (error) {
-      toast.error(extractError(error));
+      backupError = extractError(error);
       // The operator may have locked the settings since the page loaded: show it.
       if (extractErrorCode(error) === 'appliance_operator_only') await load(true);
       return;
@@ -577,6 +597,14 @@
     );
   }
 </script>
+
+<!-- A part that was not read. While the appliance does not answer at all, the
+     notice at the top of the page says it once for every part. -->
+{#snippet unreadPart(part: keyof typeof unread, title: string, retry: () => Promise<void>)}
+  {#if unread[part] && !offline}
+    <ReadFailure {title} error={unread[part]} onretry={() => void retry()} />
+  {/if}
+{/snippet}
 
 <TabbedPage
   title={m.nav_admin_appliance()}
@@ -626,7 +654,7 @@
     {:else if active === 'management'}
       <!-- Software / update -->
       <div class="grid items-start gap-4 lg:grid-cols-2 lg:grid-rows-[auto_1fr]">
-      <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-4">
+      <section class="card p-5 space-y-4">
         <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_software()}</h2>
         <div class="text-sm space-y-1">
           <div class="flex justify-between"><span class="text-(--text-secondary)">{m.appliance_running()}</span><span class="font-mono">{status?.fallback ? m.appliance_running_fallback({ version: release(status.os) }) : release(status?.os)}</span></div>
@@ -636,11 +664,13 @@
           <div class="flex justify-between">
             <span class="text-(--text-secondary)">{m.appliance_available()}</span>
             <span class="font-mono {updates?.available ? 'text-(--accent)' : ''}">
-              {release(updates?.target ?? status?.os)}
+              {updates ? release(updates.target ?? status?.os) : '--'}
               {#if updates?.available}▲{/if}
             </span>
           </div>
         </div>
+
+        {@render unreadPart('updates', m.appliance_updates_unread(), readUpdates)}
 
         <!-- The boot's state, rendered from the status alone so that a reload,
              a second tab or the two-step restart shows it the same way. -->
@@ -697,25 +727,25 @@
           <button
             onclick={() => askUpgrade('upgrade')}
             disabled={!updates?.available || busy || upgradeWritten}
-            class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
+            class="btn-primary">
             {job?.kind === 'upgrade' && job.state === 'running' ? m.appliance_upgrading() : m.appliance_upgrade()}
           </button>
           <button
             onclick={() => askUpgrade('upgrade-restart')}
             disabled={!updates?.available || busy || upgradeWritten}
-            class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
+            class="btn-secondary">
             {m.appliance_upgrade_restart()}
           </button>
           <button
             onclick={() => void askRollback()}
             disabled={busy}
-            class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
+            class="btn-secondary">
             {m.appliance_rollback()}
           </button>
           <button
             onclick={checkUpdates}
             disabled={busy}
-            class="disabled:opacity-50 px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium">
+            class="btn-secondary">
             {m.appliance_check_now()}
           </button>
         </div>
@@ -754,7 +784,7 @@
                 <button
                   onclick={() => (confirm = 'restart')}
                   disabled={busy}
-                  class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
+                  class="btn-primary">
                   {m.appliance_restart_upgrade()}
                 </button>
               </div>
@@ -770,7 +800,7 @@
                 <button
                   onclick={() => (confirm = 'restart')}
                   disabled={busy}
-                  class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
+                  class="btn-primary">
                   {m.appliance_restart_rollback()}
                 </button>
               </div>
@@ -780,7 +810,7 @@
       </section>
 
       <!-- Network -->
-      <section class="lg:row-span-2 rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
+      <section class="lg:row-span-2 card p-5 space-y-3">
         <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_network()}</h2>
 
         {#if netPending}
@@ -789,19 +819,22 @@
             <div class="flex flex-wrap gap-2 pt-2">
               <button
                 onclick={confirmNetwork}
-                class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium">
+                class="btn-primary">
                 {m.appliance_net_keep()}
               </button>
               <button
                 onclick={revertNetwork}
-                class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium">
+                class="btn-secondary">
                 {m.appliance_net_revert()}
               </button>
             </div>
           </Callout>
         {/if}
 
-        {#if !editingNetwork}
+        {@render unreadPart('network', m.appliance_network_unread(), loadNetwork)}
+        {#if !network}
+          {#if !unread.network && !offline}<Skeleton />{/if}
+        {:else if !editingNetwork}
           <div class="text-sm space-y-1">
             <div class="flex justify-between">
               <span class="text-(--text-secondary)">{m.appliance_net_interface()}</span>
@@ -842,18 +875,18 @@
             <button
               onclick={startEditNetwork}
               disabled={!network || !!netPending}
-              class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
+              class="btn-secondary">
               {m.appliance_edit()}
             </button>
             {#if network?.override_config}
               <button
                 onclick={() => (confirm = 'network-reset')}
                 disabled={!!netPending}
-                class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
+                class="btn-secondary">
                 {m.appliance_net_reset()}
               </button>
             {/if}
-            <span class="text-[11px] text-(--text-secondary)">
+            <span class="text-xs text-(--text-secondary)">
               {m.appliance_net_dns_note()}
             </span>
           </div>
@@ -862,25 +895,25 @@
             <Callout severity="info" title={m.appliance_net_interrupt()}>
               {m.appliance_net_interrupt_body()}
             </Callout>
-            <div class="grid grid-cols-2 gap-2">
-              <label class="block text-xs text-(--text-secondary)">{m.appliance_net_addressing()}
-                <SelectInput bind:value={netMode}>
+            <div class="grid grid-cols-2 items-end gap-3">
+              <FormField label={m.appliance_net_addressing()} for="net-mode">
+                <SelectInput id="net-mode" bind:value={netMode}>
                   <option value="dhcp">{m.appliance_net_dhcp()}</option>
                   <option value="static">{m.appliance_net_static()}</option>
                 </SelectInput>
-              </label>
-              <label class="block text-xs text-(--text-secondary)">{m.appliance_net_revert_after()}
-                <NumberInput bind:value={netRevertSecs} />
-              </label>
+              </FormField>
+              <FormField label={m.appliance_net_revert_after()} for="net-revert">
+                <NumberInput id="net-revert" bind:value={netRevertSecs} />
+              </FormField>
             </div>
             {#if netMode === 'static'}
-              <div class="grid grid-cols-2 gap-2">
-                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_ip()}
-                  <TextInput bind:value={netAddress} mono placeholder="192.168.1.50/24" />
-                </label>
-                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_gateway()}
-                  <TextInput bind:value={netGateway} mono placeholder="192.168.1.1" />
-                </label>
+              <div class="grid grid-cols-2 items-end gap-3">
+                <FormField label={m.appliance_net_ip()} for="net-address">
+                  <TextInput id="net-address" bind:value={netAddress} mono placeholder="192.168.1.50/24" />
+                </FormField>
+                <FormField label={m.appliance_net_gateway()} for="net-gateway">
+                  <TextInput id="net-gateway" bind:value={netGateway} mono placeholder="192.168.1.1" />
+                </FormField>
               </div>
             {/if}
             <ToggleSetting
@@ -888,32 +921,32 @@
               description={m.appliance_net_ipv6_help()}
               bind:value={netIpv6} />
             {#if netIpv6}
-              <div class="grid grid-cols-2 gap-2">
-                <label class="block text-xs text-(--text-secondary)">{m.appliance_net_ip6()}
-                  <TextInput bind:value={netAddress6} mono placeholder="2001:db8::50/64" />
-                </label>
+              <div class="grid grid-cols-2 items-end gap-3">
+                <FormField label={m.appliance_net_ip6()} for="net-address6">
+                  <TextInput id="net-address6" bind:value={netAddress6} mono placeholder="2001:db8::50/64" />
+                </FormField>
                 {#if netAddress6.trim()}
-                  <label class="block text-xs text-(--text-secondary)">{m.appliance_net_gw6()}
+                  <FormField label={m.appliance_net_gw6()} for="net-gateway6">
                     <!-- i18n-ok: an IPv6 address -->
-                    <TextInput bind:value={netGateway6} mono placeholder="fe80::1" />
-                  </label>
+                    <TextInput id="net-gateway6" bind:value={netGateway6} mono placeholder="fe80::1" />
+                  </FormField>
                 {/if}
               </div>
             {/if}
-            <label class="block text-xs text-(--text-secondary)">
-              {m.appliance_net_dns()}
-              <TextInput bind:value={netDns} mono placeholder="192.168.1.1, 1.1.1.1" />
-            </label>
+            <FormField label={m.appliance_net_dns()} for="net-dns">
+              <TextInput id="net-dns" bind:value={netDns} mono placeholder="192.168.1.1, 1.1.1.1" />
+            </FormField>
+            <FormError message={networkError} />
             <div class="flex flex-wrap gap-2 pt-1">
               <button
                 onclick={saveNetwork}
                 disabled={savingNetwork}
-                class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">
+                class="btn-primary">
                 {savingNetwork ? m.appliance_applying() : m.appliance_apply()}
               </button>
               <button
                 onclick={() => (editingNetwork = false)}
-                class="px-3 py-1.5 text-(--text-secondary) text-xs font-medium">
+                class="btn-secondary">
                 {m.common_cancel()}
               </button>
             </div>
@@ -922,22 +955,22 @@
       </section>
 
       <!-- Power -->
-      <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
+      <section class="card p-5 space-y-3">
         <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_power()}</h2>
         <div class="flex flex-wrap items-center gap-2">
           <button
             onclick={() => (confirm = 'restart')}
             disabled={busy}
-            class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">
+            class="btn-secondary">
             {m.appliance_restart()}
           </button>
           <button
             onclick={() => (confirm = 'shutdown')}
             disabled={busy}
-            class="disabled:opacity-50 px-3 py-1.5 bg-(--bg-primary) border border-(--error) text-(--error) hover:bg-(--error) hover:text-(--error-fg) rounded-lg text-xs font-medium">
+            class="rounded-lg border border-(--error)/30 px-4 py-2 text-sm text-(--error-text) transition-colors hover:bg-(--error-bg) disabled:opacity-50">
             {m.appliance_shutdown()}
           </button>
-          <span class="text-[11px] text-(--text-secondary)">
+          <span class="text-xs text-(--text-secondary)">
             {m.appliance_power_help()}
           </span>
         </div>
@@ -945,7 +978,7 @@
       </div>
     {:else}
       <!-- Backup -->
-      <section class="rounded-xl border border-(--border) bg-(--bg-secondary) p-5 space-y-3">
+      <section class="card p-5 space-y-3">
         <h2 class="text-sm font-semibold text-(--text-primary)">{m.appliance_backup()}</h2>
         {#if backupCfg?.locked}
           <Callout severity="info" title={m.appliance_bk_locked()}>
@@ -963,7 +996,10 @@
             <RichText text={m.appliance_bk_open()} codeClass="font-mono" />
           </Callout>
         {/if}
-        {#if !editingBackup}
+        {@render unreadPart('backupCfg', m.appliance_bk_unread(), readBackupConfig)}
+        {#if !backupCfg}
+          {#if !unread.backupCfg && !offline}<Skeleton />{/if}
+        {:else if !editingBackup}
           {#if backupCfg?.keep_local}
             <Callout severity="info" title={m.appliance_bk_local()}>
               <RichText text={m.appliance_bk_local_body({ count: backupCfg.keep_local })} codeClass="font-mono" />
@@ -1002,42 +1038,45 @@
               {/if}
             {/if}
           </div>
+          {@render unreadPart('backupStatus', m.appliance_bk_status_unread(), readBackupStatus)}
           <div class="flex flex-wrap gap-2 pt-1">
-            <button onclick={startEditBackup} disabled={backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{m.appliance_edit()}</button>
-            <button onclick={() => testBackup(true)} disabled={testingBackup || busy || !backupCfg?.configured || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
-            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy || (!!backupCfg.keep_local && (backupCfg.locked || !backupCfg.open))} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{m.appliance_bk_run()}</button>
+            <button onclick={startEditBackup} disabled={backupCfg?.locked || !backupCfg?.rclone_config_set} class="btn-secondary">{m.appliance_edit()}</button>
+            <button onclick={() => testBackup(true)} disabled={testingBackup || busy || !backupCfg?.configured || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="btn-secondary">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
+            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy || (!!backupCfg.keep_local && (backupCfg.locked || !backupCfg.open))} class="btn-primary">{m.appliance_bk_run()}</button>
           </div>
         {:else}
           <div class="space-y-3">
             <Callout severity="info" title={m.appliance_bk_creds_title()}>
               <RichText text={m.appliance_bk_creds_body()} codeClass="font-mono" />
             </Callout>
-            <label class="block text-xs text-(--text-secondary)"><RichText text={m.appliance_bk_dest_label()} codeClass="font-mono" />
-              <TextInput bind:value={bkDest} disabled={!backupCfg?.open} mono placeholder="backup:streamscope-backups/prod" />
-            </label>
-            <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_recipients()}
+            <FormField label={m.appliance_bk_destination()} for="bk-destination">
+              {#snippet help()}<code class="font-mono">remote:bucket/path</code>{/snippet}
+              <TextInput id="bk-destination" bind:value={bkDest} disabled={!backupCfg?.open} mono placeholder="backup:streamscope-backups/prod" />
+            </FormField>
+            <FormField label={m.appliance_bk_recipients()} for="bk-recipients">
               <!-- i18n-ok: the start of an age key -->
-              <TextArea bind:value={bkRecipients} disabled={!backupCfg?.open} rows={2} placeholder="age1…" />
-            </label>
-            <div class="grid grid-cols-3 gap-2">
-              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_profile()}
-                <SelectInput bind:value={bkProfile}>
+              <TextArea id="bk-recipients" bind:value={bkRecipients} disabled={!backupCfg?.open} rows={2} placeholder="age1…" />
+            </FormField>
+            <div class="grid grid-cols-3 items-end gap-3">
+              <FormField label={m.appliance_bk_profile()} for="bk-profile">
+                <SelectInput id="bk-profile" bind:value={bkProfile}>
                   {#each backupCfg?.profiles ?? [] as p, i (i)}
                     <option value={p}>{p}</option>
                   {/each}
                 </SelectInput>
-              </label>
-              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_retention()}
-                <NumberInput bind:value={bkRetention} disabled={!backupCfg?.open} />
-              </label>
-              <label class="block text-xs text-(--text-secondary)">{m.appliance_bk_schedule_label()}
-                <TextInput bind:value={bkSchedule} mono placeholder="*-*-* 03:00:00" />
-              </label>
+              </FormField>
+              <FormField label={m.appliance_bk_retention()} for="bk-retention">
+                <NumberInput id="bk-retention" bind:value={bkRetention} disabled={!backupCfg?.open} />
+              </FormField>
+              <FormField label={m.appliance_bk_schedule_label()} for="bk-schedule">
+                <TextInput id="bk-schedule" bind:value={bkSchedule} mono placeholder="*-*-* 03:00:00" />
+              </FormField>
             </div>
+            <FormError message={backupError} />
             <div class="flex flex-wrap gap-2 pt-1">
-              <button onclick={saveBackup} disabled={savingBackup || bkRecipientsMissing || backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">{savingBackup ? m.common_saving() : m.common_save()}</button>
-              <button onclick={() => testBackup()} disabled={testingBackup || bkRecipientsMissing || busy || backupCfg?.locked || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
-              <button onclick={() => (editingBackup = false)} class="px-3 py-1.5 text-(--text-secondary) text-xs font-medium">{m.common_cancel()}</button>
+              <button onclick={saveBackup} disabled={savingBackup || bkRecipientsMissing || backupCfg?.locked || !backupCfg?.rclone_config_set} class="btn-primary">{savingBackup ? m.common_saving() : m.common_save()}</button>
+              <button onclick={() => testBackup()} disabled={testingBackup || bkRecipientsMissing || busy || backupCfg?.locked || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="btn-secondary">{testingBackup ? m.appliance_bk_testing() : m.appliance_bk_test()}</button>
+              <button onclick={() => (editingBackup = false)} class="btn-secondary">{m.common_cancel()}</button>
             </div>
           </div>
         {/if}

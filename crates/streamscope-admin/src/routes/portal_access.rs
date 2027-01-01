@@ -17,7 +17,8 @@ use super::portal_auth::PortalUser;
 use super::portal_manager::{MemberOf, require_workspace_member};
 use super::provision::ClientAccessQuery;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, client_access_profiles as client_access};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use streamscope_core::ids::{UserId, WorkspaceId};
 use crate::limits::{EffectiveLimitStack, StackViewer, effective_stack};
 
 /// The most models one provider is named with.
@@ -155,7 +156,7 @@ async fn clients(conn: &mut Scoped, offered: &std::collections::BTreeSet<String>
     Ok(split(rows.into_iter().map(item).collect(), names))
 }
 
-async fn load(conn: &mut Scoped, tenant_id: Uuid, user: &PortalUser, member: MemberOf) -> Result<PortalAccess, ApiError> {
+async fn load(conn: &mut Scoped, tenant_id: TenantId, user: &PortalUser, member: MemberOf) -> Result<PortalAccess, ApiError> {
     let workspace_id = member.workspace_id();
     let (workspace_name, role): (String, String) = sqlx::query_as(
         "SELECT w.name, m.role FROM workspaces w JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = $2 WHERE w.id = $1",
@@ -185,7 +186,7 @@ async fn load(conn: &mut Scoped, tenant_id: Uuid, user: &PortalUser, member: Mem
             own_profiles_shown: settings.local_profiles && settings.own_profiles_shown,
         },
         personal_keys: !settings.no_personal_keys,
-        limits: effective_stack(conn, tenant_id, workspace_id, user.user_id, StackViewer::for_member_role(&role)).await.map_err(failed)?,
+        limits: effective_stack(conn, tenant_id, WorkspaceId::new(workspace_id), UserId::new(user.user_id), StackViewer::for_member_role(&role)).await.map_err(failed)?,
     })
 }
 
@@ -210,7 +211,7 @@ pub async fn my_access(
     Query(q): Query<ClientAccessQuery>,
 ) -> Result<Json<PortalAccess>, ApiError> {
     let member = require_workspace_member(db.conn(), &user, q.workspace_id).await?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     Ok(Json(load(db.conn(), tenant_id, &user, member).await?))
 }
 

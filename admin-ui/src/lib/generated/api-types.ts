@@ -296,15 +296,19 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/analytics/apps": {
+    "/api/v1/admin/agent/models": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** GET /analytics/apps — returns the merged registry of known + custom AI clients. */
-        get: operations["list_apps"];
+        /**
+         * Whether the agent key is provisioned, plus one option per alias the agent
+         *     can target — the list to choose the LLM of an expert profile from (the
+         *     default LLM is the Default profile's `model`, overridable per profile and per expert).
+         */
+        get: operations["get_agent_models"];
         put?: never;
         post?: never;
         delete?: never;
@@ -585,6 +589,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_apps"];
+        put?: never;
+        post: operations["create_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/apps/actions/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bring every shipped app back as it was shipped: a deleted one returns, a
+         *     changed one loses its changes. The administrator's own apps stay.
+         */
+        post: operations["reset_apps"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_app"];
+        options?: never;
+        head?: never;
+        patch: operations["update_app"];
+        trace?: never;
+    };
     "/api/v1/admin/audit": {
         parameters: {
             query?: never;
@@ -593,6 +649,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["list_audit_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/audit/filter-options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["audit_filter_options"];
         put?: never;
         post?: never;
         delete?: never;
@@ -949,12 +1021,12 @@ export interface paths {
             cookie?: never;
         };
         get: operations["admin_get_client_profile"];
-        put: operations["admin_update_client_profile"];
+        put?: never;
         post?: never;
         delete: operations["admin_delete_client_profile"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["admin_update_client_profile"];
         trace?: never;
     };
     "/api/v1/admin/client-profiles/{id}/actions/reset": {
@@ -1200,12 +1272,12 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_provider"];
-        put: operations["update_provider"];
+        put?: never;
         post?: never;
         delete: operations["delete_provider"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_provider"];
         trace?: never;
     };
     "/api/v1/admin/downstream-providers/{id}/routes": {
@@ -1266,6 +1338,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["flush_route_cache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/downstream-routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_all_routes"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1373,21 +1461,16 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/experts/agent-models": {
+    "/api/v1/admin/experts/actions/restore-supplied": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Whether the agent key is provisioned, plus one option per alias the agent
-         *     can target — the list to choose the LLM of an expert profile from (the
-         *     default LLM is the Default profile's `model`, overridable per profile and per expert).
-         */
-        get: operations["get_agent_models"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["restore_supplied_experts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1628,6 +1711,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["test_destination"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/gateways/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["gateways_summary"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2689,7 +2788,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/mcp/upstreams/{id}/connections": {
+    "/api/v1/admin/mcp/upstream-servers/{id}/connections": {
         parameters: {
             query?: never;
             header?: never;
@@ -2705,7 +2804,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/mcp/upstreams/{id}/connections/{user_id}": {
+    "/api/v1/admin/mcp/upstream-servers/{id}/connections/{user_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -2785,6 +2884,22 @@ export interface paths {
         patch: operations["update_mcp_virtual_server"];
         trace?: never;
     };
+    "/api/v1/admin/mcp/virtual-servers/{id}/actions/reorder-routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["reorder_mcp_virtual_routes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/models": {
         parameters: {
             query?: never;
@@ -2831,6 +2946,70 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_model"];
+        trace?: never;
+    };
+    "/api/v1/admin/notification-channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_channels"];
+        put?: never;
+        post: operations["create_channel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/notification-channels/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_channel"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_channel"];
+        options?: never;
+        head?: never;
+        patch: operations["update_channel"];
+        trace?: never;
+    };
+    "/api/v1/admin/notification-channels/{id}/actions/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["rotate_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/notification-channels/{id}/actions/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_channel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/notifications": {
@@ -2927,6 +3106,43 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_people"];
+        put?: never;
+        /**
+         * Add a person. One who has the other account already keeps it, with its
+         *     password unless a new one is given.
+         */
+        post: operations["create_person"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/people/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Save a person: address, name, password and both accounts, all or nothing. */
+        patch: operations["update_person"];
         trace?: never;
     };
     "/api/v1/admin/portal-audit": {
@@ -3077,7 +3293,7 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Replace the sections sent — the clients offered, the destination lists, the
+         * Change what is sent — the clients offered, the destination lists, the
          *     network presets, the sandbox settings, the hidden portal pages, whether the
          *     portal shows expert alerts — and leave the others as they are.
          */
@@ -3131,13 +3347,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["get_profile_expert_membership"];
-        put: operations["update_profile_expert_membership"];
+        get: operations["get_expert_profile_content"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_expert_profile_content"];
         trace?: never;
     };
     "/api/v1/admin/profiles/{id}/export": {
@@ -3218,6 +3434,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/profiles/{id}/transform": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_transform_profile_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["update_transform_profile_content"];
+        trace?: never;
+    };
     "/api/v1/admin/prompt-ids": {
         parameters: {
             query?: never;
@@ -3284,38 +3516,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_qos_class"];
-        trace?: never;
-    };
-    "/api/v1/admin/qos-classes/{id}/actions/set-default": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["set_default_qos_class"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/qos-classes/{id}/actions/set-mint-default": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["set_mint_default_qos_class"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/resource-ids": {
@@ -3456,6 +3656,27 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patch_server"];
+        trace?: never;
+    };
+    "/api/v1/admin/servers/{id}/actions/apply-sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply what a reviewer accepted of a model sync, in one transaction. The
+         *     server is asked again, and the values stored are the ones it answers now:
+         *     they are the provider's, so a later sync keeps them up to date.
+         */
+        post: operations["apply_sync_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/servers/{id}/actions/probe-engine": {
@@ -3711,7 +3932,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/service-accounts/{id}/actions/rotate-agent-key": {
+    "/api/v1/admin/service-accounts/{id}/actions/rotate-key": {
         parameters: {
             query?: never;
             header?: never;
@@ -3720,23 +3941,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post: operations["rotate_agent_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/service-accounts/{id}/actions/rotate-inline-ai-key": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["rotate_inline_ai_key"];
+        post: operations["rotate_builtin_key"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3753,22 +3958,6 @@ export interface paths {
         get: operations["list_service_account_keys"];
         put?: never;
         post: operations["mint_service_account_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/service-accounts/{id}/keys/{key_id}/actions/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["revoke_service_account_key"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3799,6 +3988,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["list_session_answers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/session-answers/by-expert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["summarize_answers_by_expert"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4086,6 +4291,54 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_web_settings"];
+        trace?: never;
+    };
+    "/api/v1/admin/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_setup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/setup/actions/choose-model": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["choose_setup_model"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/setup/actions/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["finish_setup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/skill-blocks": {
@@ -4465,19 +4718,14 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/tool-rule-detectors": {
+    "/api/v1/admin/tool-rule-choices": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * The closed set of detectors this build implements — the options the rule
-         *     editor offers for a `detector` condition. Server-owned, so a detector added
-         *     to the engine reaches the editor with no frontend change.
-         */
-        get: operations["list_tool_rule_detectors"];
+        get: operations["tool_rule_choices"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4550,6 +4798,27 @@ export interface paths {
         patch: operations["update_tool_rule"];
         trace?: never;
     };
+    "/api/v1/admin/tool-rules/{id}/actions/customize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gives a Layered profile its own copy of a Default rule, which then stands in
+         *     for the original in that profile alone. The copy is taken here, whole, and
+         *     runs where the original did. Deleting it brings the original back.
+         */
+        post: operations["customize_tool_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/traces/{request_id}": {
         parameters: {
             query?: never;
@@ -4576,6 +4845,22 @@ export interface paths {
         get: operations["list_programs"];
         put?: never;
         post: operations["create_program"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/transforms/programs/actions/restore-supplied": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["restore_supplied_programs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4939,6 +5224,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/workspaces/{id}/grantable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_grantable"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/workspaces/{id}/limits": {
         parameters: {
             query?: never;
@@ -4952,23 +5253,7 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/workspaces/{id}/loop-guard": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_loop_guard"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch: operations["update_loop_guard"];
+        patch: operations["update_limits"];
         trace?: never;
     };
     "/api/v1/admin/workspaces/{id}/mcp-servers": {
@@ -5001,26 +5286,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_mcp_server"];
-        trace?: never;
-    };
-    "/api/v1/admin/workspaces/{id}/member-defaults": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_member_defaults"];
-        /**
-         * Replace the workspace's default member limit. Its own sub-resource so a
-         *     client writing the pool with today's shape can never clear it.
-         */
-        put: operations["put_member_defaults"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/workspaces/{id}/members": {
@@ -5130,22 +5395,6 @@ export interface paths {
         put: operations["put_rate_limit_override"];
         post?: never;
         delete: operations["delete_rate_limit_override"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/workspaces/{id}/rate-limits": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_rate_limits"];
-        put: operations["put_rate_limits"];
-        post?: never;
-        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6674,70 +6923,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/portal/workspaces/{id}/automation-accounts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["portal_list_automation_accounts"];
-        put?: never;
-        post: operations["portal_create_automation_account"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/workspaces/{id}/automation-accounts/{said}/actions/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["portal_revoke_automation_account"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/workspaces/{id}/automation-accounts/{said}/keys": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["portal_list_automation_keys"];
-        put?: never;
-        post: operations["portal_mint_automation_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/workspaces/{id}/automation-accounts/{said}/keys/{key_id}/actions/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["portal_revoke_automation_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/portal/workspaces/{id}/limits": {
         parameters: {
             query?: never;
@@ -6802,6 +6987,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["portal_manager_update_member_key"];
+        trace?: never;
+    };
     "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/actions/revoke": {
         parameters: {
             query?: never;
@@ -6812,22 +7013,6 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["portal_manager_revoke_member_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/workspaces/{id}/members/{uid}/keys/{key_id}/budget": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put: operations["portal_manager_set_member_key_budget"];
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6866,6 +7051,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/workspaces/{id}/service-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["portal_list_service_accounts"];
+        put?: never;
+        post: operations["portal_create_service_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/workspaces/{id}/service-accounts/{said}/actions/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["portal_revoke_service_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/workspaces/{id}/service-accounts/{said}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["portal_list_automation_keys"];
+        put?: never;
+        post: operations["portal_mint_automation_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/workspaces/{id}/service-accounts/{said}/keys/{key_id}/actions/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["portal_revoke_automation_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/workspaces/{id}/stats": {
         parameters: {
             query?: never;
@@ -6893,6 +7142,22 @@ export interface paths {
         get: operations["get_tenant_auth_info"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/edge/a2a-owner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["owner_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6991,6 +7256,8 @@ export interface components {
             agent_card: Record<string, never>;
             agent_url: string;
             auth_mode: string;
+            /** @description What the cached card says of the agent, read out of `agent_card`. */
+            card: components["schemas"]["A2aCardFacts"];
             /** Format: date-time */
             card_fetched_at?: string | null;
             card_url: string;
@@ -7002,10 +7269,33 @@ export interface components {
             has_credential: boolean;
             /** Format: uuid */
             id: string;
+            /**
+             * @description Where clients call the agent through the gateway; `null` while no public
+             *     URL of the gateway is set.
+             */
+            mount_url?: string | null;
             name: string;
+            /**
+             * @description Where clients read the agent's card through the gateway; `null` as
+             *     `mount_url`.
+             */
+            public_card_url?: string | null;
             slug: string;
             /** Format: date-time */
             updated_at: string;
+            usage?: components["schemas"]["A2aAgentUsage"] | null;
+        };
+        /** @description An agent's calls over a window. An agent nobody called has zeros. */
+        A2aAgentUsage: {
+            /** Format: int64 */
+            calls: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
+            /** Format: int64 */
+            errors: number;
+            /** Format: date-time */
+            last_used?: string | null;
+            /** Format: double */
+            p95_latency_ms?: number | null;
         };
         /** @description One artifact an A2A agent produced, projected into canonical blocks. */
         A2aArtifactView: {
@@ -7130,6 +7420,21 @@ export interface components {
             /** Format: double */
             p95_latency_ms?: number | null;
         };
+        /** @description The parts of an agent's card a person reads. */
+        A2aCardFacts: {
+            /** @description The A2A version of its JSON-RPC interface. */
+            protocol_version?: string | null;
+            skills: components["schemas"]["A2aCardSkill"][];
+            streaming: boolean;
+            /** @description The agent's own version. */
+            version?: string | null;
+        };
+        A2aCardSkill: {
+            description?: string | null;
+            /** @description The skill's name, else its id. */
+            name: string;
+            tags: string[];
+        };
         A2aDashboardPanel: {
             items: components["schemas"]["A2aBreakdownItem"][];
             /**
@@ -7190,6 +7495,12 @@ export interface components {
             tasks: number;
             /** Format: int64 */
             unique_users: number;
+        };
+        A2aGatewayCounts: {
+            /** Format: int64 */
+            agents: number;
+            /** Format: int64 */
+            enabled: number;
         };
         /** @description One policy rule that fired on an agent call, and where. */
         A2aPolicyFinding: {
@@ -7256,6 +7567,11 @@ export interface components {
             password: string;
         };
         AcceptInviteResponse: {
+            /**
+             * Format: int64
+             * @description How long the session lasts, in seconds: the life of its cookie.
+             */
+            expires_in: number;
             tenant_slug: string;
             token: string;
             user: components["schemas"]["AdminAccountResponse"];
@@ -7509,6 +7825,20 @@ export interface components {
          */
         AccessRequestStatus: "open" | "approved" | "declined" | "withdrawn";
         /**
+         * @description How many rules of a profile block, ask the user or rewrite: what it records
+         *     while it observes and applies once it blocks. A rule that is off, one that
+         *     only classifies and one that substitutes a web tool are not counted: they do
+         *     the same in both modes.
+         */
+        ActingRules: {
+            /** Format: int64 */
+            ask: number;
+            /** Format: int64 */
+            block: number;
+            /** Format: int64 */
+            rewrite: number;
+        };
+        /**
          * @description What a side-effecting action did, reported in [`ActionResponse::impact`].
          *     One type for every action, so the spec states the shape; an action sets
          *     only the fields it reports and the rest are absent from the body.
@@ -7566,11 +7896,6 @@ export interface components {
              */
             overrides_removed?: number | null;
             /**
-             * Format: uuid
-             * @description Suggestion approval: the transform program it installed.
-             */
-            program_id?: string | null;
-            /**
              * Format: int64
              * @description QoS class delete: route targets moved to the replacement class.
              */
@@ -7582,6 +7907,13 @@ export interface components {
             routes_uncached?: number | null;
             /** @description Refresh of the identity provider's keys: the signing keys it publishes. */
             signing_keys?: number | null;
+            /**
+             * @description Default transform or expert profile set: what starts for the workspaces
+             *     that follow the Default, by name.
+             */
+            started?: string[] | null;
+            /** @description Default transform or expert profile set: what stops for them. */
+            stopped?: string[] | null;
             tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             /**
              * Format: int64
@@ -7685,6 +8017,12 @@ export interface components {
             finding?: components["schemas"]["Signal"] | null;
             /** @description The beginning of its first message; none for a session of calls alone. */
             first_user_prompt?: string | null;
+            /**
+             * Format: uuid
+             * @description The nearest session above it that is among these too: one it works for, as a
+             *     sub-agent or as what a sub-agent went on in after a compaction.
+             */
+            parent_session_id?: string | null;
             /** Format: uuid */
             session_id: string;
         };
@@ -7737,7 +8075,7 @@ export interface components {
             virtual_server_id: string;
         };
         AddMemberRequest: {
-            role?: string;
+            role?: components["schemas"]["MemberRole"];
             /** Format: uuid */
             user_id: string;
         };
@@ -7871,11 +8209,12 @@ export interface components {
             auth_mode?: string | null;
             /**
              * @description Who fills each input the remote declares: input id → `admin` | `user`
-             *     | `client`. Every declared input needs one.
+             *     | `client`. Every declared input needs one. Absent: the entry's
+             *     `default_fillers`.
              */
             fillers?: {
                 [key: string]: components["schemas"]["Filler"];
-            };
+            } | null;
             /** @description Values of the NON-secret admin-filled inputs: input id → value. */
             inputs?: {
                 [key: string]: string;
@@ -7930,7 +8269,8 @@ export interface components {
             /** Format: int64 */
             interval_secs: number;
             last_cycle_at?: string | null;
-            model: string;
+            /** @description The experts' default LLM; `null`: none is chosen, and they wait. */
+            model: string | null;
             /** Format: int64 */
             prompt_tokens: number;
             /** Format: int64 */
@@ -7988,12 +8328,16 @@ export interface components {
         };
         AgentStatusResponse: {
             enabled: boolean;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description The experts at least one profile runs.
+             */
             expert_count: number;
             /** Format: int64 */
             interval_secs: number;
             last_cycle_at?: string | null;
-            model: string;
+            /** @description The default LLM of the experts; none until one is chosen. */
+            model?: string | null;
         };
         /**
          * @description Sessions one expert found something in once they were over, each counted once,
@@ -8026,7 +8370,7 @@ export interface components {
         AnalysisStartResponse: {
             /**
              * Format: date-time
-             * @description How far the profile's enabled experts have analyzed: the oldest of their
+             * @description How far the profile's experts have analyzed: the oldest of their
              *     cursors. `null` while any of them has no position yet.
              */
             analyzed_through?: string | null;
@@ -8037,7 +8381,7 @@ export interface components {
              */
             furthest_through?: string | null;
             /**
-             * @description False when a restart would move nothing: the profile runs no enabled
+             * @description False when a restart would move nothing: the profile runs no
              *     expert that reads sessions, or no workspace uses it.
              */
             restartable: boolean;
@@ -8125,7 +8469,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "expert_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists" | "personal_keys_need_enforce" | "no_personal_keys" | "personal_keys_allowed" | "access_request_key_collected" | "access_request_above_pool";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "notification_channel_not_found" | "notification_channel_name_taken" | "notification_channel_limit" | "notification_send_failed" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "expert_in_use" | "transform_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists" | "personal_keys_need_enforce" | "no_personal_keys" | "personal_keys_allowed" | "access_request_key_collected" | "access_request_above_pool" | "app_not_found" | "app_id_taken" | "app_pattern_taken";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -8135,18 +8479,21 @@ export interface components {
          * @enum {string}
          */
         ApiVersion: "chat_completions" | "responses" | "anthropic_messages" | "google_gemini";
-        /** @description Metadata for a known AI coding client. */
+        /** @description A client application the gateway recognises. */
         AppInfo: {
-            /** @description Whether this entry is built-in (true) or user-defined (false). */
+            /**
+             * @description Shipped with the product and not changed (true), or the administrator's
+             *     own (false).
+             */
             builtin?: boolean;
             description?: string;
             id: string;
             name?: string;
             /**
              * @description Substrings of the opening of the system prompt (case-insensitive), tried
-             *     only when no header named the app. Each is at least
-             *     `MIN_PROMPT_PATTERN_CHARS` characters: it is tried against every
-             *     unclassified request, so a short one would claim other clients' traffic.
+             *     only when no header named the app. Each is at least 12 characters: it is
+             *     tried against every request no header named, so a short one would claim
+             *     other clients' traffic.
              */
             prompt_patterns?: string[];
             /** @description Referer domain substrings used for detection (case-insensitive). */
@@ -8490,6 +8837,26 @@ export interface components {
             left_by_rollback?: boolean;
             target: components["schemas"]["HostVersion"];
         };
+        /** @description What the reviewer of a model sync accepted. */
+        ApplySyncRequest: {
+            /** @description Models to add, by the name the server gives them. */
+            add?: string[];
+            /** @description Models to delete, by id. */
+            remove?: string[];
+        };
+        ApplySyncResponse: {
+            /** Format: int32 */
+            added: number;
+            /** @description The routes the deleted models leave without a target. */
+            impact: components["schemas"]["ActionImpact"];
+            /** Format: int32 */
+            models_removed: number;
+            /**
+             * @description Asked for but no longer so: the server does not offer the model to add
+             *     any more, or offers again the one to delete. Nothing was done for them.
+             */
+            no_longer_so: string[];
+        };
         /** @description One skill or one local MCP server to approve. */
         Approval: {
             /** @description Left out: as the profile has it now, and not installed when it is new. */
@@ -8676,7 +9043,7 @@ export interface components {
         AttentionBudget: {
             /**
              * Format: int64
-             * @description Scopes between 80% and 100% of cap (approaching the ceiling).
+             * @description Scopes between the organisation's alert level and 100% of cap (approaching the ceiling).
              */
             approaching: number;
             /**
@@ -8782,6 +9149,8 @@ export interface components {
              *     period and the workspace filter.
              */
             keys_of_left_makers: number;
+            /** @description The administrator has yet to end the setup (`GET /setup`). */
+            setup_open: boolean;
             /**
              * Format: date-time
              * @description The activity window the counts cover, as resolved from the request.
@@ -9179,6 +9548,32 @@ export interface components {
             /** Format: uuid */
             virtual_server_id?: string | null;
             web_query?: string | null;
+        };
+        /**
+         * @description What an administrator may pick from in the filters of the requests, the tool
+         *     calls and the sessions: configuration only, never a scan of the traffic.
+         */
+        AuditFilterOptions: {
+            /** @description A2A agents by slug (the filter's key). */
+            a2a_agents: components["schemas"]["FilterOption"][];
+            /** @description Apps by `app_id` (the key an audit row records). */
+            apps: components["schemas"]["FilterOption"][];
+            /**
+             * @description The organisation's guardrail detectors by id. The check for personal
+             *     information is none of them: its key is `pii`.
+             */
+            detectors: components["schemas"]["FilterOption"][];
+            /**
+             * @description The experts that ask a question, by id: those a session's answers can be
+             *     filtered by.
+             */
+            experts: components["schemas"]["FilterOption"][];
+            /** @description Upstream MCP servers by id. */
+            mcp_upstream_servers: components["schemas"]["FilterOption"][];
+            /** @description Virtual MCP servers by id. */
+            mcp_virtual_servers: components["schemas"]["FilterOption"][];
+            /** @description QoS classes by id, to name the class an audit row records. */
+            qos_classes: components["schemas"]["FilterOption"][];
         };
         /**
          * @description The kinds of audit row. `llm` (the default) is a model request, `decision`
@@ -10371,18 +10766,6 @@ export interface components {
             running: boolean;
         };
         BatchCreateModelsRequest: {
-            /**
-             * @description True when these values were read from the provider's own discovery (the
-             *     sync-review apply), false when an operator typed them (the default).
-             *
-             *     It decides whether the inheritable fields are **pinned**: a value the
-             *     operator supplied is theirs and must survive every later refresh, while a
-             *     discovered one must keep tracking the provider. Both meanings arrive on
-             *     this one endpoint, and they are indistinguishable from the payload alone.
-             *     The default is the safe direction — an unmarked caller pins, which
-             *     preserves a value rather than silently overwriting it later.
-             */
-            from_discovery?: boolean;
             models: components["schemas"]["CreateModelRequest"][];
         };
         BatchCreateRoutesRequest: {
@@ -10602,6 +10985,18 @@ export interface components {
          * @enum {string}
          */
         BreakdownSort: "requests" | "cost";
+        /**
+         * @description What a budget does when it is spent. Applies to a scope's daily and monthly
+         *     budgets together. Every writer goes through this type, so the TEXT columns
+         *     hold these two spellings only.
+         * @enum {string}
+         */
+        BudgetMode: "enforce" | "alert_only";
+        /**
+         * @description A service account the gateway makes and keeps for itself.
+         * @enum {string}
+         */
+        BuiltinAccount: "agent" | "inline";
         BulkUpdateModelsRequest: {
             enabled: boolean;
             /** @description If provided, only update these model IDs (overrides server_id). */
@@ -10742,21 +11137,24 @@ export interface components {
          *     "ttl"?: "5m" | "1h"}`.
          */
         CacheControl: unknown;
+        /**
+         * @description What a cache preset does on the hot path.
+         * @enum {string}
+         */
+        CacheMode: "exact" | "semantic" | "observe";
         CachePreset: {
             /** Format: date-time */
             created_at: string;
             /** Format: uuid */
             id: string;
-            /** @description `exact` | `semantic` | `observe`. */
-            mode: string;
+            mode: components["schemas"]["CacheMode"];
             name: string;
             /**
              * Format: int64
              * @description How many aliases reference this preset. Drives the delete-impact warning.
              */
             route_count: number;
-            /** @description `workspace` | `user` | `tenant`. */
-            share_scope: string;
+            share_scope: components["schemas"]["CacheShareScope"];
             /**
              * Format: float
              * @description Cosine-similarity floor for a semantic hit. Ignored in the other modes.
@@ -10799,6 +11197,11 @@ export interface components {
              */
             would_avoid: number;
         };
+        /** @description The numbers a save accepts. */
+        CacheSettingRanges: {
+            embedding_timeout_ms: components["schemas"]["NumberRange"];
+            max_entry_kb: components["schemas"]["NumberRange"];
+        };
         /**
          * @description Tenant-wide response-cache settings — typed projection of the
          *     `system_settings.cache` key. Lives on `TenantConfig.cache`.
@@ -10840,6 +11243,47 @@ export interface components {
              */
             max_entry_kb?: number;
         };
+        /** @description The tenant's response-cache settings, with what each number may be. */
+        CacheSettingsResponse: {
+            /**
+             * @description Alias the gateway calls to turn a prompt into a vector, for `semantic`
+             *     mode. It is an ordinary embeddings alias from the tenant's own catalog,
+             *     so no separate credential exists — the tenant's routing resolves it like
+             *     any other model.
+             *
+             *     Unset means semantic matching is unavailable: a `semantic` preset still
+             *     serves exact hits, and each request says so on its audit row rather than
+             *     quietly behaving as `exact`.
+             */
+            embedding_alias?: string | null;
+            /**
+             * Format: int32
+             * @description Hard ceiling on the embedding round-trip. Exceeding it abandons the
+             *     semantic lookup and takes the miss — a cache is an optimization, so it
+             *     must never become the slowest part of a request.
+             */
+            embedding_timeout_ms?: number;
+            /**
+             * @description Tenant-wide master switch. `false` makes every alias behave as uncached
+             *     regardless of the preset it references — the one-flip incident lever, so
+             *     an admin never has to edit N presets to stop serving cached answers.
+             */
+            enabled?: boolean;
+            /**
+             * Format: int32
+             * @description Largest single response the tenant will cache, in KB. A response over
+             *     this is served normally and left uncached, with an audit marker — big
+             *     answers would evict many small ones for one rare reuse.
+             */
+            max_entry_kb?: number;
+        } & {
+            ranges: components["schemas"]["CacheSettingRanges"];
+        };
+        /**
+         * @description How widely a computed response may be reused.
+         * @enum {string}
+         */
+        CacheShareScope: "user" | "workspace" | "tenant";
         /** @description One reason a cache step did not run, and how often. */
         CacheSkipStat: {
             /** Format: int64 */
@@ -10858,6 +11302,11 @@ export interface components {
         };
         CallbackResponse: {
             email: string;
+            /**
+             * Format: int64
+             * @description How long the session lasts, in seconds: the life of its cookie.
+             */
+            expires_in: number;
             /** @description The provider's ID token, for use as `id_token_hint` at logout. */
             id_token: string;
             /** @description `admin` or `portal`. */
@@ -10932,7 +11381,7 @@ export interface components {
             /** Format: int32 */
             max_output_tokens?: number | null;
             model?: string | null;
-            model_type?: string | null;
+            model_type?: components["schemas"]["ModelType"] | null;
             /** Format: int32 */
             output_vector_size?: number | null;
             provider?: string | null;
@@ -10992,6 +11441,8 @@ export interface components {
             content: string;
             /** @description Current application version. */
             current_version: string;
+            /** @description The caller has not seen this version's changes yet. */
+            pending: boolean;
         };
         /**
          * @description A vendor side channel: the traffic a client sends to its own vendor beside
@@ -11001,6 +11452,11 @@ export interface components {
          * @enum {string}
          */
         ChannelId: "chatgpt";
+        /**
+         * @description What a channel is.
+         * @enum {string}
+         */
+        ChannelKind: "slack" | "mattermost" | "webhook";
         /** @description Summary entry for `chat_media_summary` stored on llm_audit. */
         ChatMediaSummaryEntry: {
             blob_type: components["schemas"]["BlobType"];
@@ -11053,6 +11509,11 @@ export interface components {
              *     it is none.
              */
             problem_from?: number | null;
+        };
+        ChooseSetupModelRequest: {
+            /** @description The alias of the model, as `GET /agent/models` lists it. */
+            model: string;
+            use: components["schemas"]["SetupModelUse"];
         };
         /**
          * @description One CIMD client observed holding tokens in this tenant.
@@ -11497,14 +11958,6 @@ export interface components {
              */
             vendor_traffic?: components["schemas"]["VendorTraffic"];
         };
-        ClientProfileListResponse: {
-            has_more: boolean;
-            items: components["schemas"]["ClientProfile"][];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-        };
         ClientProfilePreview: {
             templates: components["schemas"]["PreviewedTemplate"][];
         };
@@ -11608,6 +12061,15 @@ export interface components {
              *     usable on tenants that haven't tagged anything yet.
              */
             route_tag?: string | null;
+            /**
+             * @description The MCP servers `ssai run` gives the client at each start, for a
+             *     client that has no file the gateway may write them in outside a
+             *     project ([`crate::run_mcp`]): a JSON `{"mcpServers": {…}}`, rendered
+             *     with the gateway's servers that are on. A companion with no path is
+             *     then the same servers for a start without `ssai run`. Omitted from the
+             *     wire when absent.
+             */
+            run_mcp?: string | null;
             title: string;
             /**
              * @description The config this template provisions is reachable from the sandboxed
@@ -11699,6 +12161,16 @@ export interface components {
             /** @description User-facing title for the snippet header. */
             title: string;
         };
+        /**
+         * @description The console account wanted. A field left out is unchanged, or the default of
+         *     a new account.
+         */
+        ConsoleAccess: {
+            is_active?: boolean | null;
+            role?: components["schemas"]["ConsoleRole"] | null;
+        };
+        /** @enum {string} */
+        ConsoleRole: "admin" | "read_only";
         /**
          * @description Content-addressed rows records point at. Written `DO NOTHING` on their key:
          *     content repeats freely across shares.
@@ -12111,6 +12583,31 @@ export interface components {
             turn: number;
             /** @enum {string} */
             type: "a2a_call";
+        } | {
+            /** @description Why: an `ErrorCategory`. */
+            error_category: string;
+            /** @description The gateway's message. */
+            error_detail?: string | null;
+            /** @description The model the client asked for. */
+            model_requested?: string | null;
+            /** @description Every request it stands for, oldest first. */
+            request_ids: string[];
+            /**
+             * Format: int32
+             * @description The HTTP status the client was answered with.
+             */
+            status_code?: number | null;
+            /** @description RFC3339: when the first one ended. */
+            timestamp: string;
+            /**
+             * Format: int32
+             * @description The turn before it; absent when it was sent before any.
+             */
+            turn?: number | null;
+            /** @enum {string} */
+            type: "unanswered_request";
+            /** @description RFC3339: when the last one ended; absent for one request alone. */
+            until?: string | null;
         };
         ConversationResponse: {
             alert_expert_axis?: string | null;
@@ -12156,6 +12653,11 @@ export interface components {
             summary: components["schemas"]["ConversationSummary"];
             /** @description Canonical request-level parameters per turn. Keyed by turn number. */
             turn_params: components["schemas"]["TurnParams"][];
+            /**
+             * @description Whether `events` leaves out requests that got no answer: older than the
+             *     newest 500, or all of them when they could not be read.
+             */
+            unanswered_left_out: boolean;
             user_email?: string | null;
             /**
              * Format: uuid
@@ -12245,14 +12747,24 @@ export interface components {
              */
             role?: string | null;
         };
-        CreateCachePresetRequest: {
+        /** @description Body of `POST /apps`. */
+        CreateApp: {
+            description?: string;
             /**
-             * @description Defaults to `observe` — a new preset records before it serves, which is
-             *     the tuning path the admin flow is built around.
+             * @description Letters, digits, `.`, `_` and `-`, at most 64. Requests are recorded
+             *     under it; it never changes.
              */
-            mode?: string | null;
+            id: string;
             name: string;
-            share_scope?: string | null;
+            prompt_patterns?: string[];
+            referer_patterns?: string[];
+            ua_patterns?: string[];
+            url?: string;
+        };
+        CreateCachePresetRequest: {
+            mode?: components["schemas"]["CacheMode"] | null;
+            name: string;
+            share_scope?: components["schemas"]["CacheShareScope"] | null;
             /** Format: float */
             threshold?: number | null;
             /** Format: int32 */
@@ -12347,11 +12859,14 @@ export interface components {
              */
             weight?: number | null;
         };
+        /**
+         * @description A new expert of the catalog. It runs nowhere until an expert profile switches it
+         *     on (`PATCH /api/v1/admin/profiles/{id}/expert`).
+         */
         CreateExpertRequest: {
             axis: string;
             color?: string | null;
             description?: string | null;
-            enabled?: boolean;
             input_types?: string[] | null;
             /**
              * @description Pool into merged analysis calls with shape-compatible experts (default
@@ -12362,7 +12877,6 @@ export interface components {
             output_types?: string[] | null;
             /** @description Required, except with `question`. */
             prompt?: string;
-            prompt_snippets?: string[] | null;
             question?: components["schemas"]["ExpertQuestionSettings"] | null;
         };
         CreateExpertResponse: {
@@ -12583,8 +13097,6 @@ export interface components {
         };
         CreateMcpVirtualRoute: {
             enabled?: boolean | null;
-            /** Format: int32 */
-            position?: number | null;
             /**
              * @description Empty string allowed — only on a virtual server's first route; prefixed
              *     routes may be added beside it.
@@ -12630,7 +13142,7 @@ export interface components {
             healing_enabled?: boolean | null;
             /** Format: int32 */
             max_output_tokens?: number | null;
-            model_type?: string | null;
+            model_type?: components["schemas"]["ModelType"] | null;
             rates?: components["schemas"]["Rates"] | null;
             supports_audio_input?: boolean | null;
             supports_audio_output?: boolean | null;
@@ -12644,6 +13156,23 @@ export interface components {
             supports_vision?: boolean | null;
             upstream_api_format?: string | null;
             upstream_model: string;
+        };
+        CreateNotificationChannelRequest: {
+            /** @description Default `true`. */
+            enabled?: boolean | null;
+            kind: components["schemas"]["ChannelKind"];
+            /**
+             * Format: int32
+             * @description Default 0.
+             */
+            min_severity?: number | null;
+            name: string;
+            notification_kinds?: components["schemas"]["NotificationKind"][] | null;
+            /** @description Default `true`. */
+            organisation_wide?: boolean | null;
+            /** @description The incoming webhook's address, whole. */
+            secret_url: string;
+            workspace_ids?: string[] | null;
         };
         CreateOauthClient: {
             /**
@@ -12689,6 +13218,15 @@ export interface components {
              *     never changes.
              */
             workspace_id?: string | null;
+        };
+        /** @description `POST /api/v1/admin/people`: at least one of the two accounts. */
+        CreatePersonRequest: {
+            console?: components["schemas"]["ConsoleAccess"] | null;
+            display_name?: string | null;
+            email: string;
+            gateway?: components["schemas"]["GatewayAccess"] | null;
+            /** @description One password for both accounts. */
+            password?: string | null;
         };
         CreatePortalKeyRequest: {
             /**
@@ -12760,10 +13298,13 @@ export interface components {
             start_from?: components["schemas"]["ProfileStartChoice"];
             tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
         };
+        /**
+         * @description A new program of the catalog. It runs nowhere until a transform profile switches
+         *     it on (`PATCH /api/v1/admin/profiles/{id}/transform`).
+         */
         CreateProgramRequest: {
             app_filter?: string | null;
             description?: string | null;
-            enabled?: boolean;
             /**
              * @description Execution mode: `"full"`/omitted runs the script once over the whole scope;
              *     `"span"` runs it once per `trigger_regex` match on just the matched span.
@@ -12775,13 +13316,6 @@ export interface components {
             phase?: string;
             /** Format: int32 */
             priority?: number;
-            /**
-             * Format: uuid
-             * @description Transform profile scope. Omitted/`null` → **shared** (runs for every
-             *     profile's effective set — the baseline). A profile id → **specific** to
-             *     that transform profile.
-             */
-            profile_id?: string | null;
             scope?: string;
             source: string;
             /**
@@ -12803,17 +13337,17 @@ export interface components {
             name: string;
             /**
              * Format: uuid
-             * @description **Create-only** — ignored on update. The link to an upstream server is a
-             *     structural relationship set when the provider is created (a mirror's
-             *     source, or a BYOK pass-through target); `update_provider` deliberately
-             *     leaves it untouched so a name/description/icon edit can never re-point or
-             *     unlink it. This body type is shared by the PUT route, where the field is
-             *     accepted but silently unused.
+             * @description The upstream server a mirror or a pass-through belongs to. Set once: an
+             *     update does not take it, so no edit can point a provider at another
+             *     server.
              */
             upstream_server_id?: string | null;
         };
         CreateQosClassRequest: {
             description?: string;
+            /** @description `true` makes it the organisation's default class in place of the one that is. */
+            is_default?: boolean;
+            mint_default_for?: components["schemas"]["QosKeyKind"] | null;
             name: string;
             /** Format: int32 */
             queue_ttl_ms?: number | null;
@@ -12845,6 +13379,11 @@ export interface components {
              */
             client_context_window?: number | null;
             /**
+             * @description The client model slots this route fills, each taken off the provider's
+             *     route that held it.
+             */
+            client_slots?: components["schemas"]["ClientSlot"][];
+            /**
              * @description Subset of `tags` marking this route as the canonical default for the
              *     named tag — the renderer's top-level `{{model_alias}}` resolves to a
              *     route whose `default_for_tags` contains the template's tag.
@@ -12862,6 +13401,8 @@ export interface components {
             preset_id?: string | null;
             /** Format: int32 */
             priority?: number | null;
+            /** @description The priority classes this target may serve; absent or `[]` = every class. */
+            qos_class_ids?: string[];
             /**
              * @description When a `default_for_tags` entry is already claimed by another route in
              *     this provider, move the default to this route (clearing it from the
@@ -12939,6 +13480,12 @@ export interface components {
              *     Applies only to the `chat_completions` protocol.
              */
             chat_endpoint_path?: string | null;
+            /**
+             * Format: date-time
+             * @description When `api_key` stops working, if the provider gave it an end: the
+             *     organisation is notified before. Refused with no `api_key`.
+             */
+            credential_expires_at?: string | null;
             force?: boolean;
             name: string;
             provider: string;
@@ -12965,6 +13512,12 @@ export interface components {
              *     provider seed's endpoint; a provider without one requires it.
              */
             upstream_url?: string | null;
+            /**
+             * @description The workspaces that can use the server's provider from the start. Left out:
+             *     none. Refused for a server whose models are added by name, which has no
+             *     provider yet. **Create-only** — ignored on update.
+             */
+            workspace_ids?: string[];
         };
         CreateServiceAccountRequest: {
             /**
@@ -12984,6 +13537,11 @@ export interface components {
             reason?: string;
         };
         CreateTenantRequest: {
+            /**
+             * @description The address of its first administrator. The tenant is created with an
+             *     invite for them, or not at all; the answer carries the link.
+             */
+            admin_email?: string | null;
             name: string;
             slug: string;
         };
@@ -13005,12 +13563,6 @@ export interface components {
             app_filter?: string | null;
             description?: string | null;
             enabled?: boolean | null;
-            /**
-             * @description Copy-on-write link: when set (with `profile_id = Some(P)`), this rule is a
-             *     per-profile fork of the shared rule with this id — it overrides that shared
-             *     rule inside P. Used by the "Customize here" action.
-             */
-            forked_from?: string | null;
             framework_refs?: string[];
             /** @description Optional stable identifier. When omitted, the server mints a UUID. */
             id?: string | null;
@@ -13069,7 +13621,7 @@ export interface components {
              */
             oidc_claim_pattern?: string | null;
         };
-        CreateWsAutomationAccountRequest: {
+        CreateWsServiceAccountRequest: {
             /** @description Human-facing display name (e.g. "CI bot"). */
             name: string;
         };
@@ -13168,6 +13720,14 @@ export interface components {
             digest: string;
             /** @description `global`, or `tenant:<id>`. */
             resource: string;
+        };
+        /** @description Body of POST /tool-rules/{id}/actions/customize. */
+        CustomizeToolRule: {
+            /**
+             * Format: uuid
+             * @description The Layered profile that gets its own copy.
+             */
+            profile_id: string;
         };
         /**
          * @description The figure a top-N panel of the MCP, web and A2A dashboards is ordered by,
@@ -13324,6 +13884,7 @@ export interface components {
              * @description The client-access profile attaching it (`sandbox`, `preset`).
              */
             profile_id?: string | null;
+            profile_name?: string | null;
         };
         /**
          * @description How a consumer reads an attached list.
@@ -13717,6 +14278,11 @@ export interface components {
              */
             suggestion_source?: string | null;
             tool_name: string;
+            /**
+             * @description The `tool_pattern` a field profile of this tool uses: the tool's own
+             *     name, without the MCP server's prefix when `mcp_server` names one.
+             */
+            tool_pattern: string;
         };
         DiscoveredModel: {
             /** Format: int64 */
@@ -14484,6 +15050,11 @@ export interface components {
          */
         EffectiveLimitStack: {
             binding?: components["schemas"]["LimitBucket"] | null;
+            /**
+             * Format: int32
+             * @description The percent of a budget from which it is "approaching".
+             */
+            budget_alert_percent: number;
             /** @description The tenant's accounting currency the budgets are expressed in. */
             currency: string;
             layers: components["schemas"]["LimitLayer"][];
@@ -14524,6 +15095,8 @@ export interface components {
             llm: string[];
             /** @description MCP upstream servers and their OAuth discovery. */
             mcp: string[];
+            /** @description The chat channels and webhooks a tenant has its notifications sent to. */
+            notifications: string[];
             /** @description OpenID Connect identity providers. */
             oidc: string[];
             /** @description Upstream token endpoints a minting transport exchanges its credential at. */
@@ -15036,12 +15609,35 @@ export interface components {
             /** Format: uuid */
             tenant: string;
         };
+        /** @description The sessions one expert read, by result. */
+        ExpertAnswers: {
+            /**
+             * Format: int64
+             * @description Read, in whole or in part.
+             */
+            checked: number;
+            /** Format: int64 */
+            flagged: number;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: int64
+             * @description Not read, or waiting to be.
+             */
+            not_checked: number;
+            /** @description No profile runs it: it reads no session. */
+            nowhere: boolean;
+        };
+        /** @description What the experts that ask a question found over a period, one line for each. */
+        ExpertAnswersSummary: {
+            experts: components["schemas"]["ExpertAnswers"][];
+        };
         ExpertDashboardEntry: {
             alert_counts: components["schemas"]["AlertCounts"];
             axis: string;
             color?: string | null;
             description?: string | null;
-            enabled: boolean;
             /** Format: uuid */
             id: string;
             input_types: string[];
@@ -15049,7 +15645,8 @@ export interface components {
             last_processed_at?: string | null;
             model_override?: string | null;
             output_types: string[];
-            prompt_snippets?: string[] | null;
+            /** @description At least one expert profile runs it. */
+            running: boolean;
             /** Format: int64 */
             sessions_analyzed: number;
         };
@@ -15063,18 +15660,14 @@ export interface components {
             /** Format: int64 */
             total_sessions_analyzed: number;
         };
-        /** @description Response for `GET /api/v1/admin/profiles/{id}/expert`. */
-        ExpertMembershipResponse: {
-            /**
-             * @description Expert ids enabled on this profile (its explicit membership rows). The
-             *     Default is seeded with all enabled experts but is editable like any profile.
-             */
-            expert_ids: string[];
-            /**
-             * @description True for the tenant default expert profile (the shared base). Drives the
-             *     UI's "Reset to seed" affordance; no longer implies read-only.
-             */
+        /** @description What an expert profile holds. */
+        ExpertProfileContent: {
+            /** @description Every expert of the catalog, by name. */
+            experts: components["schemas"]["ProfileSwitch"][];
+            /** @description True for the tenant default expert profile (the shared base). */
             is_default: boolean;
+            /** @description The LLM of the profile's experts; `null` follows the Default's. */
+            model?: string | null;
         };
         /** @description What an expert asks. */
         ExpertQuestion: {
@@ -15121,7 +15714,6 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             description?: string | null;
-            enabled: boolean;
             /** Format: uuid */
             id: string;
             input_types: string[];
@@ -15134,16 +15726,22 @@ export interface components {
              */
             merge_enabled: boolean;
             model_override?: string | null;
+            /** @description A release brought it lately, and no profile says anything of it yet. */
+            new: boolean;
             output_types: string[];
             prompt: string;
-            prompt_snippets: string[];
             question: components["schemas"]["ExpertQuestion"] | null;
+            /** @description It came with a release, changed since or not. */
+            seeded: boolean;
             /** Format: int64 */
             sessions_analyzed: number;
             /** Format: date-time */
             updated_at: string;
-            /** @description The profiles that use it. While one does, it cannot be deleted or switched off. */
-            used_by: components["schemas"]["ExpertUse"][];
+            /**
+             * @description The expert profiles that run it, inherited from the Default included. One
+             *     that a profile switches on cannot be deleted.
+             */
+            used_by: components["schemas"]["ProfileUse"][];
         };
         /**
          * @description What a list of sessions is narrowed to: what an expert that asks a question
@@ -15161,9 +15759,13 @@ export interface components {
             /**
              * @description The LLM of an expert that writes findings and names none, in a profile
              *     that names none. It is the Default expert profile's.
+             *     `null`: none is chosen yet, and those experts wait.
              */
-            default_llm: string;
-            /** @description No enabled route of the Agent workspace serves it as an LLM: those experts wait. */
+            default_llm: string | null;
+            /**
+             * @description No enabled route of the Agent workspace serves it as an LLM any more: those
+             *     experts wait. `false` when none is chosen.
+             */
             default_llm_unusable: boolean;
             /**
              * @description No enabled route of the Agent workspace serves it as a decision model any
@@ -15172,12 +15774,6 @@ export interface components {
             default_unusable: boolean;
             /** @description The agent is on (`agent_enabled`). Off, no expert reads anything. */
             reads_sessions: boolean;
-        };
-        /** @description An expert profile that runs an expert. */
-        ExpertUse: {
-            /** Format: uuid */
-            profile_id: string;
-            profile_name: string;
         };
         ExpiringKeyEntry: {
             /** Format: int32 */
@@ -15283,6 +15879,27 @@ export interface components {
             /** @description Empty where the session's workspace has no rule for sends by hand. */
             destinations: components["schemas"]["ExportOffer"][];
         };
+        /** @description The rules of an export profile. */
+        ExportProfileContent: {
+            /**
+             * @description Those of the Default, which a Layered profile sends on too; empty for any
+             *     other.
+             */
+            inherited: components["schemas"]["ExportRule"][];
+            /** @description Its own. */
+            rules: components["schemas"]["ExportRule"][];
+        };
+        /**
+         * @description One that a rule names. It is the same whatever its name: `name` is what it is
+         *     called now, or was called last when it no longer exists.
+         */
+        ExportRaiser: {
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["RaiserKind"];
+            /** @description Read only. */
+            name?: string;
+        };
         /** @description One rule of an export profile: what it sends on, where and how much. */
         ExportRule: {
             /** @description Send a session the first time without waiting for it to go quiet. */
@@ -15304,8 +15921,8 @@ export interface components {
             trigger: components["schemas"]["ExportTrigger"];
         };
         /**
-         * @description The rules of an export profile — its own; a Layered profile sends what the
-         *     Default sends too.
+         * @description Body for `PUT /api/v1/admin/profiles/{id}/export`: the profile's own rules,
+         *     in order.
          */
         ExportRules: {
             rules: components["schemas"]["ExportRule"][];
@@ -15322,10 +15939,13 @@ export interface components {
         ExportState: "waiting" | "sent" | "failed";
         /** @description What a rule sends on. */
         ExportTrigger: {
-            /** @description Only these experts, by axis; empty for every expert. */
-            experts?: string[];
             /** @description This level or a more severe one. */
             min_level: components["schemas"]["AlertLevel"];
+            /**
+             * @description Only those these raise; empty for every one, an administrator's
+             *     included.
+             */
+            raisers?: components["schemas"]["ExportRaiser"][];
             /** @enum {string} */
             type: "alert";
         } | {
@@ -15553,6 +16173,11 @@ export interface components {
          * @enum {string}
          */
         Filler: "admin" | "user" | "client";
+        /** @description One choice of a filter: the value it sends, and the name shown for it. */
+        FilterOption: {
+            id: string;
+            name: string;
+        };
         /** @description One thing that was found, and where. */
         Finding: {
             /** @description The answer to a question that is the problem, in the question's own words. */
@@ -15661,6 +16286,22 @@ export interface components {
             entity: string;
             start: number;
         };
+        /** @description The gateway account wanted. A field left out is unchanged. */
+        GatewayAccess: {
+            is_active?: boolean | null;
+            /**
+             * @description The workspaces a new account joins, as a member. Left out: none, and the
+             *     person can use no model until a workspace has them. Refused for an account
+             *     the person already has: its workspaces are changed in each workspace.
+             */
+            workspace_ids?: string[];
+        };
+        /** @description What the organisation has set up on each gateway. */
+        GatewaysSummary: {
+            a2a: components["schemas"]["A2aGatewayCounts"];
+            llm: components["schemas"]["LlmGatewayCounts"];
+            mcp: components["schemas"]["McpGatewayCounts"];
+        };
         /**
          * @description Wire shape for `GET /api/v1/admin/settings`. Bundles the writable per-tenant
          *     `TenantSettings` with the read-only `inherited` block so the UI can show
@@ -15670,6 +16311,8 @@ export interface components {
             inherited: components["schemas"]["InheritedDefaults"];
             /** @description Read-only derived value — see [`InheritedDefaults::mcp_oauth_redirect_uri`]. */
             mcp_oauth_redirect_uri?: string | null;
+            /** @description What each bounded number may be. */
+            ranges: components["schemas"]["SettingRanges"];
         };
         /**
          * @description One row in `GET /api/v1/admin/global/admin-audit`. Same shape as the
@@ -15766,6 +16409,16 @@ export interface components {
             tenants: components["schemas"]["TenantUsage"][];
             totals: components["schemas"]["UsageTotals"];
         };
+        /** @description One thing a workspace can still be given. */
+        GrantCandidate: {
+            /** @description A BYOK pass-through. */
+            byok: boolean;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description The address name of an MCP server or an A2A agent. */
+            slug?: string | null;
+        };
         /** @description A workspace holding a grant on a provider. */
         GrantedWorkspace: {
             /** Format: uuid */
@@ -15861,6 +16514,11 @@ export interface components {
              *     from the Default. A detector that is not here for a text does not read it.
              */
             checks: components["schemas"]["GuardrailCheckView"][];
+            /**
+             * Format: uuid
+             * @description The Default profile, whose locks hold in every other one, a Standalone included.
+             */
+            default_profile_id?: string | null;
             pii: components["schemas"]["PiiSettingsView"];
             /**
              * @description Those of `pii_entity_types` that the `tool_arguments` check looks for. It
@@ -15872,6 +16530,22 @@ export interface components {
              *     the options the UI offers in the PII entity allowlist. Server-owned.
              */
             pii_entity_types: string[];
+            /** @description Every text, with the kinds of detector that can read it. */
+            texts: components["schemas"]["GuardrailText"][];
+        };
+        /**
+         * @description A kind of detector on one text: what can be set there, and what a check does
+         *     with no value set.
+         */
+        GuardrailReader: {
+            built_in: components["schemas"]["Check"];
+            /** @description `on_error` can be set. */
+            can_fail: boolean;
+            /** @description `mode` may be `enforce`; false where a finding is only recorded. */
+            can_stop: boolean;
+            kind: components["schemas"]["DetectorKind"];
+            /** @description `spotlight` can be set. */
+            takes_spotlight: boolean;
         };
         /** @description What the guardrail has for the whole organisation. */
         GuardrailSettingsResponse: {
@@ -15974,10 +16648,25 @@ export interface components {
          * @enum {string}
          */
         GuardrailStepOutcome: "flagged" | "blocked" | "error";
+        /** @description A text a detector can read. */
+        GuardrailText: {
+            check: components["schemas"]["Checkpoint"];
+            readers: components["schemas"]["GuardrailReader"][];
+        };
         /** @description A resource the edge holds, and the digest of the body it applied. */
         Held: {
             digest: components["schemas"]["Digest"];
             resource: components["schemas"]["ResourceName"];
+        };
+        /**
+         * @description The portal pages to hide (`true`) or show again (`false`); one left out is
+         *     unchanged. A name that is not a portal page is refused (422) and nothing is
+         *     written.
+         */
+        HiddenPagesPatch: {
+            activity?: boolean | null;
+            requests?: boolean | null;
+            sessions?: boolean | null;
         };
         /** @description A release: the project version at a package revision. */
         HostVersion: {
@@ -16237,8 +16926,13 @@ export interface components {
             /** Format: uuid */
             id: string;
             role: string;
-            used: boolean;
+            status: components["schemas"]["InviteStatus"];
         };
+        /**
+         * @description Whether an invite can still be accepted.
+         * @enum {string}
+         */
+        InviteStatus: "pending" | "used" | "expired";
         /**
          * @description One row in the `/mcp/issued-tokens` list. Joins display fields (user
          *     email + display_name, client name, endpoint slug) so the UI can render
@@ -16338,8 +17032,8 @@ export interface components {
          *     Settable by tenant admins and workspace managers; not self-service.
          */
         KeyBudget: {
-            /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-            budget_mode?: string;
+            /** @description What the budget does when it is spent. */
+            budget_mode?: components["schemas"]["BudgetMode"];
             /**
              * Format: double
              * @description Daily budget in the tenant's accounting currency. `null` = no daily cap.
@@ -16377,11 +17071,7 @@ export interface components {
         KeyListItem: {
             /** @description `read_only` | `admin` | `super_admin` — `ak_admin` keys only. */
             admin_scope?: string | null;
-            /**
-             * @description `enforce` | `alert_only` — gateway keys only, meaningful when a budget is
-             *     set.
-             */
-            budget_mode?: string | null;
+            budget_mode?: components["schemas"]["BudgetMode"] | null;
             /** @description The device whose CLI sign-in made the key, as that device named itself. */
             cli_device_name?: string | null;
             /** Format: date-time */
@@ -16401,6 +17091,11 @@ export interface components {
              *     stored column; `0` when the key carries no budget.
              */
             daily_spent?: number;
+            /**
+             * @description Expired or expiring, and not made to last 7 days or less: what the
+             *     Dashboard's "Expiring keys" counts.
+             */
+            due_for_renewal: boolean;
             /** Format: date-time */
             expires_at?: string | null;
             /** Format: uuid */
@@ -16463,6 +17158,8 @@ export interface components {
             qos_class_id?: string | null;
             /** Format: date-time */
             revoked_at?: string | null;
+            status: components["schemas"]["KeyStatus"];
+            usage?: components["schemas"]["KeyTraffic"] | null;
             /**
              * Format: uuid
              * @description The owning principal (a human user or a service account).
@@ -16522,6 +17219,17 @@ export interface components {
              *     `name`. The key must belong to the caller and be bound to `workspace_id`.
              */
             reuse_key_id?: string | null;
+        };
+        /**
+         * @description Whether a key works, and whether it soon stops.
+         * @enum {string}
+         */
+        KeyStatus: "active" | "expiring" | "expired" | "revoked";
+        /** @description A listed key's LLM traffic over the days asked for. */
+        KeyTraffic: {
+            /** Format: int64 */
+            requests: number;
+            spend?: components["schemas"]["SpendTotal"] | null;
         };
         KeyUsageSummary: {
             /** Format: double */
@@ -16646,8 +17354,8 @@ export interface components {
              */
             binding: boolean;
             bucket: components["schemas"]["LimitBucket"];
-            /** @description `enforce` | `alert_only` — how this layer's budgets act at the cap. */
-            budget_mode: string;
+            /** @description How this layer's budgets act at the cap. */
+            budget_mode: components["schemas"]["BudgetMode"];
             daily_budget: components["schemas"]["LimitMeter"];
             /**
              * Format: uuid
@@ -16700,6 +17408,65 @@ export interface components {
          * @enum {string}
          */
         LimitMetric: "requests_per_minute" | "requests_per_minute_mcp" | "requests_per_minute_a2a" | "tokens_per_minute" | "daily_budget" | "monthly_budget";
+        /**
+         * @description The six limits of a scope and what its budgets do when they are spent. Written
+         *     whole: every field is named.
+         */
+        LimitSet: {
+            budget_mode: components["schemas"]["BudgetMode"];
+            /** @description In the organisation's accounting currency, as `monthly_budget`. */
+            daily_budget: components["schemas"]["Limit_f64"];
+            monthly_budget: components["schemas"]["Limit_f64"];
+            /** @description LLM requests per minute (chat, media, `/v1/analyze`). */
+            requests_per_minute: components["schemas"]["Limit_i32"];
+            /** @description A2A requests per minute. */
+            requests_per_minute_a2a: components["schemas"]["Limit_i32"];
+            /** @description MCP requests per minute, the built-in Web server included. */
+            requests_per_minute_mcp: components["schemas"]["Limit_i32"];
+            tokens_per_minute: components["schemas"]["Limit_i32"];
+        };
+        /** @description A change to a [`LimitSet`]: an absent field stays as it is. */
+        LimitSetPatch: {
+            budget_mode?: components["schemas"]["BudgetMode"] | null;
+            daily_budget?: components["schemas"]["Limit_f64"] | null;
+            monthly_budget?: components["schemas"]["Limit_f64"] | null;
+            requests_per_minute?: components["schemas"]["Limit_i32"] | null;
+            requests_per_minute_a2a?: components["schemas"]["Limit_i32"] | null;
+            requests_per_minute_mcp?: components["schemas"]["Limit_i32"] | null;
+            tokens_per_minute?: components["schemas"]["Limit_i32"] | null;
+        };
+        /**
+         * @description One limit, in words. Where a limit can be inherited, and how the columns spell
+         *     it, is [`LimitScope`]'s.
+         */
+        Limit_f64: {
+            /** @enum {string} */
+            mode: "inherit";
+        } | {
+            /** @enum {string} */
+            mode: "unlimited";
+        } | {
+            /** @enum {string} */
+            mode: "value";
+            /** Format: double */
+            value: number;
+        };
+        /**
+         * @description One limit, in words. Where a limit can be inherited, and how the columns spell
+         *     it, is [`LimitScope`]'s.
+         */
+        Limit_i32: {
+            /** @enum {string} */
+            mode: "inherit";
+        } | {
+            /** @enum {string} */
+            mode: "unlimited";
+        } | {
+            /** @enum {string} */
+            mode: "value";
+            /** Format: int32 */
+            value: number;
+        };
         /** @description The sessions linked to a session, by kind. */
         LinkedCounts: {
             /**
@@ -16721,6 +17488,25 @@ export interface components {
         };
         ListClientsResponse: {
             clients: components["schemas"]["ClientProfileSummary"][];
+        };
+        LlmGatewayCounts: {
+            /** Format: int64 */
+            models: number;
+            /**
+             * Format: int64
+             * @description The pass-through providers that are on.
+             */
+            passthrough_enabled: number;
+            /**
+             * Format: int64
+             * @description The downstream providers, the pass-through ones left out.
+             */
+            providers: number;
+            /**
+             * Format: int64
+             * @description The upstream servers, the ones of a pass-through provider left out.
+             */
+            servers: number;
         };
         /** @description One environment variable of a local server. */
         LocalEnv: {
@@ -16783,6 +17569,8 @@ export interface components {
             /** @description `ssai sync` writes it for every developer; otherwise each chooses it. */
             installed?: boolean;
         };
+        /** @enum {string} */
+        LogLevel: "error" | "warn" | "info" | "debug";
         LoginRequest: {
             email: string;
             password: string;
@@ -16792,6 +17580,11 @@ export interface components {
         LoginResponse: {
             /** @description True when the admin has not yet seen the changelog for the current version. */
             changelog_pending: boolean;
+            /**
+             * Format: int64
+             * @description How long the session lasts, in seconds: the life of its cookie.
+             */
+            expires_in: number;
             token: string;
             user: components["schemas"]["AdminAccountResponse"];
         };
@@ -16966,6 +17759,11 @@ export interface components {
             id: string;
             name: string;
         };
+        /**
+         * @description How a catalog entry's first remote signs in.
+         * @enum {string}
+         */
+        McpCatalogAuthKind: "oauth" | "key" | "headers" | "none";
         /** @description A catalog entry as returned to the admin UI. */
         McpCatalogEntry: {
             /** @description The local servers adopted from this entry, by name. Empty when none is. */
@@ -16975,8 +17773,17 @@ export interface components {
              *     it was adopted from), by name. Empty when none is.
              */
             adopted_upstreams: components["schemas"]["McpCatalogAdoptedUpstream"][];
+            /** @description How the first remote signs in. */
+            auth_kind: components["schemas"]["McpCatalogAuthKind"];
             /** Format: date-time */
             created_at: string;
+            /**
+             * @description For each of the document's `remotes[]`, who fills each input it declares
+             *     when adopting it without `fillers`.
+             */
+            default_fillers: {
+                [key: string]: components["schemas"]["Filler"];
+            }[];
             enabled: boolean;
             /** Format: uuid */
             id: string;
@@ -16997,6 +17804,8 @@ export interface components {
             source?: string | null;
             /** @description The per-tenant seed key; unique in the tenant. */
             source_name: string;
+            /** @description The slug adopting the entry gives its endpoint when none is sent. */
+            suggested_slug: string;
             /** Format: date-time */
             updated_at: string;
         };
@@ -17136,6 +17945,22 @@ export interface components {
              */
             top_error_code?: number | null;
         };
+        McpGatewayCounts: {
+            /**
+             * Format: int64
+             * @description The virtual servers an administrator made.
+             */
+            endpoints: number;
+            /** Format: int64 */
+            oauth_clients: number;
+            /**
+             * Format: int64
+             * @description The upstream servers, the gateway's own left out.
+             */
+            upstreams: number;
+            /** @description Whether web search has a backend. */
+            web_search: boolean;
+        };
         /** @description One row in a top-N MCP dashboard panel. */
         McpInvocationCount: {
             /** Format: int64 */
@@ -17150,11 +17975,16 @@ export interface components {
             /**
              * @description Pivot value: `tool_id`, `prompt_id`, `resource_uri`, or a UUID/string
              *     identifier (virtual_server_id, upstream_server_id, user_id, app_id).
-             *     Always cast to TEXT server-side so the UI can resolve display names.
+             *     Always TEXT.
              */
             key: string;
             /** Format: date-time */
             last_used: string;
+            /**
+             * @description The name of the virtual or upstream server `key` identifies. Absent for
+             *     every other pivot, and for a server that was deleted.
+             */
+            name?: string | null;
             /**
              * Format: double
              * @description P95 of `gateway_audit.latency_total_ms` for this group. Null when the
@@ -17378,6 +18208,11 @@ export interface components {
              */
             stream_bytes: number;
         };
+        /**
+         * @description What a test of one upstream found.
+         * @enum {string}
+         */
+        McpTestState: "ok" | "needs_connection" | "token_expired" | "needs_client_header" | "unavailable" | "redirected" | "http_error" | "jsonrpc_error" | "disabled";
         McpTimeseriesBucket: {
             /** @description Calls per JSON-RPC method in this bucket (e.g. `{"tools/call": 42}`). */
             by_method: {
@@ -17479,11 +18314,23 @@ export interface components {
             inputs: {
                 [key: string]: string;
             };
+            /**
+             * @description The required inputs the administrator fills that have neither a value
+             *     nor a default: the upstream cannot be called until this is empty.
+             */
+            missing_admin_input_ids: string[];
             name: string;
             oauth_authorization_url?: string | null;
             oauth_client_id?: string | null;
             oauth_default_scopes: string[];
             oauth_issuer_url?: string | null;
+            /**
+             * @description What the shared OAuth client still lacks (`oauth_client_id`,
+             *     `oauth_client_secret`, `oauth_authorization_url`, `oauth_token_url`):
+             *     nobody can connect, and no endpoint on it can be granted, until this is
+             *     empty. Always empty for a `headers` upstream.
+             */
+            oauth_missing_fields: string[];
             oauth_revocation_url?: string | null;
             oauth_token_url?: string | null;
             /**
@@ -17512,6 +18359,8 @@ export interface components {
             url_variables: {
                 [key: string]: string;
             };
+            /** @description The virtual servers that route to this upstream, by slug. */
+            used_by: components["schemas"]["McpUpstreamUser"][];
         };
         /**
          * @description What the console's Test button found on one upstream, probed with the
@@ -17547,6 +18396,13 @@ export interface components {
             upstream_name: string;
             upstream_url: string;
         };
+        /** @description A virtual server that routes to an upstream. */
+        McpUpstreamUser: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            slug: string;
+        };
         McpUpstreamUserConnection: {
             /**
              * @description The user can call the upstream: an OAuth credential when the upstream
@@ -17581,7 +18437,11 @@ export interface components {
             enabled: boolean;
             /** Format: uuid */
             id: string;
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description The place of the route on its virtual server, from 0. Changed only by
+             *     `actions/reorder-routes`.
+             */
             position: number;
             prefix: string;
             prompts_filter?: components["schemas"]["McpRouteFilterShape"] | null;
@@ -17589,6 +18449,8 @@ export interface components {
             tools_filter?: components["schemas"]["McpRouteFilterShape"] | null;
             /** Format: date-time */
             updated_at: string;
+            /** @description The name of that upstream. */
+            upstream_name: string;
             /** Format: uuid */
             upstream_server_id: string;
             /** Format: uuid */
@@ -17634,6 +18496,8 @@ export interface components {
              *     `oauth_client_missing_fields` / `ensure_endpoint_oauth_grantable`.
              */
             oauth_incomplete: boolean;
+            /** @description Its routes, in order. */
+            routes: components["schemas"]["McpVirtualRouteRow"][];
             /**
              * @description Presence-only signal. `true` iff `sampling_credential` is set in DB.
              *     The plaintext bearer is never returned over the wire.
@@ -17797,35 +18661,31 @@ export interface components {
             video_requests: number;
         };
         /**
-         * @description The default limit applied to every member of a workspace, one field per
-         *     metric. `null` = no default for that metric (members are limited only by
-         *     the workspace pool); a positive value applies to each member separately. A
-         *     member exception replaces it per metric.
+         * @description One member's limits, where they differ from the workspace's default member
+         *     limit.
          */
-        MemberLimitDefaults: {
-            /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-            budget_mode?: string;
+        MemberException: {
+            /**
+             * Format: double
+             * @description The member's spend in the current day and month, in the organisation's
+             *     accounting currency. Filled by the list.
+             */
+            daily_spent: number;
+            limits: components["schemas"]["LimitSet"];
             /** Format: double */
-            daily_budget?: number | null;
-            /** Format: double */
-            monthly_budget?: number | null;
+            monthly_spent: number;
             /**
-             * Format: int32
-             * @description LLM requests per minute (chat, media, `/v1/analyze`).
+             * @description The email of whoever last set it — withheld from the portal when that
+             *     was an administrator.
              */
-            requests_per_minute?: number | null;
+            set_by_email?: string | null;
             /**
-             * Format: int32
-             * @description A2A requests per minute.
+             * @description Who last set this exception: `admin` (the console) or `manager` (a
+             *     workspace manager in the portal); `null` when unknown.
              */
-            requests_per_minute_a2a?: number | null;
-            /**
-             * Format: int32
-             * @description MCP requests per minute, the built-in Web server included.
-             */
-            requests_per_minute_mcp?: number | null;
-            /** Format: int32 */
-            tokens_per_minute?: number | null;
+            set_via?: string | null;
+            /** Format: uuid */
+            user_id: string;
         };
         /** @description A member's request for a limit, as their manager answers it. */
         MemberLimitRequest: components["schemas"]["AccessRequest"] & {
@@ -17833,15 +18693,26 @@ export interface components {
             /** Format: uuid */
             user_id: string;
         };
+        /**
+         * @description What a person is in a workspace. The console's own roles
+         *     (`admin_accounts.role`) are another plane.
+         * @enum {string}
+         */
+        MemberRole: "member" | "manager";
         MemberRow: {
             /** Format: date-time */
             created_at: string;
             display_name?: string | null;
             email: string;
-            role: string;
+            role: components["schemas"]["MemberRole"];
             /** Format: uuid */
             user_id: string;
         };
+        /**
+         * @description What the members of a workspace see of one another's usage, sessions and requests.
+         * @enum {string}
+         */
+        MemberVisibility: "private" | "members";
         MembershipCell: {
             /**
              * Format: int64
@@ -18110,6 +18981,11 @@ export interface components {
              */
             unattended_refuses: boolean;
         };
+        /**
+         * @description What a model puts out. `text` covers every chat model, whatever it reads.
+         * @enum {string}
+         */
+        ModelType: "text" | "embedding" | "audio" | "image" | "video" | "rerank";
         /** @description Returned after a destructive operation — how many keys were revoked. */
         MutationResult: {
             /** Format: int64 */
@@ -18154,6 +19030,50 @@ export interface components {
          * @enum {string}
          */
         Normalizer: "shell" | "url" | "sql" | "path" | "patch" | "raw";
+        /** @description A chat channel or a webhook notifications are sent to. */
+        NotificationChannel: {
+            /** Format: date-time */
+            created_at: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["ChannelKind"];
+            /** @description Why the latest send failed; `null` after one that did not. */
+            last_error?: string | null;
+            /** Format: date-time */
+            last_error_at?: string | null;
+            /** Format: date-time */
+            last_success_at?: string | null;
+            /**
+             * Format: int32
+             * @description The lowest severity it is sent: 0 info, 1 warning, 2 critical.
+             */
+            min_severity: number;
+            name: string;
+            /** @description The kinds it is sent; `null` = every kind. */
+            notification_kinds?: components["schemas"]["NotificationKind"][] | null;
+            /** @description Whether it is also sent what concerns no single workspace. */
+            organisation_wide: boolean;
+            /**
+             * Format: date-time
+             * @description After a failure nothing is sent to it before this.
+             */
+            retry_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description The host of the address. The address itself is never shown. */
+            url_host: string;
+            /** @description The workspaces it is sent the notifications of; `null` = all. */
+            workspace_ids?: string[] | null;
+        };
+        /** @description A channel, with the signing secret a webhook was just given: shown once. */
+        NotificationChannelWithSecret: components["schemas"]["NotificationChannel"] & {
+            /**
+             * @description `whsec_…`, what the receiver checks `webhook-signature` with. `null`
+             *     unless this answer made one.
+             */
+            signing_secret?: string | null;
+        };
         /** @description One notification row for the feed. */
         NotificationItem: {
             /** Format: date-time */
@@ -18186,6 +19106,20 @@ export interface components {
             workspace_id?: string | null;
         };
         /**
+         * @description The kind of a notification. **Append-only** — never rename a variant (the
+         *     string is persisted in `notifications.kind` and matched by dispatch /
+         *     future UI), add a new one. Mirrors the `AuditBadge` / `ApiErrorCode` rule.
+         * @enum {string}
+         */
+        NotificationKind: "budget_breach" | "budget_approaching" | "session_major_alert" | "credential_expiring" | "guardrail_detection" | "upstream_unhealthy" | "upstream_recovered" | "appliance_upgrade_available" | "agent_analysis_failing" | "edge_sync_rows_dropped" | "mcp_upstream_unusable" | "key_maker_left" | "access_requested";
+        /** @description The numbers a setting accepts, both ends included. */
+        NumberRange: {
+            /** Format: int64 */
+            max: number;
+            /** Format: int64 */
+            min: number;
+        };
+        /**
          * @description OAuth endpoints an entry's server is known to use, for a per-user OAuth
          *     adopt when the server publishes no metadata.
          */
@@ -18205,11 +19139,6 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
-            /**
-             * @description Always returned as a JSON array of strings. Empty arrays are rejected
-             *     at write time, but a corrupted DB row could surface as `null` — the
-             *     handler treats that as `[]` for forward compat.
-             */
             redirect_uris: string[];
             registration_method: string;
             /** Format: date-time */
@@ -19161,16 +20090,14 @@ export interface components {
                 created_at: string;
                 /** Format: uuid */
                 id: string;
-                /** @description `exact` | `semantic` | `observe`. */
-                mode: string;
+                mode: components["schemas"]["CacheMode"];
                 name: string;
                 /**
                  * Format: int64
                  * @description How many aliases reference this preset. Drives the delete-impact warning.
                  */
                 route_count: number;
-                /** @description `workspace` | `user` | `tenant`. */
-                share_scope: string;
+                share_scope: components["schemas"]["CacheShareScope"];
                 /**
                  * Format: float
                  * @description Cosine-similarity floor for a semantic hit. Ignored in the other modes.
@@ -19297,6 +20224,57 @@ export interface components {
                 user_email: string;
                 /** Format: uuid */
                 user_id: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_ClientProfile: {
+            has_more: boolean;
+            items: {
+                /**
+                 * @description Set by the loader (`true` when read from disk) and by the seed-sync
+                 *     (`false` when an admin overrides the profile on a tenant).
+                 */
+                builtin?: boolean;
+                /**
+                 * @description Link to the upstream project's docs — surfaced in the UI as a "Why
+                 *     these settings?" link.
+                 */
+                homepage?: string;
+                id: string;
+                label: string;
+                /**
+                 * @description Command that launches the tool once provisioned (e.g. `claude`,
+                 *     `opencode`). `None` for GUI clients (Cursor, Zed) that the user restarts
+                 *     instead — the CLI then prints a "Restart <label>" hint.
+                 */
+                launch_command?: string | null;
+                /**
+                 * @description Whether a release ships this profile, changed here or not: only such a
+                 *     profile can be reset. Set by the server; what a request says is ignored.
+                 */
+                seeded?: boolean;
+                supports_llm: boolean;
+                supports_mcp: boolean;
+                templates: components["schemas"]["ClientProfileTemplate"][];
+                /**
+                 * @description What the client sends past the gateway — compiled in, not stored and
+                 *     not admin-editable (see [`VendorTraffic`]). Omitted when empty.
+                 */
+                vendor_traffic?: components["schemas"]["VendorTraffic"];
             }[];
             /** Format: int64 */
             limit: number;
@@ -20174,6 +21152,47 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
+        OffsetPage_MemberException: {
+            has_more: boolean;
+            items: {
+                /**
+                 * Format: double
+                 * @description The member's spend in the current day and month, in the organisation's
+                 *     accounting currency. Filled by the list.
+                 */
+                daily_spent: number;
+                limits: components["schemas"]["LimitSet"];
+                /** Format: double */
+                monthly_spent: number;
+                /**
+                 * @description The email of whoever last set it — withheld from the portal when that
+                 *     was an administrator.
+                 */
+                set_by_email?: string | null;
+                /**
+                 * @description Who last set this exception: `admin` (the console) or `manager` (a
+                 *     workspace manager in the portal); `null` when unknown.
+                 */
+                set_via?: string | null;
+                /** Format: uuid */
+                user_id: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
         OffsetPage_MemberLimitRequest: {
             has_more: boolean;
             items: (components["schemas"]["AccessRequest"] & {
@@ -20204,9 +21223,62 @@ export interface components {
                 created_at: string;
                 display_name?: string | null;
                 email: string;
-                role: string;
+                role: components["schemas"]["MemberRole"];
                 /** Format: uuid */
                 user_id: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_NotificationChannel: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                enabled: boolean;
+                /** Format: uuid */
+                id: string;
+                kind: components["schemas"]["ChannelKind"];
+                /** @description Why the latest send failed; `null` after one that did not. */
+                last_error?: string | null;
+                /** Format: date-time */
+                last_error_at?: string | null;
+                /** Format: date-time */
+                last_success_at?: string | null;
+                /**
+                 * Format: int32
+                 * @description The lowest severity it is sent: 0 info, 1 warning, 2 critical.
+                 */
+                min_severity: number;
+                name: string;
+                /** @description The kinds it is sent; `null` = every kind. */
+                notification_kinds?: components["schemas"]["NotificationKind"][] | null;
+                /** @description Whether it is also sent what concerns no single workspace. */
+                organisation_wide: boolean;
+                /**
+                 * Format: date-time
+                 * @description After a failure nothing is sent to it before this.
+                 */
+                retry_at?: string | null;
+                /** Format: date-time */
+                updated_at: string;
+                /** @description The host of the address. The address itself is never shown. */
+                url_host: string;
+                /** @description The workspaces it is sent the notifications of; `null` = all. */
+                workspace_ids?: string[] | null;
             }[];
             /** Format: int64 */
             limit: number;
@@ -20282,11 +21354,6 @@ export interface components {
                 /** Format: uuid */
                 id: string;
                 name: string;
-                /**
-                 * @description Always returned as a JSON array of strings. Empty arrays are rejected
-                 *     at write time, but a corrupted DB row could surface as `null` — the
-                 *     handler treats that as `[]` for forward compat.
-                 */
                 redirect_uris: string[];
                 registration_method: string;
                 /** Format: date-time */
@@ -20344,6 +21411,30 @@ export interface components {
                  */
                 workspace_id: string;
                 workspace_name: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_Person: {
+            has_more: boolean;
+            items: {
+                console?: components["schemas"]["PersonConsole"] | null;
+                display_name?: string | null;
+                email: string;
+                gateway?: components["schemas"]["PersonGateway"] | null;
             }[];
             /** Format: int64 */
             limit: number;
@@ -20472,7 +21563,7 @@ export interface components {
         OffsetPage_PortalKeyInfo: {
             has_more: boolean;
             items: {
-                budget_mode: string;
+                budget_mode: components["schemas"]["BudgetMode"];
                 /** Format: date-time */
                 created_at: string;
                 /**
@@ -20506,6 +21597,7 @@ export interface components {
                 qos_class_id?: string | null;
                 /** Format: date-time */
                 revoked_at?: string | null;
+                status: components["schemas"]["KeyStatus"];
                 /** Format: uuid */
                 workspace_id: string;
                 workspace_name: string;
@@ -20597,10 +21689,17 @@ export interface components {
             items: ({
                 /** Format: date-time */
                 created_at: string;
+                default_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
                 description?: string | null;
                 effective_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
                 /** Format: uuid */
                 id: string;
+                /**
+                 * Format: uuid
+                 * @description The Default profile whose content this one adds to: a Layered profile's.
+                 *     `null` on the Default and on a Standalone profile, which own all of theirs.
+                 */
+                inherits_from?: string | null;
                 is_default: boolean;
                 kind: string;
                 /**
@@ -20626,6 +21725,7 @@ export interface components {
                 /** Format: date-time */
                 updated_at: string;
             } & {
+                acting_rules?: components["schemas"]["ActingRules"] | null;
                 /**
                  * @description The Default guardrail profile locks a check, so no workspace can be turned
                  *     Off for the guardrail. `false` on every other profile.
@@ -20636,6 +21736,11 @@ export interface components {
                  * @description Number of profile-specific content items (tool rules) for this profile.
                  */
                 rule_count: number;
+                /**
+                 * @description The workspaces this profile applies to, by name. The Agent and Inline AI
+                 *     workspaces are left out: they hold service keys, not a team.
+                 */
+                used_by: components["schemas"]["ProfileWorkspace"][];
             })[];
             /** Format: int64 */
             limit: number;
@@ -20780,6 +21885,7 @@ export interface components {
                  *     both the admin and gateway key tables.
                  */
                 active_keys: number;
+                builtin_kind?: components["schemas"]["BuiltinAccount"] | null;
                 /** Format: date-time */
                 created_at: string;
                 display_name?: string | null;
@@ -20787,8 +21893,6 @@ export interface components {
                 /** Format: uuid */
                 id: string;
                 is_active: boolean;
-                /** @description True for the built-in agent service account (read-only in the UI). */
-                is_builtin: boolean;
                 /** Format: date-time */
                 last_used_at?: string | null;
             }[];
@@ -21352,6 +22456,11 @@ export interface components {
                 /** @description Optional pipe-separated glob over the resolved upstream model name. */
                 model_filter?: string | null;
                 /**
+                 * @description On a copy that is a rule of its own, the rule it comes from (the first of the
+                 *     line). See [`Rule::line`].
+                 */
+                origin_id?: string | null;
+                /**
                  * @description Act only on a request sent from outside the sandbox: one whose workspace
                  *     asks for a sandboxed run and that came from none
                  *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
@@ -21399,71 +22508,6 @@ export interface components {
                  */
                 tool_count_window: number;
             })[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
-        OffsetPage_UserRateLimitOverride: {
-            has_more: boolean;
-            items: {
-                /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-                budget_mode: string;
-                /** Format: double */
-                daily_budget?: number | null;
-                /**
-                 * Format: double
-                 * @description Current fleet-estimate spend, in the tenant's accounting currency,
-                 *     against this user's override caps in
-                 *     the active daily / monthly windows. Filled from `usage_counters`, not a
-                 *     stored column.
-                 */
-                daily_spent?: number;
-                /** Format: double */
-                monthly_budget?: number | null;
-                /** Format: double */
-                monthly_spent?: number;
-                /**
-                 * Format: int32
-                 * @description LLM requests per minute (chat, media, `/v1/analyze`).
-                 */
-                requests_per_minute?: number | null;
-                /**
-                 * Format: int32
-                 * @description A2A requests per minute.
-                 */
-                requests_per_minute_a2a?: number | null;
-                /**
-                 * Format: int32
-                 * @description MCP requests per minute, the built-in Web server included.
-                 */
-                requests_per_minute_mcp?: number | null;
-                /**
-                 * @description The email of whoever last set it — withheld from the portal when that
-                 *     was an administrator.
-                 */
-                set_by_email?: string | null;
-                /**
-                 * @description Who last set this exception: `admin` (the console) or `manager` (a
-                 *     workspace manager in the portal); `null` when unknown.
-                 */
-                set_via?: string | null;
-                /** Format: int32 */
-                tokens_per_minute?: number | null;
-                /** Format: uuid */
-                user_id: string;
-            }[];
             /** Format: int64 */
             limit: number;
             /** Format: int64 */
@@ -21618,6 +22662,8 @@ export interface components {
                 enabled: boolean;
                 /** Format: uuid */
                 id: string;
+                /** @description Given to everyone: `ssai` writes it in each tool, and asks nobody. */
+                installed: boolean;
                 /** @description How the workspace's clients reach the server. */
                 mode: components["schemas"]["McpAccessMode"];
                 name: string;
@@ -21626,6 +22672,11 @@ export interface components {
                  *     through the merged connection with a gateway key only.
                  */
                 oauth_enabled: boolean;
+                /**
+                 * @description It routes a server people sign in to one by one whose OAuth client is not
+                 *     complete: nobody can connect to it yet.
+                 */
+                oauth_incomplete: boolean;
                 slug: string;
             }[];
             /** Format: int64 */
@@ -21656,7 +22707,7 @@ export interface components {
                 email: string;
                 /** @description A service account: an administrator makes its gateway keys, not a manager. */
                 is_service_account: boolean;
-                role: string;
+                role: components["schemas"]["MemberRole"];
                 /** Format: uuid */
                 user_id: string;
             }[];
@@ -21760,41 +22811,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_WsAutomationAccount: {
-            has_more: boolean;
-            items: {
-                /**
-                 * Format: int64
-                 * @description Live (non-revoked, non-expired) portal keys this account holds in THIS
-                 *     workspace.
-                 */
-                active_keys: number;
-                /** Format: date-time */
-                created_at: string;
-                display_name?: string | null;
-                email: string;
-                /** Format: uuid */
-                id: string;
-                is_active: boolean;
-                /** Format: date-time */
-                last_used_at?: string | null;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_WsAutomationKeyItem: {
             has_more: boolean;
             items: {
@@ -21821,6 +22837,42 @@ export interface components {
                 name?: string | null;
                 /** Format: date-time */
                 revoked_at?: string | null;
+                status: components["schemas"]["KeyStatus"];
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_WsServiceAccount: {
+            has_more: boolean;
+            items: {
+                /**
+                 * Format: int64
+                 * @description Live (non-revoked, non-expired) portal keys this account holds in THIS
+                 *     workspace.
+                 */
+                active_keys: number;
+                /** Format: date-time */
+                created_at: string;
+                display_name?: string | null;
+                email: string;
+                /** Format: uuid */
+                id: string;
+                is_active: boolean;
+                /** Format: date-time */
+                last_used_at?: string | null;
             }[];
             /** Format: int64 */
             limit: number;
@@ -21937,6 +22989,11 @@ export interface components {
         };
         /** @enum {string} */
         Op: "glob" | "contains_any" | "contains_word_any" | "regex" | "equals" | "in" | "detector";
+        OrganizationSetup: {
+            /** @description The administrator ended it. There are no steps then. */
+            finished: boolean;
+            steps: components["schemas"]["SetupStep"][];
+        };
         /**
          * @description What one parameter becomes on a request — [`Outcome::of`] is the module's
          *     one rule.
@@ -21977,6 +23034,47 @@ export interface components {
         OwnRequests: {
             /** @description The answers the caller was not shown yet, the first one given first. */
             answers: components["schemas"]["AccessRequest"][];
+        };
+        OwnedId: {
+            /**
+             * @description Whether it becomes the caller's when nobody has it. All of a request do or none:
+             *     only where every id of the request is then the caller's.
+             */
+            claim: boolean;
+            /** @description SHA-256 of the id, in hexadecimal: the agent chooses the id, and its length. */
+            id_key: string;
+            kind: components["schemas"]["OwnedKind"];
+            /**
+             * @description Whether the client chose it, not the agent. It is then the caller's only where no
+             *     one else has it at any agent of the organisation: an agent may have two addresses.
+             */
+            named: boolean;
+        };
+        /** @enum {string} */
+        OwnedKind: "task" | "context";
+        OwnerRequest: {
+            /** Format: uuid */
+            account_id: string;
+            /** Format: uuid */
+            agent_id: string;
+            /** @description The key of the address this call goes to, in hexadecimal; the agent may have left it since. */
+            agent_key: string;
+            /** @description None: whether anyone can say. */
+            ids: components["schemas"]["OwnedId"][];
+            /** Format: uuid */
+            tenant_id: string;
+            /**
+             * Format: uuid
+             * @description The caller: an account, in the workspace of its key.
+             */
+            workspace_id: string;
+        };
+        OwnerResponse: {
+            /**
+             * @description For each id asked about, in order, whether it is the caller's. An id nobody
+             *     has and another's read the same.
+             */
+            owned: boolean[];
         };
         PatchEndpointRequest: {
             /** @description The server's key again, needed for a host the server does not use yet. */
@@ -22045,6 +23143,12 @@ export interface components {
              */
             clear_endpoint_bounds?: boolean;
             /**
+             * Format: date-time
+             * @description When the credential stops working. `null` clears it, and so does a new
+             *     `api_key` sent without it: the date was the old key's.
+             */
+            credential_expires_at?: string | null;
+            /**
              * @description Turn the server on or off. A disabled server is not sent to the
              *     gateways: its routes serve nothing, and a pass-through (BYOK) provider
              *     linked to it reaches nothing. The built-in pass-through servers are
@@ -22053,7 +23157,11 @@ export interface components {
             enabled?: boolean | null;
             /** @description Read this server's engines' own metrics for the dashboards (or stop). */
             engine_metrics?: boolean | null;
-            /** @description Skip the write-time liveness probe. Absent = probe, as on create. */
+            /**
+             * @description Save although the server does not answer. The gateway asks it only when
+             *     the change is one the answer speaks about: the provider, URL, protocol,
+             *     path, transport or key.
+             */
             force?: boolean | null;
             /**
              * Format: int32
@@ -22105,6 +23213,54 @@ export interface components {
              * @description Prompt and completion tokens of the window's model requests.
              */
             tokens: number;
+        };
+        /** @description One person, and the accounts they have: at least one. */
+        Person: {
+            console?: components["schemas"]["PersonConsole"] | null;
+            display_name?: string | null;
+            email: string;
+            gateway?: components["schemas"]["PersonGateway"] | null;
+        };
+        /** @description A person's console account. */
+        PersonConsole: {
+            /** Format: uuid */
+            id: string;
+            is_active: boolean;
+            role: components["schemas"]["ConsoleRole"];
+            /** @description Whether single sign-on has linked the account to one person. */
+            sso_linked: boolean;
+        };
+        /** @description A person's gateway account: the portal, keys and workspaces. */
+        PersonGateway: {
+            /** Format: uuid */
+            id: string;
+            is_active: boolean;
+            /** @description Whether single sign-on has linked the account to one person. */
+            sso_linked: boolean;
+            workspaces: components["schemas"]["WorkspaceMembershipInfo"][];
+        };
+        /** @description What a save takes away. */
+        PersonRemoval: {
+            console: boolean;
+            gateway: boolean;
+            /**
+             * Format: int64
+             * @description The keys it revokes.
+             */
+            keys: number;
+            /** @description The connected apps that bring a deleted person back with a new account. */
+            returned_by_apps: string[];
+            /**
+             * Format: int64
+             * @description The MCP and CLI sign-ins it ends.
+             */
+            sign_ins: number;
+        };
+        PersonResponse: {
+            /** @description Nothing was changed: `person` is as they are, `removed` what a save would do. */
+            dry_run: boolean;
+            person?: components["schemas"]["Person"] | null;
+            removed: components["schemas"]["PersonRemoval"];
         };
         /** @description A person's key that works outside `ssai`. */
         PersonalKey: {
@@ -22234,15 +23390,15 @@ export interface components {
          */
         PortalAuditFilterOptions: {
             /** @description A2A agents by slug (the filter's key). */
-            a2a_agents: components["schemas"]["PortalFilterOption"][];
+            a2a_agents: components["schemas"]["FilterOption"][];
             /** @description Apps by `app_id` (the key an audit row records). */
-            apps: components["schemas"]["PortalFilterOption"][];
+            apps: components["schemas"]["FilterOption"][];
             /** @description Upstream servers reachable through those virtual servers, by id. */
-            mcp_upstream_servers: components["schemas"]["PortalFilterOption"][];
+            mcp_upstream_servers: components["schemas"]["FilterOption"][];
             /** @description Virtual servers by id. */
-            mcp_virtual_servers: components["schemas"]["PortalFilterOption"][];
+            mcp_virtual_servers: components["schemas"]["FilterOption"][];
             /** @description QoS classes by id, to name the class an audit row records. */
-            qos_classes: components["schemas"]["PortalFilterOption"][];
+            qos_classes: components["schemas"]["FilterOption"][];
         };
         /** @description One row in `GET /api/v1/admin/portal-audit`. */
         PortalAuditRow: {
@@ -22404,11 +23560,6 @@ export interface components {
             key_prefix: string;
             name?: string | null;
         };
-        /** @description One option of a member's audit filter: its id and display name. */
-        PortalFilterOption: {
-            id: string;
-            name: string;
-        };
         /**
          * @description The portal Home: what needs doing, the caller's spend, their limits, their
          *     team (managers), and their latest sessions.
@@ -22460,6 +23611,11 @@ export interface components {
             unseen_answers: number;
         };
         PortalHomeTeam: {
+            /**
+             * Format: int32
+             * @description The percent of a budget from which it is "approaching".
+             */
+            budget_alert_percent: number;
             /** @description The accounting currency the pool figures are in. */
             currency: string;
             /**
@@ -22480,7 +23636,7 @@ export interface components {
             workspace_id: string;
         };
         PortalKeyInfo: {
-            budget_mode: string;
+            budget_mode: components["schemas"]["BudgetMode"];
             /** Format: date-time */
             created_at: string;
             /**
@@ -22514,6 +23670,7 @@ export interface components {
             qos_class_id?: string | null;
             /** Format: date-time */
             revoked_at?: string | null;
+            status: components["schemas"]["KeyStatus"];
             /** Format: uuid */
             workspace_id: string;
             workspace_name: string;
@@ -22531,6 +23688,8 @@ export interface components {
             /** Format: int64 */
             tokens: number;
             workspace: string;
+            /** Format: uuid */
+            workspace_id: string;
         };
         PortalLoginRequest: {
             email: string;
@@ -22547,6 +23706,11 @@ export interface components {
             tenant_slug: string;
         };
         PortalLoginResponse: {
+            /**
+             * Format: int64
+             * @description How long the session lasts, in seconds: the life of its cookie.
+             */
+            expires_in: number;
             /**
              * @description The organization the session is for. Under header auth the gateway
              *     decides it, so the console follows this rather than its own URL.
@@ -22631,15 +23795,7 @@ export interface components {
             prefix: string;
             prompts: components["schemas"]["PortalMcpTestEntry"][];
             resources: components["schemas"]["PortalMcpTestResource"][];
-            /**
-             * @description One of: `ok`, `needs_connection` (the user's OAuth sign-in or a
-             *     required input of theirs is missing), `token_expired`,
-             *     `needs_client_header` (the client sends a required header on each
-             *     request; not a failure), `unavailable` (the administrator's settings
-             *     are incomplete or unreadable), `redirected` (a 3xx, never followed),
-             *     `http_error`, `jsonrpc_error`, `disabled`.
-             */
-            status: string;
+            status: components["schemas"]["McpTestState"];
             /** @description Namespaced tool names (`<prefix>__<name>` when prefix is set). */
             tools: components["schemas"]["PortalMcpTestEntry"][];
             /** Format: uuid */
@@ -22687,6 +23843,11 @@ export interface components {
             fwd_mount: boolean;
             /** Format: uuid */
             id: string;
+            /**
+             * @description `true` when a workspace the list is for gives this server to everyone:
+             *     `ssai` writes it in each tool, and asks nobody.
+             */
+            installed: boolean;
             name: string;
             /**
              * @description `true` when at least one of this virtual server's routes points at an
@@ -22861,7 +24022,7 @@ export interface components {
              *     it regardless.
              */
             personal_keys: boolean;
-            role: string;
+            role: components["schemas"]["MemberRole"];
             /**
              * @description True when this workspace shares members' usage, sessions and audit with
              *     one another. The portal offers the workspace-wide view only here — the
@@ -22992,6 +24153,32 @@ export interface components {
             unique_users: number;
         };
         /**
+         * @description A condition a provider reports it served a request under that multiplies
+         *     its token prices — a premium on the same tokens, not a unit of its own.
+         *
+         *     A closed vocabulary, measured like a [`Unit`] (from the provider's own
+         *     answer, never from what the request asked for: a request may ask for fast
+         *     mode and be served at standard speed) and priced like one (a per-model
+         *     multiplier in [`Rates::modifiers`], data from the seed). Multipliers stack
+         *     with each other and with the cache prices, as the provider states.
+         * @enum {string}
+         */
+        PriceModifier: "speed_fast" | "inference_geo_us";
+        /**
+         * @description One thing a provider counts and charges for.
+         *
+         *     A closed vocabulary. Each variant declares its wire key, its [`Scale`] and
+         *     its [`Unit::partition`] in ONE place, because each of those is an axis where
+         *     a wrong answer still produces a plausible number: a wrong divisor mis-bills
+         *     by a factor of a million, and a missed partition bills the same tokens
+         *     twice.
+         *
+         *     Declaration order is the JSON key order — keep related units adjacent so a
+         *     serialized rate map reads sensibly.
+         * @enum {string}
+         */
+        PriceUnit: "input_token" | "output_token" | "cache_write_token" | "cache_write_1h_token" | "cache_read_token" | "audio_input_token" | "audio_output_token" | "input_character" | "image_output" | "audio_second" | "video_second" | "web_search_request";
+        /**
          * @description Tenant-wide accounting settings: the currency the books are kept in, and the
          *     table for converting a provider's quote into it.
          *
@@ -23090,10 +24277,17 @@ export interface components {
         Profile: {
             /** Format: date-time */
             created_at: string;
+            default_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             description?: string | null;
             effective_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             /** Format: uuid */
             id: string;
+            /**
+             * Format: uuid
+             * @description The Default profile whose content this one adds to: a Layered profile's.
+             *     `null` on the Default and on a Standalone profile, which own all of theirs.
+             */
+            inherits_from?: string | null;
             is_default: boolean;
             kind: string;
             /**
@@ -23119,6 +24313,7 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         } & {
+            acting_rules?: components["schemas"]["ActingRules"] | null;
             /**
              * @description The Default guardrail profile locks a check, so no workspace can be turned
              *     Off for the guardrail. `false` on every other profile.
@@ -23129,6 +24324,11 @@ export interface components {
              * @description Number of profile-specific content items (tool rules) for this profile.
              */
             rule_count: number;
+            /**
+             * @description The workspaces this profile applies to, by name. The Agent and Inline AI
+             *     workspaces are left out: they hold service keys, not a team.
+             */
+            used_by: components["schemas"]["ProfileWorkspace"][];
         };
         /**
          * @description A workspace's tri-state choice for one profile kind, sent in
@@ -23205,10 +24405,17 @@ export interface components {
         ProfileRow: {
             /** Format: date-time */
             created_at: string;
+            default_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             description?: string | null;
             effective_tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
             /** Format: uuid */
             id: string;
+            /**
+             * Format: uuid
+             * @description The Default profile whose content this one adds to: a Layered profile's.
+             *     `null` on the Default and on a Standalone profile, which own all of theirs.
+             */
+            inherits_from?: string | null;
             is_default: boolean;
             kind: string;
             /**
@@ -23266,31 +24473,62 @@ export interface components {
             /** @enum {string} */
             mode: "standalone";
         };
+        /** @description One item of the catalog in a profile. */
+        ProfileSwitch: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description Whether the Default runs it, for a Layered profile; `null` for any other,
+             *     which follows no profile.
+             */
+            inherited?: boolean | null;
+            name: string;
+            /**
+             * @description What the profile says itself; `null` where it says nothing: a Layered
+             *     profile then follows the Default, any other does not run it.
+             */
+            own?: boolean | null;
+            /** @description Whether it runs for this profile. */
+            runs: boolean;
+        };
+        /** @description A profile that runs an item. */
+        ProfileUse: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @description A workspace a profile applies to. */
+        ProfileWorkspace: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
         ProgramResponse: {
             app_filter?: string | null;
             /** Format: date-time */
             created_at: string;
             description?: string | null;
-            enabled: boolean;
             /** Format: uuid */
             id: string;
+            /** @description As the release ships it: a change makes it the tenant's own. */
+            is_builtin: boolean;
             match_mode?: string | null;
             model_filter?: string | null;
             name: string;
+            /** @description A release brought it lately, and no profile says anything of it yet. */
+            new: boolean;
             phase: string;
             /** Format: int32 */
             priority: number;
-            /**
-             * Format: uuid
-             * @description Transform profile scope. `None` → shared (the baseline); `Some` →
-             *     specific to that transform profile.
-             */
-            profile_id?: string | null;
             scope: string;
+            /** @description It came with a release, changed since or not. */
+            seeded: boolean;
             source: string;
             trigger_regex?: string | null;
             /** Format: date-time */
             updated_at: string;
+            /** @description The transform profiles that run it, inherited from the Default included. */
+            used_by: components["schemas"]["ProfileUse"][];
             /** Format: int32 */
             version: number;
         };
@@ -23310,10 +24548,12 @@ export interface components {
              *     (and user-edited builtins) set this false so seeds don't overwrite them.
              */
             is_builtin?: boolean;
-            /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`). */
+            /** @description Stable key: the input or the output it explains (e.g. `session`, `alert`). */
             key: string;
             /** @description Human-readable label shown in the admin UI. */
             label: string;
+            /** @description The names of the experts whose prompt carries it. */
+            used_by: string[];
         };
         /**
          * @description Body of `GET /.well-known/oauth-protected-resource/<resource_path>`.
@@ -23575,34 +24815,6 @@ export interface components {
             /** Format: int64 */
             turns_deleted: number;
         };
-        PutRateLimitOverrideRequest: {
-            /**
-             * @description `enforce` (block over-cap) | `alert_only` (notify but never block).
-             *     Omitted ⇒ `enforce`.
-             */
-            budget_mode?: string;
-            /** Format: double */
-            daily_budget?: number | null;
-            /** Format: double */
-            monthly_budget?: number | null;
-            /**
-             * Format: int32
-             * @description LLM requests per minute (chat, media, `/v1/analyze`).
-             */
-            requests_per_minute?: number | null;
-            /**
-             * Format: int32
-             * @description A2A requests per minute.
-             */
-            requests_per_minute_a2a?: number | null;
-            /**
-             * Format: int32
-             * @description MCP requests per minute, the built-in Web server included.
-             */
-            requests_per_minute_mcp?: number | null;
-            /** Format: int32 */
-            tokens_per_minute?: number | null;
-        };
         /** @description A class plus what currently points at it — the counts the delete flow needs. */
         QosClass: components["schemas"]["QosClassRow"] & {
             /**
@@ -23630,11 +24842,7 @@ export interface components {
             is_builtin: boolean;
             /** @description The class every workspace without one of its own resolves to. */
             is_default: boolean;
-            /**
-             * @description `interactive` or `automation`: the class a key minted by that kind of
-             *     principal gets. `null` on every other class.
-             */
-            mint_default_for?: string | null;
+            mint_default_for?: components["schemas"]["QosKeyKind"] | null;
             name: string;
             /**
              * Format: int32
@@ -23668,6 +24876,11 @@ export interface components {
             gateway_replicas: number;
             max_wait?: components["schemas"]["DeploymentMs"] | null;
         };
+        /**
+         * @description The kind of principal a new key is minted by.
+         * @enum {string}
+         */
+        QosKeyKind: "interactive" | "automation";
         /** @description What a decision model is asked, replaced whole. */
         QuestionBody: {
             /** @description How it is answered, and from which probability each answer is a problem. */
@@ -23722,6 +24935,11 @@ export interface components {
             /** Format: uuid */
             workspace_id: string;
         };
+        /**
+         * @description Who raises an alert: an expert, or a question of the guardrail.
+         * @enum {string}
+         */
+        RaiserKind: "expert" | "question";
         /**
          * @description What one unit costs, in the rate map's currency and the unit's natural scale.
          *
@@ -23941,11 +25159,10 @@ export interface components {
              */
             client_id: string;
             /**
-             * @description The client secret, when the server issued a confidential client. Absent
-             *     for public (PKCE-only) clients. Returned once for the operator to save;
-             *     this endpoint persists nothing.
+             * @description The client secret. Returned once for the operator to save; this endpoint
+             *     persists nothing.
              */
-            client_secret?: string | null;
+            client_secret: string;
         };
         /**
          * @description `server.json` `RemoteTransport` — a remote endpoint, its URL template and
@@ -24070,6 +25287,10 @@ export interface components {
              */
             endpoint_ids: string[];
         };
+        ReorderRoutesRequest: {
+            /** @description Every route of the virtual server, in the new order. */
+            route_ids: string[];
+        };
         ReplayEvent: {
             /** @description The SSE wire bytes, standard base64, to forward verbatim. */
             event_data: string;
@@ -24151,20 +25372,22 @@ export interface components {
             /** @description The `client_id` exactly as it appears in the inventory. */
             client_id: string;
         };
+        /**
+         * @description The risk a tool-rule list can ask for: a rule's `risk`, as a closed set.
+         * @enum {string}
+         */
+        RiskFilter: "safe" | "caution" | "danger" | "unknown";
         RollbackRequest: {
             /** @description The release the operator confirmed going back to (from `GET …/rollback`). */
             confirm: components["schemas"]["HostVersion"];
         };
-        /**
-         * @description The rotated inline-AI key, revealed ONCE so the operator can configure the
-         *     external analyzer (the mint-key reveal contract).
-         */
-        RotateInlineAiKeyResponse: {
+        RotateBuiltinKeyResponse: {
             /**
-             * @description The new plaintext key — returned ONCE, never again (rotate again for a
-             *     fresh one).
+             * @description The new key of the inline account, returned ONCE: it is the credential the
+             *     operator gives to the external analyzer. `null` for the agent, whose key
+             *     only the gateway itself uses.
              */
-            key: string;
+            key?: string | null;
             message: string;
         };
         RouteCollisionsResponse: {
@@ -24334,6 +25557,11 @@ export interface components {
             /** @description Optional pipe-separated glob over the resolved upstream model name. */
             model_filter?: string | null;
             /**
+             * @description On a copy that is a rule of its own, the rule it comes from (the first of the
+             *     line). See [`Rule::line`].
+             */
+            origin_id?: string | null;
+            /**
              * @description Act only on a request sent from outside the sandbox: one whose workspace
              *     asks for a sandboxed run and that came from none
              *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
@@ -24407,6 +25635,23 @@ export interface components {
              * @description Distinct wire tool names with at least one matching call.
              */
             tool_count_window: number;
+        };
+        /** @description What a rule can be made of at one phase and scope, for an editor to offer. */
+        RuleChoices: {
+            actions: components["schemas"]["ActionKind"][];
+            phase: components["schemas"]["Phase"];
+            scope: components["schemas"]["Scope"];
+            targets: components["schemas"]["TargetChoice"][];
+        };
+        /**
+         * @description Where a rule goes: directly before or directly after the rule of this id.
+         *     It names a rule, not a number: a profile's list, a filtered list and the
+         *     whole order count differently, and only the rule is the same in all of them.
+         */
+        RulePlace: {
+            before: string;
+        } | {
+            after: string;
         };
         /**
          * @description What the sessions of one run add up to, among those the list's filters keep
@@ -24583,6 +25828,11 @@ export interface components {
             problem_from?: number | null;
             text: string;
         };
+        /**
+         * @description What a failing transform script does to the request it runs on.
+         * @enum {string}
+         */
+        ScriptFailMode: "open" | "closed";
         /** @description One ranked hit from the search backend, post URL-filter chain. */
         SearchHit: {
             /** @description Provider-supplied published-at timestamp if available. */
@@ -24743,6 +25993,11 @@ export interface components {
             chat_endpoint_path?: string | null;
             /** Format: date-time */
             created_at: string;
+            /**
+             * Format: date-time
+             * @description When the credential stops working, as an administrator stated it.
+             */
+            credential_expires_at?: string | null;
             enabled: boolean;
             /**
              * Format: int64
@@ -25036,6 +26291,11 @@ export interface components {
             chat_endpoint_path?: string | null;
             /** Format: date-time */
             created_at: string;
+            /**
+             * Format: date-time
+             * @description When the credential stops working, as an administrator stated it.
+             */
+            credential_expires_at?: string | null;
             enabled: boolean;
             /**
              * Format: int64
@@ -25255,7 +26515,7 @@ export interface components {
         ServiceAccountKeyItem: {
             /** @description `read_only` | `admin` | `super_admin` — admin-plane keys only. */
             admin_scope?: string | null;
-            budget_mode?: string | null;
+            budget_mode?: components["schemas"]["BudgetMode"] | null;
             /** Format: date-time */
             created_at: string;
             /** Format: double */
@@ -25290,6 +26550,7 @@ export interface components {
              *     both the admin and gateway key tables.
              */
             active_keys: number;
+            builtin_kind?: components["schemas"]["BuiltinAccount"] | null;
             /** Format: date-time */
             created_at: string;
             display_name?: string | null;
@@ -25297,8 +26558,6 @@ export interface components {
             /** Format: uuid */
             id: string;
             is_active: boolean;
-            /** @description True for the built-in agent service account (read-only in the UI). */
-            is_builtin: boolean;
             /** Format: date-time */
             last_used_at?: string | null;
         };
@@ -25562,13 +26821,6 @@ export interface components {
              */
             from?: string | null;
         };
-        SetMemberKeyBudgetRequest: {
-            budget?: components["schemas"]["KeyBudget"] | null;
-        };
-        SetMintDefaultRequest: {
-            /** @description `interactive`, `automation`, or `null` to take the star off this class. */
-            kind?: string | null;
-        };
         /** @description A catalog entry plus its current desired override — the API wire shape. */
         SettingDescriptor: {
             category: string;
@@ -25592,6 +26844,19 @@ export interface components {
          * @enum {string}
          */
         SettingKind: "integer" | "bool" | "text" | "url" | "secret";
+        /** @description What each bounded setting accepts, as the save checks it. */
+        SettingRanges: {
+            agent_interval_secs: components["schemas"]["NumberRange"];
+            agent_run_window_end_hour_utc: components["schemas"]["NumberRange"];
+            agent_run_window_start_hour_utc: components["schemas"]["NumberRange"];
+            agent_session_cooldown_mins: components["schemas"]["NumberRange"];
+            budget_alert_percent: components["schemas"]["NumberRange"];
+            media_blob_max_size_mb: components["schemas"]["NumberRange"];
+            retention_days: components["schemas"]["NumberRange"];
+            stream_idle_timeout_secs: components["schemas"]["NumberRange"];
+        };
+        /** @enum {string} */
+        SetupModelUse: "llm" | "decision_model";
         /** @description Setup wizard request body. */
         SetupRequest: {
             email: string;
@@ -25599,8 +26864,13 @@ export interface components {
         };
         /** @description Setup wizard response. */
         SetupResponse: {
-            /** @description Always true for new accounts. */
+            /** @description Always false: an account made now has seen the installed version. */
             changelog_pending: boolean;
+            /**
+             * Format: int64
+             * @description How long the session lasts, in seconds: the life of its cookie.
+             */
+            expires_in: number;
             token: string;
             user: components["schemas"]["AdminAccountResponse"];
         };
@@ -25615,6 +26885,14 @@ export interface components {
              */
             single_tenant_slug?: string | null;
         };
+        SetupStep: {
+            done: boolean;
+            /** @description Nobody works through `ssai` before it is done. */
+            required: boolean;
+            step: components["schemas"]["SetupStepName"];
+        };
+        /** @enum {string} */
+        SetupStepName: "provider" | "person" | "llm" | "decision_model" | "classifier" | "search_engine";
         /** @description What became of one share. Only `Retry` keeps it at the edge. */
         ShareOutcome: {
             /** @enum {string} */
@@ -25890,6 +27168,16 @@ export interface components {
              */
             stripped: boolean;
         };
+        /** @description A switch to change. An item that is not named keeps its own. */
+        SwitchChange: {
+            /**
+             * @description On or off; `null` follows the Default again, on a Layered profile only.
+             *     Always stated: a change that leaves it out is refused.
+             */
+            enabled: boolean | null;
+            /** Format: uuid */
+            id: string;
+        };
         SyncNowResponse: {
             /** Format: int32 */
             added: number;
@@ -25995,6 +27283,15 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
         };
+        /** @description One thing a condition can read, and how it can be compared. */
+        TargetChoice: {
+            ops: components["schemas"]["Op"][];
+            /**
+             * @description As it is written, `arg.<field>` and `argv[<n>]` standing for every field
+             *     and every position.
+             */
+            target: string;
+        };
         /**
          * @description Lexical format of a client-config template body. Drives both the
          *     syntax-highlight hint on the UI side and the per-format escape mode the
@@ -26022,6 +27319,20 @@ export interface components {
             oidc_client_id?: string | null;
             oidc_issuer_url?: string | null;
             slug: string;
+        };
+        /** @description A tenant just created. */
+        TenantCreatedResponse: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            is_active: boolean;
+            name: string;
+            slug: string;
+            /** Format: date-time */
+            updated_at: string;
+        } & {
+            invite?: components["schemas"]["InviteCreatedResponse"] | null;
         };
         TenantDetailResponse: {
             /** Format: date-time */
@@ -26061,61 +27372,45 @@ export interface components {
             updated_at: string;
         };
         /**
-         * @description Typed per-tenant settings surface. Every field is `Option<T>` with `#[serde(default)]`
-         *     so PATCH requests can carry partial updates and GET responses remain stable when new
-         *     fields land.
-         *
-         *     Wire shape for both `GET /api/v1/admin/settings` and `PATCH /api/v1/admin/settings`.
-         *     Partial updates are the norm — send only the fields you want to change.
+         * @description The tenant's settings as they apply: what it stored, over the built-in
+         *     defaults. The wire shape of `GET /api/v1/admin/settings`.
          */
         TenantSettings: {
-            /** @default null */
-            admin_group: string | null;
+            admin_group: string;
             /**
              * @description Public URL of the admin/portal UI for this tenant. Used by login
              *     links, invite/email URLs, OIDC RP-initiated-logout post-redirect,
              *     MCP OAuth admin redirect, admin/portal CORS allow-list. Same layering
              *     rules as `proxy_public_url`.
-             * @default null
              */
-            admin_public_url: string | null;
-            /** @default null */
-            agent_enabled: boolean | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            agent_interval_secs: number | null;
+            admin_public_url?: string | null;
+            agent_enabled: boolean;
+            /** Format: int64 */
+            agent_interval_secs: number;
             /**
              * @description When true, the agent only runs analysis cycles whose current UTC
              *     hour falls inside `[agent_run_window_start_hour_utc,
              *     agent_run_window_end_hour_utc)`. Outside the window, cycles are
              *     skipped with a log line. Lets operators reserve agent load for
              *     off-hours on shared on-premise LLMs.
-             * @default null
              */
-            agent_run_window_enabled: boolean | null;
+            agent_run_window_enabled: boolean;
             /**
              * Format: int32
              * @description Window end hour in UTC (0..=23 inclusive, exclusive bound). See
              *     `agent_run_window_start_hour_utc` for wrap-around semantics.
-             * @default null
              */
-            agent_run_window_end_hour_utc: number | null;
+            agent_run_window_end_hour_utc: number;
             /**
              * Format: int32
              * @description Window start hour in UTC (0..=23 inclusive). When `start < end` the
              *     window is `[start, end)`; when `start > end` it wraps past midnight
              *     (`[start, 24) ∪ [0, end)`). `start == end` disables the window
              *     (treated as empty).
-             * @default null
              */
-            agent_run_window_start_hour_utc: number | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            agent_session_cooldown_mins: number | null;
+            agent_run_window_start_hour_utc: number;
+            /** Format: int64 */
+            agent_session_cooldown_mins: number;
             /**
              * @description Public URL of the admin-API for external scripting / CLI access.
              *     Caddy serves the admin-API at this FQDN; operators set this value
@@ -26124,111 +27419,79 @@ export interface components {
              *     browsers, and the UI calls the admin-API same-origin through the
              *     SvelteKit proxy at `admin_public_url`. Same layering rules as
              *     `proxy_public_url` (per-tenant override over SYSTEM default).
-             * @default null
              */
-            api_public_url: string | null;
+            api_public_url?: string | null;
+            audit_enabled: boolean;
             /**
-             * @description App registry — client detection patterns for incoming requests. The only
-             *     apps-edit surface: a full-array replace written to the `apps` table.
-             * @default null
+             * Format: int32
+             * @description The percent of a budget (the organisation's, a workspace's, a member's,
+             *     a key's) from which it is "approaching": the notification, the
+             *     Dashboard's tile and the meters.
              */
-            app_registry: components["schemas"]["AppInfo"][] | null;
-            /** @default null */
-            audit_enabled: boolean | null;
-            /** @default null */
-            content_logging_enabled: boolean | null;
-            /** @default null */
-            debug_mode: boolean | null;
+            budget_alert_percent: number;
+            content_logging_enabled: boolean;
+            debug_mode: boolean;
+            /** Format: double */
+            default_daily_budget: number;
+            /** Format: double */
+            default_monthly_budget: number;
+            healing_enabled: boolean;
+            log_level: components["schemas"]["LogLevel"];
             /**
-             * Format: double
-             * @default null
+             * @description What the gateway does when a request's history repeats a tool-call
+             *     cycle: `off`, `observe` (badge only), `nudge` (add a note to the
+             *     request), `stop` (nudge, then refuse tool calls at
+             *     `loop_guard_stop_at`).
              */
-            default_daily_budget: number | null;
-            /**
-             * Format: double
-             * @default null
-             */
-            default_monthly_budget: number | null;
-            /** @default null */
-            healing_enabled: boolean | null;
-            /**
-             * @description One of "error", "warn", "info", "debug".
-             * @default null
-             */
-            log_level: string | null;
-            /** @default null */
-            loop_guard_mode: components["schemas"]["LoopGuardMode"] | null;
+            loop_guard_mode: components["schemas"]["LoopGuardMode"];
             /**
              * Format: int32
              * @description Repetitions of the cycle at which the note is added (≥ 2).
-             * @default null
              */
-            loop_guard_nudge_at: number | null;
+            loop_guard_nudge_at: number;
             /**
              * Format: int32
              * @description Repetitions at which tool calls are refused (≥ `loop_guard_nudge_at` +
              *     2, ≤ 50).
-             * @default null
              */
-            loop_guard_stop_at: number | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            media_blob_max_size_mb: number | null;
-            /** @default null */
-            media_blob_storage_enabled: boolean | null;
+            loop_guard_stop_at: number;
+            /** Format: int64 */
+            media_blob_max_size_mb: number;
+            media_blob_storage_enabled: boolean;
             /**
              * @description Public URL of the proxy gateway (scheme + host[:port], no trailing
              *     slash, no path). Used by Quickstart snippets, MCP OAuth audience,
              *     and MCP CORS allowlist. Empty/unset on a non-SYSTEM tenant means
              *     "inherit the SYSTEM default"; unset on SYSTEM means dependent
              *     surfaces fail closed for every tenant that doesn't override.
-             * @default null
              */
-            proxy_public_url: string | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            retention_days: number | null;
-            /** @default null */
-            sanitize_tool_names: boolean | null;
-            /**
-             * @description One of "open", "closed".
-             * @default null
-             */
-            script_fail_mode: string | null;
-            /**
-             * Format: int64
-             * @default null
-             */
-            stream_idle_timeout_secs: number | null;
+            proxy_public_url?: string | null;
+            /** Format: int64 */
+            retention_days: number;
+            sanitize_tool_names: boolean;
+            script_fail_mode: components["schemas"]["ScriptFailMode"];
+            /** Format: int64 */
+            stream_idle_timeout_secs: number;
             /**
              * @description `"enforce"` (default) rejects a request once the org total is over cap;
              *     `"alert_only"` keeps accruing and still fires the crossing notification,
              *     without blocking.
-             * @default null
              */
-            tenant_budget_mode: string | null;
+            tenant_budget_mode: components["schemas"]["BudgetMode"];
             /**
              * Format: double
              * @description Daily ceiling across every workspace in the tenant, in the tenant's
              *     accounting currency. `0` = uncapped.
              *     Distinct from `default_daily_budget`, which is only the value a
              *     workspace inherits when it sets none: this one caps the organisation.
-             * @default null
              */
-            tenant_daily_budget: number | null;
+            tenant_daily_budget: number;
             /**
              * Format: double
              * @description Monthly ceiling across every workspace in the tenant, in the tenant's
              *     accounting currency. `0` = uncapped.
-             * @default null
              */
-            tenant_monthly_budget: number | null;
-            /** @default null */
-            tool_rules: components["schemas"]["ToolRulesConfig"] | null;
+            tenant_monthly_budget: number;
         };
         /**
          * @description One tenant's records and the content they reference, written together.
@@ -27039,6 +28302,16 @@ export interface components {
          * @enum {string}
          */
         ToolRiskFilter: "safe" | "caution" | "danger" | "unknown" | "blocked";
+        /**
+         * @description What a rule can be made of. Owned by the engine, so what is added to it
+         *     reaches the editor as it is.
+         */
+        ToolRuleChoices: {
+            /** @description The values of a `detector` condition. */
+            detectors: components["schemas"]["ToolRuleDetector"][];
+            /** @description Each phase and scope a rule can have, with its actions and targets. */
+            places: components["schemas"]["RuleChoices"][];
+        };
         /** @description One entry of the detector registry, as the rule editor renders it. */
         ToolRuleDetector: {
             /** @description Operator-facing name for the option list. */
@@ -27047,9 +28320,6 @@ export interface components {
             name: string;
             /** @description One line describing what the detector recognises. */
             summary: string;
-        };
-        ToolRuleDetectorsResponse: {
-            detectors: components["schemas"]["ToolRuleDetector"][];
         };
         /**
          * @description List-row shape — flattens [`ToolRule`] and adds activity counters scoped to
@@ -27112,6 +28382,11 @@ export interface components {
             /** @description Optional pipe-separated glob over the resolved upstream model name. */
             model_filter?: string | null;
             /**
+             * @description On a copy that is a rule of its own, the rule it comes from (the first of the
+             *     line). See [`Rule::line`].
+             */
+            origin_id?: string | null;
+            /**
              * @description Act only on a request sent from outside the sandbox: one whose workspace
              *     asks for a sandboxed run and that came from none
              *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
@@ -27158,19 +28433,6 @@ export interface components {
              * @description Distinct wire tool names with at least one matching call.
              */
             tool_count_window: number;
-        };
-        /**
-         * @description The `view` a tool-rule list can ask for.
-         * @enum {string}
-         */
-        ToolRuleView: "shared";
-        /**
-         * @description Container for the `tool_rules` setting — wraps the array of rules so
-         *     future per-tenant knobs (e.g. rule ordering, disabled flags) have a place.
-         */
-        ToolRulesConfig: {
-            /** @default [] */
-            rules: components["schemas"]["Rule"][];
         };
         ToolSummary: {
             /**
@@ -27287,6 +28549,8 @@ export interface components {
                 agent_card: Record<string, never>;
                 agent_url: string;
                 auth_mode: string;
+                /** @description What the cached card says of the agent, read out of `agent_card`. */
+                card: components["schemas"]["A2aCardFacts"];
                 /** Format: date-time */
                 card_fetched_at?: string | null;
                 card_url: string;
@@ -27298,10 +28562,21 @@ export interface components {
                 has_credential: boolean;
                 /** Format: uuid */
                 id: string;
+                /**
+                 * @description Where clients call the agent through the gateway; `null` while no public
+                 *     URL of the gateway is set.
+                 */
+                mount_url?: string | null;
                 name: string;
+                /**
+                 * @description Where clients read the agent's card through the gateway; `null` as
+                 *     `mount_url`.
+                 */
+                public_card_url?: string | null;
                 slug: string;
                 /** Format: date-time */
                 updated_at: string;
+                usage?: components["schemas"]["A2aAgentUsage"] | null;
             }[];
             /** Format: int64 */
             limit: number;
@@ -27348,16 +28623,19 @@ export interface components {
         TotalPage_AppInfo: {
             has_more: boolean;
             items: {
-                /** @description Whether this entry is built-in (true) or user-defined (false). */
+                /**
+                 * @description Shipped with the product and not changed (true), or the administrator's
+                 *     own (false).
+                 */
                 builtin?: boolean;
                 description?: string;
                 id: string;
                 name?: string;
                 /**
                  * @description Substrings of the opening of the system prompt (case-insensitive), tried
-                 *     only when no header named the app. Each is at least
-                 *     `MIN_PROMPT_PATTERN_CHARS` characters: it is tried against every
-                 *     unclassified request, so a short one would claim other clients' traffic.
+                 *     only when no header named the app. Each is at least 12 characters: it is
+                 *     tried against every request no header named, so a short one would claim
+                 *     other clients' traffic.
                  */
                 prompt_patterns?: string[];
                 /** @description Referer domain substrings used for detection (case-insensitive). */
@@ -27481,7 +28759,6 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
                 description?: string | null;
-                enabled: boolean;
                 /** Format: uuid */
                 id: string;
                 input_types: string[];
@@ -27494,16 +28771,22 @@ export interface components {
                  */
                 merge_enabled: boolean;
                 model_override?: string | null;
+                /** @description A release brought it lately, and no profile says anything of it yet. */
+                new: boolean;
                 output_types: string[];
                 prompt: string;
-                prompt_snippets: string[];
                 question: components["schemas"]["ExpertQuestion"] | null;
+                /** @description It came with a release, changed since or not. */
+                seeded: boolean;
                 /** Format: int64 */
                 sessions_analyzed: number;
                 /** Format: date-time */
                 updated_at: string;
-                /** @description The profiles that use it. While one does, it cannot be deleted or switched off. */
-                used_by: components["schemas"]["ExpertUse"][];
+                /**
+                 * @description The expert profiles that run it, inherited from the Default included. One
+                 *     that a profile switches on cannot be deleted.
+                 */
+                used_by: components["schemas"]["ProfileUse"][];
             }[];
             /** Format: int64 */
             limit: number;
@@ -27527,7 +28810,7 @@ export interface components {
                 /** Format: uuid */
                 id: string;
                 role: string;
-                used: boolean;
+                status: components["schemas"]["InviteStatus"];
             }[];
             /** Format: int64 */
             limit: number;
@@ -27545,11 +28828,7 @@ export interface components {
             items: {
                 /** @description `read_only` | `admin` | `super_admin` — `ak_admin` keys only. */
                 admin_scope?: string | null;
-                /**
-                 * @description `enforce` | `alert_only` — gateway keys only, meaningful when a budget is
-                 *     set.
-                 */
-                budget_mode?: string | null;
+                budget_mode?: components["schemas"]["BudgetMode"] | null;
                 /** @description The device whose CLI sign-in made the key, as that device named itself. */
                 cli_device_name?: string | null;
                 /** Format: date-time */
@@ -27569,6 +28848,11 @@ export interface components {
                  *     stored column; `0` when the key carries no budget.
                  */
                 daily_spent?: number;
+                /**
+                 * @description Expired or expiring, and not made to last 7 days or less: what the
+                 *     Dashboard's "Expiring keys" counts.
+                 */
+                due_for_renewal: boolean;
                 /** Format: date-time */
                 expires_at?: string | null;
                 /** Format: uuid */
@@ -27631,6 +28915,8 @@ export interface components {
                 qos_class_id?: string | null;
                 /** Format: date-time */
                 revoked_at?: string | null;
+                status: components["schemas"]["KeyStatus"];
+                usage?: components["schemas"]["KeyTraffic"] | null;
                 /**
                  * Format: uuid
                  * @description The owning principal (a human user or a service account).
@@ -27664,8 +28950,17 @@ export interface components {
                  *     it was adopted from), by name. Empty when none is.
                  */
                 adopted_upstreams: components["schemas"]["McpCatalogAdoptedUpstream"][];
+                /** @description How the first remote signs in. */
+                auth_kind: components["schemas"]["McpCatalogAuthKind"];
                 /** Format: date-time */
                 created_at: string;
+                /**
+                 * @description For each of the document's `remotes[]`, who fills each input it declares
+                 *     when adopting it without `fillers`.
+                 */
+                default_fillers: {
+                    [key: string]: components["schemas"]["Filler"];
+                }[];
                 enabled: boolean;
                 /** Format: uuid */
                 id: string;
@@ -27686,6 +28981,8 @@ export interface components {
                 source?: string | null;
                 /** @description The per-tenant seed key; unique in the tenant. */
                 source_name: string;
+                /** @description The slug adopting the entry gives its endpoint when none is sent. */
+                suggested_slug: string;
                 /** Format: date-time */
                 updated_at: string;
             }[];
@@ -27740,11 +29037,23 @@ export interface components {
                 inputs: {
                     [key: string]: string;
                 };
+                /**
+                 * @description The required inputs the administrator fills that have neither a value
+                 *     nor a default: the upstream cannot be called until this is empty.
+                 */
+                missing_admin_input_ids: string[];
                 name: string;
                 oauth_authorization_url?: string | null;
                 oauth_client_id?: string | null;
                 oauth_default_scopes: string[];
                 oauth_issuer_url?: string | null;
+                /**
+                 * @description What the shared OAuth client still lacks (`oauth_client_id`,
+                 *     `oauth_client_secret`, `oauth_authorization_url`, `oauth_token_url`):
+                 *     nobody can connect, and no endpoint on it can be granted, until this is
+                 *     empty. Always empty for a `headers` upstream.
+                 */
+                oauth_missing_fields: string[];
                 oauth_revocation_url?: string | null;
                 oauth_token_url?: string | null;
                 /**
@@ -27773,6 +29082,8 @@ export interface components {
                 url_variables: {
                     [key: string]: string;
                 };
+                /** @description The virtual servers that route to this upstream, by slug. */
+                used_by: components["schemas"]["McpUpstreamUser"][];
             }[];
             /** Format: int64 */
             limit: number;
@@ -27793,7 +29104,11 @@ export interface components {
                 enabled: boolean;
                 /** Format: uuid */
                 id: string;
-                /** Format: int32 */
+                /**
+                 * Format: int32
+                 * @description The place of the route on its virtual server, from 0. Changed only by
+                 *     `actions/reorder-routes`.
+                 */
                 position: number;
                 prefix: string;
                 prompts_filter?: components["schemas"]["McpRouteFilterShape"] | null;
@@ -27801,6 +29116,8 @@ export interface components {
                 tools_filter?: components["schemas"]["McpRouteFilterShape"] | null;
                 /** Format: date-time */
                 updated_at: string;
+                /** @description The name of that upstream. */
+                upstream_name: string;
                 /** Format: uuid */
                 upstream_server_id: string;
                 /** Format: uuid */
@@ -27859,6 +29176,8 @@ export interface components {
                  *     `oauth_client_missing_fields` / `ensure_endpoint_oauth_grantable`.
                  */
                 oauth_incomplete: boolean;
+                /** @description Its routes, in order. */
+                routes: components["schemas"]["McpVirtualRouteRow"][];
                 /**
                  * @description Presence-only signal. `true` iff `sampling_credential` is set in DB.
                  *     The plaintext bearer is never returned over the wire.
@@ -27988,7 +29307,7 @@ export interface components {
         TotalPage_PortalKeyInfo: {
             has_more: boolean;
             items: {
-                budget_mode: string;
+                budget_mode: components["schemas"]["BudgetMode"];
                 /** Format: date-time */
                 created_at: string;
                 /**
@@ -28022,6 +29341,7 @@ export interface components {
                 qos_class_id?: string | null;
                 /** Format: date-time */
                 revoked_at?: string | null;
+                status: components["schemas"]["KeyStatus"];
                 /** Format: uuid */
                 workspace_id: string;
                 workspace_name: string;
@@ -28110,6 +29430,11 @@ export interface components {
                 fwd_mount: boolean;
                 /** Format: uuid */
                 id: string;
+                /**
+                 * @description `true` when a workspace the list is for gives this server to everyone:
+                 *     `ssai` writes it in each tool, and asks nobody.
+                 */
+                installed: boolean;
                 name: string;
                 /**
                  * @description `true` when at least one of this virtual server's routes points at an
@@ -28148,26 +29473,27 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
                 description?: string | null;
-                enabled: boolean;
                 /** Format: uuid */
                 id: string;
+                /** @description As the release ships it: a change makes it the tenant's own. */
+                is_builtin: boolean;
                 match_mode?: string | null;
                 model_filter?: string | null;
                 name: string;
+                /** @description A release brought it lately, and no profile says anything of it yet. */
+                new: boolean;
                 phase: string;
                 /** Format: int32 */
                 priority: number;
-                /**
-                 * Format: uuid
-                 * @description Transform profile scope. `None` → shared (the baseline); `Some` →
-                 *     specific to that transform profile.
-                 */
-                profile_id?: string | null;
                 scope: string;
+                /** @description It came with a release, changed since or not. */
+                seeded: boolean;
                 source: string;
                 trigger_regex?: string | null;
                 /** Format: date-time */
                 updated_at: string;
+                /** @description The transform profiles that run it, inherited from the Default included. */
+                used_by: components["schemas"]["ProfileUse"][];
                 /** Format: int32 */
                 version: number;
             }[];
@@ -28192,10 +29518,12 @@ export interface components {
                  *     (and user-edited builtins) set this false so seeds don't overwrite them.
                  */
                 is_builtin?: boolean;
-                /** @description Stable key used in expert `prompt_snippets` arrays (e.g. `session`, `alert`). */
+                /** @description Stable key: the input or the output it explains (e.g. `session`, `alert`). */
                 key: string;
                 /** @description Human-readable label shown in the admin UI. */
                 label: string;
+                /** @description The names of the experts whose prompt carries it. */
+                used_by: string[];
             }[];
             /** Format: int64 */
             limit: number;
@@ -28376,6 +29704,11 @@ export interface components {
                 chat_endpoint_path?: string | null;
                 /** Format: date-time */
                 created_at: string;
+                /**
+                 * Format: date-time
+                 * @description When the credential stops working, as an administrator stated it.
+                 */
+                credential_expires_at?: string | null;
                 enabled: boolean;
                 /**
                  * Format: int64
@@ -28465,7 +29798,7 @@ export interface components {
             items: {
                 /** @description `read_only` | `admin` | `super_admin` — admin-plane keys only. */
                 admin_scope?: string | null;
-                budget_mode?: string | null;
+                budget_mode?: components["schemas"]["BudgetMode"] | null;
                 /** Format: date-time */
                 created_at: string;
                 /** Format: double */
@@ -28718,6 +30051,11 @@ export interface components {
             /** @description Programs that ran in the request phase and their outcome. */
             transform_programs?: components["schemas"]["TransformProgramRef"][];
         };
+        /** @description What a transform profile says of the programs of the catalog. */
+        TransformProfileContent: {
+            /** @description Every program of the catalog, by name. */
+            programs: components["schemas"]["ProfileSwitch"][];
+        };
         /**
          * @description Per-program outcome of a transform step. Replaces the prior
          *     free-form `script:{name}` / `tr:{name}:modify` strings — the UI
@@ -28904,6 +30242,18 @@ export interface components {
             role?: string | null;
         };
         /**
+         * @description Body of `PATCH /apps/{id}`. An absent field stays as it is; an empty text or
+         *     list clears it.
+         */
+        UpdateApp: {
+            description?: string | null;
+            name?: string | null;
+            prompt_patterns?: string[] | null;
+            referer_patterns?: string[] | null;
+            ua_patterns?: string[] | null;
+            url?: string | null;
+        };
+        /**
          * @description Partial update. Absent leaves a field as stored; `null` clears a nullable
          *     one (the issuer, client id, groups and allowed domains).
          */
@@ -28931,9 +30281,9 @@ export interface components {
             readonly_group?: string | null;
         };
         UpdateCachePresetRequest: {
-            mode?: string | null;
+            mode?: components["schemas"]["CacheMode"] | null;
             name?: string | null;
-            share_scope?: string | null;
+            share_scope?: components["schemas"]["CacheShareScope"] | null;
             /** Format: float */
             threshold?: number | null;
             /** Format: int32 */
@@ -28975,7 +30325,7 @@ export interface components {
             deprecation_date?: string | null;
             /** Format: int32 */
             max_output_tokens?: number | null;
-            model_type?: string | null;
+            model_type?: components["schemas"]["ModelType"] | null;
             /** Format: int32 */
             output_vector_size?: number | null;
             rates?: components["schemas"]["Rates"] | null;
@@ -29017,7 +30367,8 @@ export interface components {
         };
         /**
          * @description `PATCH /api/v1/admin/profiles/{id}/client-access`. Each section absent =
-         *     unchanged; a section present replaces it whole.
+         *     unchanged. `clients` and `hidden_pages` change what they name; any other
+         *     section present replaces it whole.
          */
         UpdateClientAccessRequest: {
             /**
@@ -29032,16 +30383,16 @@ export interface components {
             allow_session_export?: boolean | null;
             /** @description Whether the `ssai` CLI of the profile's members updates itself unasked. */
             cli_auto_update?: boolean | null;
-            /** @description The ids of the client profiles offered. */
-            clients?: string[] | null;
+            /**
+             * @description Client profiles by id: `true` offers one, `false` stops offering it; one
+             *     left out is unchanged.
+             */
+            clients?: {
+                [key: string]: boolean;
+            } | null;
             /** @description The destination lists the sandbox attaches, each once. */
             destinations?: components["schemas"]["DestinationAttachment"][] | null;
-            /**
-             * @description What the portal hides for the profile's workspaces: the whole set — a
-             *     key left out is shown again. A key that is not a portal page is refused
-             *     (422) and nothing is written.
-             */
-            hidden_pages?: components["schemas"]["PortalPage"][] | null;
+            hidden_pages?: components["schemas"]["HiddenPagesPatch"] | null;
             /** @description Whether My access names what the profile's workspaces do not have. */
             names_shown?: boolean | null;
             /**
@@ -29051,6 +30402,21 @@ export interface components {
              */
             presets?: components["schemas"]["Preset"][] | null;
             settings?: components["schemas"]["SandboxSettingsPatch"] | null;
+        };
+        /**
+         * @description Body for `PATCH /api/v1/admin/client-profiles/{id}`: what to change. An absent
+         *     field is left as it is.
+         */
+        UpdateClientProfile: {
+            /** @description The empty text clears it. */
+            homepage?: string | null;
+            label?: string | null;
+            /** @description `null` clears it. */
+            launch_command?: string | null;
+            supports_llm?: boolean | null;
+            supports_mcp?: boolean | null;
+            /** @description The whole list, in order. */
+            templates?: components["schemas"]["ClientProfileTemplate"][] | null;
         };
         UpdateDestinationListRequest: {
             description?: string | null;
@@ -29070,7 +30436,6 @@ export interface components {
          */
         UpdateDetectorRequest: {
             classifier?: components["schemas"]["UpdateClassifier"] | null;
-            /** @description The export rules that name a question follow its new name. */
             name?: string | null;
             question?: components["schemas"]["QuestionBody"] | null;
         };
@@ -29090,16 +30455,23 @@ export interface components {
             extensions?: string[] | null;
             llm?: string[] | null;
             mcp?: string[] | null;
+            notifications?: string[] | null;
             oidc?: string[] | null;
             upstream_token?: string[] | null;
             web?: string[] | null;
         };
         /**
-         * @description Body for `PUT /api/v1/admin/profiles/{id}/expert`. Full replace: the listed
-         *     experts become the profile's exact member set.
+         * @description Body for `PATCH /api/v1/admin/profiles/{id}/expert`: what to change, stored
+         *     together or not at all.
          */
-        UpdateExpertMembershipRequest: {
-            expert_ids: string[];
+        UpdateExpertProfileContent: {
+            /** @description The experts to switch on or off. Absent leaves them all. */
+            experts?: components["schemas"]["SwitchChange"][];
+            /**
+             * @description The LLM of the experts. `null` follows the Default's; the Default's own
+             *     cannot be cleared. Absent leaves it.
+             */
+            model?: string | null;
         };
         UpdateExpertRequest: {
             /**
@@ -29109,7 +30481,6 @@ export interface components {
             color?: string | null;
             /** @description Absent leaves it; `null` clears it. */
             description?: string | null;
-            enabled?: boolean | null;
             input_types?: string[] | null;
             /**
              * @description Pool into merged analysis calls; `false` = always a solo call. Toggling
@@ -29120,7 +30491,6 @@ export interface components {
             model_override?: string | null;
             output_types?: string[] | null;
             prompt?: string | null;
-            prompt_snippets?: string[] | null;
             question?: components["schemas"]["ExpertQuestionSettings"] | null;
         };
         /** @description Body for `PATCH /api/v1/admin/experts/settings`. */
@@ -29131,7 +30501,7 @@ export interface components {
              */
             default_decision_model?: string | null;
             /**
-             * @description Absent leaves it; `null` is refused, there is always one. Only an LLM the
+             * @description Absent leaves it; `null` is refused: once chosen, there is always one. Only an LLM the
              *     Agent workspace may use.
              */
             default_llm?: string | null;
@@ -29234,7 +30604,12 @@ export interface components {
             slug?: string | null;
         };
         UpdateMcpServerRequest: {
-            mode: components["schemas"]["McpAccessMode"];
+            /**
+             * @description Give the server to everyone: `ssai provision` and `ssai sync` write it in each
+             *     tool, and ask nobody. Absent: as it is.
+             */
+            installed?: boolean | null;
+            mode?: components["schemas"]["McpAccessMode"] | null;
         };
         UpdateMcpUpstreamServer: {
             /**
@@ -29288,8 +30663,6 @@ export interface components {
         };
         UpdateMcpVirtualRoute: {
             enabled?: boolean | null;
-            /** Format: int32 */
-            position?: number | null;
             prefix?: string | null;
             prompts_filter?: components["schemas"]["McpRouteFilterShape"] | null;
             resources_filter?: components["schemas"]["McpRouteFilterShape"] | null;
@@ -29314,30 +30687,32 @@ export interface components {
             /** @description A value replaces; `null` or `""` clears; absent leaves alone. Validated as `http(s)://`. */
             website_url?: string | null;
         };
-        UpdateMemberRequest: {
-            role: string;
+        UpdateMemberKeyRequest: {
+            budget?: components["schemas"]["KeyBudget"] | null;
         };
+        UpdateMemberRequest: {
+            role: components["schemas"]["MemberRole"];
+        };
+        /**
+         * @description A change of a model. Absent leaves a field as stored. `null` gives it back
+         *     to what it inherits: the catalog entry's value, or the server's protocol.
+         */
         UpdateModelRequest: {
             /**
              * Format: uuid
-             * @description The explicit catalog link (inherit from this entry): absent leaves it,
-             *     `null` clears it so the model auto-matches by name again.
+             * @description The explicit catalog link (inherit from this entry); `null` clears it, so
+             *     the model auto-matches by name again.
              */
             catalog_model_id?: string | null;
             /** Format: int32 */
             context_window?: number | null;
             enabled?: boolean | null;
-            /** @description Per-model self-healing override. NULL = inherit the tenant `healing_enabled`. */
+            /** @description Self-healing for this model; `null` follows the organisation's setting. */
             healing_enabled?: boolean | null;
             /** Format: int32 */
             max_output_tokens?: number | null;
-            model_type?: string | null;
+            model_type?: components["schemas"]["ModelType"] | null;
             rates?: components["schemas"]["Rates"] | null;
-            /**
-             * @description Fields to reset to inherited — clears the stored override (column → NULL)
-             *     and drops the field from `user_overridden_fields`.
-             */
-            reset_fields?: string[];
             supports_audio_input?: boolean | null;
             supports_audio_output?: boolean | null;
             supports_caching?: boolean | null;
@@ -29348,8 +30723,23 @@ export interface components {
             supports_system_messages?: boolean | null;
             supports_video_input?: boolean | null;
             supports_vision?: boolean | null;
+            /** @description The model's own protocol; `null` follows the server's. */
             upstream_api_format?: string | null;
             upstream_model?: string | null;
+        };
+        /** @description A partial update. An absent field is kept. The kind does not change. */
+        UpdateNotificationChannelRequest: {
+            enabled?: boolean | null;
+            /** Format: int32 */
+            min_severity?: number | null;
+            name?: string | null;
+            /** @description `null` = every kind. */
+            notification_kinds?: components["schemas"]["NotificationKind"][] | null;
+            organisation_wide?: boolean | null;
+            /** @description A new address; `null` keeps the stored one. */
+            secret_url?: string | null;
+            /** @description `null` = all workspaces. */
+            workspace_ids?: string[] | null;
         };
         UpdateOauthClient: {
             /**
@@ -29375,6 +30765,18 @@ export interface components {
             required_role?: string | null;
             /** Format: uuid */
             service_account_user_id?: string | null;
+        };
+        /** @description `PATCH /api/v1/admin/people/{id}`: an absent field is unchanged. */
+        UpdatePersonRequest: {
+            console?: components["schemas"]["ConsoleAccess"] | null;
+            /** @description `null` clears it. */
+            display_name?: string | null;
+            email?: string | null;
+            gateway?: components["schemas"]["GatewayAccess"] | null;
+            /** @description A new password for both accounts; it ends every sign-in of the person. */
+            password?: string | null;
+            /** @description End every sign-in of the person, before the rest is saved. Keys stay. */
+            sign_out?: boolean;
         };
         UpdatePresetRequest: {
             /** @description Replaces the parameters a `listed` posture lets the client set. */
@@ -29407,12 +30809,6 @@ export interface components {
         };
         UpdateProfileRequest: {
             description?: string | null;
-            /**
-             * @description The LLM of the profile's experts (`kind='expert'` only). Explicit `null` clears a
-             *     non-default profile back to inheriting the Default's model; the
-             *     Default profile's model cannot be cleared.
-             */
-            model?: string | null;
             name?: string | null;
             tool_enforcement?: components["schemas"]["ToolEnforcement"] | null;
         };
@@ -29420,26 +30816,30 @@ export interface components {
             app_filter?: string | null;
             /** @description Absent leaves it; `null` clears it. */
             description?: string | null;
-            enabled?: boolean | null;
             match_mode?: string | null;
             model_filter?: string | null;
             name?: string | null;
             phase?: string | null;
             /** Format: int32 */
             priority?: number | null;
-            /**
-             * Format: uuid
-             * @description Transform profile scope (tri-state PATCH): absent → unchanged; `null` →
-             *     **shared** (the Default transform profile, the base every profile reads);
-             *     a profile id → **specific** to that transform profile.
-             */
-            profile_id?: string | null;
             scope?: string | null;
             source?: string | null;
             trigger_regex?: string | null;
         };
+        /** @description A change of a provider: absent leaves a field as stored, `null` clears it. */
+        UpdateProviderRequest: {
+            description?: string | null;
+            icon?: string | null;
+            name?: string | null;
+        };
         UpdateQosClassRequest: {
             description?: string | null;
+            /**
+             * @description `true` makes it the organisation's default class in place of the one that
+             *     is. `false` on the default class is refused: one class always is.
+             */
+            is_default?: boolean | null;
+            mint_default_for?: components["schemas"]["QosKeyKind"] | null;
             name?: string | null;
             /**
              * Format: int32
@@ -29547,9 +30947,60 @@ export interface components {
             name?: string | null;
         };
         /**
+         * @description Body of `PATCH /api/v1/admin/settings`: each setting to change, under the
+         *     name [`TenantSettings`] gives it. An absent one stays as it is; an explicit
+         *     `null` clears the tenant's own value, back to the default.
+         */
+        UpdateTenantSettings: {
+            admin_group?: string | null;
+            admin_public_url?: string | null;
+            agent_enabled?: boolean | null;
+            /** Format: int64 */
+            agent_interval_secs?: number | null;
+            agent_run_window_enabled?: boolean | null;
+            /** Format: int32 */
+            agent_run_window_end_hour_utc?: number | null;
+            /** Format: int32 */
+            agent_run_window_start_hour_utc?: number | null;
+            /** Format: int64 */
+            agent_session_cooldown_mins?: number | null;
+            api_public_url?: string | null;
+            audit_enabled?: boolean | null;
+            /** Format: int32 */
+            budget_alert_percent?: number | null;
+            content_logging_enabled?: boolean | null;
+            debug_mode?: boolean | null;
+            /** Format: double */
+            default_daily_budget?: number | null;
+            /** Format: double */
+            default_monthly_budget?: number | null;
+            healing_enabled?: boolean | null;
+            log_level?: components["schemas"]["LogLevel"] | null;
+            loop_guard_mode?: components["schemas"]["LoopGuardMode"] | null;
+            /** Format: int32 */
+            loop_guard_nudge_at?: number | null;
+            /** Format: int32 */
+            loop_guard_stop_at?: number | null;
+            /** Format: int64 */
+            media_blob_max_size_mb?: number | null;
+            media_blob_storage_enabled?: boolean | null;
+            proxy_public_url?: string | null;
+            /** Format: int64 */
+            retention_days?: number | null;
+            sanitize_tool_names?: boolean | null;
+            script_fail_mode?: components["schemas"]["ScriptFailMode"] | null;
+            /** Format: int64 */
+            stream_idle_timeout_secs?: number | null;
+            tenant_budget_mode?: components["schemas"]["BudgetMode"] | null;
+            /** Format: double */
+            tenant_daily_budget?: number | null;
+            /** Format: double */
+            tenant_monthly_budget?: number | null;
+        };
+        /**
          * @description Body of PATCH /tool-rules/{id}. Every field is optional — a missing
-         *     field means "leave as-is". `position` reorders the rule within the list
-         *     (lower = earlier) but does not promote a builtin to custom.
+         *     field means "leave as-is". `place` moves the rule in the order and does not
+         *     make a builtin custom. A rule stays in its profile: another one takes a copy.
          */
         UpdateToolRule: {
             a2a_agent_filter?: string | null;
@@ -29570,23 +31021,20 @@ export interface components {
             model_filter?: string | null;
             outside_sandbox_only?: boolean | null;
             phase?: components["schemas"]["Phase"] | null;
-            /**
-             * @description Move the rule to this 0-based position in the list. Equal-priority
-             *     rules use list order as the tiebreaker so manual ordering matters.
-             */
-            position?: number | null;
+            place?: components["schemas"]["RulePlace"] | null;
             /** Format: int32 */
             priority?: number | null;
-            /**
-             * Format: uuid
-             * @description Reassign the rule to another tool profile. Absent = unchanged. A rule
-             *     always belongs to a profile, so there is no "clear to null".
-             */
-            profile_id?: string | null;
             risk?: string | null;
             scope?: components["schemas"]["Scope"] | null;
             /** @description Absent leaves it; `null` clears it. */
             title?: string | null;
+        };
+        /**
+         * @description Body for `PATCH /api/v1/admin/profiles/{id}/transform`: the switches to change,
+         *     all of them or none.
+         */
+        UpdateTransformProfileContent: {
+            programs: components["schemas"]["SwitchChange"][];
         };
         UpdateUserRequest: {
             /**
@@ -29655,9 +31103,14 @@ export interface components {
             /** Format: int64 */
             substitution_round_max_bytes?: number | null;
         };
-        /** @description The change to a workspace's agent loop guard. */
-        UpdateWorkspaceLoopGuard: {
+        /**
+         * @description A change to a workspace's limits: an absent part, and an absent field of a
+         *     part, stays as it is.
+         */
+        UpdateWorkspaceLimits: {
             loop_guard?: components["schemas"]["LoopGuardSettings"] | null;
+            member_defaults?: components["schemas"]["LimitSetPatch"] | null;
+            pool?: components["schemas"]["LimitSetPatch"] | null;
         };
         UpdateWorkspaceRequest: {
             /**
@@ -29678,11 +31131,7 @@ export interface components {
              *     without effect. Absent leaves it unchanged.
              */
             mcp_run_code?: boolean | null;
-            /**
-             * @description `private` or `members` — how much of this workspace one member sees of
-             *     another in the portal. Absent leaves it unchanged.
-             */
-            member_visibility?: string | null;
+            member_visibility?: components["schemas"]["MemberVisibility"] | null;
             name?: string | null;
             /**
              * @description The claim the OIDC auto-membership rule reads; `null` clears it. A
@@ -29935,53 +31384,11 @@ export interface components {
             /** Format: int64 */
             total_users: number;
         };
-        UserRateLimitOverride: {
-            /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-            budget_mode: string;
-            /** Format: double */
-            daily_budget?: number | null;
-            /**
-             * Format: double
-             * @description Current fleet-estimate spend, in the tenant's accounting currency,
-             *     against this user's override caps in
-             *     the active daily / monthly windows. Filled from `usage_counters`, not a
-             *     stored column.
-             */
-            daily_spent?: number;
-            /** Format: double */
-            monthly_budget?: number | null;
-            /** Format: double */
-            monthly_spent?: number;
-            /**
-             * Format: int32
-             * @description LLM requests per minute (chat, media, `/v1/analyze`).
-             */
-            requests_per_minute?: number | null;
-            /**
-             * Format: int32
-             * @description A2A requests per minute.
-             */
-            requests_per_minute_a2a?: number | null;
-            /**
-             * Format: int32
-             * @description MCP requests per minute, the built-in Web server included.
-             */
-            requests_per_minute_mcp?: number | null;
-            /**
-             * @description The email of whoever last set it — withheld from the portal when that
-             *     was an administrator.
-             */
-            set_by_email?: string | null;
-            /**
-             * @description Who last set this exception: `admin` (the console) or `manager` (a
-             *     workspace manager in the portal); `null` when unknown.
-             */
-            set_via?: string | null;
-            /** Format: int32 */
-            tokens_per_minute?: number | null;
-            /** Format: uuid */
-            user_id: string;
-        };
+        /**
+         * @description Which accounts `GET /users` lists.
+         * @enum {string}
+         */
+        UserKind: "human" | "service" | "all";
         UserResponse: {
             /** Format: date-time */
             created_at: string;
@@ -30275,7 +31682,7 @@ export interface components {
              *     payloads are stored as a `Stripped` placeholder per the
              *     "Nothing is silently discarded" invariant.
              */
-            audit_provider_response_max_kb?: number;
+            audit_provider_response_max_kb: number;
             backend?: components["schemas"]["WebProvider"] | null;
             /**
              * @description The SearXNG instance's URL, required for SearXNG. Staan does not read
@@ -30288,7 +31695,7 @@ export interface components {
              * @description Maximum bytes the built-in fetcher will read from a single response.
              *     Larger responses abort with [`super::types::WebError::Oversized`].
              */
-            fetch_max_bytes?: number;
+            fetch_max_bytes: number;
             /**
              * Format: int64
              * @description The most characters of a fetched page one call hands the caller: a
@@ -30296,16 +31703,16 @@ export interface components {
              *     notice saying where the rest starts. A page past a model's context
              *     window would otherwise fail the whole turn.
              */
-            fetch_max_content_chars?: number;
+            fetch_max_content_chars: number;
             /** @description Which extractor `web_fetch` uses. */
-            fetch_provider?: components["schemas"]["FetchProvider"];
+            fetch_provider: components["schemas"]["FetchProvider"];
             market?: components["schemas"]["StaanMarket"] | null;
             /**
              * Format: int32
              * @description Default maximum hits returned by `web_search` when the caller doesn't
              *     override. Hard upper bound: the service caps at 50 regardless.
              */
-            max_results?: number;
+            max_results: number;
             /**
              * Format: int64
              * @description Maximum total bytes of the cumulative `DomainRequest` body re-sent
@@ -30325,7 +31732,7 @@ export interface components {
              *     `reason="history_byte_cap"`, then breaks out via the existing
              *     serialize-failed path. Default 32 MB.
              */
-            substitution_history_max_bytes?: number;
+            substitution_history_max_bytes: number;
             /**
              * Format: int32
              * @description Maximum number of *substitution iterations* the agent loop may run
@@ -30340,7 +31747,7 @@ export interface components {
              *     and forwards the upstream's last response (plus a synthetic text
              *     marker) so the client sees something rather than an empty stream.
              */
-            substitution_max_iterations?: number;
+            substitution_max_iterations: number;
             /**
              * Format: int32
              * @description Maximum number of intercepted tool-calls the substitution agent loop
@@ -30351,7 +31758,7 @@ export interface components {
              *     SearXNG instance's modest concurrency budget; Staan accepts 20
              *     requests a second.
              */
-            substitution_max_parallel?: number;
+            substitution_max_parallel: number;
             /**
              * Format: int64
              * @description Maximum total bytes of buffered SSE events the substitution agent
@@ -30362,7 +31769,7 @@ export interface components {
              *     already buffered to the client (no substitute) and emits an
              *     `injection_block` with `reason="round_byte_cap"`. Default 8 MB.
              */
-            substitution_round_max_bytes?: number;
+            substitution_round_max_bytes: number;
         };
         /**
          * @description Response for `GET /api/v1/admin/settings/web`. The settings struct
@@ -30445,7 +31852,7 @@ export interface components {
              * @description `private` (default) — each member sees only their own usage, sessions and
              *     audit in the portal. `members` — any member sees the whole workspace's.
              */
-            member_visibility: string;
+            member_visibility: components["schemas"]["MemberVisibility"];
             name: string;
             oidc_claim_name?: string | null;
             oidc_claim_pattern?: string | null;
@@ -30521,7 +31928,7 @@ export interface components {
              * @description `private` (default) — each member sees only their own usage, sessions and
              *     audit in the portal. `members` — any member sees the whole workspace's.
              */
-            member_visibility: string;
+            member_visibility: components["schemas"]["MemberVisibility"];
             name: string;
             oidc_claim_name?: string | null;
             oidc_claim_pattern?: string | null;
@@ -30555,31 +31962,6 @@ export interface components {
              */
             no_personal_keys: boolean;
             providers: components["schemas"]["WorkspaceProvider"][];
-            rate_limits: {
-                /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-                budget_mode?: string;
-                /** Format: double */
-                daily_budget?: number | null;
-                /** Format: double */
-                monthly_budget?: number | null;
-                /**
-                 * Format: int32
-                 * @description LLM requests per minute (chat, media, `/v1/analyze`).
-                 */
-                requests_per_minute?: number | null;
-                /**
-                 * Format: int32
-                 * @description A2A requests per minute.
-                 */
-                requests_per_minute_a2a?: number | null;
-                /**
-                 * Format: int32
-                 * @description MCP requests per minute, the built-in Web server included.
-                 */
-                requests_per_minute_mcp?: number | null;
-                /** Format: int32 */
-                tokens_per_minute?: number | null;
-            };
             /**
              * @description Current spend, in the tenant's accounting currency, for a workspace's budget
              *     windows — the fleet-convergent
@@ -30593,11 +31975,35 @@ export interface components {
             };
         };
         /**
+         * @description What a workspace can still be given, and how many are left out because a grant
+         *     of them would be refused.
+         */
+        WorkspaceGrantable: {
+            a2a_agents: components["schemas"]["GrantCandidate"][];
+            mcp_servers: components["schemas"]["GrantCandidate"][];
+            /**
+             * Format: int64
+             * @description Servers whose OAuth client is not complete.
+             */
+            mcp_servers_oauth_incomplete: number;
+            providers: components["schemas"]["GrantCandidate"][];
+            /**
+             * Format: int64
+             * @description Pass-throughs whose server is off.
+             */
+            providers_off: number;
+        };
+        /**
          * @description Everything the workspace limits page needs to show what applies, not only
-         *     what was typed: the pool as stored, the tenant default an unset pool budget
-         *     inherits, and the member default.
+         *     what was typed: the pool, the tenant default an inheriting pool budget takes,
+         *     and the member default.
          */
         WorkspaceLimitsOverview: {
+            /**
+             * Format: int32
+             * @description The percent of a budget from which it is "approaching".
+             */
+            budget_alert_percent: number;
             /** Format: int64 */
             exception_count: number;
             loop_guard?: components["schemas"]["LoopGuardSettings"] | null;
@@ -30605,7 +32011,11 @@ export interface components {
             loop_guard_allowed: boolean;
             /** Format: int64 */
             member_count: number;
-            member_defaults: components["schemas"]["MemberLimitDefaults"];
+            /**
+             * @description What each member gets, unless an exception says otherwise. It inherits
+             *     nothing.
+             */
+            member_defaults: components["schemas"]["LimitSet"];
             /**
              * @description False on the Agent and Inline-AI workspaces, which take no member
              *     default.
@@ -30616,8 +32026,8 @@ export interface components {
              * @description Chat models (aliases) the workspace's providers offer.
              */
             model_count: number;
-            /** @description The workspace pool as stored (`null` = unset). */
-            pool: components["schemas"]["WorkspaceRateLimits"];
+            /** @description Shared by the members. Its rates have no default to inherit. */
+            pool: components["schemas"]["LimitSet"];
             /**
              * Format: int64
              * @description Of them, the ones a request over a rate limit can use spare capacity
@@ -30626,7 +32036,7 @@ export interface components {
             spare_capacity_model_count: number;
             /**
              * Format: double
-             * @description The tenant default budget a pool budget left unset inherits, in the
+             * @description The tenant default budget an inheriting pool budget takes, in the
              *     tenant's accounting currency (`0` = none).
              */
             tenant_default_daily_budget: number;
@@ -30643,25 +32053,13 @@ export interface components {
             allow_lists?: string[];
             block_lists?: string[];
         };
-        /**
-         * @description A workspace's agent loop guard: its own setting, and the tenant default it
-         *     runs while it has none.
-         */
-        WorkspaceLoopGuard: {
-            /**
-             * @description False on the Agent workspace, which is never guarded and takes no own
-             *     setting.
-             */
-            allowed: boolean;
-            loop_guard?: components["schemas"]["LoopGuardSettings"] | null;
-            /** @description The tenant default an inheriting workspace runs. */
-            tenant_default: components["schemas"]["LoopGuardSettings"];
-        };
         WorkspaceMcpServer: {
             description?: string | null;
             enabled: boolean;
             /** Format: uuid */
             id: string;
+            /** @description Given to everyone: `ssai` writes it in each tool, and asks nobody. */
+            installed: boolean;
             /** @description How the workspace's clients reach the server. */
             mode: components["schemas"]["McpAccessMode"];
             name: string;
@@ -30670,6 +32068,11 @@ export interface components {
              *     through the merged connection with a gateway key only.
              */
             oauth_enabled: boolean;
+            /**
+             * @description It routes a server people sign in to one by one whose OAuth client is not
+             *     complete: nobody can connect to it yet.
+             */
+            oauth_incomplete: boolean;
             slug: string;
         };
         WorkspaceMemberInfo: {
@@ -30682,7 +32085,7 @@ export interface components {
             email: string;
             /** @description A service account: an administrator makes its gateway keys, not a manager. */
             is_service_account: boolean;
-            role: string;
+            role: components["schemas"]["MemberRole"];
             /** Format: uuid */
             user_id: string;
         };
@@ -30702,11 +32105,13 @@ export interface components {
          *     workspace footprint without a second round-trip.
          */
         WorkspaceMembershipInfo: {
+            /** @description People make no API key of their own here. */
+            no_personal_keys: boolean;
             /**
              * @description The user's **membership** role in this workspace (`member`/`manager`),
              *     distinct from `workspace_role` below.
              */
-            role: string;
+            role: components["schemas"]["MemberRole"];
             /** Format: uuid */
             workspace_id: string;
             workspace_name: string;
@@ -30732,31 +32137,6 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
-        };
-        WorkspaceRateLimits: {
-            /** @description `enforce` (block over-cap) | `alert_only` (notify but never block). */
-            budget_mode?: string;
-            /** Format: double */
-            daily_budget?: number | null;
-            /** Format: double */
-            monthly_budget?: number | null;
-            /**
-             * Format: int32
-             * @description LLM requests per minute (chat, media, `/v1/analyze`).
-             */
-            requests_per_minute?: number | null;
-            /**
-             * Format: int32
-             * @description A2A requests per minute.
-             */
-            requests_per_minute_a2a?: number | null;
-            /**
-             * Format: int32
-             * @description MCP requests per minute, the built-in Web server included.
-             */
-            requests_per_minute_mcp?: number | null;
-            /** Format: int32 */
-            tokens_per_minute?: number | null;
         };
         /**
          * @description A workspace's role — the single axis that governs the per-tenant singletons.
@@ -30799,23 +32179,6 @@ export interface components {
         WorkspaceTeamStats: {
             members: components["schemas"]["WorkspaceMemberUsage"][];
         };
-        WsAutomationAccount: {
-            /**
-             * Format: int64
-             * @description Live (non-revoked, non-expired) portal keys this account holds in THIS
-             *     workspace.
-             */
-            active_keys: number;
-            /** Format: date-time */
-            created_at: string;
-            display_name?: string | null;
-            email: string;
-            /** Format: uuid */
-            id: string;
-            is_active: boolean;
-            /** Format: date-time */
-            last_used_at?: string | null;
-        };
         WsAutomationKeyItem: {
             /** Format: date-time */
             created_at: string;
@@ -30840,6 +32203,24 @@ export interface components {
             name?: string | null;
             /** Format: date-time */
             revoked_at?: string | null;
+            status: components["schemas"]["KeyStatus"];
+        };
+        WsServiceAccount: {
+            /**
+             * Format: int64
+             * @description Live (non-revoked, non-expired) portal keys this account holds in THIS
+             *     workspace.
+             */
+            active_keys: number;
+            /** Format: date-time */
+            created_at: string;
+            display_name?: string | null;
+            email: string;
+            /** Format: uuid */
+            id: string;
+            is_active: boolean;
+            /** Format: date-time */
+            last_used_at?: string | null;
         };
         /** Format: int64 */
         i64: number;
@@ -30859,6 +32240,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                /** @description Give each agent its `usage` too: its calls of the last 7 days. */
+                usage?: boolean;
             };
             header?: never;
             path?: never;
@@ -32016,6 +33399,12 @@ export interface operations {
                 offset?: number;
                 /** @description Filter to actions performed by this admin account. */
                 actor_id?: string;
+                /**
+                 * @description Filter to actions performed under this email, whole and in any letter
+                 *     case. It is the email kept with each action, so a deleted account is
+                 *     found too; one that did nothing gives an empty list.
+                 */
+                actor_email?: string;
                 /** @description Filter to actions performed by this `ak-` automation key. */
                 actor_key_id?: string;
                 /** @description Filter by canonical verb (e.g. `users.create`, `keys.revoke`). */
@@ -32073,31 +33462,35 @@ export interface operations {
             };
         };
     };
-    list_apps: {
+    get_agent_models: {
         parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated registry of known AI client apps */
+            /** @description Agent model configuration */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TotalPage_AppInfo"];
+                    "application/json": components["schemas"]["AgentModelsResponse"];
                 };
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32972,6 +34365,269 @@ export interface operations {
             };
         };
     };
+    list_apps: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The client applications the gateway recognises */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TotalPage_AppInfo"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateApp"];
+            };
+        };
+        responses: {
+            /** @description App created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppInfo"];
+                };
+            };
+            /** @description Validation failed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The id, or a pattern, belongs to another app */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    reset_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Shipped apps restored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The app's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description App deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description App not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The app's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateApp"];
+            };
+        };
+        responses: {
+            /** @description App changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppInfo"];
+                };
+            };
+            /** @description Validation failed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description App not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A pattern belongs to another app */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_audit_logs: {
         parameters: {
             query?: {
@@ -33127,8 +34783,8 @@ export interface operations {
                  */
                 agent_slug?: string;
                 /**
-                 * @description A2A-side: filter to one `TASK_STATE_*`. Whitelisted at the handler, so an
-                 *     unknown value can't reach the inline SQL literal.
+                 * @description A2A-side: filter to one task state, as the agent sent it (`TASK_STATE_*`,
+                 *     or a state of a newer version).
                  */
                 task_state?: string;
                 /**
@@ -33142,6 +34798,24 @@ export interface operations {
                 key_id?: string;
                 /** @description The `ssai run` the request was sent from. Applies to every `kind`. */
                 run_id?: string;
+                /**
+                 * @description Every request of one session: its turns, its model requests that got no
+                 *     answer, the calls its web tools made, and the media, MCP, web and agent
+                 *     calls made under the same client session id while it was under way (half
+                 *     an hour more on each side). Applies to every `kind`.
+                 */
+                session_id?: string;
+                /**
+                 * @description The end client's IP address, as an inline gateway forwarded it; one
+                 *     written another way is the same address. A text that is no IP address is a
+                 *     400. Applies to every `kind`.
+                 */
+                client_ip?: string;
+                /**
+                 * @description A piece of the end user's name, as an inline gateway forwarded it, case
+                 *     ignored. Applies to every `kind`.
+                 */
+                end_user?: string;
                 /**
                  * @description The requests in which this detector of the guardrail read something; with
                  *     `kind=decision`, the calls it made to a decision model.
@@ -33182,13 +34856,51 @@ export interface operations {
                     "application/json": components["schemas"]["OffsetPage_AuditLogRow"];
                 };
             };
-            /** @description `start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, or a `sort` the kind, a search term or the window cannot serve */
+            /** @description `start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, a `client_ip` that is no IP address, or a `sort` the kind, a search term or the window cannot serve */
             400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    audit_filter_options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the audit filters can be set to */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditFilterOptions"];
                 };
             };
             /** @description Unauthorized */
@@ -34115,6 +35827,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     dismiss_changelog: {
@@ -34267,7 +35988,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClientProfileListResponse"];
+                    "application/json": components["schemas"]["OffsetPage_ClientProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -34482,7 +36203,7 @@ export interface operations {
             };
         };
     };
-    admin_update_client_profile: {
+    admin_delete_client_profile: {
         parameters: {
             query?: never;
             header?: never;
@@ -34492,28 +36213,15 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ClientProfile"];
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description Updated profile */
+            /** @description Deleted */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClientProfile"];
-                };
-            };
-            /** @description Template body invalid for its format */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -34536,7 +36244,7 @@ export interface operations {
             };
         };
     };
-    admin_delete_client_profile: {
+    admin_update_client_profile: {
         parameters: {
             query?: never;
             header?: never;
@@ -34546,15 +36254,28 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateClientProfile"];
+            };
+        };
         responses: {
-            /** @description Deleted */
+            /** @description Updated profile */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ActionResponse"];
+                    "application/json": components["schemas"]["ClientProfile"];
+                };
+            };
+            /** @description Template body invalid for its format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -34808,10 +36529,10 @@ export interface operations {
     list: {
         parameters: {
             query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
                 limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
                 offset?: number;
+                /** @description Only those whose name holds this text. */
+                search?: string;
             };
             header?: never;
             path?: never;
@@ -35733,6 +37454,59 @@ export interface operations {
             };
         };
     };
+    delete_provider: {
+        parameters: {
+            query?: {
+                /** @description When true, return impact preview without mutating. */
+                dry_run?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provider deleted (or the deletion previewed); impact reports the keys revoked and the workspaces that lose it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A built-in pass-through (`builtin_provider_protected`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     update_provider: {
         parameters: {
             query?: never;
@@ -35745,7 +37519,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreateProviderRequest"];
+                "application/json": components["schemas"]["UpdateProviderRequest"];
             };
         };
         responses: {
@@ -35777,59 +37551,6 @@ export interface operations {
                 };
             };
             /** @description A provider with that name already exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    delete_provider: {
-        parameters: {
-            query?: {
-                /** @description When true, return impact preview without mutating. */
-                dry_run?: boolean;
-            };
-            header?: never;
-            path: {
-                /** @description Provider ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Provider deleted (or dry-run impact) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeletionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Provider not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description A built-in pass-through (`builtin_provider_protected`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35965,13 +37686,22 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Routes created */
+            /** @description The routes that were new. One the provider already had is left out */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["BatchCreateRoutesResponse"];
+                };
+            };
+            /** @description A route was refused; none was created */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -36127,6 +37857,40 @@ export interface operations {
             };
             /** @description Route not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_all_routes: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The routes of every provider, a provider's together */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TotalPage_RouteListItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36513,7 +38277,7 @@ export interface operations {
             };
         };
     };
-    get_agent_models: {
+    restore_supplied_experts: {
         parameters: {
             query?: never;
             header?: never;
@@ -36522,13 +38286,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Agent model configuration */
+            /** @description The supplied experts are as the release ships them; what each profile says of them, and the tenant's own experts, are kept */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AgentModelsResponse"];
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -37563,6 +39327,44 @@ export interface operations {
             };
         };
     };
+    gateways_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The counts of each gateway */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewaysSummary"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_global_admin_audit: {
         parameters: {
             query?: {
@@ -37570,9 +39372,11 @@ export interface operations {
                 offset?: number;
                 /** @description Restrict to a single tenant (by UUID). Omit for a merged cross-tenant feed. */
                 tenant_id?: string;
-                /** @description Restrict to a single tenant (by slug). Alternative to `tenant_id`; ignored when both are set. */
+                /** @description Restrict to a single tenant (by slug). Alternative to `tenant_id`: naming both is refused. */
                 tenant_slug?: string;
                 actor_id?: string;
+                /** @description Filter to actions performed under this email, whole and in any letter case. */
+                actor_email?: string;
                 action?: string;
                 resource_kind?: string;
                 start?: string;
@@ -39223,6 +41027,8 @@ export interface operations {
                  *     planes).
                  */
                 plane?: string;
+                /** @description Adds each key's `usage` over this many days, up to now. */
+                usage_days?: number;
                 limit?: number;
                 offset?: number;
             };
@@ -39385,6 +41191,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeyListItem"];
+                };
+            };
+            /** @description A budget that is not above 0 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -39652,10 +41467,10 @@ export interface operations {
     list_mcp_local_servers: {
         parameters: {
             query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
                 limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
                 offset?: number;
+                /** @description Only those whose name or slug holds this text. */
+                search?: string;
             };
             header?: never;
             path?: never;
@@ -42079,6 +43894,51 @@ export interface operations {
             };
         };
     };
+    reorder_mcp_virtual_routes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Virtual server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReorderRoutesRequest"];
+            };
+        };
+        responses: {
+            /** @description Routes reordered */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description The list is not exactly the virtual server's routes */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Virtual server not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_models: {
         parameters: {
             query?: {
@@ -42240,12 +44100,414 @@ export interface operations {
             };
         };
     };
+    list_channels: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The organisation's notification channels */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_NotificationChannel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateNotificationChannelRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. A webhook's signing secret is in this answer alone */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelWithSecret"];
+                };
+            };
+            /** @description A field is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A workspace does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Name taken, or too many channels */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted, with what still waited for it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateNotificationChannelRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. A webhook moved to another host has a new signing secret, in this answer alone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelWithSecret"];
+                };
+            };
+            /** @description A field is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found, or a workspace does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Name taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    rotate_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The webhook's new signing secret, in this answer alone. The one before it signs nothing more */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelWithSecret"];
+                };
+            };
+            /** @description Not a webhook: a chat channel's messages are not signed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    test_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel took a test message */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description It did not: the message says why (`notification_send_failed`) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_notifications: {
         parameters: {
             query?: {
                 /**
                  * @description Narrow to one workspace (the dashboard's workspace selector). Rows with
-                 *     no workspace (e.g. session alerts) are excluded when this is set.
+                 *     no workspace (what concerns the whole organisation) are excluded when this is set.
                  */
                 workspace_id?: string;
                 limit?: number;
@@ -42648,6 +44910,229 @@ export interface operations {
             };
         };
     };
+    list_people: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                /** @description Only those whose address or name holds this text. */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description People by address, each with both accounts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_Person"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The database could not be reached */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_person: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePersonRequest"];
+            };
+        };
+        responses: {
+            /** @description The person, with the accounts asked for */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonResponse"];
+                };
+            };
+            /** @description No account asked for, or not an address */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A gateway account on the platform tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A workspace to join is not there (`workspace_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The address already has an account asked for: `account_email_taken` (console) or `user_email_taken` (gateway) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_person: {
+        parameters: {
+            query?: {
+                /** @description Say what the save would take away, and change nothing. */
+                dry_run?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of either account of the person */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePersonRequest"];
+            };
+        };
+        responses: {
+            /** @description The person as they are now, or what a dry run would remove */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonResponse"];
+                };
+            };
+            /** @description Not an address, your own console account deleted, the last active admin, or workspaces for a gateway account the person already has */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A gateway account on the platform tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No person has this account, or a workspace to join is not there (`workspace_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The address is another person's: `account_email_taken` or `user_email_taken` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The database could not be reached */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_portal_audit: {
         parameters: {
             query?: {
@@ -42921,7 +45406,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProfileRow"];
                 };
             };
-            /** @description The LLM of the experts is not one the agent can use, or a mode the profile cannot take */
+            /** @description A mode the profile cannot take */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -43288,7 +45773,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The body does not parse — a `hidden_pages` key that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written */
+            /** @description The body does not parse — a `hidden_pages` name that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -43404,7 +45889,7 @@ export interface operations {
             };
         };
     };
-    get_profile_expert_membership: {
+    get_expert_profile_content: {
         parameters: {
             query?: never;
             header?: never;
@@ -43416,13 +45901,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Profile expert membership */
+            /** @description The profile's LLM and experts */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExpertMembershipResponse"];
+                    "application/json": components["schemas"]["ExpertProfileContent"];
                 };
             };
             /** @description Profile not found / not an expert profile */
@@ -43445,7 +45930,7 @@ export interface operations {
             };
         };
     };
-    update_profile_expert_membership: {
+    update_expert_profile_content: {
         parameters: {
             query?: never;
             header?: never;
@@ -43457,20 +45942,20 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateExpertMembershipRequest"];
+                "application/json": components["schemas"]["UpdateExpertProfileContent"];
             };
         };
         responses: {
-            /** @description Updated membership */
+            /** @description Updated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExpertMembershipResponse"];
+                    "application/json": components["schemas"]["ExpertProfileContent"];
                 };
             };
-            /** @description Unknown expert id; or an added expert has no model to ask (`setting_invalid`) */
+            /** @description Unknown expert id, one named twice, or a profile that follows no Default; an expert switched on has no model to ask, or the LLM is not one the agent can use (`setting_invalid`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -43511,13 +45996,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The profile's own rules, in order */
+            /** @description The profile's rules, in order */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExportRules"];
+                    "application/json": components["schemas"]["ExportProfileContent"];
                 };
             };
             /** @description Not found, or not an export profile */
@@ -43562,7 +46047,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExportRules"];
+                    "application/json": components["schemas"]["ExportProfileContent"];
                 };
             };
             /** @description A rule cannot apply (`export_rule_invalid`) */
@@ -43847,6 +46332,101 @@ export interface operations {
             };
             /** @description A version whose files are not here yet (`skill_not_fetched`) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_transform_profile_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Transform profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the profile says of each transform program */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformProfileContent"];
+                };
+            };
+            /** @description Profile not found / not a transform profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_transform_profile_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Transform profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTransformProfileContent"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformProfileContent"];
+                };
+            };
+            /** @description Unknown program id, one named twice, or a profile that follows no Default */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Profile not found / not a transform profile */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44159,101 +46739,6 @@ export interface operations {
             };
             /** @description Name taken */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    set_default_qos_class: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description QoS class id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Default class set */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    set_mint_default_qos_class: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description QoS class id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SetMintDefaultRequest"];
-            };
-        };
-        responses: {
-            /** @description Mint default set */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unknown kind */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44819,6 +47304,60 @@ export interface operations {
             };
             /** @description Server not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    apply_sync_review: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplySyncRequest"];
+            };
+        };
+        responses: {
+            /** @description The accepted changes were made */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplySyncResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Server not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The server did not answer; nothing was changed */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -45826,25 +48365,25 @@ export interface operations {
             };
         };
     };
-    rotate_agent_key: {
+    rotate_builtin_key: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                /** @description Service account ID (must be the built-in agent) */
+                /** @description Service account ID (must be a built-in account) */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Agent key rotated: old key revoked, new key minted and stored */
+            /** @description Key rotated: old key revoked, new key minted and stored; the inline account's is revealed once */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ActionResponse"];
+                    "application/json": components["schemas"]["RotateBuiltinKeyResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -45856,57 +48395,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not the built-in agent service account */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    rotate_inline_ai_key: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Service account ID (must be the built-in inline-AI account) */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Inline-AI key rotated: old key revoked, new key minted, stored, and revealed once */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RotateInlineAiKeyResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not the built-in inline-AI service account */
+            /** @description Not a built-in service account */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -46044,58 +48533,6 @@ export interface operations {
             };
         };
     };
-    revoke_service_account_key: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Service account ID */
-                id: string;
-                /** @description Key ID */
-                key_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Key revoked (row retained for audit linkage) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Key not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     rotate_service_account_key: {
         parameters: {
             query?: never;
@@ -46188,6 +48625,59 @@ export interface operations {
                 };
             };
             /** @description A filter is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    summarize_answers_by_expert: {
+        parameters: {
+            query?: {
+                days?: number;
+                start?: string;
+                end?: string;
+                /** @description Comma-separated workspace ids; absent, every workspace. */
+                workspace_ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How many sessions each expert that asks a question read, and what it found */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExpertAnswersSummary"];
+                };
+            };
+            /** @description The time range is not valid */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -46694,7 +49184,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description As many exports as this replica builds at once are under way; retry shortly (`session_export_busy`) */
+            /** @description An export of the same organisation is running, or as many exports as this replica builds at once are; retry shortly (`session_export_busy`) */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -46900,7 +49390,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TenantSettings"];
+                "application/json": components["schemas"]["UpdateTenantSettings"];
             };
         };
         responses: {
@@ -46911,6 +49401,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GetSettingsResponse"];
+                };
+            };
+            /** @description An unknown setting, or a value it does not accept */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -46948,7 +49447,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CacheSettings"];
+                    "application/json": components["schemas"]["CacheSettingsResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -46981,7 +49480,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CacheSettings"];
+                    "application/json": components["schemas"]["CacheSettingsResponse"];
                 };
             };
             /** @description Validation failed */
@@ -47398,6 +49897,142 @@ export interface operations {
             };
             /** @description ENCRYPTION_KEY not configured */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_setup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the organisation still lacks */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationSetup"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    choose_setup_model: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChooseSetupModelRequest"];
+            };
+        };
+        responses: {
+            /** @description The Agent workspace may use the model, and what waited for one asks it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description No live route serves such a model under this alias (`judge_model_not_granted`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The body does not parse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    finish_setup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setup is ended, for good */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47975,16 +50610,16 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Tenant created */
+            /** @description Tenant created, with the invite of its first administrator when `admin_email` named one */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TenantResponse"];
+                    "application/json": components["schemas"]["TenantCreatedResponse"];
                 };
             };
-            /** @description Bad request (invalid slug or name) */
+            /** @description Bad request (invalid slug, name or administrator address) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -48983,7 +51618,7 @@ export interface operations {
             };
         };
     };
-    list_tool_rule_detectors: {
+    tool_rule_choices: {
         parameters: {
             query?: never;
             header?: never;
@@ -48992,13 +51627,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Detector registry */
+            /** @description What a rule can be made of */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ToolRuleDetectorsResponse"];
+                    "application/json": components["schemas"]["ToolRuleChoices"];
                 };
             };
             /** @description Unauthorized */
@@ -49026,8 +51661,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
-                /** @description Filter by risk level: `safe`, `caution`, `danger`, `unknown`. */
-                risk?: string;
+                /** @description Filter by risk level. Omit for all. */
+                risk?: components["schemas"]["RiskFilter"];
                 /** @description Filter by action kind. Omit for all. */
                 action?: components["schemas"]["ActionKind"];
                 /** @description Filter by phase. Omit for all. */
@@ -49042,14 +51677,9 @@ export interface operations {
                  *     profile its own rules only. Omit for all rules across every profile.
                  */
                 profile_id?: string;
-                /**
-                 * @description `shared` → only the Default profile's rules (the shared base). Mutually
-                 *     exclusive with `profile_id`.
-                 */
-                view?: components["schemas"]["ToolRuleView"];
                 /** @description Filter by enabled state. Omit for all. */
                 enabled?: boolean;
-                /** @description Case-insensitive substring match on title, id, or any condition value. */
+                /** @description Case-insensitive substring match on title, description, id, or any condition. */
                 q?: string;
                 /**
                  * @description Activity-window: rolling lookback in days. Mutually exclusive with
@@ -49429,6 +52059,78 @@ export interface operations {
             };
         };
     };
+    customize_tool_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Id of a rule of the Default profile */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomizeToolRule"];
+            };
+        };
+        responses: {
+            /** @description The profile's own copy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Rule"];
+                };
+            };
+            /** @description Not a rule of the Default profile, or a profile that inherits no rules */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Rule or profile not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Already customized in this profile */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_trace: {
         parameters: {
             query?: {
@@ -49484,20 +52186,10 @@ export interface operations {
     list_programs: {
         parameters: {
             query?: {
-                /** @description Maximum number of items to return. Default 50, capped at the platform max. */
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
                 limit?: number;
                 /** @description Number of items to skip from the beginning. Default 0. */
                 offset?: number;
-                /**
-                 * @description Filter to one transform profile's own programs. Omit for all programs
-                 *     across every profile.
-                 */
-                profile_id?: string;
-                /**
-                 * @description When true, return only the **Default** profile's programs (the shared
-                 *     base). Ignored when `profile_id` is set.
-                 */
-                shared_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -49576,6 +52268,44 @@ export interface operations {
             };
             /** @description Conflict — name already exists */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    restore_supplied_programs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The supplied programs are as the release ships them; what each profile says of them, and the tenant's own programs, are kept */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49767,6 +52497,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description A transform profile switches the program on, which the message names (`transform_in_use`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Internal server error */
             500: {
                 headers: {
@@ -49800,7 +52539,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StatusMessageResponse"];
+                    "application/json": components["schemas"]["ProgramResponse"];
                 };
             };
             /** @description Bad request */
@@ -50216,11 +52955,10 @@ export interface operations {
                 offset?: number;
                 /** @description Case-insensitive substring on email or display name. Omit for all. */
                 q?: string;
-                /**
-                 * @description `human` (default — accounts surfaces and the member picker never want
-                 *     service principals) | `service` | `all`.
-                 */
-                kind?: string;
+                /** @description Omit for people only. */
+                kind?: components["schemas"]["UserKind"];
+                /** @description Leaves out the members of this workspace. */
+                not_in_workspace?: string;
             };
             header?: never;
             path?: never;
@@ -51302,6 +54040,47 @@ export interface operations {
             };
         };
     };
+    get_grantable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the workspace can still be given */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceGrantable"];
+                };
+            };
+            /** @description Workspace not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_limits_overview: {
         parameters: {
             query?: never;
@@ -51314,7 +54093,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Pool, inherited tenant default, member default and counts */
+            /** @description Pool, inherited tenant default, member default, loop guard and counts */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -51343,48 +54122,7 @@ export interface operations {
             };
         };
     };
-    get_loop_guard: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The workspace's own agent loop guard (null = the tenant default) and the tenant default */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkspaceLoopGuard"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    update_loop_guard: {
+    update_limits: {
         parameters: {
             query?: never;
             header?: never;
@@ -51396,20 +54134,20 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateWorkspaceLoopGuard"];
+                "application/json": components["schemas"]["UpdateWorkspaceLimits"];
             };
         };
         responses: {
-            /** @description Agent loop guard updated */
+            /** @description The limits as they now are */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WorkspaceLoopGuard"];
+                    "application/json": components["schemas"]["WorkspaceLimitsOverview"];
                 };
             };
-            /** @description A threshold out of bounds, or an own guard on the Agent workspace */
+            /** @description An invalid value, a limit that has nothing to inherit, or one this workspace does not take */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -51619,101 +54357,6 @@ export interface operations {
             };
             /** @description The server reads a header from the client */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_member_defaults: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The workspace's default member limit (null = no default for that metric) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MemberLimitDefaults"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    put_member_defaults: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MemberLimitDefaults"];
-            };
-        };
-        responses: {
-            /** @description Member defaults updated */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MemberLimitDefaults"];
-                };
-            };
-            /** @description Invalid value, or a workspace that takes no member default */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -52122,7 +54765,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OffsetPage_UserRateLimitOverride"];
+                    "application/json": components["schemas"]["OffsetPage_MemberException"];
                 };
             };
             /** @description Not found */
@@ -52159,7 +54802,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PutRateLimitOverrideRequest"];
+                "application/json": components["schemas"]["LimitSet"];
             };
         };
         responses: {
@@ -52169,7 +54812,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UserRateLimitOverride"];
+                    "application/json": components["schemas"]["MemberException"];
                 };
             };
             /** @description Not found */
@@ -52213,92 +54856,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_rate_limits: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Workspace rate limits (null = inherit tenant default) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkspaceRateLimits"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    put_rate_limits: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WorkspaceRateLimits"];
-            };
-        };
-        responses: {
-            /** @description Rate limits updated */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkspaceRateLimits"];
                 };
             };
             /** @description Not found */
@@ -53470,6 +56027,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description The invite could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     accept_invite: {
@@ -54535,6 +57101,21 @@ export interface operations {
                 badges?: string;
                 /** @description The `ssai run` the request was sent from. */
                 run_id?: string;
+                /**
+                 * @description Every request of one session, among those the caller may see: see the
+                 *     console's `session_id`.
+                 */
+                session_id?: string;
+                /**
+                 * @description The end client's IP address, as an inline gateway forwarded it. A text that
+                 *     is no IP address is a 400.
+                 */
+                client_ip?: string;
+                /**
+                 * @description A piece of the end user's name, as an inline gateway forwarded it, case
+                 *     ignored.
+                 */
+                end_user?: string;
                 /** @description Order of the page. Default `newest`; see the console's `sort`. */
                 sort?: components["schemas"]["AuditSort"];
                 limit?: number;
@@ -54555,7 +57136,7 @@ export interface operations {
                     "application/json": components["schemas"]["OffsetPage_AuditLogRow"];
                 };
             };
-            /** @description `start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, or a `sort` the kind, a search term or the window cannot serve */
+            /** @description `start` is not before `end`, a search term under 3 characters, a `kind=all` page is too deep, an unknown or alert badge code, a `client_ip` that is no IP address, or a `sort` the kind, a search term or the window cannot serve */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -55249,9 +57830,9 @@ export interface operations {
     portal_list_keys: {
         parameters: {
             query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                /** @description Only the keys of this workspace. Absent: every workspace's. */
+                workspace_id?: string;
                 limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
                 offset?: number;
             };
             header?: never;
@@ -56395,7 +58976,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description As many exports as this replica builds at once are under way; retry shortly (`session_export_busy`) */
+            /** @description An export of the same organisation is running, or as many exports as this replica builds at once are; retry shortly (`session_export_busy`) */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -56860,343 +59441,6 @@ export interface operations {
             };
         };
     };
-    portal_list_automation_accounts: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Automation accounts managing this workspace */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_WsAutomationAccount"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_create_automation_account: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateWsAutomationAccountRequest"];
-            };
-        };
-        responses: {
-            /** @description Automation account created (manager of this workspace) */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ServiceAccountResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Another request took the derived address at the same moment */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_revoke_automation_account: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-                /** @description Automation account id */
-                said: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Account removed from this workspace; its portal keys here revoked */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Account not found in this workspace */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_list_automation_keys: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-                /** @description Automation account id */
-                said: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The account's portal keys in this workspace */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_WsAutomationKeyItem"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Account not found in this workspace */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_mint_automation_key: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-                /** @description Automation account id */
-                said: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MintWsAutomationKeyRequest"];
-            };
-        };
-        responses: {
-            /** @description Portal key minted (plaintext returned once) */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MintWsAutomationKeyResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace, or the caller is itself an automation key */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Account not found in this workspace */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    portal_revoke_automation_key: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Workspace id */
-                id: string;
-                /** @description Automation account id */
-                said: string;
-                /** @description Portal key id */
-                key_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Key revoked (row retained for audit linkage) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not a manager of this workspace */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Key not found in this workspace for that account */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     portal_manager_limits_overview: {
         parameters: {
             query?: never;
@@ -57261,7 +59505,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OffsetPage_UserRateLimitOverride"];
+                    "application/json": components["schemas"]["OffsetPage_MemberException"];
                 };
             };
             /** @description Unauthorized */
@@ -57452,7 +59696,7 @@ export interface operations {
             };
         };
     };
-    portal_manager_revoke_member_key: {
+    portal_manager_update_member_key: {
         parameters: {
             query?: never;
             header?: never;
@@ -57466,15 +59710,28 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMemberKeyRequest"];
+            };
+        };
         responses: {
-            /** @description Member key revoked */
+            /** @description Member key updated */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description A budget that is not above 0 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -57506,7 +59763,7 @@ export interface operations {
             };
         };
     };
-    portal_manager_set_member_key_budget: {
+    portal_manager_revoke_member_key: {
         parameters: {
             query?: never;
             header?: never;
@@ -57520,13 +59777,9 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SetMemberKeyBudgetRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description Member key budget updated */
+            /** @description Member key revoked */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -57630,7 +59883,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PutRateLimitOverrideRequest"];
+                "application/json": components["schemas"]["LimitSet"];
             };
         };
         responses: {
@@ -57640,7 +59893,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UserRateLimitOverride"];
+                    "application/json": components["schemas"]["MemberException"];
                 };
             };
             /** @description Invalid value */
@@ -57765,6 +60018,343 @@ export interface operations {
             };
         };
     };
+    portal_list_service_accounts: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Service accounts managing this workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_WsServiceAccount"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_create_service_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWsServiceAccountRequest"];
+            };
+        };
+        responses: {
+            /** @description Service account created (manager of this workspace) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Another request took the derived address at the same moment */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_revoke_service_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description Service account id */
+                said: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Account removed from this workspace; its portal keys here revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account not found in this workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_list_automation_keys: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description Service account id */
+                said: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The account's portal keys in this workspace */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_WsAutomationKeyItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account not found in this workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_mint_automation_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description Service account id */
+                said: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MintWsAutomationKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Portal key minted (plaintext returned once) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MintWsAutomationKeyResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace, or the caller is itself an automation key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account not found in this workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    portal_revoke_automation_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id */
+                id: string;
+                /** @description Service account id */
+                said: string;
+                /** @description Portal key id */
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Key revoked (row retained for audit linkage) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a manager of this workspace */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Key not found in this workspace for that account */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     portal_manager_stats: {
         parameters: {
             query?: {
@@ -57868,6 +60458,66 @@ export interface operations {
             };
             /** @description The database did not answer */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    owner_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnerRequest"];
+            };
+        };
+        responses: {
+            /** @description For each id, whether it is the caller's */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerResponse"];
+                };
+            };
+            /** @description Malformed request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or unknown edge token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such agent, so no one can say */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request larger than the maximum */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

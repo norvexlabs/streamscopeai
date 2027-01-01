@@ -24,6 +24,7 @@ use uuid::Uuid;
 use streamscope_client_templates::render::set_run_keys;
 use streamscope_client_templates::{ClientProfileTemplate, Value};
 use streamscope_core::auth::provenance::SandboxRequirement;
+use streamscope_core::ids::{UserId, WorkspaceId};
 
 use crate::AdminState;
 use crate::db::tenant::TenantConn;
@@ -152,7 +153,7 @@ pub async fn bundle(
             .code(ApiErrorCode::ValidationFailed));
     }
     let (public_origin, mut db) = render_origin(&state, db).await?;
-    let tenant_uuid = db.tenant_uuid();
+    let tenant_uuid = db.tenant_id();
 
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("provision bundle begin tx: {e}");
@@ -170,7 +171,7 @@ pub async fn bundle(
     let profiles = load_profiles(&mut tx).await?;
     let access = super::client_access_profiles::effective_client_access(&mut tx, member).await?;
     let trust = super::skills_mcp_profiles::effective_trust(&mut tx, member).await?;
-    let requests = super::access_requests::own_requests(&mut tx, user.user_id, member.workspace_id()).await?;
+    let requests = super::access_requests::own_requests(&mut tx, UserId::new(user.user_id), WorkspaceId::new(member.workspace_id())).await?;
     // A service account's key is never asked where it comes from.
     let requirement = match user.cli_login {
         Some(_) => access.sandbox.settings.requirement,
@@ -252,7 +253,7 @@ pub async fn bundle(
             &template,
             body.llm_provider_id,
             McpSelections { servers: &body.mcp_servers, local: &local_servers, reader: RenderReader::Cli },
-            body.workspace_id,
+            WorkspaceId::new(body.workspace_id),
             &mut route_cache,
         )
         .await?;
@@ -364,6 +365,6 @@ pub async fn client_access(
     let member = require_workspace_member(db.conn(), &user, q.workspace_id).await?;
     let access = super::client_access_profiles::effective_client_access(db.conn(), member).await?;
     let trust = super::skills_mcp_profiles::effective_trust(db.conn(), member).await?;
-    let requests = super::access_requests::own_requests(db.conn(), user.user_id, member.workspace_id()).await?;
+    let requests = super::access_requests::own_requests(db.conn(), UserId::new(user.user_id), WorkspaceId::new(member.workspace_id())).await?;
     Ok(Json(access.into_wire(trust, requests)))
 }

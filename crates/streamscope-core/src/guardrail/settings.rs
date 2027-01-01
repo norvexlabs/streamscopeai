@@ -69,7 +69,10 @@ pub enum ClassifierProtocol {
 impl ClassifierProtocol {
     /// A third party's hosted detector, called with a stored credential.
     pub fn is_vendor(self) -> bool {
-        !matches!(self, Self::GuardrailCheck | Self::OpenaiModerations)
+        match self {
+            Self::GuardrailCheck | Self::OpenaiModerations => false,
+            Self::LakeraGuard | Self::AzurePromptShields | Self::GoogleModelArmor | Self::AwsBedrockGuardrails => true,
+        }
     }
 }
 
@@ -346,7 +349,14 @@ impl RequestChecks {
         match at {
             Checkpoint::UserMessages => &self.user,
             Checkpoint::ClientToolResults => &self.tools,
-            _ => &[],
+            // Read elsewhere than in a request.
+            Checkpoint::McpResults
+            | Checkpoint::WebPages
+            | Checkpoint::AgentContent
+            | Checkpoint::ModelResponses
+            | Checkpoint::ToolDescriptions
+            | Checkpoint::ToolArguments
+            | Checkpoint::ToolCalls => &[],
         }
     }
 
@@ -457,7 +467,15 @@ impl GuardrailSettings {
                     continue;
                 }
                 CheckKind::Classifier(id) => By::Classifier(detectors.classifier(id)),
-                CheckKind::Question(id) => By::Question(detectors.question(id)),
+                CheckKind::Question(id) => {
+                    let question = detectors.question(id);
+                    // Nobody has chosen who answers it: it waits, and no text is held up or
+                    // marked as unread. One that is lost is asked in vain, and says so.
+                    if question.is_readable() && question.model().is_none() {
+                        continue;
+                    }
+                    By::Question(question)
+                }
             };
             settings.checks.push(DetectorCheck { by, at, value });
         }
@@ -746,7 +764,7 @@ mod tests {
         let unreadable = |mode, on_error| fixture::only(&broken, &[(INJECTION, UserMessages, mode, on_error)]).reads(UserMessages);
         for with in [&missing as &dyn Fn(CheckMode, GuardrailFailMode) -> Vec<DetectorCheck>, &unreadable] {
             for (mode, on_error, withholds) in [(Enforce, Closed, true), (Enforce, Open, false), (Observe, Closed, false)] {
-                let reader = Reader::new(uuid::Uuid::nil(), uuid::Uuid::nil());
+                let reader = Reader::new(crate::config::TenantId::from_credential(uuid::Uuid::nil()), crate::ids::UserId::new(uuid::Uuid::nil()));
                 let out = run_checks(&with(mode, on_error), &inputs, GuardrailSurface::Inbound, &reader).await.expect("not inert");
                 assert_eq!(out.strips.get("0").is_some_and(|told| told.contains("could not be screened")), withholds, "{mode:?} {on_error:?}");
                 assert!(serde_json::to_string(&out.badges).unwrap().contains("\"settings\""), "{:?}", out.badges);

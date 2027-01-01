@@ -11,6 +11,8 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use uuid::Uuid;
 
+use crate::db::tenant::TenantId;
+
 /// How many links up are followed. A longer chain is not read to its end, so
 /// what it leads to is unknown and the link is refused: a missed link is
 /// acceptable, a ring is not. Far above a run's depth or a conversation's
@@ -34,11 +36,20 @@ const CLOSES_A_RING_SQL: &str = "WITH RECURSIVE up (session_id, hops) AS ( \
           WHERE up.session_id <> $3 AND up.hops < $4) \
      SELECT EXISTS (SELECT 1 FROM up WHERE session_id = $3 OR hops >= $4)";
 
-/// Whether linking `linked` up to `to` would close a ring: `to` is `linked`, or
-/// its own links up lead there, or go on past [`MAX_HOPS`]. The query, for the
+/// A link to write between two sessions.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    /// The one that gets the link up: a child, or a successor.
+    pub linked: Uuid,
+    /// The one it is linked to: its parent, or its predecessor.
+    pub to: Uuid,
+}
+
+/// Whether writing `link` would close a ring: `to` is `linked`, or its own links
+/// up lead there, or go on past [`MAX_HOPS`]. The query, for the
 /// writer to run on its own connection, in the transaction that writes the link.
 /// It answers for the links committed when it runs; what keeps the answer true
 /// until the link is written is the writer's to say.
-pub fn closes_a_ring(tenant: Uuid, linked: Uuid, to: Uuid) -> QueryScalar<'static, Postgres, bool, PgArguments> {
-    sqlx::query_scalar(CLOSES_A_RING_SQL).bind(tenant).bind(to).bind(linked).bind(MAX_HOPS)
+pub fn closes_a_ring(tenant: TenantId, link: Link) -> QueryScalar<'static, Postgres, bool, PgArguments> {
+    sqlx::query_scalar(CLOSES_A_RING_SQL).bind(tenant.as_uuid()).bind(link.to).bind(link.linked).bind(MAX_HOPS)
 }

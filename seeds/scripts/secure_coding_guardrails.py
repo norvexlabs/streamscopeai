@@ -3,7 +3,6 @@
 # phase = "request"
 # scope = "system_prompt"
 # priority = 15
-# enabled = false
 # app_filter = "claude-code,opencode,aider,cline,cursor,copilot,windsurf,codex"
 
 RULES = '''

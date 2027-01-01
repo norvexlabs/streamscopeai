@@ -11,7 +11,7 @@
   let { explore = false }: Props = $props();
 </script>
 
-<div class="flex items-center gap-3 bg-(--bg-secondary) px-4 py-2 text-[10px] uppercase tracking-wider text-(--text-secondary)">
+<div class="flex items-center gap-3 bg-(--bg-secondary) px-4 py-2 text-xs text-(--text-secondary)">
   <!-- The chevron's and the icon's places. -->
   <span class="w-5 shrink-0"></span>
   <span class="w-7 shrink-0"></span>

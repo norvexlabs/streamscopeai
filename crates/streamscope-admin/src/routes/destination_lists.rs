@@ -35,11 +35,13 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use streamscope_client_templates::destination::{DestinationSet, INTERNET};
 use streamscope_client_templates::network_profile::{is_handle, slug, ProfileDocument};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use crate::seed_loader::{DestinationListSeed, SeedLoader};
 
 /// The longest list name.
@@ -94,6 +96,7 @@ pub struct DestinationListUse {
     pub mode: DestinationMode,
     /// The client-access profile attaching it (`sandbox`, `preset`).
     pub profile_id: Option<Uuid>,
+    pub profile_name: Option<String>,
     /// The preset naming it (`preset` only).
     pub preset: Option<String>,
 }
@@ -193,15 +196,25 @@ pub struct UpdateDestinationListRequest {
     pub handle: Option<Option<String>>,
 }
 
+/// The page of a list, and the text its rows are named with.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    /// Only those whose name holds this text.
+    pub search: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/destination-lists",
+    path = "/destination-lists",
     tag = "Destination Lists",
-    params(PageQuery),
+    params(ListQuery),
     responses(
         (status = 200, description = "The tenant's destination lists", body = OffsetPage<DestinationList>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -211,16 +224,17 @@ pub struct UpdateDestinationListRequest {
 )]
 pub async fn list(
     mut db: TenantConn,
-    Query(page): Query<PageQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<OffsetPage<DestinationList>>, ApiError> {
-    let (limit, offset) = page.resolve();
+    let (limit, offset) = PageQuery { limit: query.limit, offset: query.offset }.resolve();
     let rows: Vec<ListRow> =
         sqlx::query_as(
         "SELECT id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at \
-         FROM destination_lists WHERE NOT suppressed ORDER BY name, id LIMIT $1 OFFSET $2",
+         FROM destination_lists WHERE NOT suppressed AND ($3::text IS NULL OR name ILIKE $3) ORDER BY name, id LIMIT $1 OFFSET $2",
     )
             .bind(limit + 1)
             .bind(offset)
+            .bind(crate::sql_pattern::search_pattern(query.search.as_deref()))
             .fetch_all(db.conn())
             .await
             .map_err(|e| {
@@ -241,7 +255,7 @@ pub async fn list(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/destination-lists/{id}",
+    path = "/destination-lists/{id}",
     tag = "Destination Lists",
     params(("id" = Uuid, Path, description = "Destination list id")),
     responses(
@@ -257,7 +271,7 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<De
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/destination-lists",
+    path = "/destination-lists",
     tag = "Destination Lists",
     request_body = CreateDestinationListRequest,
     responses(
@@ -284,13 +298,13 @@ pub async fn create(
         Some(_) => return Err(bad_handle()),
         None => free_handle(db.conn(), name, id).await?,
     };
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let insert = |handle: String| {
         sqlx::query_as::<_, ListRow>(
             "INSERT INTO destination_lists (tenant_id, id, handle, name, description, entries) VALUES ($1, $2, $3, $4, $5, $6) \
              RETURNING id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(id)
         .bind(handle)
         .bind(name)
@@ -311,7 +325,7 @@ pub async fn create(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/destination-lists/{id}",
+    path = "/destination-lists/{id}",
     tag = "Destination Lists",
     params(("id" = Uuid, Path, description = "Destination list id")),
     request_body = UpdateDestinationListRequest,
@@ -385,7 +399,7 @@ pub async fn update(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/destination-lists/{id}",
+    path = "/destination-lists/{id}",
     tag = "Destination Lists",
     params(("id" = Uuid, Path, description = "Destination list id")),
     responses(
@@ -486,7 +500,7 @@ pub async fn delete(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Act
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/destination-lists/{id}/actions/reset",
+    path = "/destination-lists/{id}/actions/reset",
     tag = "Destination Lists",
     params(("id" = Uuid, Path, description = "Destination list id")),
     responses(
@@ -512,7 +526,7 @@ pub async fn reset(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Dest
     let seed = key
         .and_then(|k| SeedLoader::new().load_destination_lists().into_iter().find(|s| s.key == k))
         .ok_or_else(not_found)?;
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("reset destination list (begin): {e}");
         ApiError::internal("failed to reset destination list")
@@ -528,7 +542,7 @@ pub async fn reset(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Dest
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/destination-lists/actions/reset",
+    path = "/destination-lists/actions/reset",
     tag = "Destination Lists",
     responses(
         (status = 200, description = "Every seeded list restored", body = ActionResponse),
@@ -546,7 +560,7 @@ pub async fn reset_all(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiEr
         tracing::error!("destination lists reset: no seeded lists on disk");
         return Err(ApiError::internal("the built-in destination lists were not found on this server"));
     }
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     let keys: Vec<String> = seeds.iter().map(|s| s.key.clone()).collect();
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("destination lists reset (begin): {e}");
@@ -668,7 +682,7 @@ pub(crate) async fn web_attachments(
 /// Replace the Web tool's attachments, inside the caller's transaction.
 pub(crate) async fn set_web_attachments(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     attachments: &[super::client_access_profiles::DestinationAttachment],
 ) -> Result<(), ApiError> {
     validate_attachments(conn, attachments).await?;
@@ -694,7 +708,7 @@ pub(crate) async fn set_web_attachments(
         ApiError::internal("failed to update web destination lists")
     };
     sqlx::query("DELETE FROM web_destination_lists WHERE tenant_id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut *conn)
         .await
         .map_err(fail)?;
@@ -703,7 +717,7 @@ pub(crate) async fn set_web_attachments(
         "INSERT INTO web_destination_lists (tenant_id, list_id, mode) \
          SELECT $1, l, m FROM unnest($2::uuid[], $3::text[]) AS a(l, m)",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&ids)
     .bind(&modes)
     .execute(&mut *conn)
@@ -854,7 +868,7 @@ pub(crate) fn canonical_entries(entries: &[String]) -> Result<Vec<String>, ApiEr
 /// list has that name, in the caller's transaction.
 pub(super) async fn insert_list(
     tx: &mut crate::db::tenant::TenantTx<'_>,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     name: &str,
     other_name: &str,
     description: &str,
@@ -872,7 +886,7 @@ pub(super) async fn insert_list(
         "INSERT INTO destination_lists (tenant_id, id, handle, name, description, entries) VALUES ($1, $2, $3, $4, $5, $6) \
          RETURNING id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(id)
     .bind(handle)
     .bind(name)
@@ -941,10 +955,11 @@ async fn load_uses(
     conn: &mut Scoped,
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, Vec<DestinationListUse>>, ApiError> {
-    // (list, consumer, mode, profile, preset)
-    type UseRow = (Uuid, String, String, Option<Uuid>, Option<String>);
+    // (list, consumer, mode, profile, preset, profile name)
+    type UseRow = (Uuid, String, String, Option<Uuid>, Option<String>, Option<String>);
     let rows: Vec<UseRow> = sqlx::query_as(
-        "SELECT list_id, 'sandbox', mode, profile_id, NULL FROM client_access_destinations WHERE list_id = ANY($1) \
+        "SELECT u.*, pr.name FROM ( \
+         SELECT list_id, 'sandbox' AS consumer, mode, profile_id, NULL AS preset FROM client_access_destinations WHERE list_id = ANY($1) \
          UNION ALL \
          SELECT list_id, 'web', mode, NULL, NULL FROM web_destination_lists WHERE list_id = ANY($1) \
          UNION ALL \
@@ -953,8 +968,9 @@ async fn load_uses(
            SELECT 'allow' AS mode, h FROM jsonb_array_elements_text(p.document->'allow_lists') AS h \
            UNION ALL \
            SELECT 'block', h FROM jsonb_array_elements_text(p.document->'block_lists') AS h) n \
-         JOIN destination_lists l ON l.tenant_id = p.tenant_id AND l.handle = n.h AND l.id = ANY($1) \
-         ORDER BY 1, 2, 4, 5",
+         JOIN destination_lists l ON l.tenant_id = p.tenant_id AND l.handle = n.h AND l.id = ANY($1)) u \
+         LEFT JOIN profiles pr ON pr.id = u.profile_id \
+         ORDER BY 1, 2, 6, 5",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -964,14 +980,14 @@ async fn load_uses(
         ApiError::internal("failed to load destination lists")
     })?;
     let mut out: std::collections::HashMap<Uuid, Vec<DestinationListUse>> = std::collections::HashMap::new();
-    for (list_id, consumer, mode, profile_id, preset) in rows {
+    for (list_id, consumer, mode, profile_id, preset, profile_name) in rows {
         let Some(mode) = DestinationMode::parse(&mode) else { continue };
         let consumer = match consumer.as_str() {
             "web" => DestinationConsumer::Web,
             "preset" => DestinationConsumer::Preset,
             _ => DestinationConsumer::Sandbox,
         };
-        out.entry(list_id).or_default().push(DestinationListUse { consumer, mode, profile_id, preset });
+        out.entry(list_id).or_default().push(DestinationListUse { consumer, mode, profile_id, profile_name, preset });
     }
     Ok(out)
 }
@@ -979,7 +995,7 @@ async fn load_uses(
 /// Write a seeded list back as the seed ships it — builtin, visible — forced
 /// over an admin's edit. A list an admin created under the seed's name is a
 /// 409: the seed is not written over it.
-async fn restore_seed(conn: &mut Scoped, tenant_id: Uuid, seed: &DestinationListSeed) -> Result<(), ApiError> {
+async fn restore_seed(conn: &mut Scoped, tenant_id: TenantId, seed: &DestinationListSeed) -> Result<(), ApiError> {
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO destination_lists (tenant_id, seed_key, handle, name, description, entries, is_builtin, suppressed) \
          VALUES ($1, $2, $2, $3, $4, $5, true, false) \
@@ -988,7 +1004,7 @@ async fn restore_seed(conn: &mut Scoped, tenant_id: Uuid, seed: &DestinationList
            is_builtin = true, suppressed = false, updated_at = now() \
          RETURNING id",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(&seed.key)
     .bind(&seed.name)
     .bind(&seed.description)
@@ -1079,18 +1095,18 @@ fn fallback_handle(id: Uuid) -> String {
 /// key of `seed_keys` or taken), never one another row holds. Run at every boot, in a transaction (its row locks keep two
 /// replicas from handing two rows one handle), and after the seeded lists
 /// are written; a list written by an earlier release has none.
-pub(crate) async fn assign_handles(conn: &mut Scoped, tenant_id: Uuid, seed_keys: &[String]) -> Result<u64, sqlx::Error> {
+pub(crate) async fn assign_handles(conn: &mut Scoped, tenant_id: TenantId, seed_keys: &[String]) -> Result<u64, sqlx::Error> {
     let rows: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
         "SELECT id, seed_key, name FROM destination_lists WHERE tenant_id = $1 AND handle IS NULL \
          ORDER BY seed_key IS NULL, created_at, id FOR UPDATE",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
     let mut taken: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT handle FROM destination_lists WHERE tenant_id = $1 AND handle IS NOT NULL",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
@@ -1110,7 +1126,7 @@ pub(crate) async fn assign_handles(conn: &mut Scoped, tenant_id: Uuid, seed_keys
         // than failing the whole pass.
         let set = |handle: String| {
             sqlx::query("UPDATE destination_lists SET handle = $3 WHERE tenant_id = $1 AND id = $2 AND handle IS NULL")
-                .bind(tenant_id)
+                .bind(tenant_id.as_uuid())
                 .bind(id)
                 .bind(handle)
         };
@@ -1168,6 +1184,15 @@ async fn remove_from_presets(conn: &mut Scoped, handle: &str) -> Result<u64, Api
         changed += 1;
     }
     Ok(changed)
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(reset_all))
+        .routes(routes!(list, create))
+        .routes(routes!(get_one, update, delete))
+        .routes(routes!(reset))
 }
 
 #[cfg(test)]

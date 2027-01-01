@@ -52,6 +52,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::AdminState;
@@ -143,10 +145,9 @@ pub struct RegisterOauthClientResponse {
     /// The client identifier the authorization server issued — store as the
     /// upstream's OAuth client ID.
     pub client_id: String,
-    /// The client secret, when the server issued a confidential client. Absent
-    /// for public (PKCE-only) clients. Returned once for the operator to save;
-    /// this endpoint persists nothing.
-    pub client_secret: Option<String>,
+    /// The client secret. Returned once for the operator to save; this endpoint
+    /// persists nothing.
+    pub client_secret: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +202,7 @@ fn discovery_failed() -> ApiError {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/upstream-servers/actions/discover-oauth",
+    path = "/mcp/upstream-servers/actions/discover-oauth",
     tag = "MCP Servers",
     request_body = DiscoverOauthRequest,
     responses(
@@ -292,7 +293,7 @@ const DCR_CLIENT_NAME: &str = "Streamscope MCP Gateway";
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/upstream-servers/actions/register-oauth-client",
+    path = "/mcp/upstream-servers/actions/register-oauth-client",
     tag = "MCP Servers",
     request_body = RegisterOauthClientRequest,
     responses(
@@ -307,7 +308,7 @@ pub async fn register_upstream_oauth_client(
     Extension(diff): Extension<AuditDiffSink>,
     Json(body): Json<RegisterOauthClientRequest>,
 ) -> Result<Json<RegisterOauthClientResponse>, ApiError> {
-    let tenant_id = db.tenant_uuid();
+    let tenant_id = db.tenant_id();
     // Fresh trusted-CA read: the cache is process-local and only the replica
     // that handled the import refreshes it, so an outbound TLS hop on a
     // sibling replica would otherwise use a stale trust set.
@@ -343,6 +344,13 @@ pub async fn register_upstream_oauth_client(
             return Err(ApiError::bad_request(
                 "this provider does not support automatic client registration — \
                  register an OAuth app manually and enter the Client ID and Secret",
+            )
+            .code(ApiErrorCode::McpUpstreamDcrUnsupported));
+        }
+        Ok(Err(RegistrationError::NoSecret)) => {
+            return Err(ApiError::bad_request(
+                "this provider made a client without a secret, which the gateway cannot use. \
+                 Register an OAuth app that has a secret and enter its Client ID and Secret",
             )
             .code(ApiErrorCode::McpUpstreamDcrUnsupported));
         }
@@ -383,6 +391,8 @@ fn registration_failed() -> ApiError {
 /// failure (collapsed to one opaque code, like discovery).
 enum RegistrationError {
     Unsupported,
+    /// The client it made is public: it has no secret, and an upstream needs one.
+    NoSecret,
     Failed(String),
 }
 
@@ -460,8 +470,11 @@ async fn run_registration(
     if client_id.is_empty() {
         return Err(RegistrationError::Failed("registration response missing client_id".into()));
     }
-    let client_secret =
-        reg.client_secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let client_secret = reg
+        .client_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or(RegistrationError::NoSecret)?;
 
     Ok(RegisterOauthClientResponse { client_id, client_secret })
 }
@@ -849,6 +862,19 @@ fn registrable_domain(url: &str) -> Option<String> {
     } else {
         Some(labels[labels.len() - 2..].join("."))
     }
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // Discover a per-user-OAuth upstream's endpoints from its URL (RFC 9728
+        // → RFC 8414/OIDC). Returns the endpoints for operator review; persists
+        // nothing.
+        .routes(routes!(discover_upstream_oauth))
+        // Register an OAuth client with a per-user-OAuth upstream via RFC 7591
+        // dynamic client registration. Returns the issued client_id/secret for
+        // the operator to save; persists nothing.
+        .routes(routes!(register_upstream_oauth_client))
 }
 
 #[cfg(test)]

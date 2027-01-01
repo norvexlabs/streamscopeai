@@ -124,7 +124,7 @@ impl Judge {
             "model_map": { "mappings": {} }, "rate_limit": streamscope_core::auth::RateLimitConfig::unlimited(),
         }))
         .map_err(|_| ApiError::internal("the app could not be read"))?;
-        let spec = app.spec(mode, &audience_prefix(proxy_url, tenant.as_uuid()), context);
+        let spec = app.spec(mode, &audience_prefix(proxy_url, streamscope_core::config::TenantId::from_config(tenant.as_uuid())), context);
         Ok(Ok(Self { mode, kind, issuer: Issuer::compile(issuer), spec, sign_in, app, tenant }))
     }
 
@@ -176,23 +176,23 @@ struct Selection {
 /// organisation with another provider, or the clients its person holds a role on.
 async fn select(pool: &Db, token: &str) -> Result<Selection, ApiError> {
     let (token_issuer, audiences) = core_apps::unverified_route(token).unwrap_or_default();
-    let mut routes: BTreeMap<Uuid, Vec<&str>> = BTreeMap::new();
+    let mut routes: BTreeMap<TenantId, Vec<&str>> = BTreeMap::new();
     for (tenant, name) in audiences.iter().filter_map(|a| route_of(a)) {
-        if tenant != TenantId::SYSTEM.as_uuid() && (routes.len() < MAX_TENANTS || routes.contains_key(&tenant)) {
+        let tenant = TenantId::unverified(tenant);
+        if tenant != TenantId::SYSTEM && (routes.len() < MAX_TENANTS || routes.contains_key(&tenant)) {
             routes.entry(tenant).or_default().push(name);
         }
     }
     let mut selection = Selection { serving: Vec::new(), problem: None };
-    for (tenant_id, names) in routes {
-        let tenant = TenantId::from_edge(tenant_id);
+    for (tenant, names) in routes {
         // Takes connections of its own, so before the tenant's is taken.
-        let proxy_url = try_resolve_public_url(pool, tenant_id, PublicUrlKey::Proxy).await?;
+        let proxy_url = try_resolve_public_url(pool, tenant, PublicUrlKey::Proxy).await?;
         let mut db = pool.tenant(tenant).await.map_err(db_error)?;
         let apps: Vec<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
             "{APP_SELECT} JOIN tenants t ON t.id = a.tenant_id AND t.is_active \
              WHERE a.tenant_id = $1 AND a.audience_name = ANY($2) AND a.enabled ORDER BY a.id"
         )))
-        .bind(tenant_id)
+        .bind(tenant.as_uuid())
         .bind(names)
         .fetch_all(db.conn())
         .await
@@ -338,7 +338,7 @@ async fn open_account(db: &mut TenantConn, judge: &Judge, person: &Person) -> Re
     };
     let user = identity::provision_portal_user(
         db,
-        judge.tenant.as_uuid(),
+        judge.tenant,
         address,
         person.display_name.as_deref(),
         // A token for an app carries no groups the workspace rules were written for.
@@ -447,7 +447,7 @@ pub async fn examine(pool: &Db, tenant: TenantId, app: AppRow, token: &str) -> R
         }};
     }
     let token = token.trim().trim_prefix("Bearer ").trim();
-    let proxy_url = try_resolve_public_url(pool, tenant.as_uuid(), PublicUrlKey::Proxy).await?;
+    let proxy_url = try_resolve_public_url(pool, tenant, PublicUrlKey::Proxy).await?;
     let mut db = pool.tenant(tenant).await.map_err(db_error)?;
     if !app.enabled {
         stop!(App, "the app is turned off".to_string());

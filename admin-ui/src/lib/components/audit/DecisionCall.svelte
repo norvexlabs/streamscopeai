@@ -21,7 +21,7 @@
     {#if asked.text !== null}
       <section>
         <div class="flex items-center gap-2 mb-1">
-          <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.decision_text()}</h4>
+          <h4 class="text-xs font-semibold text-(--text-secondary)">{m.decision_text()}</h4>
           <CopyButton text={asked.text} />
         </div>
         <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap wrap-break-word max-h-64 overflow-y-auto rounded-lg border border-(--border) bg-(--bg-primary) p-3">{asked.text}</pre>
@@ -29,7 +29,7 @@
     {/if}
     {#if asked.questions.length > 0}
       <section>
-        <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-1">{m.decision_questions()}</h4>
+        <h4 class="text-xs font-semibold text-(--text-secondary) mb-1">{m.decision_questions()}</h4>
         <ul class="rounded-lg border border-(--border) divide-y divide-(--border)">
           {#each asked.questions as q (q.id)}
             <li class="p-3 grid gap-x-6 gap-y-2 md:grid-cols-2" data-testid="decision-question">

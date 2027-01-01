@@ -85,8 +85,8 @@ pub(super) struct Asker<'a> {
 }
 
 /// What each enabled expert that asks about sessions asks, by the expert's id.
-pub(super) async fn load(pool: &crate::db::Db, tenant_id: Uuid) -> anyhow::Result<std::collections::HashMap<Uuid, SessionAsker>> {
-    let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
+pub(super) async fn load(pool: &crate::db::Db, tenant_id: TenantId) -> anyhow::Result<std::collections::HashMap<Uuid, SessionAsker>> {
+    let mut db = TenantConn::acquire(pool, tenant_id).await?;
     let askers = session_askers(db.conn(), tenant_id).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
     Ok(askers.into_iter().map(|asker| (asker.expert_id, asker)).collect())
 }
@@ -163,7 +163,7 @@ struct Told {
 /// The model whose questions are asked, and through what.
 struct Cycle<'a> {
     pool: &'a crate::db::Db,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     cooldown: i64,
     gateway: &'a Gateway<'a>,
     /// The model, by its alias.
@@ -173,7 +173,7 @@ struct Cycle<'a> {
 
 /// Ask every question about every finished session it has not been asked about,
 /// the models beside each other. `false` when the database failed a step.
-pub(super) async fn run(pool: &crate::db::Db, tenant_id: Uuid, cooldown: i64, gateway: &Gateway<'_>, askers: Vec<Asker<'_>>) -> bool {
+pub(super) async fn run(pool: &crate::db::Db, tenant_id: TenantId, cooldown: i64, gateway: &Gateway<'_>, askers: Vec<Asker<'_>>) -> bool {
     let mut by_model: BTreeMap<&str, Vec<Asker<'_>>> = BTreeMap::new();
     let mut without = Vec::new();
     for asker in askers {
@@ -455,7 +455,7 @@ impl<'a> Turn<'a> {
             }
             ids
         });
-        let mut db = TenantConn::acquire(cycle.pool, TenantId::from_row(cycle.tenant_id)).await?;
+        let mut db = TenantConn::acquire(cycle.pool, cycle.tenant_id).await?;
         let rows: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
             "SELECT s.session_id, s.updated_at FROM session_answers a \
                JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id \
@@ -464,7 +464,7 @@ impl<'a> Turn<'a> {
                 AND s.updated_at <= now() - make_interval(mins => $5) \
               ORDER BY random() LIMIT $6",
         )
-        .bind(cycle.tenant_id)
+        .bind(cycle.tenant_id.as_uuid())
         .bind(self.asker.expert_id)
         .bind(&self.set_aside)
         .bind(workspaces)
@@ -501,7 +501,7 @@ impl<'a> Turn<'a> {
 
 /// Move the position; `false` when an administrator restarted the analysis
 /// meanwhile, which wins.
-async fn advance(pool: &crate::db::Db, tenant_id: Uuid, asker: &mut Asker<'_>, to: Pos, answered: i64) -> Result<bool, sqlx::Error> {
+async fn advance(pool: &crate::db::Db, tenant_id: TenantId, asker: &mut Asker<'_>, to: Pos, answered: i64) -> Result<bool, sqlx::Error> {
     asker.cursor = Some(to);
     update_expert_profile_watermark(
         pool, tenant_id, asker.profile.id, asker.expert_id, asker.generation, CursorKind::Sole, answered, to,
@@ -517,7 +517,7 @@ fn is_asked_about(session: &SessionMeta) -> bool {
 
 /// The session as the model reads it; `None` when it is gone, or nobody asked
 /// anything in it.
-async fn read_state(pool: &crate::db::Db, tenant_id: Uuid, session_id: Uuid, max_bytes: usize) -> anyhow::Result<Option<SessionText>> {
+async fn read_state(pool: &crate::db::Db, tenant_id: TenantId, session_id: Uuid, max_bytes: usize) -> anyhow::Result<Option<SessionText>> {
     let Some(conversation) = super::read_conversation(pool, tenant_id, session_id).await? else { return Ok(None) };
     // Without those parts, the model would be asked about another session.
     if conversation.gaps > 0 {
@@ -570,7 +570,7 @@ impl Settled<'_> {
     async fn set_aside(&self, cause: AnswerCause) -> anyhow::Result<()> {
         let (digest, asked) = self.asked();
         let asker = &self.turn.asker;
-        let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
+        let mut db = TenantConn::acquire(self.cycle.pool, self.cycle.tenant_id).await?;
         let marked = sqlx::query(
             "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, question_digest, \
                                           question, model_alias) \
@@ -578,7 +578,7 @@ impl Settled<'_> {
              ON CONFLICT (tenant_id, session_id, expert_id) DO UPDATE SET attempts = 1, \
                 cause = CASE WHEN session_answers.status = EXCLUDED.status THEN EXCLUDED.cause ELSE session_answers.cause END",
         )
-        .bind(self.cycle.tenant_id)
+        .bind(self.cycle.tenant_id.as_uuid())
         .bind(self.due.session_id)
         .bind(asker.expert_id)
         .bind(AnswerStatus::Waiting.as_str())
@@ -599,12 +599,12 @@ impl Settled<'_> {
     /// Count one more failure of a session that waits, and give its `attempts`;
     /// 0 when it is gone.
     async fn count_failure(&self, cause: AnswerCause) -> anyhow::Result<i32> {
-        let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
+        let mut db = TenantConn::acquire(self.cycle.pool, self.cycle.tenant_id).await?;
         let attempts: Option<i32> = sqlx::query_scalar(
             "UPDATE session_answers SET attempts = attempts + 1, cause = CASE WHEN status = $4 THEN $5 ELSE cause END \
               WHERE tenant_id = $1 AND session_id = $2 AND expert_id = $3 RETURNING attempts",
         )
-        .bind(self.cycle.tenant_id)
+        .bind(self.cycle.tenant_id.as_uuid())
         .bind(self.due.session_id)
         .bind(self.turn.asker.expert_id)
         .bind(AnswerStatus::Waiting.as_str())
@@ -625,7 +625,7 @@ impl Settled<'_> {
     ) -> anyhow::Result<bool> {
         let (digest, asked) = self.asked();
         let asker = &self.turn.asker;
-        let mut db = TenantConn::acquire(self.cycle.pool, TenantId::from_row(self.cycle.tenant_id)).await?;
+        let mut db = TenantConn::acquire(self.cycle.pool, self.cycle.tenant_id).await?;
         let written = sqlx::query(
             "INSERT INTO session_answers (tenant_id, session_id, expert_id, status, cause, attempts, answer, probability, shares, flag_from, \
                                           share_read, question_digest, question, model_alias, model, input_tokens, \
@@ -639,7 +639,7 @@ impl Settled<'_> {
                 duration_ms = EXCLUDED.duration_ms, session_last_at = EXCLUDED.session_last_at, \
                 decision_request_id = EXCLUDED.decision_request_id, decision_at = EXCLUDED.decision_at, judged_at = EXCLUDED.judged_at",
         )
-        .bind(self.cycle.tenant_id)
+        .bind(self.cycle.tenant_id.as_uuid())
         .bind(self.due.session_id)
         .bind(asker.expert_id)
         .bind(status.as_str())
@@ -732,11 +732,11 @@ fn notices(name: &str, told: Told) -> Vec<Notice> {
 }
 
 /// Tell the operator how the questions of one model went, each thing once a day.
-async fn tell(pool: &crate::db::Db, tenant_id: Uuid, model: &str, notices: Vec<Notice>) {
+async fn tell(pool: &crate::db::Db, tenant_id: TenantId, model: &str, notices: Vec<Notice>) {
     if notices.is_empty() {
         return;
     }
-    let Ok(mut db) = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await else { return };
+    let Ok(mut db) = TenantConn::acquire(pool, tenant_id).await else { return };
     for (what, title, summary) in notices {
         let _ = crate::notifications::notify(
             db.conn(),

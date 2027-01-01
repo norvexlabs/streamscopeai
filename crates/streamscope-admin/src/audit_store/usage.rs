@@ -4,9 +4,10 @@
 //! (`filters::AUDIT_LOG_WINDOW`).
 
 use chrono::{DateTime, Utc};
+use streamscope_core::ids::{KeyId, UserId, WorkspaceId};
 use uuid::Uuid;
 
-use crate::db::tenant::Scoped;
+use crate::db::tenant::{Scoped, TenantId};
 use crate::routes::portal::PortalDataScope;
 use super::filters::{AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::routes::{CURRENCIES_HELD, CURRENCY_HELD, SPEND_TOTAL_COLUMNS};
@@ -60,6 +61,32 @@ pub(crate) async fn key_usage(
     filters
         .apply_query_as(sqlx::query_as::<_, KeyUsageTotals>(sqlx::AssertSqlSafe(&*sql)).bind(key_id))
         .fetch_one(&mut *conn)
+        .await
+}
+
+/// What one key of a list did over a window.
+#[derive(sqlx::FromRow)]
+pub(crate) struct ListedKeyUsage {
+    pub key_id: Uuid,
+    pub requests: i64,
+    pub amount: f64,
+    pub currency_count: i64,
+    pub currency: Option<String>,
+}
+
+/// The LLM traffic of each of `key_ids` over the window; a key without any has
+/// no row. One descent of `(tenant_id, key_id, timestamp DESC)` for each key.
+pub(crate) async fn keys_usage(conn: &mut Scoped, key_ids: &[Uuid], window: Window) -> sqlx::Result<Vec<ListedKeyUsage>> {
+    let mut filters = AnalyticsFilterBuilder::new(2);
+    filters.push_time_window(AUDIT_LOG_WINDOW, window);
+    let sql = format!(
+        "SELECT g.key_id, COUNT(*)::bigint AS requests, {SPEND_TOTAL_COLUMNS} \
+         FROM {AUDIT_LOG_JOIN} WHERE g.key_id = ANY($1){} GROUP BY g.key_id",
+        filters.where_sql(),
+    );
+    filters
+        .apply_query_as(sqlx::query_as::<_, ListedKeyUsage>(sqlx::AssertSqlSafe(&*sql)).bind(key_ids))
+        .fetch_all(&mut *conn)
         .await
 }
 
@@ -213,6 +240,7 @@ pub(crate) struct PortalKeyUsageRow {
     pub key_prefix: String,
     pub name: Option<String>,
     pub workspace: String,
+    pub workspace_id: Uuid,
     #[sqlx(flatten)]
     pub usage: PortalUsage,
     pub last_used: Option<DateTime<Utc>>,
@@ -227,7 +255,7 @@ pub(crate) async fn portal_per_key(
     (start_ts, end_ts): Window,
 ) -> sqlx::Result<Vec<PortalKeyUsageRow>> {
     let sql = format!(
-        r#"SELECT k.id, k.key_prefix, k.name, w.name as workspace,
+        r#"SELECT k.id, k.key_prefix, k.name, w.name as workspace, k.workspace_id,
                   COUNT(a.request_id)::bigint as requests,
                   COALESCE(SUM(a.prompt_tokens + a.completion_tokens), 0)::bigint as tokens,
                   COALESCE(SUM(a.cost), 0.0)::float8 as amount,
@@ -240,7 +268,7 @@ pub(crate) async fn portal_per_key(
            JOIN workspaces w ON w.id = k.workspace_id
            WHERE ($1::uuid IS NULL OR k.user_id = $1) AND k.revoked_at IS NULL
              AND ($4::uuid IS NULL OR k.workspace_id = $4)
-           GROUP BY k.tenant_id, k.id, k.key_prefix, k.name, w.name
+           GROUP BY k.tenant_id, k.id, k.key_prefix, k.name, k.workspace_id, w.name
            ORDER BY requests DESC, k.id"#,
         gateway_window = window_sql(&["g.timestamp"], 2, 3),
         llm_window = window_sql(&["a.timestamp"], 2, 3),
@@ -318,7 +346,7 @@ pub(crate) struct AgentUsage {
 /// at ingestion.
 pub(crate) async fn agent_usage(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     (start_ts, end_ts): Window,
 ) -> sqlx::Result<AgentUsage> {
     // An aggregate with no GROUP BY answers exactly one row.
@@ -335,7 +363,7 @@ pub(crate) async fn agent_usage(
     );
     let mut tx = super::begin_without_jit(conn).await?;
     let usage = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(start_ts)
         .bind(end_ts)
         .fetch_one(&mut *tx)
@@ -348,8 +376,8 @@ pub(crate) async fn agent_usage(
 /// (narrowed to one user when set), or one key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BudgetSpendOf {
-    Members { workspace_id: Uuid, user_id: Option<Uuid> },
-    Key(Uuid),
+    Members { workspace_id: WorkspaceId, user_id: Option<UserId> },
+    Key(KeyId),
 }
 
 /// The budget windows of one instant, each `[start, end)`: the UTC day and the
@@ -400,8 +428,8 @@ pub(crate) async fn budget_window_spend(
         .bind(windows.daily.1)
         .bind(currency);
     let q = match of {
-        BudgetSpendOf::Members { workspace_id, user_id } => q.bind(workspace_id).bind(user_id),
-        BudgetSpendOf::Key(key_id) => q.bind(key_id),
+        BudgetSpendOf::Members { workspace_id, user_id } => q.bind(workspace_id.uuid()).bind(user_id.map(UserId::uuid)),
+        BudgetSpendOf::Key(key_id) => q.bind(key_id.uuid()),
     };
     q.fetch_all(&mut *conn).await
 }

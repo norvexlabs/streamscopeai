@@ -33,7 +33,7 @@ use std::collections::HashSet;
 
 use streamscope_edge_api::ingest::{BlobRef, ContentKey};
 
-use crate::db::tenant::IngestConn;
+use crate::db::tenant::{IngestConn, TenantId};
 
 /// A content-addressed store a turn names bodies in by hash.
 #[derive(Clone, Copy)]
@@ -62,12 +62,12 @@ impl ContentStore {
 pub(crate) async fn stamp_content(
     conn: &mut IngestConn,
     store: ContentStore,
-    named: &[(uuid::Uuid, String)],
+    named: &[(TenantId, String)],
 ) -> Result<(), sqlx::Error> {
     if named.is_empty() {
         return Ok(());
     }
-    let (tenants, hashes): (Vec<uuid::Uuid>, Vec<&str>) = named.iter().map(|(t, h)| (*t, h.as_str())).unzip();
+    let (tenants, hashes): (Vec<uuid::Uuid>, Vec<&str>) = named.iter().map(|(t, h)| (t.as_uuid(), h.as_str())).unzip();
     // Each arm hands its own statement literal to `sqlx::query`, so the
     // ingest lint reads every one for its tenant predicate.
     let query = match store {
@@ -111,10 +111,10 @@ pub(crate) async fn stamp_content(
 /// re-checks the renewed stamp. A fresh row is read without a lock.
 pub(crate) async fn not_held(
     conn: &mut IngestConn,
-    keys: &HashSet<(uuid::Uuid, ContentKey)>,
-) -> Result<HashSet<(uuid::Uuid, ContentKey)>, sqlx::Error> {
+    keys: &HashSet<(TenantId, ContentKey)>,
+) -> Result<HashSet<(TenantId, ContentKey)>, sqlx::Error> {
     let (mut messages, mut tools, mut prompts) = (Vec::new(), Vec::new(), Vec::new());
-    let mut blobs: Vec<(uuid::Uuid, BlobRef)> = Vec::new();
+    let mut blobs: Vec<(TenantId, BlobRef)> = Vec::new();
     for (tenant, key) in keys {
         match key {
             ContentKey::Message { hash } => messages.push((*tenant, hash.clone())),
@@ -149,10 +149,10 @@ pub(crate) async fn not_held(
 async fn held_hashes(
     conn: &mut IngestConn,
     store: ContentStore,
-    named: &[(uuid::Uuid, String)],
-) -> Result<HashSet<(uuid::Uuid, String)>, sqlx::Error> {
+    named: &[(TenantId, String)],
+) -> Result<HashSet<(TenantId, String)>, sqlx::Error> {
     stamp_content(conn, store, named).await?;
-    let (tenants, hashes): (Vec<uuid::Uuid>, Vec<&str>) = named.iter().map(|(t, h)| (*t, h.as_str())).unzip();
+    let (tenants, hashes): (Vec<uuid::Uuid>, Vec<&str>) = named.iter().map(|(t, h)| (t.as_uuid(), h.as_str())).unzip();
     // Each arm hands its own statement literal to `sqlx::query_as`, so the
     // ingest lint reads every one for its tenant predicate.
     let read = match store {
@@ -173,5 +173,5 @@ async fn held_hashes(
         ),
     };
     let held: Vec<(uuid::Uuid, String)> = read.bind(&tenants).bind(&hashes).fetch_all(&mut *conn).await?;
-    Ok(held.into_iter().collect())
+    Ok(held.into_iter().map(|(t, h)| (TenantId::from_row(t), h)).collect())
 }

@@ -729,7 +729,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::mcp) fn someone() -> Reader {
-        Reader::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+        Reader::new(streamscope_core::config::TenantId::from_credential(uuid::Uuid::new_v4()), streamscope_core::ids::UserId::new(uuid::Uuid::new_v4()))
     }
 
     #[tokio::test]

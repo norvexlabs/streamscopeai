@@ -10,11 +10,13 @@
 
   import { formatErrorCategory } from '#lib/failures.js';
   import type { ToolCallRow } from '#lib/api-types.js';
-  import { formatDuration, formatDateTime, formatNumber } from '#lib/formatters.js';
-  import TagBadge from '#lib/components/TagBadge.svelte';
+  import { formatDuration, formatDateTime, formatNumber, withUnit } from '#lib/formatters.js';
+  import Icon from '#lib/components/Icon.svelte';
+  import StatusChip from '#lib/components/StatusChip.svelte';
+  import TagBadge, { type TagColor } from '#lib/components/TagBadge.svelte';
+  import RiskChip from '#lib/components/events/RiskChip.svelte';
+  import type { IconName, Tone } from '#lib/icons.js';
   import { auditKindColor, auditKindLabel, type AuditKind } from '#lib/colormaps/audit_kinds.js';
-
-  import { riskLabel } from '#lib/toolRuleWords.js';
 
   const NIL_UUID = '00000000-0000-0000-0000-000000000000';
 
@@ -36,46 +38,34 @@
   const kind = $derived(row.kind as AuditKind);
   const latencyMs = $derived(row.latency_total_ms ?? null);
 
-  // Pair the per-outcome styling with the tag palette so blocked / redacted /
-  // args_modified all render through the same shared `<span>` skeleton.
-  type OutcomeStyle = { label: string; bg: string; fg: string; border: string };
-  function outcomeStyle(o: string): OutcomeStyle {
+  /** What became of the call, as a state; an outcome this console does not know keeps its code. */
+  function outcomeState(o: string): { label: string; tone: Tone; icon: IconName } {
     switch (o) {
       case 'ok':
-        return { label: m.tool_call_ok(), bg: 'var(--success-bg)', fg: 'var(--success)', border: 'var(--success-border)' };
+        return { label: m.tool_call_ok(), tone: 'success', icon: 'checkCircle' };
       case 'blocked_request':
-        return { label: m.tool_call_blocked_request(), bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
+        return { label: m.tool_call_blocked_request(), tone: 'error', icon: 'blocked' };
       case 'blocked_response':
-        return { label: m.tool_call_blocked_response(), bg: 'var(--error-bg)', fg: 'var(--error)', border: 'var(--error-border)' };
+        return { label: m.tool_call_blocked_response(), tone: 'error', icon: 'blocked' };
       case 'not_applied_response':
-        return { label: m.tool_call_would_block(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_would_block(), tone: 'warning', icon: 'errorCircle' };
       case 'redacted':
-        return { label: m.tool_call_redacted(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_redacted(), tone: 'warning', icon: 'errorCircle' };
       case 'redaction_not_applied':
-        return { label: m.tool_call_would_redact(), bg: 'var(--warning-bg)', fg: 'var(--warning)', border: 'var(--warning-border)' };
+        return { label: m.tool_call_would_redact(), tone: 'warning', icon: 'errorCircle' };
       case 'args_modified':
-        return { label: m.tool_call_args_modified(), bg: 'var(--tag-teal-bg)', fg: 'var(--tag-teal-text)', border: 'var(--tag-teal-bg)' };
+        return { label: m.tool_call_args_modified(), tone: 'info', icon: 'pencil' };
       default:
-        return { label: o, bg: 'var(--bg-elevated)', fg: 'var(--text-secondary)', border: 'var(--border)' };
+        return { label: o, tone: 'neutral', icon: 'info' };
     }
   }
 
-  function riskFg(r: string): string {
-    switch (r) {
-      case 'danger': return 'var(--error)';
-      case 'caution': return 'var(--warning)';
-      case 'blocked': return 'var(--error)';
-      case 'unknown': return 'var(--text-secondary)';
-      default: return 'var(--success)';
-    }
-  }
-
-  // MCP method → vocabulary label + accent.
-  function methodKind(method: string): { label: string; color: string } {
-    if (method === 'tools/call') return { label: m.tool_call_method_tool(), color: 'var(--accent)' };
-    if (method === 'resources/read') return { label: m.tool_call_method_resource(), color: 'var(--tag-violet-text)' };
-    if (method === 'prompts/get') return { label: m.tool_call_method_prompt(), color: 'var(--tag-teal-text)' };
-    return { label: method, color: 'var(--text-secondary)' };
+  // MCP method → vocabulary label + tag colour.
+  function methodKind(method: string): { label: string; color: TagColor } {
+    if (method === 'tools/call') return { label: m.tool_call_method_tool(), color: 'blue' };
+    if (method === 'resources/read') return { label: m.tool_call_method_resource(), color: 'violet' };
+    if (method === 'prompts/get') return { label: m.tool_call_method_prompt(), color: 'teal' };
+    return { label: method, color: 'neutral' };
   }
 </script>
 
@@ -89,9 +79,9 @@
 >
   <!-- Header strip: chevron + kind chip + time + user + latency + status -->
   <div class="flex items-center gap-3 px-4 py-2.5 text-sm">
-    <span class="text-(--text-secondary) w-4 inline-block transition-transform {expanded ? 'rotate-90' : ''}">&#9654;</span>
+    <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size="sm" tone="neutral" />
     {#if showKindChip}
-      <TagBadge color={auditKindColor[kind]} class="uppercase tracking-wider">
+      <TagBadge color={auditKindColor[kind]}>
         {auditKindLabel(kind)}
       </TagBadge>
     {/if}
@@ -126,42 +116,30 @@
       {/if}
     </div>
     <span class="text-right font-mono text-sm text-(--text-primary) whitespace-nowrap min-w-15">
-      {#if latencyMs == null}--{:else if latencyMs === 0}&lt;1ms{:else}{formatDuration(latencyMs)}{/if}
+      {#if latencyMs == null}--{:else if latencyMs === 0}{withUnit(withUnit('<', '1'), 'ms')}{:else}{formatDuration(latencyMs)}{/if}
     </span>
     <!-- Status pill — LLM uses outcomes + optional risk; MCP/Web collapse to one pill. -->
     {#if row.kind === 'llm'}
       <div class="flex flex-wrap items-center gap-1.5">
         {#each row.outcomes as o (o)}
-          {const s = $derived(outcomeStyle(o))}
-          <span
-            class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase border"
-            style="color: {s.fg}; border-color: {s.border}; background: {s.bg}"
-          >{s.label}</span>
+          {const s = $derived(outcomeState(o))}
+          <StatusChip label={s.label} tone={s.tone} icon={s.icon} status={o} />
         {/each}
         {#if row.risk_level && row.risk_level !== 'safe' && row.risk_level !== 'blocked'}
-          {const fg = $derived(riskFg(row.risk_level))}
-          <span
-            class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase"
-            style="color: {fg}; background: color-mix(in srgb, {fg} 10%, transparent)"
-            title={row.risk_title || ''}
-          >{riskLabel(row.risk_level)}</span>
+          <RiskChip risk={row.risk_level} title={row.risk_title || undefined} />
         {/if}
       </div>
     {:else if row.kind === 'mcp'}
       {#if row.error_code != null || (row.status_code != null && row.status_code >= 400)}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--error-border) bg-(--error-bg) text-(--error-text)" title={row.error_message || ''}>
-          {#if row.error_code}rpc {row.error_code}{:else}HTTP {row.status_code}{/if}
-        </span>
+        <StatusChip tone="error" icon="errorCircle" label={row.error_code ? /* i18n-ok: the protocol */ `rpc ${row.error_code}` : `HTTP ${row.status_code}`} title={row.error_message || undefined} />
       {:else}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success-border) bg-(--success-bg) text-(--success-text)">ok</span>
+        <StatusChip tone="success" icon="checkCircle" label={m.tool_call_ok()} />
       {/if}
     {:else}
       {#if row.error_category != null || (row.status_code != null && row.status_code >= 400)}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--error-border) bg-(--error-bg) text-(--error-text)" title={row.error_detail || ''}>
-          {row.error_category ? formatErrorCategory(row.error_category) : `HTTP ${row.status_code}`}
-        </span>
+        <StatusChip tone="error" icon="errorCircle" label={row.error_category ? formatErrorCategory(row.error_category) : `HTTP ${row.status_code}`} title={row.error_detail || undefined} />
       {:else}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success-border) bg-(--success-bg) text-(--success-text)">ok</span>
+        <StatusChip tone="success" icon="checkCircle" label={m.tool_call_ok()} />
       {/if}
     {/if}
   </div>
@@ -180,22 +158,15 @@
         <span class="font-mono text-(--text-primary)">{row.virtual_server_slug}</span>
         <span>&middot;</span>
       {/if}
-      <span
-        class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border"
-        style="border-color: color-mix(in srgb, {mk.color} 25%, transparent); color: {mk.color}; background-color: color-mix(in srgb, {mk.color} 8%, transparent);"
-      >{mk.label}</span>
+      <TagBadge color={mk.color}>{mk.label}</TagBadge>
       {#if row.tool_id || row.prompt_id || row.resource_uri}
         <span class="font-mono text-(--text-primary) truncate max-w-xl">
           {row.tool_id || row.prompt_id || row.resource_uri}
         </span>
       {/if}
     {:else}
-      <span class="inline-flex items-center px-1.5 py-0.5 rounded-full border border-(--border) bg-(--bg-secondary) text-(--text-secondary)">
-        {row.surface}
-      </span>
-      <span class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-primary)">
-        {row.operation}
-      </span>
+      <TagBadge>{row.surface}</TagBadge>
+      <TagBadge class="font-mono">{row.operation}</TagBadge>
       {#if row.query}
         <span class="font-mono text-(--text-primary) truncate max-w-xl" title={row.query}>{row.query}</span>
       {/if}

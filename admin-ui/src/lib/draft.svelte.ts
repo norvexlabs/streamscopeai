@@ -31,8 +31,8 @@ function addGroups<K>(keys: Set<K>, groups: readonly (readonly K[])[]): void {
 
 /**
  * A form's values beside what is stored. It is seeded by the read that opened
- * the form and by its own save, never by a later re-read: that would drop what
- * is being typed.
+ * the form and by its own save. A later read goes through `reread`: a new seed
+ * would drop what is being typed.
  */
 export class Draft<T extends object> {
 	value = $state() as T;
@@ -44,6 +44,11 @@ export class Draft<T extends object> {
 
 	get dirty(): boolean {
 		return JSON.stringify(this.value) !== this.#stored;
+	}
+
+	/** The values the form was seeded with: what an edit is measured against. */
+	get stored(): T {
+		return JSON.parse(this.#stored) as T;
 	}
 
 	/** Whether a number that is stored was emptied. The settings API reads it as
@@ -96,6 +101,12 @@ export class Draft<T extends object> {
 		addGroups(typed, together);
 		this.seed(stored);
 		if (typed.size) this.value = { ...this.value, ...Object.fromEntries([...typed].map((k) => [k, now[k]])) };
+	}
+
+	/** The page read again what is stored: a value nobody typed becomes the
+	 *  server's, so the form neither shows nor sends an old one. */
+	reread(stored: T, together: readonly (readonly (keyof T)[])[] = []): void {
+		this.savedChanges(this.stored, stored, together);
 	}
 
 	discard(): void {

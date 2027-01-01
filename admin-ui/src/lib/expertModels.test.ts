@@ -28,10 +28,9 @@ describe('the model an expert asks', () => {
 	});
 
 	it('decides with the switch whether the expert runs', () => {
-		const writes = { enabled: true, question: null, model_override: null };
+		const writes = { question: null, model_override: null };
 		expect(canRun(writes, { unusable: false })).toBe(true);
 		expect(canRun(writes, { unusable: true })).toBe(false);
-		expect(canRun({ ...writes, enabled: false }, { unusable: false })).toBe(false);
 		// One that gives a score asks no LLM.
 		const scores = (needs_model: boolean) => ({ ...writes, question: { needs_model } }) as Parameters<typeof canRun>[0];
 		expect(canRun(scores(false), { unusable: true })).toBe(true);

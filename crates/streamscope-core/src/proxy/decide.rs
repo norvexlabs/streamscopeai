@@ -17,12 +17,13 @@ use serde_json::{Map, Value};
 
 use super::media::MediaEndpoint;
 use crate::auth::{TenantRequestCtx, UserContext};
-use crate::config::TenantConfig;
+use crate::config::{TenantConfig, TenantId};
 use crate::decision::{self, NoReading, Reading, Wording};
 use crate::credential_header::CredentialHeader;
 use crate::error::AppError;
 use crate::guardrail::{DetectorResults, Judge, Reader};
 use crate::http_body::{read_body_capped, sanitize_reqwest, CappedReadError};
+use crate::ids::{UserId, WorkspaceId};
 use crate::pricing::{Unit, Units};
 
 /// Most bytes of a request's text, of its questions, and of the answers its row
@@ -401,9 +402,9 @@ impl Judge for GatewayJudge {
 
 /// Whose request the guardrail reads texts for, able to ask the questions of
 /// `workspace` when any is on there.
-pub fn reader(state: &Arc<super::AppState>, config: &Arc<TenantConfig>, workspace: uuid::Uuid, tenant: uuid::Uuid, user: uuid::Uuid) -> Reader {
+pub fn reader(state: &Arc<super::AppState>, config: &Arc<TenantConfig>, workspace: WorkspaceId, tenant: TenantId, user: UserId) -> Reader {
     let reader = Reader::new(tenant, user);
-    if !config.effective_guardrail(workspace).has_questions() {
+    if !config.effective_guardrail(workspace.uuid()).has_questions() {
         return reader;
     }
     let judge = GatewayJudge { state: state.clone(), config: config.clone() };

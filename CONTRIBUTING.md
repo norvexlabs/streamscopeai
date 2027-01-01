@@ -186,6 +186,8 @@ maintainers write the changelog entry and set the version when they release.
   and one that stays silent (`prometheus/tests.yaml`), and a runbook section in the Operator Guide.
 
 **Rust**
+- An id has its own type (`streamscope_core::ids`): a new function takes neither two bare `Uuid`
+  nor two `bool` parameters, which nothing refuses when they are swapped.
 - Edition 2024. No `unwrap()`/`expect()` unless provably infallible; typed errors.
 - A runtime setting is read through the crate's settings module and listed in the settings
   catalog.

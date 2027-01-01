@@ -23,6 +23,7 @@ pub(crate) mod echo;
 pub mod export;
 pub mod otlp;
 pub mod pii_mask;
+pub(crate) mod unanswered;
 pub use build::{build_events, stored_protocol, TurnRow};
 
 /// The stored blobs one request carried, read from its `chat_media_summary`:
@@ -657,6 +658,36 @@ pub enum ConversationEvent {
         /// LLM turn this call sits between (same semantics as `McpCall.turn`).
         turn: i32,
     },
+
+    /// A model request of this conversation that got no answer: a limit, a
+    /// budget, the capacity or a policy refused it, or no provider served it.
+    /// It is no turn. The same thing said several times in a row, with no turn
+    /// between, is one event. Only a session's conversation endpoints carry it:
+    /// an export and an expert's reading hold what was said, which this is not.
+    #[serde(rename = "unanswered_request")]
+    UnansweredRequest {
+        /// Every request it stands for, oldest first.
+        request_ids: Vec<Uuid>,
+        /// RFC3339: when the first one ended.
+        timestamp: String,
+        /// RFC3339: when the last one ended; absent for one request alone.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        /// Why: an `ErrorCategory`.
+        error_category: String,
+        /// The HTTP status the client was answered with.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_code: Option<i16>,
+        /// The gateway's message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_detail: Option<String>,
+        /// The model the client asked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model_requested: Option<String>,
+        /// The turn before it; absent when it was sent before any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn: Option<i32>,
+    },
 }
 
 /// Every copy an event holds of what the guardrail and the experts found: a
@@ -701,6 +732,7 @@ impl ConversationEvent {
             | Self::TimeGap { .. }
             | Self::ToolsChanged { .. }
             | Self::Media { .. }
+            | Self::UnansweredRequest { .. }
             | Self::FrameworkReminder { .. } => GuardrailCopies::default(),
         }
     }

@@ -24,13 +24,16 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::credential_header::CredentialHeader;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::db::tenant::{Scoped, TenantConn};
+use crate::db::tenant::{Scoped, TenantConn, TenantId};
+use streamscope_core::ids::ServerId;
 use crate::AdminState;
 
 /// How recently a gateway instance must have reached admin-api for it to count
@@ -328,7 +331,7 @@ pub(crate) async fn load_endpoints_for_update(
 /// and the unique violation raw so the caller can answer 409.
 pub(crate) async fn write_primary_url(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server_id: Uuid,
     url: &str,
 ) -> Result<String, sqlx::Error> {
@@ -349,7 +352,7 @@ pub(crate) async fn write_primary_url(
                  VALUES ($1, $2, $3, COALESCE((SELECT MIN(position) - 1 FROM upstream_server_endpoints \
                                                WHERE server_id = $2), 0))",
             )
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .bind(server_id)
             .bind(url)
             .execute(&mut *conn)
@@ -371,7 +374,7 @@ pub(crate) async fn write_primary_url(
 /// rows written.
 pub(crate) async fn assume_unserved_models(
     conn: &mut Scoped,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     server_id: Option<Uuid>,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
@@ -385,7 +388,7 @@ pub(crate) async fn assume_unserved_models(
             AND NOT EXISTS (SELECT 1 FROM upstream_model_endpoints me WHERE me.model_id = m.id) \
          ON CONFLICT (tenant_id, model_id, endpoint_id) DO NOTHING",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .bind(server_id)
     .execute(conn)
     .await?
@@ -453,8 +456,8 @@ pub(crate) async fn effective_members(
 /// from each endpoint confirms or removes it.
 pub(crate) async fn assume_on_listed_endpoints(
     conn: &mut Scoped,
-    tenant_id: Uuid,
-    server_id: Uuid,
+    tenant_id: TenantId,
+    server_id: ServerId,
     model_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -463,8 +466,8 @@ pub(crate) async fn assume_on_listed_endpoints(
          WHERE e.server_id = $2 AND e.listed \
          ON CONFLICT (tenant_id, model_id, endpoint_id) DO NOTHING",
     )
-    .bind(tenant_id)
-    .bind(server_id)
+    .bind(tenant_id.as_uuid())
+    .bind(server_id.uuid())
     .bind(model_id)
     .execute(conn)
     .await?;
@@ -961,7 +964,7 @@ async fn probe_endpoint(facts: &ServerFacts, url: &str) -> Result<(), ApiError> 
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/servers/{id}/endpoints",
+    path = "/servers/{id}/endpoints",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID"), PageQuery),
     responses(
@@ -1003,7 +1006,7 @@ pub struct CreateEndpointRequest {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/endpoints",
+    path = "/servers/{id}/endpoints",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = CreateEndpointRequest,
@@ -1126,7 +1129,7 @@ pub struct PatchEndpointRequest {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/servers/{id}/endpoints/{endpoint_id}",
+    path = "/servers/{id}/endpoints/{endpoint_id}",
     tag = "Servers",
     params(
         ("id" = Uuid, Path, description = "Server ID"),
@@ -1253,7 +1256,7 @@ pub struct EndpointRemovalResponse {
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/servers/{id}/endpoints/{endpoint_id}",
+    path = "/servers/{id}/endpoints/{endpoint_id}",
     tag = "Servers",
     params(
         ("id" = Uuid, Path, description = "Server ID"),
@@ -1357,7 +1360,7 @@ pub struct ReorderEndpointsRequest {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/endpoints/actions/reorder",
+    path = "/servers/{id}/endpoints/actions/reorder",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = ReorderEndpointsRequest,
@@ -1408,7 +1411,7 @@ pub async fn reorder_endpoints(
 /// kept. A URL change stamps its endpoint the same way.
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/actions/relearn",
+    path = "/servers/{id}/actions/relearn",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -1490,7 +1493,7 @@ pub struct EndpointDiscoveryPreview {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/endpoints/actions/discover",
+    path = "/servers/{id}/endpoints/actions/discover",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     request_body = DiscoverEndpointRequest,
@@ -1674,7 +1677,7 @@ pub(crate) fn suggested_max_in_flight(peak_running: Option<i64>, gateway_replica
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/servers/{id}/actions/probe-engine",
+    path = "/servers/{id}/actions/probe-engine",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -1746,7 +1749,7 @@ pub async fn probe_engine(
                 suggested_max_in_flight: None,
             };
             if refused {
-                probe.reason = Some("is internal and not on the platform's llm egress list".to_string());
+                probe.reason = Some("is private, and the platform does not allow it yet (Settings → Egress → LLM providers)".to_string());
                 return probe;
             }
             if sign_in {
@@ -1901,7 +1904,7 @@ pub(crate) struct ReportedFacts {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/servers/{id}/membership",
+    path = "/servers/{id}/membership",
     tag = "Servers",
     params(("id" = Uuid, Path, description = "Server ID")),
     responses(
@@ -2017,6 +2020,18 @@ pub async fn get_membership(
             .collect(),
         models: resp_models,
     }))
+}
+
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_endpoints, create_endpoint))
+        .routes(routes!(reorder_endpoints))
+        .routes(routes!(discover_endpoint))
+        .routes(routes!(probe_engine))
+        .routes(routes!(relearn_server))
+        .routes(routes!(patch_endpoint, delete_endpoint))
+        .routes(routes!(get_membership))
 }
 
 #[cfg(test)]

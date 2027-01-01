@@ -13,8 +13,10 @@
   import { firstNames } from '#lib/profileUsage.js';
   import { thref } from '#lib/tenant.js';
   import { toast } from '#lib/toast.svelte.js';
-  import EmptyState from '#lib/components/EmptyState.svelte';
   import EntityPicker, { type PickerItem } from '#lib/components/EntityPicker.svelte';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
@@ -48,25 +50,26 @@
   let reads = 0;
   async function load() {
     const read = ++reads;
-    loading = true;
-    loadError = '';
     const { data, error } = await adminApi.GET('/api/v1/admin/access-requests', {
       params: { query: { status: tab.current === 'open' ? 'open' : undefined, limit: pager.limit, offset: pager.offset } },
     });
     if (read !== reads) return;
     loading = false;
     if (error || !data) {
-      loadError = extractError(error, m.access_req_err_load());
+      loadError = extractError(error);
       return;
     }
+    loadError = '';
     requests = pager.absorbOffset(data);
   }
-  onMount(load);
+  onMount(() => void load());
 
   function show(next: TabId) {
     tab.current = next;
     pager.offset = 0;
     requests = [];
+    loading = true;
+    loadError = '';
     void load();
   }
 
@@ -134,7 +137,7 @@
     form.markClean();
     const { data, error } = await adminApi.GET('/api/v1/admin/access-requests/{id}', { params: { path: { id: r.id } } });
     if (opened?.id !== r.id) return;
-    if (error || !data) detailError = extractError(error, m.access_req_err_load_one());
+    if (error || !data) detailError = extractError(error);
     else {
       detail = data;
       // As the profile has it now, so an approval of a new version keeps it.
@@ -145,10 +148,9 @@
   }
 
   async function searchLists(search: string): Promise<PickerItem[]> {
-    const { data } = await adminApi.GET('/api/v1/admin/destination-lists', { params: { query: { limit: 500 } } });
-    const q = search.trim().toLowerCase();
-    return (data?.items ?? [])
-      .filter((l) => l.name.toLowerCase().includes(q))
+    const { data, error } = await adminApi.GET('/api/v1/admin/destination-lists', { params: { query: { limit: 20, search } } });
+    if (error) throw new Error(extractError(error));
+    return data.items
       .map((l) => ({ id: l.id, label: l.name, sublabel: l.used_by.length === 1 ? m.access_req_list_used_one() : m.access_req_list_used({ count: l.used_by.length }) }));
   }
 
@@ -197,44 +199,35 @@
   onTabChange={show}
 >
   {#snippet children()}
-    <div class="rounded-lg border border-(--border) bg-(--bg-card) overflow-hidden">
-      {#if loadError}
-        <div class="p-4"><FormError message={loadError} /></div>
-      {:else if loading && requests.length === 0}
-        <div class="divide-y divide-(--border)">
-          {#each Array(3) as _, i (i)}<div class="px-4 py-3"><Skeleton variant="row" /></div>{/each}
-        </div>
-      {:else if requests.length === 0}
-        <EmptyState
-          title={tab.current === 'open' ? m.access_req_empty_open() : m.access_req_empty()}
-          body={m.access_req_empty_body()}
-        />
-      {:else}
-        <div class="divide-y divide-(--border)">
-          {#each requests as r (r.id)}
-            <div class="px-4 py-3 flex items-center justify-between gap-4" data-testid="access-request-row">
-              <div class="min-w-0">
-                <p class="text-sm font-medium text-(--text-primary) break-all">{askedFor(r.content, accountingCurrency())}</p>
-                <p class="text-xs text-(--text-secondary) mt-0.5">
-                  {r.user_email} · {r.workspace_name} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span>
-                  {#if r.also_asked > 0}· {r.also_asked === 1 ? m.access_req_also_one() : m.access_req_also({ count: r.also_asked })}{/if}
-                </p>
-                {#if r.reason}<p class="text-xs text-(--text-primary) mt-0.5 wrap-break-word">{m.text_quoted({ text: r.reason })}</p>{/if}
-                {#if r.answer}<p class="text-xs text-(--text-secondary) mt-0.5 wrap-break-word">{m.portal_access_answer({ answer: r.answer })}</p>{/if}
-              </div>
-              <div class="flex items-center gap-3 shrink-0">
-                {#if r.status === 'open'}
-                  <button type="button" onclick={() => open(r)} class="text-xs text-(--accent) hover:underline">{m.access_req_review()}</button>
-                {:else}
-                  <StatusChip {...REQUEST_STATUS[r.status]} />
-                {/if}
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-    <Pagination state={pager} onchange={load} itemsShown={requests.length} />
+    <ListCard
+      {loading}
+      error={loadError}
+      errorTitle={m.access_req_err_load()}
+      onretry={() => void load()}
+      empty={requests.length === 0}
+      emptyTitle={tab.current === 'open' ? m.access_req_empty_open() : m.access_req_empty()}
+      emptyBody={m.access_req_empty_body()}
+    >
+      {#each requests as r (r.id)}
+        <ListRow testid="access-request-row" name={askedFor(r.content, accountingCurrency())} onopen={r.status === 'open' ? () => void open(r) : undefined}>
+          {#snippet badges()}
+            {#if r.status !== 'open'}<StatusChip {...REQUEST_STATUS[r.status]} />{/if}
+          {/snippet}
+          {#snippet about()}
+            <p class="mt-0.5 text-xs text-(--text-secondary)">
+              {r.user_email} · {r.workspace_name} · <span title={formatDate(r.created_at)}>{formatTimeAgo(r.created_at)}</span>
+              {#if r.also_asked > 0}· {r.also_asked === 1 ? m.access_req_also_one() : m.access_req_also({ count: r.also_asked })}{/if}
+            </p>
+            {#if r.reason}<p class="mt-0.5 text-xs wrap-break-word text-(--text-primary)">{m.text_quoted({ text: r.reason })}</p>{/if}
+            {#if r.answer}<p class="mt-0.5 text-xs wrap-break-word text-(--text-secondary)">{m.portal_access_answer({ answer: r.answer })}</p>{/if}
+          {/snippet}
+          {#snippet actions()}
+            {#if r.status === 'open'}<button type="button" onclick={() => void open(r)} class="text-xs text-(--accent) hover:underline">{m.access_req_review()}</button>{/if}
+          {/snippet}
+        </ListRow>
+      {/each}
+    </ListCard>
+    {#if !loadError}<Pagination state={pager} onchange={load} itemsShown={requests.length} />{/if}
   {/snippet}
 </TabbedPage>
 
@@ -243,7 +236,7 @@
   title={m.access_req_asked_by({ email: opened?.user_email ?? '' })}
   {form}
   {saving}
-  error={saveError ?? detailError}
+  error={saveError}
   saveLabel={decision === 'approve' ? m.access_req_approve() : m.access_req_decline()}
   saveDisabled={!detail || missing}
   saveDisabledHint={missingHint}
@@ -251,7 +244,11 @@
   onsave={send}
 >
   {#if !detail}
-    {#if !detailError}<Skeleton variant="card" />{/if}
+    {#if detailError}
+      <ReadFailure title={m.access_req_err_load_one()} error={detailError} onretry={() => opened && void open(opened)} />
+    {:else}
+      <Skeleton variant="card" />
+    {/if}
   {:else}
     <div class="space-y-4">
       {#if detail.reason}<p class="text-sm text-(--text-primary) wrap-break-word">{m.text_quoted({ text: detail.reason })}</p>{/if}

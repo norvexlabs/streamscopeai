@@ -61,7 +61,7 @@
     <a
       href={url}
       {download}
-      class="inline-flex items-center gap-1 mt-1 text-[10px] text-(--accent) hover:underline">
+      class="inline-flex items-center gap-1 mt-1 text-xs text-(--accent) hover:underline">
       <Icon name="download" size="sm" color="currentColor" />
       {m.conv_download()}
     </a>

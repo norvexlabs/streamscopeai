@@ -32,6 +32,7 @@ use axum::http::HeaderMap;
 
 use crate::config::model_map::ModelMap;
 use crate::error::{AppError, AuthError};
+use crate::ids::{CredentialId, KeyId, McpAccount, UserId, WorkspaceId};
 
 /// User context — a key's identity, routes and limits, as config sync delivers it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -167,6 +168,36 @@ impl UserContext {
             Some(key) if self.made_by_other => key,
             _ => self.user_id,
         }
+    }
+
+    pub fn tenant(&self) -> crate::config::TenantId {
+        crate::config::TenantId::from_credential(self.tenant_id)
+    }
+
+    /// [`Self::mcp_account`], typed.
+    pub fn account(&self) -> McpAccount {
+        McpAccount::new(self.mcp_account())
+    }
+
+    pub fn user(&self) -> UserId {
+        UserId::new(self.user_id)
+    }
+
+    pub fn workspace(&self) -> WorkspaceId {
+        WorkspaceId::new(self.workspace_id)
+    }
+
+    /// `key_id` as what it holds for every kind of credential: an API key's id, an
+    /// app's, or an MCP token's.
+    pub fn credential(&self) -> Option<CredentialId> {
+        self.key_id.map(CredentialId::new)
+    }
+
+    /// The API key whose own budget this request counts against, `None` where it has
+    /// none. Only a key carries such a budget: an app's or an MCP token's `key_id`
+    /// ([`Self::credential`]) is never one.
+    pub fn budgeted_key(&self) -> Option<KeyId> {
+        self.key_budget.as_ref().and(self.key_id).map(KeyId::new)
     }
 
     /// A person uses this key, so a refusal tells them how to ask
@@ -653,7 +684,7 @@ mod registry_authentication_tests {
         for key in keys {
             cfg.keys.insert(virtual_key::key_digest(key), Arc::new(context(tenant, key.starts_with("vk-"))));
         }
-        (TenantId(tenant), Arc::new(cfg))
+        (TenantId::from_config(tenant), Arc::new(cfg))
     }
 
     /// Every live key authenticates, however many the gateway holds, and each to

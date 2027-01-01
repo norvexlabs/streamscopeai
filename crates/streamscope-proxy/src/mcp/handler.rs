@@ -46,6 +46,7 @@ use axum::http::{HeaderMap, Request, Response, StatusCode};
 use streamscope_core::audit::McpAuditRecord;
 use streamscope_core::audit::mcp::JsonText;
 use streamscope_core::auth::{TenantRequestCtx, UserContext};
+use streamscope_core::config::TenantId;
 use streamscope_core::config::mcp::McpVirtualServer;
 use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
@@ -53,6 +54,7 @@ use streamscope_core::mcp::tokens::DecodedSession;
 use streamscope_core::proxy::AppState;
 use streamscope_core::proxy::content::GuardrailStepDiff;
 use streamscope_core::proxy::outcome::{self, McpMethod, OutcomeCell, Reason, Surface};
+use streamscope_core::ids::{CredentialId, McpAccount, UpstreamId, UserId, VirtualServerId, WorkspaceId};
 use uuid::Uuid;
 
 use super::jsonrpc::{
@@ -277,21 +279,21 @@ pub struct McpRouterState {
 /// instead of the Streamable HTTP path. Passed by reference everywhere;
 /// the underlying state is `Arc`/clone-cheap.
 pub struct AuthCtx {
-    pub tenant_id: Uuid,
-    pub workspace_id: Uuid,
+    pub tenant_id: TenantId,
+    pub workspace_id: WorkspaceId,
     /// Who the request is recorded as. Never a key to stored or live state —
     /// that is `account`.
-    pub user_id: Uuid,
+    pub user_id: UserId,
     /// Whose connected accounts, handshakes and streams the request uses
-    /// ([`UserContext::mcp_account`]).
-    pub account: Uuid,
-    pub key_id: Option<Uuid>,
+    /// ([`UserContext::account`]).
+    pub account: McpAccount,
+    pub key_id: Option<CredentialId>,
     /// Where the request came from.
     pub provenance: streamscope_core::auth::provenance::Provenance,
-    pub virtual_server_id: Uuid,
+    pub virtual_server_id: VirtualServerId,
     /// The upstream whose session the client's `Mcp-Session-Id` is; `None` when
     /// the request named none.
-    pub session_upstream: Option<Uuid>,
+    pub session_upstream: Option<UpstreamId>,
     /// [`Identity::conversation_id`], for the rows of events no request carries.
     pub conversation_id: Option<String>,
     /// The audited request this context serves, which the built-in web server's
@@ -381,7 +383,7 @@ pub struct AuthCtx {
     /// upstream that asked without keeping state, which § MRTR allows: the
     /// retry still has to reach that upstream, so the two absences are not
     /// the same absence.
-    pub mrtr_upstream: Option<(Uuid, Option<String>)>,
+    pub mrtr_upstream: Option<(UpstreamId, Option<String>)>,
     /// The digest of the params **the client sent**, before virtualization or
     /// any policy rewrite.
     ///
@@ -423,7 +425,7 @@ impl AuthCtx {
     /// the one that upstream issued. Another upstream's id is never sent to it.
     /// On a replica that did not serve `initialize`, only the upstream the
     /// client's id names has one.
-    fn upstream_session(&self, session_id: Option<&str>, upstream_id: Uuid) -> Option<String> {
+    fn upstream_session(&self, session_id: Option<&str>, upstream_id: UpstreamId) -> Option<String> {
         let sid = session_id.filter(|s| !s.is_empty())?;
         self.session_map
             .upstream_session(self.tenant_id, self.account, sid, upstream_id)
@@ -436,7 +438,7 @@ impl AuthCtx {
     /// virtual server fans out across several upstreams, and handing upstream
     /// B a blob minted by upstream A — or the answers meant for A — would at
     /// best be rejected and at worst be acted on.
-    pub fn mrtr_retry_for(&self, upstream_id: Uuid) -> modern::MrtrRetry<'_> {
+    pub fn mrtr_retry_for(&self, upstream_id: UpstreamId) -> modern::MrtrRetry<'_> {
         modern::MrtrRetry::resolve(self.mrtr_upstream.as_ref(), upstream_id)
     }
 }
@@ -613,10 +615,10 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
 /// server.
 #[derive(Clone)]
 struct Identity {
-    user_id: Uuid,
-    tenant_id: Uuid,
-    key_id: Option<Uuid>,
-    virtual_server_id: Uuid,
+    user_id: UserId,
+    tenant_id: TenantId,
+    key_id: Option<CredentialId>,
+    virtual_server_id: VirtualServerId,
     user: UserContext,
     /// The configuration of the caller's tenant, from the same registry load
     /// that authenticated it: every config read of the request goes through
@@ -670,7 +672,7 @@ fn resolve_addressed_vs(
     ctx: &TenantRequestCtx,
     slug: &str,
     credential: &str,
-) -> Result<Uuid, AppError> {
+) -> Result<VirtualServerId, AppError> {
     let invalid = || {
         AppError::Auth(AuthError::UnrecognizedFormat(
             streamscope_core::auth::credential_prefix(credential, 12),
@@ -691,7 +693,7 @@ fn resolve_addressed_vs(
             ask: (!foreign && ctx.asks()).then(|| slug.to_string()),
         }));
     }
-    Ok(vs.id)
+    Ok(vs.typed_id())
 }
 
 /// Resolve a request bearer that might be a proxy-issued `sk-*` key, an app's
@@ -778,11 +780,11 @@ impl Identity {
         )
     }
 
-    fn new(ctx: TenantRequestCtx, virtual_server_id: Uuid) -> Self {
+    fn new(ctx: TenantRequestCtx, virtual_server_id: VirtualServerId) -> Self {
         Self {
-            user_id: ctx.user.user_id,
-            tenant_id: ctx.user.tenant_id,
-            key_id: ctx.user.key_id,
+            user_id: ctx.user.user(),
+            tenant_id: ctx.user.tenant(),
+            key_id: ctx.user.credential(),
             virtual_server_id,
             user: ctx.user,
             config: ctx.config,
@@ -855,14 +857,14 @@ impl Identity {
     }
 
     /// The account, where it is not the user.
-    fn stream_account(&self) -> Option<Uuid> {
-        Some(self.user.mcp_account()).filter(|a| *a != self.user_id)
+    fn stream_account(&self) -> Option<McpAccount> {
+        Some(self.user.account()).filter(|a| a.uuid() != self.user_id.uuid())
     }
 
     fn session_owner(&self) -> SessionOwner {
         SessionOwner {
             tenant_id: self.tenant_id,
-            account: self.user.mcp_account(),
+            account: self.user.account(),
             virtual_server_id: self.virtual_server_id,
         }
     }
@@ -871,9 +873,9 @@ impl Identity {
 /// Who a client's MCP session belongs to: an account, on one virtual server.
 #[derive(Clone, Copy)]
 struct SessionOwner {
-    tenant_id: Uuid,
-    account: Uuid,
-    virtual_server_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
+    virtual_server_id: VirtualServerId,
 }
 
 impl SessionOwner {
@@ -912,7 +914,7 @@ impl SessionOwner {
         gateway_owned: bool,
         named: Option<&str>,
         upstream_session_id: Option<&str>,
-        upstream_id: Option<Uuid>,
+        upstream_id: Option<UpstreamId>,
     ) -> Option<String> {
         if gateway_owned || named.is_some() {
             return None;
@@ -1387,7 +1389,7 @@ async fn serve_get_channel(
     let routes = match identity.config.mcp.lookup_by_slug(&slug) {
         // A merged connection pushes nothing: the 405 of a server without a GET
         // stream (Streamable HTTP § Listening for Messages).
-        Some((vs, _)) if vs.id == identity.virtual_server_id && vs.merged.is_some() => {
+        Some((vs, _)) if vs.typed_id() == identity.virtual_server_id && vs.merged.is_some() => {
             streamscope_core::proxy::outcome::report(Reason::Ok);
             return error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -1396,7 +1398,7 @@ async fn serve_get_channel(
                 "this connection has no notification stream",
             );
         }
-        Some((vs, routes)) if vs.id == identity.virtual_server_id => routes,
+        Some((vs, routes)) if vs.typed_id() == identity.virtual_server_id => routes,
         Some(_) | None => {
             streamscope_core::proxy::outcome::report(Reason::Auth);
             return error_response(
@@ -1468,7 +1470,7 @@ async fn serve_get_channel(
             match streamscope_core::mcp::tokens::decode_event_id(id, ttl) {
                 Ok(decoded)
                     if decoded.tenant_id == identity.tenant_id
-                        && decoded.user_id == identity.user.mcp_account() =>
+                        && decoded.user_id == identity.user.account() =>
                 {
                     Some(decoded)
                 }
@@ -1496,7 +1498,7 @@ async fn serve_get_channel(
     // past "best-effort live tail" semantics.
     let mut bus_rx = state.mcp.event_bus.subscribe(
         identity.tenant_id,
-        identity.user.mcp_account(),
+        identity.user.account(),
         identity.virtual_server_id,
     );
     let downstream_capacity = crate::settings::proxy_settings()
@@ -1519,7 +1521,7 @@ async fn serve_get_channel(
     let edge_token = std::env::var("EDGE_TOKEN").unwrap_or_default();
     let replay_target_for_task = replay_target.clone();
     let request_id_for_replay = request_id;
-    let replay_user = identity.user.mcp_account();
+    let replay_user = identity.user.account();
     // Clone the shutdown token into the spawned task so SIGTERM races
     // bus events + keepalive in the select loop below.
     let shutdown_token = state.mcp.shutdown_token.clone();
@@ -1531,8 +1533,8 @@ async fn serve_get_channel(
         {
             let url = format!("{admin_api_url}/api/v2/edge/mcp-sse-replay");
             let body = streamscope_edge_api::replay::ReplayRequest {
-                tenant_id: target.tenant_id,
-                user_id: replay_user,
+                tenant_id: target.tenant_id.uuid(),
+                user_id: replay_user.uuid(),
                 mcp_session_id: target.mcp_session_id.clone(),
                 after_sequence: target.sequence as i64,
                 limit: replay_limit,
@@ -1864,7 +1866,7 @@ struct Caller {
     tool_use_id: Option<String>,
     /// Whose program it is, for the row of a call refused before it is known again.
     identity: Identity,
-    virtual_server_id: Uuid,
+    virtual_server_id: VirtualServerId,
     /// The profile's check refuses a call for what its arguments hold.
     guarded: bool,
 }
@@ -2015,7 +2017,7 @@ async fn handle_authenticated_request(
         .filter(|v| !v.is_empty());
     let attribution = streamscope_core::middleware::attribution::extract_attribution(
         &req_headers_for_attribution,
-        identity.user_id,
+        identity.user_id.uuid(),
         &identity.config.app_patterns,
         false,
     );
@@ -2232,7 +2234,7 @@ async fn handle_authenticated_request(
     };
 
     // Slug binding — the key must be bound to *this* virtual server.
-    if virtual_server.id != identity.virtual_server_id {
+    if virtual_server.typed_id() != identity.virtual_server_id {
         let resp = error_response(
             StatusCode::UNAUTHORIZED,
             request.id.clone().unwrap_or(RpcId::Null),
@@ -2244,7 +2246,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             None,
             request.method.clone(),
             None,
@@ -2281,7 +2283,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             None,
             request.method.clone(),
             None,
@@ -2396,7 +2398,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             None,
             request.method.clone(),
             None,
@@ -2426,15 +2428,15 @@ async fn handle_authenticated_request(
     // auth_ctx the dispatch path uses (so per-user-OAuth tokens stay fresh).
     let auth_ctx_for_reverse = AuthCtx {
         tenant_id: identity.tenant_id,
-        workspace_id: identity.user.workspace_id,
+        workspace_id: identity.user.workspace(),
         user_id: identity.user_id,
-        account: identity.user.mcp_account(),
+        account: identity.user.account(),
         session_upstream,
         conversation_id: identity.conversation_id.clone(),
         request_id: Some(request_id),
         key_id: identity.key_id,
         provenance: identity.user.provenance,
-        virtual_server_id: virtual_server.id,
+        virtual_server_id: virtual_server.typed_id(),
         oauth_state: state.mcp.oauth_state.clone(),
         rotation_sink: state.mcp.rotation_sink.clone(),
         mcp_config: tenant_cfg.mcp.clone(),
@@ -2456,7 +2458,7 @@ async fn handle_authenticated_request(
             modern_meta.as_ref(),
             &state.mcp.session_map,
             identity.tenant_id,
-            identity.user.mcp_account(),
+            identity.user.account(),
         ),
         // A client response, a notification, `server/discover` and
         // `subscriptions/listen` are none of them an MRTR retry, so there is
@@ -2536,7 +2538,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             None,
             request.method.clone(),
             None,
@@ -2563,13 +2565,13 @@ async fn handle_authenticated_request(
     // is refused rather than acted on; and `inputResponses` is checked for
     // the shape § MRTR defines, because the gateway relays those answers to
     // an upstream and is the server this client is talking to.
-    let mut mrtr_upstream: Option<(Uuid, Option<String>)> = None;
+    let mut mrtr_upstream: Option<(UpstreamId, Option<String>)> = None;
     let mut retried: Option<StateApproval> = None;
     if modern_meta.is_some()
         && let Err(e) = verify_request_state(
             request.params.as_ref(),
             &identity,
-            virtual_server.id,
+            virtual_server.typed_id(),
             &request.method,
         )
         .map(|retry| (mrtr_upstream, retried) = (retry.upstream, retry.approval))
@@ -2584,7 +2586,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             None,
             request.method.clone(),
             None,
@@ -2717,7 +2719,7 @@ async fn handle_authenticated_request(
                 &identity,
                 request_id,
                 &slug,
-                Some(virtual_server.id),
+                Some(virtual_server.typed_id()),
                 None,
                 request.method.clone(),
                 resolved_tool_id(&request),
@@ -2834,7 +2836,7 @@ async fn handle_authenticated_request(
                 &identity,
                 request_id,
                 &slug,
-                Some(virtual_server.id),
+                Some(virtual_server.typed_id()),
                 None,
                 request.method.clone(),
                 if scope == McpScope::ToolCall { resolved_tool_id(&request) } else { None },
@@ -2912,15 +2914,15 @@ async fn handle_authenticated_request(
     let dispatch_started = Instant::now();
     let auth_ctx = AuthCtx {
         tenant_id: identity.tenant_id,
-        workspace_id: identity.user.workspace_id,
+        workspace_id: identity.user.workspace(),
         user_id: identity.user_id,
-        account: identity.user.mcp_account(),
+        account: identity.user.account(),
         session_upstream,
         conversation_id: identity.conversation_id.clone(),
         request_id: Some(request_id),
         key_id: identity.key_id,
         provenance: identity.user.provenance,
-        virtual_server_id: virtual_server.id,
+        virtual_server_id: virtual_server.typed_id(),
         oauth_state: state.mcp.oauth_state.clone(),
         rotation_sink: state.mcp.rotation_sink.clone(),
         mcp_config: tenant_cfg.mcp.clone(),
@@ -2942,7 +2944,7 @@ async fn handle_authenticated_request(
             modern_meta.as_ref(),
             &state.mcp.session_map,
             identity.tenant_id,
-            identity.user.mcp_account(),
+            identity.user.account(),
         ),
         mrtr_upstream: mrtr_upstream.clone(),
         client_params_digest,
@@ -2957,12 +2959,12 @@ async fn handle_authenticated_request(
     // (`left_row`): who made it and what it called, the answer unknown.
     super::left_row::describe(|| super::left_row::Described {
         record: McpAuditRecord {
-            tenant_id: identity.tenant_id,
+            tenant_id: identity.tenant_id.uuid(),
             workspace_id: identity.user.workspace_id,
-            user_id: identity.user_id,
-            key_id: identity.key_id,
+            user_id: identity.user_id.uuid(),
+            key_id: identity.key_id.map(CredentialId::uuid),
             provenance: identity.user.provenance.record(),
-            stream_account: identity.stream_account(),
+            stream_account: identity.stream_account().map(McpAccount::uuid),
             app_id: identity.app_id.clone(),
             session_id: identity.audit_session_id(&request.method, mcp_session_id.as_deref()),
             user_agent: user_agent.clone(),
@@ -3002,7 +3004,7 @@ async fn handle_authenticated_request(
             identity,
             request_id,
             slug,
-            virtual_server.id,
+            virtual_server.typed_id(),
             scope,
             request,
             policy_classification,
@@ -3034,7 +3036,7 @@ async fn handle_authenticated_request(
                     request_id,
                     tool_use_id: identity.tool_use_id.clone(),
                     identity: identity.clone(),
-                    virtual_server_id: virtual_server.id,
+                    virtual_server_id: virtual_server.typed_id(),
                     guarded,
                 };
                 program_call(state.clone(), addressed_slug.clone(), headers, program, user_agent.clone(), name, arguments)
@@ -3075,7 +3077,7 @@ async fn handle_authenticated_request(
                 &identity,
                 request_id,
                 &slug,
-                Some(virtual_server.id),
+                Some(virtual_server.typed_id()),
                 None,
                 request.method.clone(),
                 resolved_tool_id(&request),
@@ -3167,7 +3169,7 @@ async fn handle_authenticated_request(
     if let Some(sid) = response_session_id.as_deref()
         && upstream_id.is_some()
     {
-        state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
+        state.mcp.session_map.upsert(identity.tenant_id, identity.user.account(), sid);
         // On `initialize` the upstream's `result.protocolVersion` is the
         // negotiated version; stash it so subsequent `mcp_audit` rows can
         // attribute traffic by spec revision. `upsert` preserves an existing
@@ -3182,7 +3184,7 @@ async fn handle_authenticated_request(
             state
                 .mcp
                 .session_map
-                .set_protocol_version(identity.tenant_id, identity.user.mcp_account(), sid, pv);
+                .set_protocol_version(identity.tenant_id, identity.user.account(), sid, pv);
         }
     }
 
@@ -3230,7 +3232,7 @@ async fn handle_authenticated_request(
             &identity,
             request_id,
             &slug,
-            Some(virtual_server.id),
+            Some(virtual_server.typed_id()),
             upstream_id,
             method,
             tool_id,
@@ -3280,7 +3282,7 @@ async fn handle_method_streaming(
     identity: Identity,
     request_id: Uuid,
     slug: String,
-    virtual_server_id: Uuid,
+    virtual_server_id: VirtualServerId,
     scope: McpScope,
     request: JsonRpcRequest,
     policy_classification: Option<streamscope_core::config::tool_rules::RiskResult>,
@@ -3415,7 +3417,7 @@ async fn handle_method_streaming(
         let (tid, pid, rid) = make_audit_ids(&name);
         emit_audit_with_policy(
             &state, &identity, request_id, &slug,
-            Some(virtual_server_id), Some(upstream.id), method.clone(),
+            Some(virtual_server_id), Some(upstream.typed_id()), method.clone(),
             tid, pid, rid,
             Some(AnsweredCode::gateway(INVALID_PARAMS)), Some(format!("name '{suffix}' is denied by route filter")),
             started, Instant::now(), request_bytes, 0,
@@ -3445,7 +3447,7 @@ async fn handle_method_streaming(
             let (tid, pid, rid) = make_audit_ids(&name);
             emit_audit_with_policy(
                 &state, &identity, request_id, &slug,
-                Some(virtual_server_id), Some(upstream.id), method.clone(),
+                Some(virtual_server_id), Some(upstream.typed_id()), method.clone(),
                 tid, pid, rid,
                 Some(code), Some(msg),
                 started, Instant::now(), request_bytes, 0,
@@ -3487,7 +3489,7 @@ async fn handle_method_streaming(
                 let (tid, pid, rid) = make_audit_ids(&name);
                 emit_audit_with_policy(
                     &state, &identity, request_id, &slug,
-                    Some(virtual_server_id), Some(upstream.id), method.clone(),
+                    Some(virtual_server_id), Some(upstream.typed_id()), method.clone(),
                     tid, pid, rid,
                     Some(code), Some(msg),
                     started, dispatch_started, request_bytes, 0,
@@ -3514,7 +3516,7 @@ async fn handle_method_streaming(
             Some(h) => Some(h.protocol_version.clone()),
             None => mcp_session_id
                 .as_deref()
-                .and_then(|ds| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), ds)),
+                .and_then(|ds| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.account(), ds)),
         }
     };
 
@@ -3526,7 +3528,7 @@ async fn handle_method_streaming(
     } else {
         match &modern_handshake {
             Some(h) => h.session_id.clone(),
-            None => auth.upstream_session(mcp_session_id.as_deref(), upstream.id),
+            None => auth.upstream_session(mcp_session_id.as_deref(), upstream.typed_id()),
         }
     };
     let effective_sid = upstream_sid_owned.as_deref();
@@ -3635,7 +3637,7 @@ async fn handle_method_streaming(
             let (tid, pid, rid) = make_audit_ids(&name);
             emit_audit_with_policy(
                 &state, &identity, request_id, &slug,
-                Some(virtual_server_id), Some(upstream.id), method.clone(),
+                Some(virtual_server_id), Some(upstream.typed_id()), method.clone(),
                 tid, pid, rid,
                 Some(code), Some(msg),
                 started, dispatch_started, request_bytes, 0,
@@ -3660,7 +3662,7 @@ async fn handle_method_streaming(
             if let Some(sid) = session_for_pin.as_deref() {
                 // Touch the entry so a follow-up `set_protocol_version` lands.
                 // Reverse-path routing rides the `ssrid.…` token.
-                state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
+                state.mcp.session_map.upsert(identity.tenant_id, identity.user.account(), sid);
             }
             // Record any upstream-side session-id refresh so the next
             // request lands on the right upstream session (Bug 1 fix).
@@ -3671,9 +3673,9 @@ async fn handle_method_streaming(
             {
                 state.mcp.session_map.set_upstream_session(
                     identity.tenant_id,
-                    identity.user.mcp_account(),
+                    identity.user.account(),
                     ds,
-                    upstream.id,
+                    upstream.typed_id(),
                     new_sid,
                 );
             }
@@ -3734,7 +3736,7 @@ async fn handle_method_streaming(
                     auth.owns_upstream_session(),
                     mcp_session_id.as_deref(),
                     response_session_id.as_deref(),
-                    Some(upstream.id),
+                    Some(upstream.typed_id()),
                 ),
             );
             let resp = builder
@@ -3747,7 +3749,7 @@ async fn handle_method_streaming(
                 emit_screened_audit(
                     said, sent,
                     &state, &identity, request_id, &slug,
-                    Some(virtual_server_id), Some(upstream.id), method,
+                    Some(virtual_server_id), Some(upstream.typed_id()), method,
                     tid, pid, rid,
                     outcome,
                     err_tuple.map(|(_, m)| m),
@@ -3771,7 +3773,7 @@ async fn handle_method_streaming(
             if let Some(sid) = session_for_pin.as_deref() {
                 // Touch the entry so a follow-up `set_protocol_version` lands.
                 // Reverse-path routing rides the `ssrid.…` token.
-                state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
+                state.mcp.session_map.upsert(identity.tenant_id, identity.user.account(), sid);
             }
             // Record any upstream-side session-id refresh so the next
             // request lands on the right upstream session (Bug 1 fix).
@@ -3782,9 +3784,9 @@ async fn handle_method_streaming(
             {
                 state.mcp.session_map.set_upstream_session(
                     identity.tenant_id,
-                    identity.user.mcp_account(),
+                    identity.user.account(),
                     ds,
-                    upstream.id,
+                    upstream.typed_id(),
                     new_sid,
                 );
             }
@@ -3800,7 +3802,7 @@ async fn handle_method_streaming(
                 client_capabilities: meta.client_capabilities.clone(),
                 input_responses: modern::InputResponses::parse(request.params.as_ref()),
                 tenant_id: identity.tenant_id,
-                user_id: identity.user.mcp_account(),
+                account: identity.user.account(),
                 virtual_server_id,
                 method: method.clone(),
                 params_digest: auth.client_params_digest.clone(),
@@ -3914,9 +3916,9 @@ struct ModernStreamCtx {
     client_capabilities: serde_json::Value,
     /// Answers this attempt carried, keyed exactly as we asked for them.
     input_responses: modern::InputResponses,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    virtual_server_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
+    virtual_server_id: VirtualServerId,
     /// Identity of the originating call, bound into the minted `requestState`
     /// so it cannot be replayed onto a different one.
     method: String,
@@ -4306,7 +4308,7 @@ async fn mrtr_bridge(
 
         let request_state = match streamscope_core::mcp::tokens::encode_request_state(
             mrtr.tenant_id,
-            mrtr.user_id,
+            mrtr.account,
             mrtr.virtual_server_id,
             &mrtr.method,
             &mrtr.params_digest,
@@ -4390,7 +4392,7 @@ fn refuse_question(ev: &streamscope_core::api::sse::SseEvent, id: &RpcId, modern
 fn verify_request_state(
     params: Option<&serde_json::Value>,
     identity: &Identity,
-    virtual_server_id: Uuid,
+    virtual_server_id: VirtualServerId,
     method: &str,
 ) -> Result<VerifiedRetry, ModernError> {
     let Some(raw) = params
@@ -4410,14 +4412,14 @@ fn verify_request_state(
 
     let expected_digest = streamscope_core::mcp::tokens::digest_request_params(params);
     if decoded.tenant_id != identity.tenant_id
-        || decoded.user_id != identity.user.mcp_account()
+        || decoded.user_id != identity.user.account()
         || decoded.virtual_server_id != virtual_server_id
         || decoded.method != method
         || decoded.params_digest != expected_digest
     {
         tracing::warn!(
             tenant_matches = decoded.tenant_id == identity.tenant_id,
-            user_matches = decoded.user_id == identity.user.mcp_account(),
+            user_matches = decoded.user_id == identity.user.account(),
             vs_matches = decoded.virtual_server_id == virtual_server_id,
             method_matches = decoded.method == method,
             "MCP MRTR: requestState presented on a request it was not minted for"
@@ -4445,7 +4447,7 @@ fn verify_request_state(
 #[derive(Default)]
 struct VerifiedRetry {
     /// [`AuthCtx::mrtr_upstream`].
-    upstream: Option<(Uuid, Option<String>)>,
+    upstream: Option<(UpstreamId, Option<String>)>,
     approval: Option<StateApproval>,
 }
 
@@ -4454,10 +4456,10 @@ struct VerifiedRetry {
 fn asked_tool<'p>(
     params: Option<&'p serde_json::Value>,
     routes: &[streamscope_core::config::mcp::McpVirtualRoute],
-) -> Option<(Uuid, &'p str)> {
+) -> Option<(UpstreamId, &'p str)> {
     let name = params?.get("name")?.as_str()?;
     let (route, tool) = virtualize::route_for_name(routes, name)?;
-    route.tools_filter.as_ref().is_none_or(|f| f.permits(tool)).then_some((route.upstream_server_id, tool))
+    route.tools_filter.as_ref().is_none_or(|f| f.permits(tool)).then_some((route.upstream(), tool))
 }
 
 /// Answer a `tools/call` a rule asks about with the question for the person, and
@@ -4485,8 +4487,8 @@ async fn answer_with_question(
     let rpc_id = request.id.clone().unwrap_or(RpcId::Null);
     let minted = streamscope_core::mcp::tokens::encode_request_state(
         identity.tenant_id,
-        identity.user.mcp_account(),
-        virtual_server.id,
+        identity.user.account(),
+        virtual_server.typed_id(),
         &request.method,
         client_params_digest,
         None,
@@ -4515,7 +4517,7 @@ async fn answer_with_question(
         identity,
         request_id,
         slug,
-        Some(virtual_server.id),
+        Some(virtual_server.typed_id()),
         None,
         request.method.clone(),
         resolved_tool_id(&request),
@@ -4562,7 +4564,7 @@ fn stream_method_response(
     identity: Identity,
     request_id: Uuid,
     slug: String,
-    virtual_server_id: Uuid,
+    virtual_server_id: VirtualServerId,
     scope: McpScope,
     method: String,
     upstream: streamscope_core::config::mcp::McpUpstreamServer,
@@ -4618,7 +4620,7 @@ fn stream_method_response(
         mrtr.is_some() || identity.via_merged,
         inbound_session_id.as_deref(),
         response_session_id.as_deref(),
-        Some(upstream.id),
+        Some(upstream.typed_id()),
     );
     let response_session_id_for_task = response_session_id.clone();
     let dispatch_started = Instant::now();
@@ -4660,7 +4662,7 @@ fn stream_method_response(
             tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
             state_for_task: &McpRouterState,
             identity: &Identity,
-            virtual_server_id: Uuid,
+            virtual_server_id: VirtualServerId,
             upstream: &streamscope_core::config::mcp::McpUpstreamServer,
             route_prefix: &str,
             session_for_audit: Option<String>,
@@ -4786,10 +4788,10 @@ fn stream_method_response(
             if let Some(sid) = session_for_audit.as_deref()
                 && let Some(virt) = super::multiplex::virtualize_server_initiated_id(
                     &ev.data,
-                    upstream.id,
+                    upstream.typed_id(),
                     sid,
                     identity.tenant_id,
-                    identity.user.mcp_account(),
+                    identity.user.account(),
                 )
             {
                 audit_id_override = Some(virt.original_id);
@@ -4904,7 +4906,7 @@ fn stream_method_response(
                     .next(identity.tenant_id, sid);
                 match streamscope_core::mcp::tokens::encode_event_id(
                     identity.tenant_id,
-                    identity.user.mcp_account(),
+                    identity.user.account(),
                     sid,
                     seq,
                 ) {
@@ -4931,30 +4933,30 @@ fn stream_method_response(
                 super::multiplex::EventKind::Sampling { rpc_id } => {
                     counters.0 += 1;
                     let audit_id = audit_id_override.as_ref().unwrap_or(rpc_id);
-                    emit_server_initiated_audit(
+                    emit_upstream_event_audit(
                         state_for_task,
                         identity,
                         virtual_server_id,
-                        upstream.id,
+                        upstream.typed_id(),
                         "sampling/createMessage",
-                        audit_id,
+                        server_initiated_diff("sampling/createMessage", audit_id, audit_id_override.is_some()),
                         session_for_audit,
-                        audit_id_override.is_some(),
+                        "server-initiated",
                     )
                     .await;
                 }
                 super::multiplex::EventKind::Elicitation { rpc_id } => {
                     counters.1 += 1;
                     let audit_id = audit_id_override.as_ref().unwrap_or(rpc_id);
-                    emit_server_initiated_audit(
+                    emit_upstream_event_audit(
                         state_for_task,
                         identity,
                         virtual_server_id,
-                        upstream.id,
+                        upstream.typed_id(),
                         "elicitation/create",
-                        audit_id,
+                        server_initiated_diff("elicitation/create", audit_id, audit_id_override.is_some()),
                         session_for_audit,
-                        audit_id_override.is_some(),
+                        "server-initiated",
                     )
                     .await;
                 }
@@ -4980,13 +4982,15 @@ fn stream_method_response(
                 }
                 super::multiplex::EventKind::ListChanged { which } => {
                     counters.3 += 1;
-                    emit_list_changed_audit(
+                    emit_upstream_event_audit(
                         state_for_task,
                         identity,
                         virtual_server_id,
-                        upstream.id,
-                        *which,
+                        upstream.typed_id(),
+                        which.method(),
+                        list_changed_diff(*which),
                         session_for_audit,
+                        "list_changed",
                     )
                     .await;
                 }
@@ -5002,13 +5006,15 @@ fn stream_method_response(
                 }
                 super::multiplex::EventKind::ElicitationComplete { elicitation_id } => {
                     counters.4 += 1;
-                    emit_elicitation_complete_audit(
+                    emit_upstream_event_audit(
                         state_for_task,
                         identity,
                         virtual_server_id,
-                        upstream.id,
-                        elicitation_id.as_deref(),
+                        upstream.typed_id(),
+                        "notifications/elicitation/complete",
+                        elicitation_complete_diff(elicitation_id.as_deref()),
                         session_for_audit,
+                        "elicitation_complete",
                     )
                     .await;
                     // The audit row above is written either way — the upstream
@@ -5035,7 +5041,7 @@ fn stream_method_response(
             if publish_to_bus {
                 state_for_task.mcp.event_bus.publish(
                     identity.tenant_id,
-                    identity.user.mcp_account(),
+                    identity.user.account(),
                     virtual_server_id,
                     UserEvent(bus_bytes),
                 );
@@ -5049,11 +5055,11 @@ fn stream_method_response(
                 (minted_event_id, minted_sequence, minted_session_id)
             {
                 let record = streamscope_core::mcp::sse_events::McpSseEventRecord {
-                    tenant_id: identity.tenant_id,
+                    tenant_id: identity.tenant_id.uuid(),
                     // Whose stream it is, not who is billed: replay asks for it so.
                     user_id: identity.user.mcp_account(),
                     mcp_session_id: sid,
-                    virtual_server_id: Some(virtual_server_id),
+                    virtual_server_id: Some(virtual_server_id.uuid()),
                     event_id,
                     sequence: seq,
                     event_data: wire.clone(),
@@ -5298,7 +5304,7 @@ fn stream_method_response(
                 state_for_task
                     .mcp
                     .session_map
-                    .protocol_version(identity.tenant_id, identity.user.mcp_account(), sid)
+                    .protocol_version(identity.tenant_id, identity.user.account(), sid)
             })
             .or_else(|| identity.declared_protocol_version.clone());
         let (rpc_err, rpc_err_msg) = match had_error {
@@ -5311,12 +5317,12 @@ fn stream_method_response(
             detector_results: identity.row_results(),
             request_id,
             timestamp: now,
-            tenant_id: identity.tenant_id,
+            tenant_id: identity.tenant_id.uuid(),
             workspace_id: identity.user.workspace_id,
-            user_id: identity.user_id,
-            key_id: identity.key_id,
+            user_id: identity.user_id.uuid(),
+            key_id: identity.key_id.map(CredentialId::uuid),
             provenance: identity.user.provenance.record(),
-            stream_account: identity.stream_account(),
+            stream_account: identity.stream_account().map(McpAccount::uuid),
             app_id: policy_app_id.clone(),
             session_id: session_id_hashed,
             user_agent: user_agent.clone(),
@@ -5331,7 +5337,7 @@ fn stream_method_response(
             },
             error_detail: rpc_err_msg.clone(),
             limit_bucket: None,
-            virtual_server_id,
+            virtual_server_id: virtual_server_id.uuid(),
             upstream_server_id: Some(upstream.id),
             mcp_session_id: inbound_session_id.clone().or_else(|| response_session_id_for_task.clone()),
             method: method.clone(),
@@ -5402,100 +5408,37 @@ fn stream_method_response(
     builder.body(body).unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// Emit one `mcp_audit` row at info level for a server-initiated
-/// MCP request the proxy forwarded mid-stream. The row uses the upstream's
-/// method name (`sampling/createMessage` / `elicitation/create`) so the
-/// admin UI surfaces it alongside the original `tools/call` invocation.
+/// Emit the `mcp_audit` row of an event the upstream sent on its own, at info
+/// level: under the event's method, so the console shows it beside the original
+/// `tools/call`, with `diff` for what it said. `what` names it in the log.
 #[expect(clippy::too_many_arguments)]
-async fn emit_server_initiated_audit(
+async fn emit_upstream_event_audit(
     state: &McpRouterState,
     identity: &Identity,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
+    virtual_server: VirtualServerId,
+    upstream: UpstreamId,
     method: &str,
-    rpc_id: &serde_json::Value,
+    diff: serde_json::Map<String, serde_json::Value>,
     mcp_session_id: Option<String>,
-    request_id_virtualized: bool,
+    what: &'static str,
 ) {
-    let pv = mcp_session_id
+    let protocol_version = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
-    emit_server_initiated_audit_to(
-        &state.mcp.mcp_audit_tx,
-        identity.tenant_id,
-        identity.user.workspace_id,
-        identity.user_id,
-        identity.key_id,
-        identity.stream_account(),
-        virtual_server_id,
-        upstream_id,
-        method,
-        rpc_id,
-        identity.use_session_id(mcp_session_id.as_deref()),
-        mcp_session_id,
-        pv,
-        request_id_virtualized,
-    )
-    .await;
-}
-
-/// Channel-direct variant: emit a server-initiated audit row without an
-/// `&Identity`/`&McpRouterState` handle. Used by the legacy-SSE drain
-/// task (`legacy_sse::UpstreamEventSink` impl), which has the IDs and the
-/// audit channel directly but never sees the per-request identity.
-///
-/// Backpressure: callers can pass `try_only=true` to `try_send` instead of
-/// awaiting the channel. The bus event sink uses this so a stuck audit
-/// consumer doesn't pile up tokio tasks against the bounded mpsc.
-#[expect(clippy::too_many_arguments)]
-async fn emit_server_initiated_audit_to(
-    audit_tx: &streamscope_core::audit::AuditSender<McpAuditRecord>,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
-    key_id: Option<Uuid>,
-    stream_account: Option<Uuid>,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
-    method: &str,
-    rpc_id: &serde_json::Value,
-    session_id_hashed: Option<Uuid>,
-    mcp_session_id: Option<String>,
-    protocol_version: Option<String>,
-    request_id_virtualized: bool,
-) {
-    let now = chrono::Utc::now();
-    let mut diff = serde_json::Map::new();
-    diff.insert(
-        "mcp_server_initiated".into(),
-        serde_json::json!({
-            "rpc_id": rpc_id,
-            "method": method,
-        }),
-    );
-    if request_id_virtualized {
-        // Surfaced as a chip in the session-detail UI so operators can see
-        // which rows used the cross-instance reverse-path token. Pairs with
-        // the `mcp_virtualization.resource_uri` marker from the URI path.
-        diff.insert(
-            "mcp_virtualization".into(),
-            serde_json::json!({ "request_id": "encoded" }),
-        );
-    }
     let record = McpAuditRecord {
         detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
-        timestamp: now,
-        tenant_id,
-        workspace_id,
-        user_id,
-        key_id,
+        timestamp: chrono::Utc::now(),
+        tenant_id: identity.tenant_id.uuid(),
+        workspace_id: identity.user.workspace_id,
+        user_id: identity.user_id.uuid(),
+        key_id: identity.key_id.map(CredentialId::uuid),
         // An event the upstream sent: no request, so no run.
         provenance: None,
-        stream_account,
+        stream_account: identity.stream_account().map(McpAccount::uuid),
         app_id: None,
-        session_id: session_id_hashed,
+        session_id: identity.use_session_id(mcp_session_id.as_deref()),
         user_agent: None,
         ip: None,
         detection_method: None,
@@ -5504,8 +5447,8 @@ async fn emit_server_initiated_audit_to(
         error_category: None,
         error_detail: None,
         limit_bucket: None,
-        virtual_server_id,
-        upstream_server_id: Some(upstream_id),
+        virtual_server_id: virtual_server.uuid(),
+        upstream_server_id: Some(upstream.uuid()),
         mcp_session_id,
         method: method.to_string(),
         tool_id: None,
@@ -5524,9 +5467,50 @@ async fn emit_server_initiated_audit_to(
         badges: Vec::new(),
         transform_diff: serde_json::Value::Object(diff),
     };
-    if let Err(e) = audit_tx.deliver(record).await {
-        tracing::error!("mcp audit channel send failed (server-initiated): {e}");
+    if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
+        tracing::error!("mcp audit channel send failed ({what}): {e}");
     }
+}
+
+/// A request the upstream sent mid-stream (`sampling/createMessage`,
+/// `elicitation/create`), forwarded to the client.
+fn server_initiated_diff(
+    method: &str,
+    rpc_id: &serde_json::Value,
+    request_id_virtualized: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut diff = serde_json::Map::new();
+    diff.insert("mcp_server_initiated".into(), serde_json::json!({ "rpc_id": rpc_id, "method": method }));
+    if request_id_virtualized {
+        // Surfaced as a chip in the session-detail UI so operators can see
+        // which rows used the cross-instance reverse-path token. Pairs with
+        // the `mcp_virtualization.resource_uri` marker from the URI path.
+        diff.insert("mcp_virtualization".into(), serde_json::json!({ "request_id": "encoded" }));
+    }
+    diff
+}
+
+/// A `notifications/…/list_changed`: a catalog-drift signal, the upstream telling
+/// the agent to fetch its tool, resource or prompt list again. It is recorded so
+/// operators see the drift; the proxy's capability cache is NOT invalidated here
+/// (it is keyed on `cred_version`, which does not change in this case — operators
+/// refresh by bumping credentials or restarting the upstream connection).
+fn list_changed_diff(which: super::multiplex::ListChangedKind) -> serde_json::Map<String, serde_json::Value> {
+    let kind = match which {
+        super::multiplex::ListChangedKind::Tools => "tools",
+        super::multiplex::ListChangedKind::Resources => "resources",
+        super::multiplex::ListChangedKind::Prompts => "prompts",
+    };
+    serde_json::Map::from_iter([("mcp_list_changed".to_string(), serde_json::json!({ "kind": kind }))])
+}
+
+/// A `notifications/elicitation/complete`: its `elicitation_id` names the
+/// `elicitation/create` that opened the URL-mode flow (MCP 2025-11-25 § Elicitation).
+fn elicitation_complete_diff(elicitation_id: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([(
+        "mcp_elicitation_complete".to_string(),
+        serde_json::json!({ "elicitation_id": elicitation_id }),
+    )])
 }
 
 /// Forks the SSE pump's sampling/createMessage handling: when the originating
@@ -5544,7 +5528,7 @@ async fn maybe_intercept_sampling(
     ev: &streamscope_core::api::sse::SseEvent,
     state: &McpRouterState,
     identity: &Identity,
-    virtual_server_id: Uuid,
+    virtual_server_id: VirtualServerId,
     upstream: &streamscope_core::config::mcp::McpUpstreamServer,
     session_for_audit: Option<&str>,
     gateway_version: Option<&str>,
@@ -5552,7 +5536,7 @@ async fn maybe_intercept_sampling(
 ) -> Option<()> {
     // Whether the virtual server intercepts sampling, read from the config the
     // request authenticated against — the one `upstream` came from.
-    let vs = identity.config.mcp.virtual_servers.get(&virtual_server_id)?;
+    let vs = identity.config.mcp.virtual_servers.get(&virtual_server_id.uuid())?;
     let intercept = vs.sampling_intercept.as_ref()?;
 
     // Cheap early exit: only fork on `sampling/createMessage`. Parse the
@@ -5592,7 +5576,7 @@ async fn maybe_intercept_sampling(
         // The gateway's own handshake settled it, or the client's did.
         let version = gateway_version
             .map(str::to_string)
-            .or_else(|| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid));
+            .or_else(|| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.account(), sid));
         let post_result = super::upstream::forward_client_response(
             &upstream.upstream_url,
             upstream_auth,
@@ -5621,7 +5605,7 @@ async fn maybe_intercept_sampling(
         state,
         identity,
         virtual_server_id,
-        upstream.id,
+        upstream.typed_id(),
         session_for_audit.map(str::to_string),
         &outcome,
     )
@@ -5637,8 +5621,8 @@ async fn maybe_intercept_sampling(
 async fn emit_sampling_intercept_audit(
     state: &McpRouterState,
     identity: &Identity,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
+    virtual_server_id: VirtualServerId,
+    upstream_id: UpstreamId,
     mcp_session_id: Option<String>,
     outcome: &super::sampling::InterceptOutcome,
 ) {
@@ -5648,7 +5632,7 @@ async fn emit_sampling_intercept_audit(
     let session_id_hashed = identity.use_session_id(mcp_session_id.as_deref());
     let pv = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
 
     let mut diff = serde_json::Map::new();
@@ -5660,12 +5644,12 @@ async fn emit_sampling_intercept_audit(
         detector_results: Default::default(),
         request_id: streamscope_core::ids::mint_request_id(),
         timestamp: now,
-        tenant_id: identity.tenant_id,
+        tenant_id: identity.tenant_id.uuid(),
         workspace_id: identity.user.workspace_id,
-        user_id: identity.user_id,
-        key_id: identity.key_id,
+        user_id: identity.user_id.uuid(),
+        key_id: identity.key_id.map(CredentialId::uuid),
         provenance: identity.user.provenance.record(),
-        stream_account: identity.stream_account(),
+        stream_account: identity.stream_account().map(McpAccount::uuid),
         app_id: identity.app_id.clone(),
         session_id: session_id_hashed,
         user_agent: None,
@@ -5675,7 +5659,7 @@ async fn emit_sampling_intercept_audit(
             streamscope_core::audit::mcp::SamplingInterceptOutcome::Served {
                 latency_ms, ..
             } => *latency_ms,
-            _ => 0,
+            streamscope_core::audit::mcp::SamplingInterceptOutcome::Failed { .. } => 0,
         },
         status_code: Some(if outcome.rpc_error_code.is_some() { 502 } else { 200 }),
         error_category: outcome.rpc_error_code.is_some().then_some(ErrorCategory::InterceptFailed),
@@ -5683,11 +5667,11 @@ async fn emit_sampling_intercept_audit(
             streamscope_core::audit::mcp::SamplingInterceptOutcome::Failed { reason } => {
                 Some(reason.clone())
             }
-            _ => None,
+            streamscope_core::audit::mcp::SamplingInterceptOutcome::Served { .. } => None,
         },
         limit_bucket: None,
-        virtual_server_id,
-        upstream_server_id: Some(upstream_id),
+        virtual_server_id: virtual_server_id.uuid(),
+        upstream_server_id: Some(upstream_id.uuid()),
         mcp_session_id,
         method: "sampling/createMessage".to_string(),
         tool_id: None,
@@ -5702,7 +5686,7 @@ async fn emit_sampling_intercept_audit(
             streamscope_core::audit::mcp::SamplingInterceptOutcome::Failed { reason } => {
                 Some(reason.clone())
             }
-            _ => None,
+            streamscope_core::audit::mcp::SamplingInterceptOutcome::Served { .. } => None,
         },
         upstream_latency_ms: 0,
         request_bytes: None,
@@ -5713,220 +5697,6 @@ async fn emit_sampling_intercept_audit(
     };
     if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
         tracing::error!("mcp audit channel send failed (sampling intercept): {e}");
-    }
-}
-
-/// Emit one `mcp_audit` row at info level for a `notifications/.../list_changed`
-/// upstream notification. These are catalog-drift signals: the upstream is
-/// telling the agent to re-fetch its tool / resource / prompt list. We surface
-/// them in the admin UI so operators see drift; we do NOT auto-invalidate the
-/// proxy capability cache here (that's keyed on `cred_version`, which does
-/// not change in this case — operators explicitly refresh by bumping
-/// credentials or restarting the upstream connection).
-async fn emit_list_changed_audit(
-    state: &McpRouterState,
-    identity: &Identity,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
-    which: super::multiplex::ListChangedKind,
-    mcp_session_id: Option<String>,
-) {
-    let pv = mcp_session_id
-        .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
-        .or_else(|| identity.declared_protocol_version.clone());
-    emit_list_changed_audit_to(
-        &state.mcp.mcp_audit_tx,
-        identity.tenant_id,
-        identity.user.workspace_id,
-        identity.user_id,
-        identity.key_id,
-        identity.stream_account(),
-        virtual_server_id,
-        upstream_id,
-        which,
-        identity.use_session_id(mcp_session_id.as_deref()),
-        mcp_session_id,
-        pv,
-    )
-    .await;
-}
-
-/// Channel-direct variant of [`emit_list_changed_audit`]; same factoring as
-/// [`emit_server_initiated_audit_to`].
-#[expect(clippy::too_many_arguments)]
-async fn emit_list_changed_audit_to(
-    audit_tx: &streamscope_core::audit::AuditSender<McpAuditRecord>,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
-    key_id: Option<Uuid>,
-    stream_account: Option<Uuid>,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
-    which: super::multiplex::ListChangedKind,
-    session_id_hashed: Option<Uuid>,
-    mcp_session_id: Option<String>,
-    protocol_version: Option<String>,
-) {
-    let now = chrono::Utc::now();
-    let mut diff = serde_json::Map::new();
-    diff.insert(
-        "mcp_list_changed".into(),
-        serde_json::json!({
-            "kind": match which {
-                super::multiplex::ListChangedKind::Tools => "tools",
-                super::multiplex::ListChangedKind::Resources => "resources",
-                super::multiplex::ListChangedKind::Prompts => "prompts",
-            },
-        }),
-    );
-    let record = McpAuditRecord {
-        detector_results: Default::default(),
-        request_id: streamscope_core::ids::mint_request_id(),
-        timestamp: now,
-        tenant_id,
-        workspace_id,
-        user_id,
-        key_id,
-        // An event the upstream sent: no request, so no run.
-        provenance: None,
-        stream_account,
-        app_id: None,
-        session_id: session_id_hashed,
-        user_agent: None,
-        ip: None,
-        detection_method: None,
-        latency_total_ms: 0,
-        status_code: Some(200),
-        error_category: None,
-        error_detail: None,
-        limit_bucket: None,
-        virtual_server_id,
-        upstream_server_id: Some(upstream_id),
-        mcp_session_id,
-        method: which.method().to_string(),
-        tool_id: None,
-        prompt_id: None,
-        resource_uri: None,
-        tool_use_id: None,
-        program_request_id: None,
-        params: None,
-        result: None,
-        error_code: None,
-        error_message: None,
-        upstream_latency_ms: 0,
-        request_bytes: None,
-        response_bytes: None,
-        protocol_version,
-        badges: Vec::new(),
-        transform_diff: serde_json::Value::Object(diff),
-    };
-    if let Err(e) = audit_tx.deliver(record).await {
-        tracing::error!("mcp audit channel send failed (list_changed): {e}");
-    }
-}
-
-/// Emit one `mcp_audit` row at info level for a `notifications/elicitation/complete`
-/// event the upstream forwarded. Mirrors [`emit_list_changed_audit`]; the
-/// `elicitation_id` from the params correlates with the original
-/// `elicitation/create` request the URL-mode flow started (per MCP 2025-11-25
-/// § Elicitation).
-async fn emit_elicitation_complete_audit(
-    state: &McpRouterState,
-    identity: &Identity,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
-    elicitation_id: Option<&str>,
-    mcp_session_id: Option<String>,
-) {
-    let pv = mcp_session_id
-        .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
-        .or_else(|| identity.declared_protocol_version.clone());
-    emit_elicitation_complete_audit_to(
-        &state.mcp.mcp_audit_tx,
-        identity.tenant_id,
-        identity.user.workspace_id,
-        identity.user_id,
-        identity.key_id,
-        identity.stream_account(),
-        virtual_server_id,
-        upstream_id,
-        elicitation_id,
-        identity.use_session_id(mcp_session_id.as_deref()),
-        mcp_session_id,
-        pv,
-    )
-    .await;
-}
-
-#[expect(clippy::too_many_arguments)]
-async fn emit_elicitation_complete_audit_to(
-    audit_tx: &streamscope_core::audit::AuditSender<McpAuditRecord>,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
-    key_id: Option<Uuid>,
-    stream_account: Option<Uuid>,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
-    elicitation_id: Option<&str>,
-    session_id_hashed: Option<Uuid>,
-    mcp_session_id: Option<String>,
-    protocol_version: Option<String>,
-) {
-    let now = chrono::Utc::now();
-    let mut diff = serde_json::Map::new();
-    diff.insert(
-        "mcp_elicitation_complete".into(),
-        serde_json::json!({
-            "elicitation_id": elicitation_id,
-        }),
-    );
-    let record = McpAuditRecord {
-        detector_results: Default::default(),
-        request_id: streamscope_core::ids::mint_request_id(),
-        timestamp: now,
-        tenant_id,
-        workspace_id,
-        user_id,
-        key_id,
-        // An event the upstream sent: no request, so no run.
-        provenance: None,
-        stream_account,
-        app_id: None,
-        session_id: session_id_hashed,
-        user_agent: None,
-        ip: None,
-        detection_method: None,
-        latency_total_ms: 0,
-        status_code: Some(200),
-        error_category: None,
-        error_detail: None,
-        limit_bucket: None,
-        virtual_server_id,
-        upstream_server_id: Some(upstream_id),
-        mcp_session_id,
-        method: "notifications/elicitation/complete".to_string(),
-        tool_id: None,
-        prompt_id: None,
-        resource_uri: None,
-        tool_use_id: None,
-        program_request_id: None,
-        params: None,
-        result: None,
-        error_code: None,
-        error_message: None,
-        upstream_latency_ms: 0,
-        request_bytes: None,
-        response_bytes: None,
-        protocol_version,
-        badges: Vec::new(),
-        transform_diff: serde_json::Value::Object(diff),
-    };
-    if let Err(e) = audit_tx.deliver(record).await {
-        tracing::error!("mcp audit channel send failed (elicitation_complete): {e}");
     }
 }
 
@@ -6054,7 +5824,7 @@ async fn handle_client_response(
     // member's `ssrid.…` from a shared log and drive their reverse-path. The
     // VS-membership check below is defense-in-depth — identity equality is
     // strictly stronger (one identity binds to one VS at auth time).
-    if decoded.tenant_id != identity.tenant_id || decoded.user_id != identity.user.mcp_account() {
+    if decoded.tenant_id != identity.tenant_id || decoded.user_id != identity.user.account() {
         let resp = error_response(
             StatusCode::UNAUTHORIZED,
             response.id.clone(),
@@ -6095,12 +5865,12 @@ async fn handle_client_response(
     let routes_for_vs = auth
         .mcp_config
         .routes_by_virtual_server
-        .get(&identity.virtual_server_id)
+        .get(&identity.virtual_server_id.uuid())
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
     if !routes_for_vs
         .iter()
-        .any(|r| r.upstream_server_id == decoded.upstream_id)
+        .any(|r| r.upstream() == decoded.upstream_id)
     {
         let resp = error_response(
             StatusCode::UNAUTHORIZED,
@@ -6134,7 +5904,7 @@ async fn handle_client_response(
         return resp;
     }
 
-    let upstream = match upstreams.iter().find(|u| u.id == decoded.upstream_id) {
+    let upstream = match upstreams.iter().find(|u| u.typed_id() == decoded.upstream_id) {
         Some(u) => u,
         None => {
             // Config drift: the upstream this token bound to is gone.
@@ -6446,7 +6216,7 @@ async fn dispatch(
     request: &JsonRpcRequest,
     mcp_session_id: Option<&str>,
 ) -> Result<
-    (JsonRpcResponse, Option<String>, Option<Uuid>, Option<(AnsweredCode, String)>),
+    (JsonRpcResponse, Option<String>, Option<UpstreamId>, Option<(AnsweredCode, String)>),
     UpstreamError,
 > {
     let scope = classify_method(&request.method);
@@ -6466,7 +6236,7 @@ async fn dispatch(
             if let Some(upstream) = upstreams.iter().find(|u| u.id == route.upstream_server_id)
                 && let Err(e @ UpstreamError::ClientHeaderMissing(_)) = auth.inputs_memo.resolve_quiet(
                     upstream,
-                    auth.mcp_config.user_inputs(auth.account, upstream.id),
+                    auth.mcp_config.user_inputs(auth.account, upstream.typed_id()),
                     &auth.client_inputs,
                 )
             {
@@ -6481,11 +6251,11 @@ async fn dispatch(
             // upstream that responds successfully.
             let mut per_caps: Vec<serde_json::Value> = Vec::new();
             let mut first_response_value: Option<serde_json::Value> = None;
-            let mut authoritative_upstream: Option<Uuid> = None;
+            let mut authoritative_upstream: Option<UpstreamId> = None;
             // (upstream_id, upstream_session_id) — used to populate the
             // per-upstream session map after the loop, keyed by the agent-
             // facing downstream session-id (= the first upstream's sid).
-            let mut per_upstream_sids: Vec<(Uuid, String)> = Vec::new();
+            let mut per_upstream_sids: Vec<(UpstreamId, String)> = Vec::new();
             let mut per_instructions: Vec<String> = Vec::new();
 
             // Every route is initialized, the first as the leader, and each one
@@ -6505,7 +6275,7 @@ async fn dispatch(
                         if let Some(s) = sid.as_deref()
                             && !s.is_empty()
                         {
-                            per_upstream_sids.push((upstream.id, s.to_string()));
+                            per_upstream_sids.push((upstream.typed_id(), s.to_string()));
                         }
                         if let Some(result) = &resp.result {
                             if let Some(caps) = result.get("capabilities") {
@@ -6530,7 +6300,7 @@ async fn dispatch(
                             }
                             if first_response_value.is_none() {
                                 first_response_value = Some(result.clone());
-                                authoritative_upstream = Some(upstream.id);
+                                authoritative_upstream = Some(upstream.typed_id());
                             }
                         }
                     }
@@ -6798,7 +6568,7 @@ async fn dispatch(
             // `result.contents[].uri`.
             super::multiplex::rewrite_response_uris(&mut resp, &route.prefix);
             let err_tuple = dispatched_reply_outcome(&resp);
-            Ok((resp, sid, Some(upstream.id), err_tuple))
+            Ok((resp, sid, Some(upstream.typed_id()), err_tuple))
         }
 
         McpScope::ResourceSubscribe | McpScope::ResourceUnsubscribe => {
@@ -6867,7 +6637,7 @@ async fn dispatch(
             let (resp, sid) =
                 call_cached(cache, auth, upstream, &request, mcp_session_id, &route.prefix).await?;
             let err_tuple = dispatched_reply_outcome(&resp);
-            Ok((resp, sid, Some(upstream.id), err_tuple))
+            Ok((resp, sid, Some(upstream.typed_id()), err_tuple))
         }
 
         McpScope::CompletionComplete => {
@@ -7003,7 +6773,7 @@ async fn dispatch(
             let (resp, sid) =
                 call_cached(cache, auth, upstream, &request, mcp_session_id, &route.prefix).await?;
             let err_tuple = dispatched_reply_outcome(&resp);
-            Ok((resp, sid, Some(upstream.id), err_tuple))
+            Ok((resp, sid, Some(upstream.typed_id()), err_tuple))
         }
 
         McpScope::ResourceTemplatesList => {
@@ -7187,7 +6957,7 @@ async fn dispatch(
             let (resp, sid) =
                 call_cached(cache, auth, upstream, request, mcp_session_id, &route.prefix).await?;
             let err_tuple = dispatched_reply_outcome(&resp);
-            Ok((resp, sid, Some(upstream.id), err_tuple))
+            Ok((resp, sid, Some(upstream.typed_id()), err_tuple))
         }
     }
 }
@@ -7567,7 +7337,7 @@ struct UpstreamCapabilityView {
     /// The same, kept per upstream. `subscriptions/listen` re-merges the
     /// subset whose listener actually came up, so its acknowledgement names
     /// what will arrive rather than what the servers between them support.
-    per_upstream: Vec<(Uuid, serde_json::Value)>,
+    per_upstream: Vec<(UpstreamId, serde_json::Value)>,
     instructions: Option<String>,
     /// False when a secondary upstream could not be reached: the capability
     /// set is then a partial view, which the caller must not let a client
@@ -7583,7 +7353,7 @@ async fn merge_modern_upstream_capabilities(
     upstreams: &[streamscope_core::config::mcp::McpUpstreamServer],
 ) -> Result<UpstreamCapabilityView, UpstreamError> {
     let mut per_caps: Vec<serde_json::Value> = Vec::new();
-    let mut per_upstream: Vec<(Uuid, serde_json::Value)> = Vec::new();
+    let mut per_upstream: Vec<(UpstreamId, serde_json::Value)> = Vec::new();
     let mut instructions: Vec<String> = Vec::new();
     let mut complete = true;
     // The leader is the first route the caller can call: with several routes,
@@ -7605,7 +7375,7 @@ async fn merge_modern_upstream_capabilities(
         match ensure_upstream_connection(auth, upstream).await {
             Ok(h) => {
                 per_caps.push(h.capabilities.clone());
-                per_upstream.push((upstream.id, h.capabilities.clone()));
+                per_upstream.push((upstream.typed_id(), h.capabilities.clone()));
                 // Upstream `instructions` are LLM-facing guidance about that
                 // server's tools. Prefixing each with the route's namespace
                 // keeps the guidance attached to the names the client will
@@ -7684,7 +7454,7 @@ async fn handle_modern_discover(
                 &identity,
                 request_id,
                 &slug,
-                Some(virtual_server.id),
+                Some(virtual_server.typed_id()),
                 None,
                 request.method.clone(),
                 None,
@@ -7763,7 +7533,7 @@ async fn handle_modern_discover(
         .unwrap_or_else(|_| b"{}".to_vec());
     let response_bytes = body.len() as i32;
 
-    let (method, virtual_server_id, ended) = (request.method.clone(), virtual_server.id, Instant::now());
+    let (method, virtual_server_id, ended) = (request.method.clone(), virtual_server.typed_id(), Instant::now());
     let (tracker, late_rows) = (state.app.audit_task_tracker.clone(), state.app.late_rows.clone());
     write_screened_row(&tracker, late_rows, screening, &request.method, None, move |said| async move {
         emit_screened_audit(
@@ -7927,7 +7697,7 @@ async fn handle_modern_subscriptions_listen(
                 identity,
                 request_id,
                 slug,
-                Some(virtual_server.id),
+                Some(virtual_server.typed_id()),
                 None,
                 request.method.clone(),
                 None,
@@ -7959,7 +7729,7 @@ async fn handle_modern_subscriptions_listen(
     // handshake) can honor nothing, so no stream is opened for it.
     let checks = routes.iter().filter_map(|route| {
         let upstream = upstreams.iter().find(|u| u.id == route.upstream_server_id)?;
-        let (_, caps) = view.per_upstream.iter().find(|(id, _)| *id == upstream.id)?;
+        let (_, caps) = view.per_upstream.iter().find(|(id, _)| *id == upstream.typed_id())?;
         let per_route = route_filter(&scoped, &route.prefix);
         Some(async move {
             let sources = ensure_upstream_listener(auth, upstream, &route.prefix, &per_route).await;
@@ -8040,8 +7810,8 @@ async fn handle_modern_subscriptions_listen(
 
     let mut bus_rx = state.mcp.event_bus.subscribe(
         identity.tenant_id,
-        identity.user.mcp_account(),
-        virtual_server.id,
+        identity.user.account(),
+        virtual_server.typed_id(),
     );
 
     emit_audit(
@@ -8049,7 +7819,7 @@ async fn handle_modern_subscriptions_listen(
         identity,
         request_id,
         slug,
-        Some(virtual_server.id),
+        Some(virtual_server.typed_id()),
         None,
         request.method.clone(),
         None,
@@ -8080,9 +7850,9 @@ async fn handle_modern_subscriptions_listen(
         .iter()
         .map(|r| super::upstream_listen::ListenerKey {
             tenant_id: identity.tenant_id,
-            user_id: identity.user.mcp_account(),
-            virtual_server_id: virtual_server.id,
-            upstream_id: r.upstream_server_id,
+            account: identity.user.account(),
+            virtual_server_id: virtual_server.typed_id(),
+            upstream_id: r.upstream(),
             route_prefix: r.prefix.clone(),
         })
         .collect();
@@ -8222,7 +7992,7 @@ pub(super) async fn resolve_upstream_auth(
         // Connecting an account would not help this key: it has none of its
         // own, so the answer names the key instead.
         UpstreamError::UserInputsMissing | UpstreamError::UserCredentialMissing
-            if auth.account != auth.user_id =>
+            if auth.account.uuid() != auth.user_id.uuid() =>
         {
             UpstreamError::KeyMadeByOther
         }
@@ -8238,11 +8008,11 @@ async fn account_auth(
     use streamscope_core::config::mcp::McpAuthMode;
     let mut upstream_auth = auth.inputs_memo.resolve(
         upstream,
-        auth.mcp_config.user_inputs(auth.account, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.typed_id()),
         &auth.client_inputs,
     )?;
     if upstream.auth_mode == McpAuthMode::PerUserOauth {
-        let snapshot = auth.mcp_config.user_credential(auth.account, upstream.id);
+        let snapshot = auth.mcp_config.user_credential(auth.account, upstream.typed_id());
         let token = oauth::resolve_user_bearer(
             &auth.oauth_state,
             auth.tenant_id,
@@ -8331,12 +8101,12 @@ fn upstream_client_capabilities(meta: Option<&RequestMeta>) -> serde_json::Value
 fn upstream_log_level(
     meta: Option<&RequestMeta>,
     session_map: &McpSessionMap,
-    tenant_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
 ) -> Option<String> {
     match meta {
         Some(m) => m.log_level.clone(),
-        None => session_map.log_level(tenant_id, user_id),
+        None => session_map.log_level(tenant_id, account),
     }
 }
 
@@ -8530,7 +8300,7 @@ async fn resolve_upstream_support(
     }
     if let Some(support) = auth
         .session_map
-        .upstream_era_support(auth.tenant_id, upstream.id)
+        .upstream_era_support(auth.tenant_id, upstream.typed_id())
     {
         return Ok(support);
     }
@@ -8543,7 +8313,7 @@ async fn resolve_upstream_support(
             auth.session_map.set_handshake(
                 auth.tenant_id,
                 auth.account,
-                upstream.id,
+                upstream.typed_id(),
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::modern(
                     result
@@ -8606,7 +8376,7 @@ async fn resolve_upstream_support(
         }
     };
     auth.session_map
-        .set_upstream_era_support(auth.tenant_id, upstream.id, support);
+        .set_upstream_era_support(auth.tenant_id, upstream.typed_id(), support);
     Ok(support)
 }
 
@@ -8628,8 +8398,8 @@ async fn resolve_upstream_era(
 fn inputs_key(auth: &AuthCtx, upstream: &streamscope_core::config::mcp::McpUpstreamServer) -> u64 {
     super::upstream_auth::inputs_fingerprint(
         upstream,
-        auth.mcp_config.user_inputs(auth.account, upstream.id),
-        auth.mcp_config.user_credential(auth.account, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.typed_id()),
+        auth.mcp_config.user_credential(auth.account, upstream.typed_id()),
         &auth.client_inputs,
     )
 }
@@ -8662,7 +8432,7 @@ async fn ensure_upstream_connection(
         if let Some(h) = auth.session_map.handshake(
             auth.tenant_id,
             auth.account,
-            upstream.id,
+            upstream.typed_id(),
             inputs_key(auth, upstream),
             modern::UpstreamEra::Legacy,
         ) {
@@ -8689,7 +8459,7 @@ async fn ensure_upstream_connection(
         return Ok(auth.session_map.set_handshake(
             auth.tenant_id,
             auth.account,
-            upstream.id,
+            upstream.typed_id(),
             inputs_key(auth, upstream),
             super::session::UpstreamHandshake::legacy(
                 None,
@@ -8713,7 +8483,7 @@ async fn ensure_upstream_connection(
     let era = resolve_upstream_era(auth, upstream).await?;
     if let Some(h) = auth
         .session_map
-        .handshake(auth.tenant_id, auth.account, upstream.id, inputs_key(auth, upstream), Leg::new(era, declared(auth, upstream)))
+        .handshake(auth.tenant_id, auth.account, upstream.typed_id(), inputs_key(auth, upstream), Leg::new(era, declared(auth, upstream)))
     {
         return Ok(h);
     }
@@ -8723,7 +8493,7 @@ async fn ensure_upstream_connection(
             DiscoverOutcome::Discovered(result) => Ok(auth.session_map.set_handshake(
                 auth.tenant_id,
                 auth.account,
-                upstream.id,
+                upstream.typed_id(),
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::modern(
                     result
@@ -8761,7 +8531,7 @@ async fn ensure_upstream_connection(
                     "MCP era: upstream no longer answers server/discover; re-probing"
                 );
                 auth.session_map
-                    .forget_upstream_era(auth.tenant_id, upstream.id);
+                    .forget_upstream_era(auth.tenant_id, upstream.typed_id());
                 legacy_handshake(auth, upstream).await
             }
         };
@@ -8785,7 +8555,7 @@ async fn ensure_upstream_connection(
                     "MCP era: upstream refused the handshake it was cached as accepting; re-probing"
                 );
                 auth.session_map
-                    .forget_upstream_era(auth.tenant_id, upstream.id);
+                    .forget_upstream_era(auth.tenant_id, upstream.typed_id());
             }
             Err(e)
         }
@@ -8856,7 +8626,7 @@ async fn legacy_sse_handshake(
     let channel_key = modern_upstream_channel_key(auth);
     // The channel keeps the prefix it is opened with, for the addresses in what
     // the server announces.
-    let routes = auth.mcp_config.routes_by_virtual_server.get(&auth.virtual_server_id);
+    let routes = auth.mcp_config.routes_by_virtual_server.get(&auth.virtual_server_id.uuid());
     let prefix = routes.into_iter().flatten().find(|r| r.upstream_server_id == upstream.id).map_or("", |r| &r.prefix);
     let (channel, client) = legacy_sse_channel(auth, upstream, upstream_auth, &channel_key, None, prefix)?;
     let initialize = async {
@@ -8921,7 +8691,7 @@ async fn legacy_handshake(
     Ok(auth.session_map.set_handshake(
         auth.tenant_id,
         auth.account,
-        upstream.id,
+        upstream.typed_id(),
         inputs_key(auth, upstream),
         handshake,
     ))
@@ -8979,10 +8749,10 @@ struct ModernUpstreamRelay {
     /// upstream. § MRTR forbids asking for input outside this set, and the
     /// gateway is the asking party as far as the client is concerned.
     client_capabilities: serde_json::Value,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
+    tenant_id: TenantId,
+    account: McpAccount,
+    virtual_server_id: VirtualServerId,
+    upstream_id: UpstreamId,
     /// The downstream method. Bound into the minted `requestState` and checked
     /// against § MRTR's list of methods that may answer with a question.
     method: String,
@@ -9006,9 +8776,9 @@ impl ModernUpstreamRelay {
             downstream_era: auth.era.clone(),
             client_capabilities: auth.upstream_client_capabilities.clone(),
             tenant_id: auth.tenant_id,
-            user_id: auth.account,
+            account: auth.account,
             virtual_server_id: auth.virtual_server_id,
-            upstream_id: upstream.id,
+            upstream_id: upstream.typed_id(),
             method: method.to_string(),
             params_digest: auth.client_params_digest.clone(),
             approval: auth.approval.clone(),
@@ -9108,7 +8878,7 @@ impl ModernUpstreamRelay {
         // `inputResponses`, and the principal/TTL binding is lost too.
         let state = match streamscope_core::mcp::tokens::encode_request_state(
             self.tenant_id,
-            self.user_id,
+            self.account,
             self.virtual_server_id,
             &self.method,
             &self.params_digest,
@@ -9313,7 +9083,7 @@ async fn call_modern_upstream(
                 && super::cache::is_cacheable_method(&request.method);
             let cache_key = cacheable.then(|| super::cache::CacheKey {
                 tenant_id: auth.tenant_id,
-                upstream_id: upstream.id,
+                upstream_id: upstream.typed_id(),
                 cred_version: upstream.cred_version,
                 method: request.method.clone(),
                 leg: modern::UpstreamEra::Modern.into(),
@@ -9379,7 +9149,7 @@ fn modern_outbound_request(
 ) -> JsonRpcRequest {
     let retargeted = modern::retarget_request_state(
         request.params.as_ref(),
-        auth.mrtr_retry_for(upstream.id),
+        auth.mrtr_retry_for(upstream.typed_id()),
     );
     JsonRpcRequest {
         jsonrpc: request.jsonrpc.clone(),
@@ -9587,7 +9357,7 @@ pub(super) async fn call_cached_by(
         // handler drops the header), and MUST NOT be consulted even if it
         // were not — a modern server neither mints nor echoes session ids.
         Some(h) => h.session_id.clone(),
-        None => auth.upstream_session(mcp_session_id, upstream.id),
+        None => auth.upstream_session(mcp_session_id, upstream.typed_id()),
     };
     let effective_sid = upstream_sid_owned.as_deref();
 
@@ -9597,7 +9367,7 @@ pub(super) async fn call_cached_by(
         && super::cache::is_cacheable_method(&request.method);
     let cache_key = cacheable.then(|| super::cache::CacheKey {
         tenant_id: auth.tenant_id,
-        upstream_id: upstream.id,
+        upstream_id: upstream.typed_id(),
         cred_version: upstream.cred_version,
         method: request.method.clone(),
         leg: Leg::new(
@@ -9671,7 +9441,7 @@ fn record_upstream_session(
             auth.session_map.set_handshake(
                 auth.tenant_id,
                 auth.account,
-                upstream.id,
+                upstream.typed_id(),
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::legacy(
                     Some(new_sid.to_string()),
@@ -9685,7 +9455,7 @@ fn record_upstream_session(
         None => {
             if let Some(ds) = mcp_session_id.filter(|s| !s.is_empty()) {
                 auth.session_map
-                    .set_upstream_session(auth.tenant_id, auth.account, ds, upstream.id, new_sid);
+                    .set_upstream_session(auth.tenant_id, auth.account, ds, upstream.typed_id(), new_sid);
             }
         }
     }
@@ -9727,9 +9497,9 @@ async fn reopened_session(
     let lost = held.session_id.as_deref()?;
     let refused = refused_session(failed)?;
     let leg = Leg::new(held.era, held.declared);
-    let current = auth.session_map.handshake(auth.tenant_id, auth.account, upstream.id, inputs_key(auth, upstream), leg);
+    let current = auth.session_map.handshake(auth.tenant_id, auth.account, upstream.typed_id(), inputs_key(auth, upstream), leg);
     if current.is_some_and(|h| h.session_id.as_deref() == Some(lost)) {
-        auth.session_map.forget_handshake(auth.tenant_id, auth.account, upstream.id, leg);
+        auth.session_map.forget_handshake(auth.tenant_id, auth.account, upstream.typed_id(), leg);
     }
     if refused == RefusedSession::Perhaps {
         return None;
@@ -9795,7 +9565,7 @@ fn note_lost_upstream_session(
     auth.session_map.forget_handshake(
         auth.tenant_id,
         auth.account,
-        upstream.id,
+        upstream.typed_id(),
         Leg::new(modern::UpstreamEra::Legacy, held.declared),
     );
 }
@@ -9858,7 +9628,7 @@ async fn tell_server(
         let (channel, client) = legacy_sse_channel(auth, upstream, upstream_auth, &key, mcp_session_id, route_prefix)?;
         return channel.notify(&client, message).await;
     }
-    let session = auth.upstream_session(mcp_session_id, upstream.id);
+    let session = auth.upstream_session(mcp_session_id, upstream.typed_id());
     let body = serde_json::json!({ "jsonrpc": "2.0", "method": message.method });
     let session = session.as_deref().unwrap_or("");
     let version = mcp_session_id.and_then(|sid| auth.session_map.protocol_version(auth.tenant_id, auth.account, sid));
@@ -9877,7 +9647,7 @@ fn sse_channel_key(
     if auth.owns_upstream_session() {
         return Some(modern_upstream_channel_key(auth));
     }
-    auth.upstream_session(mcp_session_id, upstream.id).or_else(|| mcp_session_id.map(str::to_string))
+    auth.upstream_session(mcp_session_id, upstream.typed_id()).or_else(|| mcp_session_id.map(str::to_string))
 }
 
 /// Where the connection `channel_key` of this caller to `upstream` is held.
@@ -9888,8 +9658,8 @@ fn sse_session_key(
 ) -> super::legacy_sse::SessionKey {
     super::legacy_sse::SessionKey {
         tenant_id: auth.tenant_id,
-        user_id: auth.account,
-        upstream_id: upstream.id,
+        account: auth.account,
+        upstream_id: upstream.typed_id(),
         agent_session_id: channel_key.to_string(),
         url: upstream.upstream_url.clone(),
     }
@@ -9985,7 +9755,7 @@ fn legacy_sse_channel(
         in_run: auth.provenance.run_session().is_some(),
         key_id: auth.key_id,
         virtual_server_id: auth.virtual_server_id,
-        upstream_id: upstream.id,
+        upstream_id: upstream.typed_id(),
         agent_session_id: Some(agent_session_id.to_string()),
         session_map: auth.session_map.clone(),
         route_prefix: route_prefix.to_string(),
@@ -10117,7 +9887,7 @@ async fn ensure_upstream_listener(
         in_run: auth.provenance.run_session().is_some(),
         key_id: auth.key_id,
         virtual_server_id: auth.virtual_server_id,
-        upstream_id: upstream.id,
+        upstream_id: upstream.typed_id(),
         // The reverse-path key for anything the upstream asks on this stream.
         // Derived from the authenticated identity, never from the wire: a
         // listener has no request behind it to take a session id from.
@@ -10128,9 +9898,9 @@ async fn ensure_upstream_listener(
 
     let key = super::upstream_listen::ListenerKey {
         tenant_id: auth.tenant_id,
-        user_id: auth.account,
+        account: auth.account,
         virtual_server_id: auth.virtual_server_id,
-        upstream_id: upstream.id,
+        upstream_id: upstream.typed_id(),
         route_prefix: route_prefix.to_string(),
     };
     let running = auth.listeners.ensure(
@@ -10228,19 +9998,19 @@ pub(crate) struct BusAuditEventSink {
     /// uniformly across transports.
     sse_event_tx: streamscope_core::audit::AuditSender<McpSseEventRecord>,
     sse_seq: Arc<super::sse_seq::McpSseSequenceMap>,
-    tenant_id: Uuid,
-    workspace_id: Uuid,
-    user_id: Uuid,
+    tenant_id: TenantId,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
     /// Whose stream the events go to ([`AuthCtx::account`]).
-    account: Uuid,
+    account: McpAccount,
     /// The conversation of the request that opened the stream, where the stream
     /// belongs to one client session; `None` for one several may share.
     conversation_id: Option<String>,
     /// Whether the stream was opened inside a run ([`Identity::audit_session_id`]).
     in_run: bool,
-    key_id: Option<Uuid>,
-    virtual_server_id: Uuid,
-    upstream_id: Uuid,
+    key_id: Option<CredentialId>,
+    virtual_server_id: VirtualServerId,
+    upstream_id: UpstreamId,
     agent_session_id: Option<String>,
     /// For protocol-version stamping on the rows this sink emits. Same
     /// instance the Streamable HTTP path uses, plumbed through `AuthCtx`.
@@ -10311,10 +10081,10 @@ impl super::legacy_sse::UpstreamEventSink for BusAuditEventSink {
                     let frame_bytes_for_persist =
                         format!("event: notification\n{id_line}data: {raw}\n\n").into_bytes();
                     sse_record = Some(streamscope_core::mcp::sse_events::McpSseEventRecord {
-                        tenant_id: self.tenant_id,
-                        user_id: self.account,
+                        tenant_id: self.tenant_id.uuid(),
+                        user_id: self.account.uuid(),
                         mcp_session_id: sid.to_string(),
-                        virtual_server_id: Some(self.virtual_server_id),
+                        virtual_server_id: Some(self.virtual_server_id.uuid()),
                         event_id: token,
                         sequence: seq as i64,
                         event_data: frame_bytes_for_persist,
@@ -10480,12 +10250,12 @@ impl BusAuditEventSink {
             detector_results: Default::default(),
             request_id: streamscope_core::ids::mint_request_id(),
             timestamp: now,
-            tenant_id: self.tenant_id,
-            workspace_id: self.workspace_id,
-            user_id: self.user_id,
-            key_id: self.key_id,
+            tenant_id: self.tenant_id.uuid(),
+            workspace_id: self.workspace_id.uuid(),
+            user_id: self.user_id.uuid(),
+            key_id: self.key_id.map(CredentialId::uuid),
             provenance: None,
-            stream_account: Some(self.account).filter(|a| *a != self.user_id),
+            stream_account: Some(self.account.uuid()).filter(|a| *a != self.user_id.uuid()),
             app_id: None,
             session_id: session_id_hashed,
             user_agent: None,
@@ -10496,8 +10266,8 @@ impl BusAuditEventSink {
             error_category: None,
             error_detail: None,
             limit_bucket: None,
-            virtual_server_id: self.virtual_server_id,
-            upstream_server_id: Some(self.upstream_id),
+            virtual_server_id: self.virtual_server_id.uuid(),
+            upstream_server_id: Some(self.upstream_id.uuid()),
             mcp_session_id: session.map(str::to_string),
             method: method.to_string(),
             tool_id: None,
@@ -10536,7 +10306,7 @@ fn user_has_credential_for(
     use streamscope_core::config::mcp::McpAuthMode;
     if auth.inputs_memo.lacks_caller_inputs(
         upstream,
-        auth.mcp_config.user_inputs(auth.account, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.typed_id()),
         &auth.client_inputs,
     ) {
         return false;
@@ -10548,8 +10318,8 @@ fn user_has_credential_for(
             .lookup(
                 auth.tenant_id,
                 auth.account,
-                upstream.id,
-                auth.mcp_config.user_credential(auth.account, upstream.id),
+                upstream.typed_id(),
+                auth.mcp_config.user_credential(auth.account, upstream.typed_id()),
             )
             .is_some(),
     }
@@ -10721,7 +10491,7 @@ async fn emit_unauthenticated_audit(
         timestamp: now,
         // SYSTEM-tenant audit (no customer workspace), but for a caller who
         // was known and refused for where the request comes from.
-        tenant_id: refused.map_or(streamscope_core::config::TenantId::SYSTEM.0, |r| r.tenant_id),
+        tenant_id: refused.map_or(streamscope_core::config::TenantId::SYSTEM.uuid(), |r| r.tenant_id),
         workspace_id: refused.map_or(Uuid::nil(), |r| r.workspace_id),
         user_id,
         key_id: refused.and_then(|r| r.key_id),
@@ -10813,7 +10583,7 @@ async fn rate_limited_response(
         identity,
         request_id,
         slug,
-        Some(virtual_server.id),
+        Some(virtual_server.typed_id()),
         None,
         request.method.clone(),
         None,
@@ -10876,8 +10646,8 @@ async fn emit_audit(
     identity: &Identity,
     request_id: Uuid,
     slug: &str,
-    virtual_server_id: Option<Uuid>,
-    upstream_server_id: Option<Uuid>,
+    virtual_server_id: Option<VirtualServerId>,
+    upstream_server_id: Option<UpstreamId>,
     method: String,
     tool_id: Option<String>,
     prompt_id: Option<String>,
@@ -11066,8 +10836,8 @@ async fn emit_audit_with_policy(
     identity: &Identity,
     request_id: Uuid,
     slug: &str,
-    virtual_server_id: Option<Uuid>,
-    upstream_server_id: Option<Uuid>,
+    virtual_server_id: Option<VirtualServerId>,
+    upstream_server_id: Option<UpstreamId>,
     method: String,
     tool_id: Option<String>,
     prompt_id: Option<String>,
@@ -11157,7 +10927,7 @@ async fn screen_one_shot(guard: &Guard, resp: &mut JsonRpcResponse) -> (Screenin
 /// Whose texts the guardrail reads in a request's answer, and who asks the
 /// questions about them.
 fn guardrail_reader(app: &Arc<AppState>, identity: &Identity) -> streamscope_core::guardrail::Reader {
-    streamscope_core::proxy::decide::reader(app, &identity.config, identity.user.workspace_id, identity.tenant_id, identity.user_id)
+    streamscope_core::proxy::decide::reader(app, &identity.config, identity.user.workspace(), identity.tenant_id, identity.user_id)
 }
 
 /// Write an answer's row with `write`, given what the guardrail says: now when
@@ -11204,8 +10974,8 @@ async fn emit_screened_audit(
     identity: &Identity,
     request_id: Uuid,
     _slug: &str,
-    virtual_server_id: Option<Uuid>,
-    upstream_server_id: Option<Uuid>,
+    virtual_server_id: Option<VirtualServerId>,
+    upstream_server_id: Option<UpstreamId>,
     method: String,
     tool_id: Option<String>,
     prompt_id: Option<String>,
@@ -11227,7 +10997,7 @@ async fn emit_screened_audit(
     limit_bucket: Option<streamscope_core::middleware::rate_limit::LimitBucket>,
 ) {
     let error_code = error.map(|e| e.code);
-    let vs_id = virtual_server_id.unwrap_or(Uuid::nil());
+    let vs_id = virtual_server_id.map_or(Uuid::nil(), VirtualServerId::uuid);
     let now = chrono::Utc::now() - ended.elapsed();
     let total_ms = ended.saturating_duration_since(started).as_millis() as u64;
     let upstream_ms = ended.saturating_duration_since(dispatch_started).as_millis() as u64;
@@ -11244,7 +11014,7 @@ async fn emit_screened_audit(
     // second-best, and reporting nothing is the worst of the three.
     let protocol_version = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
 
     let mut transform_diff = identity.row_diff(policy_classification.as_ref());
@@ -11259,12 +11029,12 @@ async fn emit_screened_audit(
         detector_results,
         request_id,
         timestamp: now,
-        tenant_id: identity.tenant_id,
+        tenant_id: identity.tenant_id.uuid(),
         workspace_id: identity.user.workspace_id,
-        user_id: identity.user_id,
-        key_id: identity.key_id,
+        user_id: identity.user_id.uuid(),
+        key_id: identity.key_id.map(CredentialId::uuid),
         provenance: identity.user.provenance.record(),
-        stream_account: identity.stream_account(),
+        stream_account: identity.stream_account().map(McpAccount::uuid),
         // A row whose caller passed none (a refusal, a method the gateway
         // answers itself) carries what the request's headers named.
         app_id: app_id.or_else(|| identity.app_id.clone()),
@@ -11282,7 +11052,7 @@ async fn emit_screened_audit(
             .or_else(|| (status.is_client_error() || status.is_server_error()).then_some(ErrorCategory::Upstream)),
         error_detail: error_message.clone(),
         virtual_server_id: vs_id,
-        upstream_server_id,
+        upstream_server_id: upstream_server_id.map(UpstreamId::uuid),
         mcp_session_id,
         method,
         tool_id,
@@ -11326,1384 +11096,5 @@ async fn emit_screened_audit(
 // ───────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    /// A rewrite preview within the cap is kept; past it, left out with its
-    /// size, never cut.
-    #[test]
-    fn a_rewrite_preview_past_the_audit_cap_is_left_out_with_its_size() {
-        let would = serde_json::json!({"content": "x".repeat(100)});
-        let size = serde_json::to_string(&would).unwrap().len();
-        let mut kept = serde_json::json!({});
-        super::put_would_rewrite(&mut kept, Some(&would), size);
-        assert_eq!(kept, serde_json::json!({"would_rewrite": would}));
-        let mut omitted = serde_json::json!({});
-        super::put_would_rewrite(&mut omitted, Some(&would), size - 1);
-        assert_eq!(omitted, serde_json::json!({"would_rewrite_omitted_bytes": size}));
-        let mut none = serde_json::json!({});
-        super::put_would_rewrite(&mut none, None, 0);
-        assert_eq!(none, serde_json::json!({}));
-    }
-
-    /// An observed block badges "would have blocked" and nothing else a
-    /// block counts on; an enforced one badges `tool_blocked` (positive control).
-    #[test]
-    fn an_observed_block_is_badged_not_applied_never_blocked() {
-        use streamscope_core::audit::AuditBadge;
-        let risk = |not_applied: bool, action: &str| streamscope_core::config::tool_rules::RiskResult {
-            id: Some("R-1".into()),
-            risk: "danger".into(),
-            title: None,
-            description: None,
-            action: action.into(),
-            pattern: None,
-            profile_id: None,
-            tool_id: Some("web_fetch".into()),
-            not_applied,
-            would_rewrite: None,
-            asked: None,
-            rewritten_by: None,
-        };
-        let observed = super::build_mcp_audit_badges(Some(&risk(true, "block")), None, false);
-        assert!(observed.iter().any(|b| matches!(b, AuditBadge::ToolBlockNotApplied { names, .. } if names == &["web_fetch"])), "{observed:?}");
-        assert!(!observed.iter().any(|b| matches!(b, AuditBadge::ToolBlocked { .. } | AuditBadge::WebBlocked)), "{observed:?}");
-        let rewritten = super::build_mcp_audit_badges(Some(&risk(true, "replace")), None, false);
-        assert_eq!(rewritten, vec![AuditBadge::ModifiedNotApplied]);
-        // An applied rewrite is a modification.
-        let applied_rewrite = super::build_mcp_audit_badges(Some(&risk(false, "replace")), None, false);
-        assert_eq!(applied_rewrite, vec![AuditBadge::Modified]);
-        let enforced = super::build_mcp_audit_badges(Some(&risk(false, "block")), None, false);
-        assert!(enforced.iter().any(|b| matches!(b, AuditBadge::ToolBlocked { .. })), "{enforced:?}");
-        assert!(enforced.contains(&AuditBadge::WebBlocked), "{enforced:?}");
-    }
-
-    /// Each end of a question is badged as what it was: a block only where the
-    /// policy itself stopped the call, a rewrite only where one was sent.
-    #[test]
-    fn a_question_is_badged_with_how_it_ended() {
-        use streamscope_core::audit::AuditBadge;
-        for (outcome, blocked, modified) in [
-            (AskOutcome::Pending, false, false),
-            (AskOutcome::Approved, false, true),
-            (AskOutcome::Refused, false, false),
-            (AskOutcome::Cancelled, false, false),
-            (AskOutcome::CannotAsk, true, false),
-        ] {
-            let risk = streamscope_core::config::tool_rules::RiskResult {
-                id: Some("R-1".into()),
-                risk: "caution".into(),
-                title: None,
-                description: None,
-                action: "ask".into(),
-                pattern: None,
-                profile_id: None,
-                tool_id: None,
-                not_applied: false,
-                would_rewrite: None,
-                asked: Some(outcome),
-                rewritten_by: Some("R-2".into()),
-            };
-            let badges = super::build_mcp_audit_badges(Some(&risk), None, false);
-            assert!(badges.contains(&AuditBadge::ToolAsked { outcome }), "{badges:?}");
-            assert_eq!(badges.iter().any(|b| matches!(b, AuditBadge::ToolBlocked { .. })), blocked, "{badges:?}");
-            assert_eq!(badges.contains(&AuditBadge::Modified), modified, "{badges:?}");
-        }
-    }
-
-    use super::*;
-
-    /// Inside a run, what is used and what comes of it are in the run's session;
-    /// what a client does to connect is not.
-    #[test]
-    fn connecting_is_told_from_using() {
-        for connects in [
-            "initialize", "notifications/initialized", "ping", "server/discover", "subscriptions/listen", "tools/list",
-            "prompts/list", "resources/list", "resources/templates/list", "logging/setLevel",
-        ] {
-            assert!(only_connects(connects), "{connects}");
-        }
-        for uses in ["tools/call", "resources/read", "prompts/get", "tasks/result", "client_response", "client_response:7"] {
-            assert!(!only_connects(uses), "{uses}");
-        }
-    }
-
-    /// Two routes on ONE upstream, each with its own stream: each answers only
-    /// for its own URIs, a type its upstream's acknowledgement left out is not
-    /// honored, and what comes back is what the client sent.
-    #[test]
-    fn a_route_honors_only_its_own_uris_and_what_its_stream_acknowledged() {
-        use streamscope_core::mcp::tokens::encode_resource_uri;
-        let a_uri = encode_resource_uri("a", "file:///x");
-        let b_uri = encode_resource_uri("b", "file:///x");
-        let scoped = modern::SubscriptionFilter {
-            tools_list_changed: true,
-            prompts_list_changed: true,
-            resources_list_changed: false,
-            resource_subscriptions: vec![a_uri.clone(), b_uri.clone()],
-        };
-        let caps = serde_json::json!({
-            "tools": {"listChanged": true},
-            "prompts": {"listChanged": true},
-            "resources": {"subscribe": true}
-        });
-        let mut honored = modern::SubscriptionFilter::default();
-        // Route `a` is up and its upstream agreed to tools and the URI only.
-        let acked = modern::SubscriptionFilter {
-            tools_list_changed: true,
-            resource_subscriptions: vec!["file:///x".to_string()],
-            ..Default::default()
-        };
-        unite_route_honored(&mut honored, &scoped, "a", &route_filter(&scoped, "a"), &caps, Some(&acked));
-        assert_eq!(honored.resource_subscriptions, vec![a_uri.clone()], "route b's URI is not route a's to honor");
-        assert!(honored.tools_list_changed);
-        assert!(!honored.prompts_list_changed, "a type the acknowledgement left out");
-
-        // Route `b`, up with no acknowledgement to narrow it (a legacy route).
-        unite_route_honored(&mut honored, &scoped, "b", &route_filter(&scoped, "b"), &caps, None);
-        assert_eq!(honored.resource_subscriptions, vec![a_uri, b_uri]);
-        assert!(honored.prompts_list_changed);
-    }
-    use axum::http::HeaderMap;
-
-    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        for (k, v) in pairs {
-            h.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                axum::http::HeaderValue::from_str(v).unwrap(),
-            );
-        }
-        h
-    }
-
-    // `validate_origin_header` is per-tenant — it requires an
-    // `AppState` with a populated `tenant_registry` to look up the slug's
-    // tenant + resolved `proxy_public_url`. Behaviour is exercised in the
-    // E2E suite (`test_mcp_transport.py`) where a real tenant snapshot
-    // is in place.
-
-    #[test]
-    fn a_missing_version_header_resolves_to_the_legacy_default() {
-        let h = header_map(&[]);
-        let era = resolve_protocol_era(&h).expect("missing header is allowed");
-        assert_eq!(era, ProtocolEra::Legacy(
-            crate::settings::MCP_DEFAULT_PROTOCOL_VERSION.to_string()
-        ));
-    }
-
-    #[test]
-    fn every_supported_version_resolves_to_its_own_era() {
-        for v in crate::settings::MCP_SUPPORTED_PROTOCOL_VERSIONS {
-            let h = header_map(&[("mcp-protocol-version", v)]);
-            let era = resolve_protocol_era(&h)
-                .unwrap_or_else(|_| panic!("supported version {v} must be accepted"));
-            assert_eq!(era.version(), *v);
-            assert_eq!(
-                era.is_modern(),
-                modern::is_modern(v),
-                "{v} resolved to the wrong era"
-            );
-        }
-    }
-
-    /// The set must contain exactly one modern revision today, and the legacy
-    /// ones must not drift into the modern era by accident — an era
-    /// misclassification would serve a legacy client stateless semantics it
-    /// cannot parse, or a modern client a handshake it will never send.
-    #[test]
-    fn the_era_split_is_where_it_should_be() {
-        let h = header_map(&[("mcp-protocol-version", "2026-07-28")]);
-        assert!(resolve_protocol_era(&h).unwrap().is_modern());
-        for v in ["2025-11-25", "2025-06-18", "2025-03-26"] {
-            let h = header_map(&[("mcp-protocol-version", v)]);
-            assert!(!resolve_protocol_era(&h).unwrap().is_modern(), "{v}");
-        }
-    }
-
-    /// Spec compatibility: per § Protocol Version Header, servers SHOULD
-    /// assume `2025-03-26` when the header is missing.
-    /// `MCP_DEFAULT_PROTOCOL_VERSION` documents that constant; the
-    /// supported-versions list MUST include it so that absent / present-as-
-    /// default header both pass validation.
-    #[test]
-    fn default_protocol_version_is_in_supported_set() {
-        assert!(
-            crate::settings::MCP_SUPPORTED_PROTOCOL_VERSIONS
-                .contains(&crate::settings::MCP_DEFAULT_PROTOCOL_VERSION),
-            "spec compat clause requires {} to be acceptable",
-            crate::settings::MCP_DEFAULT_PROTOCOL_VERSION
-        );
-    }
-
-    /// The version the gateway asks an upstream for must be one it can also
-    /// serve, and must be LEGACY: it is sent in an `initialize`, which only
-    /// the legacy era has.
-    #[test]
-    fn the_gateway_upstream_version_is_a_supported_legacy_one() {
-        let v = crate::settings::MCP_GATEWAY_UPSTREAM_PROTOCOL_VERSION;
-        assert!(crate::settings::MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&v));
-        assert!(!modern::is_modern(v), "{v} must be a legacy revision");
-    }
-
-    #[test]
-    fn an_unknown_version_is_refused_with_the_list_to_retry_from() {
-        let h = header_map(&[("mcp-protocol-version", "1999-12-31")]);
-        let err = resolve_protocol_era(&h).expect_err("unsupported version must be rejected");
-        assert_eq!(err.status, StatusCode::BAD_REQUEST);
-        assert_eq!(err.code, modern::UNSUPPORTED_PROTOCOL_VERSION);
-        let data = err.data.expect("must name what we do support");
-        assert_eq!(data["requested"], "1999-12-31");
-        assert_eq!(
-            data["supported"].as_array().unwrap().len(),
-            crate::settings::MCP_SUPPORTED_PROTOCOL_VERSIONS.len()
-        );
-    }
-
-    #[test]
-    fn an_empty_version_header_is_treated_as_absent() {
-        // The spec is silent on empty values — treat them like missing.
-        let h = header_map(&[("mcp-protocol-version", "")]);
-        assert_eq!(
-            resolve_protocol_era(&h).unwrap(),
-            ProtocolEra::Legacy(crate::settings::MCP_DEFAULT_PROTOCOL_VERSION.to_string())
-        );
-    }
-
-    // ── body/era agreement ───────────────────────────────────────────────
-
-    fn modern_request(method: &str, mut params: serde_json::Value) -> InboundMessage {
-        if let Some(o) = params.as_object_mut() {
-            o.insert(
-                "_meta".into(),
-                serde_json::json!({
-                    modern::META_PROTOCOL_VERSION: modern::MODERN_PROTOCOL_VERSION,
-                    modern::META_CLIENT_CAPABILITIES: {},
-                }),
-            );
-        }
-        InboundMessage::Request(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: Some(RpcId::Number(1.into())),
-            method: method.into(),
-            params: Some(params),
-        })
-    }
-
-    #[test]
-    fn a_well_formed_modern_request_yields_its_meta() {
-        let era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let msg = modern_request("tools/list", serde_json::json!({}));
-        let h = header_map(&[("mcp-method", "tools/list")]);
-        let meta = validate_era_body(&era, &h, &msg)
-            .expect("a conforming request must pass")
-            .expect("a modern request carries meta");
-        assert_eq!(meta.protocol_version, modern::MODERN_PROTOCOL_VERSION);
-    }
-
-    /// A modern client that omits the header would otherwise be served legacy
-    /// semantics in silence — losing `resultType`, the freshness hints and
-    /// the MRTR bridge with nothing reporting a problem.
-    #[test]
-    fn modern_body_without_the_header_is_a_header_mismatch() {
-        let era = ProtocolEra::Legacy(crate::settings::MCP_DEFAULT_PROTOCOL_VERSION.to_string());
-        let msg = modern_request("tools/list", serde_json::json!({}));
-        let h = header_map(&[("mcp-method", "tools/list")]);
-        let err = validate_era_body(&era, &h, &msg).unwrap_err();
-        assert_eq!(err.code, modern::HEADER_MISMATCH);
-    }
-
-    #[test]
-    fn a_header_and_body_that_name_different_versions_are_refused() {
-        let era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let msg = InboundMessage::Request(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: Some(RpcId::Number(1.into())),
-            method: "tools/list".into(),
-            params: Some(serde_json::json!({"_meta": {
-                modern::META_PROTOCOL_VERSION: "2025-11-25",
-                modern::META_CLIENT_CAPABILITIES: {},
-            }})),
-        });
-        let h = header_map(&[("mcp-method", "tools/list")]);
-        let err = validate_era_body(&era, &h, &msg).unwrap_err();
-        assert_eq!(err.code, modern::HEADER_MISMATCH);
-    }
-
-    #[test]
-    fn a_removed_method_is_a_404_in_the_modern_era_and_fine_in_the_legacy_one() {
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let legacy_era = ProtocolEra::Legacy("2025-11-25".into());
-        for method in ["initialize", "ping", "logging/setLevel", "resources/subscribe"] {
-            let msg = modern_request(method, serde_json::json!({}));
-            let h = header_map(&[("mcp-method", method)]);
-            let err = validate_era_body(&modern_era, &h, &msg).unwrap_err();
-            assert_eq!(err.code, METHOD_NOT_FOUND, "{method}");
-            assert_eq!(err.status, StatusCode::NOT_FOUND, "{method}");
-
-            // Positive control: the same method is ordinary legacy traffic.
-            // Without this the assertion above would keep passing if the
-            // gateway stopped serving these to legacy clients too.
-            let legacy = InboundMessage::Request(JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(RpcId::Number(1.into())),
-                method: method.into(),
-                params: Some(serde_json::json!({})),
-            });
-            assert!(validate_era_body(&legacy_era, &h, &legacy).is_ok(), "{method}");
-        }
-    }
-
-    #[test]
-    fn a_client_response_has_no_meaning_in_the_modern_era() {
-        // Server-initiated requests are gone, so nothing a client response
-        // could answer exists. Accepting one would route it into the legacy
-        // reverse path no modern client could have opened.
-        let era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let msg = InboundMessage::Response(JsonRpcResponse::ok(
-            RpcId::Number(1.into()),
-            serde_json::json!({}),
-        ));
-        let err = validate_era_body(&era, &header_map(&[]), &msg).unwrap_err();
-        assert_eq!(err.code, INVALID_REQUEST);
-        assert_eq!(err.status, StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn a_notification_is_not_header_validated_but_a_removed_one_is_refused() {
-        let era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let live = InboundMessage::Notification(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: None,
-            method: "notifications/cancelled".into(),
-            params: None,
-        });
-        // No `Mcp-Method` header, and no `_meta`: § Sending Messages leaves
-        // notification headers undefined, so this must still pass.
-        assert!(validate_era_body(&era, &header_map(&[]), &live).unwrap().is_none());
-
-        for gone in ["notifications/initialized", "notifications/roots/list_changed"] {
-            let msg = InboundMessage::Notification(JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: None,
-                method: gone.into(),
-                params: None,
-            });
-            let err = validate_era_body(&era, &header_map(&[]), &msg).unwrap_err();
-            assert_eq!(err.code, INVALID_REQUEST, "{gone}");
-        }
-    }
-
-    #[test]
-    fn a_legacy_request_is_never_header_validated() {
-        // Legacy clients predate the mirrored headers entirely; requiring
-        // them would break every client on a supported revision.
-        let era = ProtocolEra::Legacy("2025-11-25".into());
-        let msg = InboundMessage::Request(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: Some(RpcId::Number(1.into())),
-            method: "tools/call".into(),
-            params: Some(serde_json::json!({"name": "x"})),
-        });
-        assert!(validate_era_body(&era, &header_map(&[]), &msg).unwrap().is_none());
-    }
-
-    // ── era probe: which HTTP statuses carry a verdict ───────────────────
-
-    #[test]
-    fn a_status_that_answers_a_different_question_is_no_era_verdict() {
-        // Each of these is an answer to something other than "which era do
-        // you speak": a credential challenge, a proxy throttle, a load
-        // balancer with nothing behind it yet. Reading one as "legacy" and
-        // caching it leaves a modern-only upstream mis-addressed for the
-        // whole idle window — every call failing at a handshake that server
-        // deleted, seconds after the blip cleared.
-        for status in [401, 403, 407, 408, 429] {
-            assert!(status_answers_nothing_about_era(status), "{status}");
-        }
-        // The 5xx boundary, both sides. 499 is a client-side class and says
-        // the origin answered; 500 is the first status that does not.
-        assert!(!status_answers_nothing_about_era(499));
-        assert!(status_answers_nothing_about_era(500));
-        assert!(status_answers_nothing_about_era(503));
-        // `501 Not Implemented` is deliberately INSIDE the 5xx class rather
-        // than carved out as a routing refusal. From an origin it would be a
-        // verdict; from an intermediary it is a server error, and nothing in
-        // the response distinguishes them. Carving it out would buy a faster
-        // answer for a shape MCP servers do not actually emit — they answer
-        // an unknown method with JSON-RPC `-32601` at HTTP 200, which the
-        // body-code branch catches before status is consulted at all — and
-        // would cost a carve-out that has to stay justified.
-        assert!(status_answers_nothing_about_era(501));
-    }
-
-    #[test]
-    fn a_routing_refusal_is_a_verdict_and_legacy_is_the_right_one() {
-        // A server that does not route `server/discover` is telling us
-        // exactly what a legacy server would. Treating these as inconclusive
-        // instead would re-probe on every single request to every legacy
-        // upstream — the common case, made permanently slower to guard
-        // against a case that cannot arise, since a modern server MUST
-        // implement the method.
-        for status in [400, 404, 405, 410] {
-            assert!(!status_answers_nothing_about_era(status), "{status}");
-        }
-    }
-
-    // ── cache hints ──────────────────────────────────────────────────────
-
-    #[test]
-    fn a_non_cacheable_method_gets_no_hint_whatever_the_upstreams_are() {
-        assert!(modern_cache_hint("tools/call", &[]).is_none());
-        assert!(modern_cache_hint("prompts/get", &[]).is_none());
-    }
-
-    #[test]
-    fn a_cacheable_method_with_no_upstreams_is_advertised_as_immediately_stale() {
-        // Promising freshness for a catalog we cannot serve from cache would
-        // be a promise we have no mechanism to keep.
-        let hint = modern_cache_hint("tools/list", &[]).unwrap();
-        assert_eq!(hint.ttl_ms, 0);
-        assert_eq!(hint.scope, "private");
-    }
-
-    // ── error renumbering ────────────────────────────────────────────────
-
-    async fn error_body(resp: Response<Body>) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    /// The session header is the gateway's own upstream session id. A modern
-    /// server neither mints nor echoes one, and echoing this particular value
-    /// additionally discloses internal routing state.
-    /// A client is given a session id once, when it opens the session, and it
-    /// is good for that account on that virtual server alone.
-    #[test]
-    fn a_session_id_is_issued_once_and_opens_only_for_its_owner() {
-        // SAFETY: every setter in this binary writes the same value.
-        unsafe { std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long") };
-        let upstream = Uuid::new_v4();
-        let owner = SessionOwner { tenant_id: Uuid::new_v4(), account: Uuid::new_v4(), virtual_server_id: Uuid::new_v4() };
-        let sid = owner.issue(false, None, Some("up-1"), Some(upstream)).unwrap();
-        let opened = owner.open(&sid).unwrap();
-        assert_eq!((opened.upstream_id, opened.upstream_session_id.as_str()), (upstream, "up-1"));
-
-        for other in [
-            SessionOwner { tenant_id: Uuid::new_v4(), ..owner },
-            SessionOwner { account: Uuid::new_v4(), ..owner },
-            SessionOwner { virtual_server_id: Uuid::new_v4(), ..owner },
-        ] {
-            assert!(other.open(&sid).is_none());
-        }
-        // The upstream's own id, which logs and audit rows show, opens nothing.
-        assert!(owner.open("up-1").is_none());
-
-        assert!(owner.issue(false, Some("up-1"), Some("up-2"), Some(upstream)).is_none(), "a session is kept");
-        assert!(owner.issue(true, None, Some("up-1"), Some(upstream)).is_none(), "a modern client has none");
-        assert!(owner.issue(false, None, None, Some(upstream)).is_none());
-        assert!(owner.issue(false, None, Some(""), Some(upstream)).is_none());
-        assert!(owner.issue(false, None, Some("up-1"), None).is_none());
-    }
-
-    #[test]
-    fn an_upstream_answer_records_its_error_or_its_tools_own_failure() {
-        let auth = UpstreamAuth::none();
-        let failed = serde_json::json!({"content": [{"type": "text", "text": "no such file"}], "isError": true});
-        let ok = serde_json::json!({"content": [{"type": "text", "text": "done"}], "isError": false});
-        // Answers read from an upstream's bytes: the upstream's.
-        let relayed = |mut r: JsonRpcResponse| {
-            r.by = super::super::jsonrpc::Producer::Upstream;
-            r
-        };
-        let reply = |result: &serde_json::Value| relayed(JsonRpcResponse::ok(RpcId::Number(1.into()), result.clone()));
-        let tool_error = AnsweredCode::upstream(super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR);
-        assert_eq!(
-            upstream_reply_outcome(&reply(&failed), McpScope::ToolCall, &auth),
-            Some((tool_error, "no such file".to_string()))
-        );
-        assert_eq!(upstream_reply_outcome(&reply(&ok), McpScope::ToolCall, &auth), None);
-        assert_eq!(upstream_reply_outcome(&reply(&failed), McpScope::PromptGet, &auth), None);
-        let long = "x".repeat(5_000);
-        let err = relayed(JsonRpcResponse::err(RpcId::Number(1.into()), -32000, format!("Bearer abc.def {long}")));
-        let (code, text) = upstream_reply_outcome(&err, McpScope::ToolCall, &auth).unwrap();
-        assert_eq!(code, AnsweredCode::upstream(-32000));
-        assert!(text.len() < 400 && !text.contains("abc.def"), "{text}");
-        // The MRTR terminate message the gateway writes in an upstream's
-        // place reads through the streamed decoder: its era-renumbered code,
-        // its text bounded and stripped; a code no `i32` holds does not decode.
-        let terminate = mrtr_error(&RpcId::Number(1.into()), -32000, &format!("Bearer abc.def {long}"), &ProtocolEra::Legacy("2025-11-25".into()));
-        let gateway = super::super::jsonrpc::Producer::Gateway;
-        let (code, text) = streamed_error_outcome(&terminate["error"], gateway, &auth);
-        assert_eq!(code, AnsweredCode::gateway(-32000));
-        assert!(text.len() < 400 && !text.contains("abc.def"), "{text}");
-        assert_eq!(
-            streamed_error_outcome(&serde_json::json!({"code": 1_i64 << 40, "message": "x"}), gateway, &auth),
-            (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string())
-        );
-
-        let event = |v: serde_json::Value| v;
-        assert_eq!(
-            streamed_reply_outcome(&event(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": failed})), McpScope::ToolCall, &auth),
-            Some(Some((tool_error, "no such file".to_string())))
-        );
-        assert_eq!(
-            streamed_reply_outcome(
-                &event(serde_json::json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": "boom"}})),
-                McpScope::ToolCall,
-                &auth
-            ),
-            Some(Some((AnsweredCode::upstream(-32603), "boom".to_string())))
-        );
-        // A final response that is a success: final, nothing recorded.
-        let success = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": ok});
-        assert_eq!(streamed_reply_outcome(&event(success.clone()), McpScope::ToolCall, &auth), Some(None), "{success}");
-        // An error without an `i32` code: the error a one-shot reply of that
-        // shape records, since it does not decode.
-        for unreadable in [
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 99_999_999_999_i64, "message": "x"}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"message": "no code"}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": "E1", "message": "x"}}),
-        ] {
-            assert!(serde_json::from_value::<JsonRpcResponse>(unreadable.clone()).is_err(), "{unreadable}");
-            assert_eq!(
-                streamed_reply_outcome(&event(unreadable.clone()), McpScope::ToolCall, &auth),
-                Some(Some((AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string()))),
-                "{unreadable}"
-            );
-        }
-        assert_eq!(
-            upstream_error_to_jsonrpc(&UpstreamError::Decode(serde_json::from_str::<u8>("x").unwrap_err()), None),
-            (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string())
-        );
-        // Not the final response: a notification, a server request, not an
-        // object.
-        for other in [
-            event(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"isError": true}})),
-            event(serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "sampling/createMessage", "params": {}})),
-            serde_json::json!("not an object"),
-        ] {
-            assert_eq!(streamed_reply_outcome(&other, McpScope::ToolCall, &auth), None, "{other}");
-        }
-    }
-
-    /// What a `dispatch` arm records of an upstream's error — a
-    /// `resources/read` reply's (`dispatched_reply_outcome`), the
-    /// `logging/setLevel` fan-out's (`recorded_upstream_error`) — is its code
-    /// and its text bounded and stripped of a `Bearer` token, read with no
-    /// credential: neither helper takes one, so recording it resolves none.
-    /// A success records nothing; a short plain message is kept as sent.
-    #[test]
-    fn a_dispatched_upstream_error_is_recorded_bounded_and_stripped_without_auth() {
-        let _: fn(&JsonRpcResponse) -> Option<(AnsweredCode, String)> = dispatched_reply_outcome;
-        let _: fn(AnsweredCode, &str) -> (AnsweredCode, String) = recorded_upstream_error;
-        let message = format!("Bearer abc.def.ghi {}", "x".repeat(20_000));
-        let mut read = JsonRpcResponse::err(RpcId::Number(1.into()), -32002, message.clone());
-        read.by = super::super::jsonrpc::Producer::Upstream;
-        let (code, text) = dispatched_reply_outcome(&read).unwrap();
-        assert_eq!(code, AnsweredCode::upstream(-32002), "read from the upstream: its own");
-        assert!(text.len() < 400 && text.ends_with("…[truncated]"), "{text}");
-        assert!(!text.contains("abc.def.ghi") && text.starts_with("Bearer <REDACTED>"), "{text}");
-        let own = JsonRpcResponse::err(RpcId::Number(1.into()), -32002, "built here");
-        assert_eq!(dispatched_reply_outcome(&own).map(|(c, _)| c), Some(AnsweredCode::gateway(-32002)), "built by the gateway");
-        let (code, text) = recorded_upstream_error(AnsweredCode::upstream(-32602), &message);
-        assert_eq!(code, AnsweredCode::upstream(-32602));
-        assert!(text.len() < 400 && !text.contains("abc.def.ghi") && text.starts_with("Bearer <REDACTED>"), "{text}");
-        assert_eq!(
-            recorded_upstream_error(AnsweredCode::upstream(-32602), "bad level"),
-            (AnsweredCode::upstream(-32602), "bad level".to_string())
-        );
-        let ok = JsonRpcResponse::ok(RpcId::Number(1.into()), serde_json::json!({"contents": []}));
-        assert_eq!(dispatched_reply_outcome(&ok), None);
-    }
-
-    /// A `tools/call` a rule blocked is a tool execution error in both eras —
-    /// a result with `isError` whose text is the rule's message, never a
-    /// JSON-RPC error — stamped as every modern `tools/call` result is for a
-    /// modern client and left bare for a legacy one; the audit's -32506 never
-    /// reaches the wire.
-    #[tokio::test]
-    async fn a_blocked_tool_call_is_an_is_error_result_in_both_eras() {
-        let info = serde_json::json!({"name": "vs", "version": "1"});
-        let legacy = error_body(blocked_tool_call_response(
-            RpcId::Number(3.into()),
-            "Shell is blocked: no rm -rf",
-            &ProtocolEra::Legacy("2025-11-25".into()),
-            &info,
-        ))
-        .await;
-        assert_eq!(legacy, serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {
-            "content": [{"type": "text", "text": "Shell is blocked: no rm -rf"}], "isError": true}}));
-        let modern = error_body(blocked_tool_call_response(
-            RpcId::Number(3.into()),
-            "Shell is blocked: no rm -rf",
-            &ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-            &info,
-        ))
-        .await;
-        assert!(modern.get("error").is_none(), "{modern}");
-        assert_eq!(modern["result"]["isError"], true);
-        assert_eq!(modern["result"]["content"][0]["text"], "Shell is blocked: no rm -rf");
-        assert_eq!(modern["result"]["resultType"], "complete");
-        assert_eq!(modern["result"]["_meta"][modern::META_SERVER_INFO], info);
-    }
-
-    /// Arguments the guardrail refused are answered the same way: a result the
-    /// model reads, with the fixed notice and nothing of the arguments.
-    #[tokio::test]
-    async fn a_call_refused_for_its_arguments_is_an_is_error_result_in_both_eras() {
-        let notice = streamscope_core::guardrail::ARGUMENTS_NOTICE;
-        for (era, result_type) in [
-            (ProtocolEra::Legacy("2025-11-25".into()), serde_json::Value::Null),
-            (ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()), serde_json::json!("complete")),
-        ] {
-            let said = error_body(blocked_tool_call_response(
-                RpcId::Number(3.into()),
-                notice,
-                &era,
-                &serde_json::json!({"name": "vs", "version": "1"}),
-            ))
-            .await;
-            assert!(said.get("error").is_none(), "{said}");
-            assert_eq!(said["result"]["isError"], true);
-            assert_eq!(said["result"]["content"], serde_json::json!([{"type": "text", "text": notice}]));
-            assert_eq!(said["result"]["resultType"], result_type);
-        }
-    }
-
-    /// A one-shot reply's HTTP status is the one its client's era mandates for its error code.
-    #[tokio::test]
-    async fn a_one_shot_reply_travels_with_the_status_its_era_mandates_for_its_code() {
-        let info = serde_json::json!({"name": "gw", "version": "1"});
-        let id = || RpcId::Number(1.into());
-        let cases = [
-            (modern::HEADER_MISMATCH, StatusCode::BAD_REQUEST),
-            (modern::MISSING_REQUIRED_CLIENT_CAPABILITY, StatusCode::BAD_REQUEST),
-            (super::super::jsonrpc::METHOD_NOT_FOUND, StatusCode::NOT_FOUND),
-            (INVALID_PARAMS, StatusCode::OK),
-        ];
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let legacy_era = ProtocolEra::Legacy("2025-11-25".into());
-        for (code, mandated) in cases {
-            let mut reply = JsonRpcResponse::err(id(), code, "refused");
-            let status = stamp_reply_for_era(&mut reply, "tools/call", &info, None, &modern_era);
-            assert_eq!(status, mandated, "modern {code}");
-            // The same derivation as a rendered error of the same code.
-            let rendered = era_render_error(StatusCode::OK, JsonRpcResponse::err(id(), code, "refused"), &modern_era);
-            assert_eq!(rendered.status(), status, "modern {code}: one derivation");
-
-            let mut reply = JsonRpcResponse::err(id(), code, "refused");
-            assert_eq!(stamp_reply_for_era(&mut reply, "tools/call", &info, None, &legacy_era), StatusCode::OK, "legacy {code}");
-        }
-        // Positive control: a result is 200 in both eras.
-        for era in [&modern_era, &legacy_era] {
-            let mut ok = JsonRpcResponse::ok(id(), serde_json::json!({"content": []}));
-            assert_eq!(stamp_reply_for_era(&mut ok, "tools/call", &info, None, era), StatusCode::OK);
-        }
-    }
-
-    /// An upstream's own in-band error is relayed to a modern client renumbered
-    /// out of the frozen band — the TypeScript SDK's `-32001` (RequestTimeout) read as the
-    /// frozen band's `-32601`, its original under `data.streamscopeCode` — and
-    /// with the `200` it arrived with, never the `404` that tells a client the
-    /// RPC is not implemented. Positive control: the gateway's own server's
-    /// `-32601` travels with the `404` the revision mandates.
-    #[test]
-    fn a_relayed_upstream_error_keeps_its_200_and_a_gateway_error_takes_its_mandated_status() {
-        let info = serde_json::json!({"name": "gw", "version": "1"});
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let id = || RpcId::Number(1.into());
-
-        let mut relayed = JsonRpcResponse::err(id(), ROUTE_NOT_FOUND, "Request timed out");
-        let status = stamp_one_shot_reply(&mut relayed, "tools/call", &info, None, &modern_era, true);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::to_value(&relayed).unwrap(),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {
-                "code": super::super::jsonrpc::METHOD_NOT_FOUND,
-                "message": "Request timed out",
-                "data": {"streamscopeCode": ROUTE_NOT_FOUND}}})
-        );
-
-        let mut own = JsonRpcResponse::err(id(), super::super::jsonrpc::METHOD_NOT_FOUND, "Method not found");
-        let status = stamp_one_shot_reply(&mut own, "tools/call", &info, None, &modern_era, false);
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    /// A refusal the relay builds in a modern upstream's place is the
-    /// gateway's error, sent with the status its code mandates — 2026-07-28
-    /// Streamable HTTP: "modern servers also use `400` for
-    /// `UnsupportedProtocolVersionError`, `MissingRequiredClientCapabilityError`,
-    /// and header-validation failures" — so a question the client did not
-    /// declare it can answer is a `-32021` with `400`. Positive control: the
-    /// upstream's own `-32001`, relayed unchanged, keeps its `200`, and a
-    /// result passes as the upstream's. The gateway's own server's error is
-    /// never relayed.
-    #[test]
-    fn a_refusal_the_relay_builds_takes_its_mandated_status_and_an_upstreams_own_error_keeps_200() {
-        let info = serde_json::json!({"name": "gw", "version": "1"});
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let relay = ModernUpstreamRelay {
-            downstream_era: modern_era.clone(),
-            client_capabilities: serde_json::json!({}),
-            tenant_id: Uuid::new_v4(),
-            user_id: Uuid::new_v4(),
-            virtual_server_id: Uuid::new_v4(),
-            upstream_id: Uuid::new_v4(),
-            method: "tools/call".to_string(),
-            params_digest: "digest".to_string(),
-            approval: None,
-            server_info: info.clone(),
-            merged: false,
-        };
-        let id = || RpcId::Number(1.into());
-
-        let mut asked = JsonRpcResponse::ok(
-            id(),
-            serde_json::json!({"resultType": "input_required", "inputRequests": {
-                "confirm": {"method": "elicitation/create", "params": {"message": "sure?"}}}}),
-        );
-        assert!(!adapt_one_shot_reply(Some(&relay), false, &mut asked));
-        assert_eq!(asked.error.as_ref().map(|e| e.code), Some(modern::MISSING_REQUIRED_CLIENT_CAPABILITY));
-        assert_eq!(
-            asked.error.as_ref().and_then(|e| e.data.clone()),
-            Some(serde_json::json!({"requiredCapabilities": {"elicitation": {}}}))
-        );
-        let status = stamp_one_shot_reply(&mut asked, "tools/call", &info, None, &modern_era, false);
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        let mut own = JsonRpcResponse::err(id(), ROUTE_NOT_FOUND, "Request timed out");
-        assert!(adapt_one_shot_reply(Some(&relay), false, &mut own));
-        assert_eq!(stamp_one_shot_reply(&mut own, "tools/call", &info, None, &modern_era, true), StatusCode::OK);
-
-        let mut ok = JsonRpcResponse::ok(id(), serde_json::json!({"content": []}));
-        assert!(adapt_one_shot_reply(Some(&relay), false, &mut ok));
-        assert!(ok.error.is_none());
-        let mut internal = JsonRpcResponse::err(id(), INVALID_PARAMS, "Unknown tool: web_x");
-        assert!(!adapt_one_shot_reply(None, true, &mut internal));
-    }
-
-    /// A modern upstream's `InputRequiredResult` asking what the client did
-    /// not declare is answered with a `-32021` whose `data` the 2026-07-28
-    /// schema requires: `requiredCapabilities: ClientCapabilities`, listing
-    /// every missing capability (§ `_meta`: "whose
-    /// `data.requiredCapabilities` lists the missing capabilities") — on the
-    /// one-shot JSON answer and on the SSE one alike. Positive control: an
-    /// input the client declared is relayed as an `input_required` result. An
-    /// input method the gateway does not know is the upstream's failure, never
-    /// a `-32021` naming nothing; a legacy client gets the gateway's
-    /// `-32509` and no modern payload.
-    #[test]
-    fn a_relayed_input_request_the_client_cannot_answer_names_every_missing_capability() {
-        use serde_json::json;
-        // SAFETY: same value as every other ENCRYPTION_KEY setter in this
-        // binary; the positive control mints a `requestState` under it.
-        unsafe {
-            std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long");
-        }
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        let relay = |era: ProtocolEra, caps: serde_json::Value| ModernUpstreamRelay {
-            downstream_era: era,
-            client_capabilities: caps,
-            tenant_id: Uuid::new_v4(),
-            user_id: Uuid::new_v4(),
-            virtual_server_id: Uuid::new_v4(),
-            upstream_id: Uuid::new_v4(),
-            method: "tools/call".to_string(),
-            params_digest: "digest".to_string(),
-            approval: None,
-            server_info: json!({"name": "gw", "version": "1"}),
-            merged: false,
-        };
-        let asking = |methods: &[&str]| {
-            let requests: serde_json::Map<String, serde_json::Value> = methods
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (format!("q{i}"), json!({"method": m, "params": {}})))
-                .collect();
-            json!({"resultType": "input_required", "inputRequests": requests})
-        };
-        let one_shot = |relay: &ModernUpstreamRelay, result: serde_json::Value| {
-            let mut resp = JsonRpcResponse::ok(RpcId::Number(1.into()), result);
-            relay.adapt_response(&mut resp);
-            serde_json::to_value(&resp).unwrap()
-        };
-        let streamed = |relay: &ModernUpstreamRelay, result: serde_json::Value| {
-            let raw = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
-            serde_json::from_str::<serde_json::Value>(&relay.adapt_stream_event(&raw).unwrap()).unwrap()
-        };
-
-        let bare = relay(modern_era.clone(), json!({}));
-        let two = asking(&["elicitation/create", "sampling/createMessage"]);
-        for wire in [one_shot(&bare, two.clone()), streamed(&bare, two)] {
-            assert_eq!(wire["error"]["code"], json!(modern::MISSING_REQUIRED_CLIENT_CAPABILITY), "{wire}");
-            assert_eq!(
-                wire["error"]["data"],
-                json!({"requiredCapabilities": {"elicitation": {}, "sampling": {}}}),
-                "{wire}"
-            );
-            assert!(wire.get("result").is_none(), "{wire}");
-        }
-
-        let declared = relay(modern_era.clone(), json!({"elicitation": {}}));
-        let one = asking(&["elicitation/create"]);
-        for wire in [one_shot(&declared, one.clone()), streamed(&declared, one)] {
-            assert!(wire.get("error").is_none(), "{wire}");
-            assert_eq!(wire["result"]["resultType"], "input_required", "{wire}");
-        }
-
-        // Through a merged connection the same question is refused, whatever
-        // the client declared: its retry could not carry the answer.
-        let merged = ModernUpstreamRelay { merged: true, ..declared.clone() };
-        let one = asking(&["elicitation/create"]);
-        for wire in [one_shot(&merged, one.clone()), streamed(&merged, one)] {
-            assert_eq!(wire["error"]["code"], json!(super::super::jsonrpc::MCP_UPSTREAM_INPUT_UNSUPPORTED), "{wire}");
-        }
-
-        let unknown = asking(&["elicitation/create", "x/new"]);
-        for wire in [one_shot(&bare, unknown.clone()), streamed(&bare, unknown)] {
-            assert_eq!(wire["error"]["code"], json!(UPSTREAM_ERROR), "{wire}");
-            assert!(wire["error"].get("data").is_none(), "{wire}");
-        }
-
-        let legacy = relay(ProtocolEra::Legacy("2025-11-25".into()), json!({}));
-        let one = asking(&["elicitation/create"]);
-        for wire in [one_shot(&legacy, one.clone()), streamed(&legacy, one)] {
-            assert_eq!(wire["error"]["code"], json!(super::super::jsonrpc::MCP_UPSTREAM_INPUT_UNSUPPORTED), "{wire}");
-            assert!(wire["error"].get("data").is_none(), "{wire}");
-        }
-    }
-
-    /// Only the answer the protocol keeps for a lost session lets a call be sent
-    /// again; a `400` costs the session, never a second run.
-    #[test]
-    fn a_call_is_sent_again_only_when_the_session_is_what_was_refused() {
-        let refused = |status, jsonrpc_code| {
-            super::refused_session(&UpstreamError::Http { status, body: String::new(), jsonrpc_code, required_capabilities: None })
-        };
-        for code in [None, Some(-32001), Some(INVALID_REQUEST)] {
-            assert_eq!(refused(404, code), Some(super::RefusedSession::Lost), "{code:?}");
-        }
-        for code in [None, Some(-32000), Some(-32001), Some(INVALID_REQUEST), Some(INTERNAL_ERROR)] {
-            assert_eq!(refused(400, code), Some(super::RefusedSession::Perhaps), "{code:?}");
-        }
-        for (status, code) in [(400, Some(INVALID_PARAMS)), (404, Some(METHOD_NOT_FOUND)), (500, None), (500, Some(-32000))] {
-            assert_eq!(refused(status, code), None, "{status} {code:?}");
-        }
-    }
-
-    /// On a merged connection an upstream's question ends the call for both
-    /// client eras; a progress notification and the answer itself pass.
-    #[test]
-    fn a_question_on_a_merged_connection_ends_the_call() {
-        use serde_json::json;
-        let event = |data: serde_json::Value| streamscope_core::api::sse::SseEvent {
-            event_type: None,
-            data: data.to_string(),
-            id: None,
-        };
-        let id = RpcId::Number(4.into());
-        for modern_client in [false, true] {
-            for method in ["elicitation/create", "sampling/createMessage", "roots/list"] {
-                let ev = event(json!({"jsonrpc": "2.0", "id": 9, "method": method, "params": {}}));
-                let MrtrOutcome::Terminate(wire) = refuse_question(&ev, &id, modern_client) else {
-                    panic!("{method} passed");
-                };
-                assert_eq!((&wire["id"], &wire["result"]["isError"]), (&json!(4), &json!(true)), "{wire}");
-                assert_eq!(wire["result"].get("resultType").is_some(), modern_client, "{wire}");
-            }
-            for passes in [
-                json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}),
-                json!({"jsonrpc": "2.0", "id": 4, "result": {"content": []}}),
-            ] {
-                assert!(matches!(refuse_question(&event(passes), &id, modern_client), MrtrOutcome::NotApplicable));
-            }
-        }
-    }
-
-    /// The gateway's own server's failure text reaches the audit row through
-    /// the same bound and redaction as an upstream's; its code is its own.
-    #[test]
-    fn the_gateway_servers_failure_text_is_bounded_like_an_upstreams() {
-        let auth = UpstreamAuth::none();
-        let long = "y".repeat(5_000);
-        let reply = JsonRpcResponse::tool_execution_error(
-            RpcId::Number(1.into()),
-            "the model's text",
-            super::super::jsonrpc::JsonRpcError {
-                code: super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR,
-                message: format!("Bearer abc.def {long}"),
-                data: None,
-            },
-        );
-        for scope in [McpScope::ToolCall, McpScope::PromptGet] {
-            let (code, text) = upstream_reply_outcome(&reply, scope, &auth).unwrap();
-            assert_eq!(code, AnsweredCode::gateway(super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR), "{scope:?}");
-            assert!(text.len() < 400 && !text.contains("abc.def"), "{scope:?}: {text}");
-        }
-        let ok = JsonRpcResponse::ok(RpcId::Number(1.into()), serde_json::json!({"content": []}));
-        assert_eq!(upstream_reply_outcome(&ok, McpScope::ToolCall, &auth), None);
-    }
-
-    /// Every answer the gateway builds itself for a `/mcp/web` tool or a
-    /// refused call, through the egress step its path takes, shaped from the
-    /// revision each client speaks. Modern (2026-07-28 `Result`):
-    /// "`resultType` … Servers implementing this protocol version MUST include
-    /// this field", the server identity in `_meta`
-    /// (`io.modelcontextprotocol/serverInfo`, "SHOULD include this field on
-    /// every response"), and a `tools/list` — a `CacheableResult` — its
-    /// required `ttlMs` and `cacheScope` (always `private` here); a JSON-RPC
-    /// error is an error response, with no result field at all. Legacy
-    /// (2025-11-25, 2025-06-18, 2025-03-26 `Result`: `_meta` and nothing
-    /// else declared): none of those fields. Unknown or filtered-out tools and
-    /// prompts are `-32602` in every revision's tools and prompts error
-    /// handling.
-    #[tokio::test]
-    async fn every_answer_the_gateway_builds_is_shaped_for_the_clients_revision() {
-        use super::super::virtual_servers::web as builtin;
-        use serde_json::json;
-        use streamscope_core::config::tool_rules::WebInterceptKind;
-        use streamscope_core::web::{SearchHit, SearchResult, WebError, WebProvider, WebSettings};
-
-        let vs: McpVirtualServer = serde_json::from_value(json!({
-            "id": Uuid::new_v4(), "tenant_id": Uuid::new_v4(), "slug": "web", "name": "Web",
-        }))
-        .unwrap();
-        let info = gateway_server_info(&vs);
-        let upstreams = vec![crate::mcp::upstream_auth::test_support::upstream(
-            streamscope_core::config::mcp::McpAuthMode::Headers,
-            json!([]),
-            json!({}),
-        )];
-        let settings = WebSettings {
-            backend: Some(WebProvider::Searxng),
-            endpoint: Some("https://search.example.com".into()),
-            ..WebSettings::default()
-        };
-        let search = SearchResult {
-            hits: vec![SearchHit { url: "https://a.test/".into(), title: "A".into(), snippet: None, published: None }],
-            total_filtered: 0,
-            backend: WebProvider::Searxng,
-        };
-        let id = || RpcId::Number(1.into());
-
-        // (name, method, answer as the client receives it) for one era.
-        let answers = |era: &ProtocolEra| {
-            let era = era.clone();
-            let settings = settings.clone();
-            let search = search.clone();
-            let info = info.clone();
-            let vs = vs.clone();
-            let upstreams = upstreams.clone();
-            async move {
-                let mut out: Vec<(&str, &str, serde_json::Value)> = Vec::new();
-                // `tools/list` reaches the client through `finalize_modern_response`.
-                let mut list = builtin::handle_tools_list(id(), &settings);
-                finalize_modern_response(&mut list, "tools/list", &vs, &upstreams, &era);
-                out.push(("tools/list", "tools/list", serde_json::to_value(&list).unwrap()));
-                // A `tools/call` one-shot reply, through `stamp_reply_for_era`.
-                for (name, mut reply) in [
-                    ("search ok", builtin::search_result(id(), &search)),
-                    ("fetch ok", builtin::fetch_result(id(), &crate::mcp::virtual_servers::web::tests::a_fetched_page())),
-                    (
-                        "tool error",
-                        builtin::tool_error(id(), &WebError::InvalidArguments("missing field `url`".into()), WebInterceptKind::Fetch),
-                    ),
-                    ("web unknown tool", builtin::unknown_tool(id(), "nope")),
-                ] {
-                    let status =
-                        stamp_reply_for_era(&mut reply, "tools/call", &info, modern_cache_hint("tools/call", &upstreams), &era);
-                    assert_eq!(status, StatusCode::OK, "{name}");
-                    out.push((name, "tools/call", serde_json::to_value(&reply).unwrap()));
-                }
-                out.push((
-                    "blocked call",
-                    "tools/call",
-                    error_body(blocked_tool_call_response(id(), "Shell is blocked", &era, &info)).await,
-                ));
-                out.push((
-                    "no route serves the tool",
-                    "tools/call",
-                    error_body(era_error_response(StatusCode::OK, id(), INVALID_PARAMS, unknown_name_message("x"), &era)).await,
-                ));
-                // A prompt the route filters out, answered by `dispatch` and
-                // rendered through `finalize_modern_response`.
-                let mut prompt = JsonRpcResponse::err(id(), INVALID_PARAMS, unknown_name_message("ns__p"));
-                let status = finalize_modern_response(&mut prompt, "prompts/get", &vs, &upstreams, &era);
-                assert_eq!(status, StatusCode::OK);
-                out.push(("filtered prompt", "prompts/get", serde_json::to_value(&prompt).unwrap()));
-                out
-            }
-        };
-
-        // A protocol error answers only what is not this server's tool or
-        // prompt; every other answer is a result (MCP § Tools, Error Handling).
-        let is_protocol_error = |name: &str| ["web unknown tool", "no route serves the tool", "filtered prompt"].contains(&name);
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        for (name, method, wire) in answers(&modern_era).await {
-            assert_eq!(wire.get("error").is_some(), is_protocol_error(name), "{name}: {wire}");
-            assert_eq!(wire.get("result").is_some(), !is_protocol_error(name), "{name}: {wire}");
-            if let Some(result) = wire.get("result") {
-                assert_eq!(result["resultType"], "complete", "{name}: {wire}");
-                assert_eq!(result["_meta"][modern::META_SERVER_INFO], info, "{name}");
-                if method == "tools/list" {
-                    assert!(result["ttlMs"].is_u64(), "{name}: {wire}");
-                    assert_eq!(result["cacheScope"], "private", "{name}");
-                } else {
-                    assert!(result.get("ttlMs").is_none() && result.get("cacheScope").is_none(), "{name}: {wire}");
-                }
-            } else {
-                assert_eq!(wire["error"]["code"], INVALID_PARAMS, "{name}: {wire}");
-                assert!(wire["error"].get("data").is_none(), "{name}: a standard code needs no renumbering: {wire}");
-            }
-        }
-        for legacy in ["2025-11-25", "2025-06-18", "2025-03-26"] {
-            for (name, _, wire) in answers(&ProtocolEra::Legacy(legacy.into())).await {
-                assert_eq!(wire.get("error").is_some(), is_protocol_error(name), "{legacy} {name}: {wire}");
-                if let Some(result) = wire.get("result") {
-                    for modern_only in ["resultType", "_meta", "ttlMs", "cacheScope"] {
-                        assert!(result.get(modern_only).is_none(), "{legacy} {name}: {modern_only} in {wire}");
-                    }
-                } else {
-                    assert_eq!(wire["error"]["code"], INVALID_PARAMS, "{legacy} {name}: {wire}");
-                }
-            }
-        }
-    }
-
-    /// MCP § Completion, Error Handling (2025-11-25 and 2026-07-28 alike):
-    /// "Invalid prompt name: `-32602` (Invalid params)". A `ref` naming a
-    /// prompt or a resource this virtual server does not serve is that error
-    /// on every era, a resource ref naming its `uri` in `data` — never the
-    /// gateway's frozen-band `-32001`, which a modern client would read as a
-    /// missing method (`-32601`, HTTP 404).
-    #[test]
-    fn an_unknown_completion_ref_is_invalid_params_on_every_era() {
-        use serde_json::json;
-        let vs: McpVirtualServer = serde_json::from_value(json!({
-            "id": Uuid::new_v4(), "tenant_id": Uuid::new_v4(), "slug": "vs", "name": "VS",
-        }))
-        .unwrap();
-        let refs = [
-            json!({"type": "ref/prompt", "name": "nope__p"}),
-            json!({"type": "ref/resource", "uri": "stsmcp://gone/Zm9v"}),
-            json!({"type": "ref/resource"}),
-        ];
-        let eras = [
-            ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-            ProtocolEra::Legacy("2025-11-25".into()),
-            ProtocolEra::Legacy("2025-03-26".into()),
-        ];
-        for era in &eras {
-            for r in &refs {
-                let ref_obj = r.as_object().unwrap();
-                let ref_type = ref_obj["type"].as_str().unwrap();
-                let mut resp = unknown_completion_ref(RpcId::Number(1.into()), ref_type, ref_obj);
-                let status = finalize_modern_response(&mut resp, "completion/complete", &vs, &[], era);
-                assert_eq!(status, StatusCode::OK, "{era:?} {r}");
-                let wire = serde_json::to_value(&resp).unwrap();
-                assert_eq!(wire["error"]["code"], json!(-32602), "{era:?} {r}: {wire}");
-                assert!(wire.get("result").is_none(), "{era:?} {r}: {wire}");
-                match ref_obj.get("uri") {
-                    Some(uri) => assert_eq!(wire["error"]["data"], json!({"uri": uri}), "{era:?}: {wire}"),
-                    None => assert!(wire["error"].get("data").is_none(), "{era:?} {r}: {wire}"),
-                }
-                if ref_type == "ref/prompt" {
-                    assert_eq!(wire["error"]["message"], json!(unknown_name_message("nope__p")), "{wire}");
-                }
-            }
-        }
-    }
-
-    /// The gateway's own `-32003` sits in the sub-range this revision froze,
-    /// where a receiver MUST NOT assign it meaning. A modern client gets the
-    /// standard code instead — and the original under `data`, so the
-    /// renumbering costs an operator nothing.
-    #[tokio::test]
-    async fn gateway_codes_are_renumbered_for_a_modern_client() {
-        let resp = era_error_response(
-            StatusCode::OK,
-            RpcId::Number(1.into()),
-            UPSTREAM_ERROR,
-            "upstream failed",
-            &ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-        );
-        let body = error_body(resp).await;
-        assert_eq!(body["error"]["code"], INTERNAL_ERROR);
-        assert_eq!(body["error"]["data"]["streamscopeCode"], UPSTREAM_ERROR);
-    }
-
-    /// The positive control, and the reason the renumbering is era-gated at
-    /// all: legacy clients have read these codes across three shipped
-    /// revisions, so changing them there would be a breaking wire change for
-    /// no conformance gain.
-    #[tokio::test]
-    async fn gateway_codes_are_untouched_for_a_legacy_client() {
-        let resp = era_error_response(
-            StatusCode::OK,
-            RpcId::Number(1.into()),
-            UPSTREAM_ERROR,
-            "upstream failed",
-            &ProtocolEra::Legacy("2025-11-25".into()),
-        );
-        let body = error_body(resp).await;
-        assert_eq!(body["error"]["code"], UPSTREAM_ERROR);
-        assert!(body["error"].get("data").is_none(), "{body}");
-    }
-
-    /// A code outside both contested bands carries documented meaning for our
-    /// clients and must survive either era unchanged.
-    #[tokio::test]
-    async fn codes_outside_the_contested_bands_survive_both_eras() {
-        for era in [
-            ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-            ProtocolEra::Legacy("2025-11-25".into()),
-        ] {
-            let resp = era_error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                RpcId::Number(1.into()),
-                RATE_LIMITED,
-                "slow down",
-                &era,
-            );
-            assert_eq!(
-                resp.status(),
-                StatusCode::TOO_MANY_REQUESTS,
-                "a status the revision does not mandate stays the caller's: {era:?}"
-            );
-            let body = error_body(resp).await;
-            assert_eq!(body["error"]["code"], RATE_LIMITED, "{era:?}");
-            assert!(body["error"].get("data").is_none(), "{era:?}");
-        }
-    }
-
-    // ── the status is part of the error's meaning ────────────────────────
-
-    fn http_error(status: u16, code: Option<i32>, caps: Option<serde_json::Value>) -> UpstreamError {
-        UpstreamError::Http {
-            status,
-            body: "upstream said something we do not forward".into(),
-            jsonrpc_code: code,
-            required_capabilities: caps,
-        }
-    }
-
-    /// Whose doing a request's end was follows who produced its error, never
-    /// the code alone: an upstream's own error is the upstream's whatever its
-    /// code (its `-32602` is no malformed request to the gateway), the same
-    /// code the gateway sends is read by what the gateway means by it, and a
-    /// tool's own reported failure is a tool error either way. The producer
-    /// is set where the answer is made: read from an upstream's bytes, built
-    /// by the gateway, or relayed from an upstream's refusal.
-    #[test]
-    fn a_relayed_upstream_error_is_the_upstreams_whatever_its_code() {
-        use super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR;
-        for code in [INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, METHOD_NOT_FOUND, AUTH_REQUIRED, INTERNAL_ERROR, -32000] {
-            assert_eq!(answer_reason(Some(AnsweredCode::upstream(code))), Reason::UpstreamError, "{code}");
-        }
-        assert_eq!(answer_reason(Some(AnsweredCode::upstream(modern::MISSING_REQUIRED_CLIENT_CAPABILITY))), Reason::UpstreamError);
-        // The control: the gateway's own codes keep their meaning.
-        assert_eq!(answer_reason(Some(AnsweredCode::gateway(INVALID_PARAMS))), Reason::BadRequest);
-        assert_eq!(answer_reason(Some(AnsweredCode::gateway(modern::MISSING_REQUIRED_CLIENT_CAPABILITY))), Reason::BadRequest);
-        assert_eq!(answer_reason(Some(AnsweredCode::gateway(AUTH_REQUIRED))), Reason::Auth);
-        assert_eq!(answer_reason(Some(AnsweredCode::gateway(UPSTREAM_ERROR))), Reason::UpstreamError);
-        assert_eq!(answer_reason(Some(AnsweredCode::upstream(MCP_TOOL_EXECUTION_ERROR))), Reason::ToolError);
-        assert_eq!(answer_reason(Some(AnsweredCode::gateway(MCP_TOOL_EXECUTION_ERROR))), Reason::ToolError);
-        assert_eq!(answer_reason(None), Reason::Ok);
-
-        // An answer read from an upstream's bytes is the upstream's; one the
-        // gateway builds, its own.
-        let read: JsonRpcResponse = serde_json::from_value(
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_PARAMS, "message": "bad"}}),
-        )
-        .expect("an upstream's answer");
-        assert_eq!(answer_reason(dispatched_reply_outcome(&read).map(|(c, _)| c)), Reason::UpstreamError);
-        let built = JsonRpcResponse::err(RpcId::Number(1.into()), INVALID_PARAMS, "bad");
-        assert_eq!(answer_reason(dispatched_reply_outcome(&built).map(|(c, _)| c)), Reason::BadRequest);
-        // A streamed final response is the upstream's.
-        let streamed = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_PARAMS, "message": "bad"}});
-        let outcome = streamed_reply_outcome(&streamed, McpScope::ToolCall, &UpstreamAuth::none()).flatten();
-        assert_eq!(answer_reason(outcome.map(|(c, _)| c)), Reason::UpstreamError);
-        // A refusal relaying the upstream's own code is the upstream's; one
-        // the gateway words, its own code naming the failure.
-        let (code, _) = upstream_error_to_jsonrpc(&http_error(404, Some(METHOD_NOT_FOUND), None), None);
-        assert_eq!(code, AnsweredCode::upstream(METHOD_NOT_FOUND));
-        let (code, _) = upstream_error_to_jsonrpc(&http_error(500, Some(INVALID_PARAMS), None), None);
-        assert_eq!(code, AnsweredCode::gateway(UPSTREAM_ERROR));
-    }
-
-    /// § Backward Compatibility has a dual-era client read a `400` carrying a
-    /// recognized modern error as proof the server is modern, and § Protocol
-    /// Version Header makes an unimplemented RPC a `404`. Answering `200`
-    /// removes the signal the client routes on, so the status has to be
-    /// derived from the code the client actually reads — on the error egress
-    /// as much as on the success one.
-    #[tokio::test]
-    async fn a_modern_client_gets_the_status_its_revision_mandates() {
-        for (code, expected) in [
-            (METHOD_NOT_FOUND, StatusCode::NOT_FOUND),
-            (
-                modern::MISSING_REQUIRED_CLIENT_CAPABILITY,
-                StatusCode::BAD_REQUEST,
-            ),
-            (modern::UNSUPPORTED_PROTOCOL_VERSION, StatusCode::BAD_REQUEST),
-        ] {
-            let resp = era_error_response(
-                StatusCode::OK,
-                RpcId::Number(1.into()),
-                code,
-                "refused",
-                &ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-            );
-            assert_eq!(resp.status(), expected, "code {code}");
-            let body = error_body(resp).await;
-            assert_eq!(body["error"]["code"], code, "code {code}");
-        }
-    }
-
-    /// The positive control for the era gate above: a legacy client has read
-    /// these conditions as a `200` carrying a JSON-RPC error across three
-    /// shipped revisions, and moving its status would be a breaking wire
-    /// change for no conformance gain.
-    #[tokio::test]
-    async fn a_legacy_client_keeps_the_json_rpc_convention_of_a_200() {
-        let resp = era_error_response(
-            StatusCode::OK,
-            RpcId::Number(1.into()),
-            METHOD_NOT_FOUND,
-            "refused",
-            &ProtocolEra::Legacy("2025-11-25".into()),
-        );
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = error_body(resp).await;
-        assert_eq!(body["error"]["code"], METHOD_NOT_FOUND);
-    }
-
-    /// A `-32021` whose `data` does not name the missing capability tells a
-    /// client it lacks *something* it cannot learn, so it can only retry
-    /// blindly. The gateway forwards the client's own `clientCapabilities`
-    /// upstream verbatim, which is what makes the upstream's complaint about
-    /// them the client's to act on.
-    #[tokio::test]
-    async fn a_relayed_capability_refusal_names_what_the_client_is_missing() {
-        let err = http_error(
-            400,
-            Some(modern::MISSING_REQUIRED_CLIENT_CAPABILITY),
-            Some(serde_json::json!({ "sampling": {} })),
-        );
-        let (resp, code, message) = upstream_error_relay(
-            RpcId::Number(1.into()),
-            &err,
-            &ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string()),
-            None,
-        );
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(code, AnsweredCode::upstream(modern::MISSING_REQUIRED_CLIENT_CAPABILITY), "the upstream's own code, relayed");
-        assert!(
-            !message.contains("we do not forward"),
-            "the upstream's own prose must not reach the client: {message}"
-        );
-        let body = error_body(resp).await;
-        assert_eq!(
-            body["error"]["data"]["requiredCapabilities"],
-            serde_json::json!({ "sampling": {} })
-        );
-    }
-
-    /// The era gate on the payload. `requiredCapabilities` is a 2026-07-28
-    /// construct; a legacy client's revision does not define it, and the whole
-    /// reserved band is renumbered away for that client anyway.
-    #[tokio::test]
-    async fn a_capability_refusal_carries_no_modern_payload_on_a_legacy_wire() {
-        let err = http_error(
-            400,
-            Some(modern::MISSING_REQUIRED_CLIENT_CAPABILITY),
-            Some(serde_json::json!({ "sampling": {} })),
-        );
-        let (resp, _, _) = upstream_error_relay(
-            RpcId::Number(1.into()),
-            &err,
-            &ProtocolEra::Legacy("2025-11-25".into()),
-            None,
-        );
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = error_body(resp).await;
-        assert!(
-            body["error"]["data"].get("requiredCapabilities").is_none(),
-            "{body}"
-        );
-    }
-
-    /// The code gate. An upstream failure that is not about capabilities must
-    /// not acquire the payload just because the error value could carry one —
-    /// and an upstream that answered `-32021` with nothing usable must not
-    /// make the gateway invent a shape.
-    #[tokio::test]
-    async fn only_a_capability_refusal_carries_the_capability_payload() {
-        let modern_era = ProtocolEra::Modern(modern::MODERN_PROTOCOL_VERSION.to_string());
-        for err in [
-            // Same payload present, but the failure is an ordinary 500.
-            http_error(500, None, Some(serde_json::json!({ "sampling": {} }))),
-            // Right code, nothing captured (the upstream named no shape, or
-            // named an array, which `jsonrpc_required_capabilities` refuses).
-            http_error(400, Some(modern::MISSING_REQUIRED_CLIENT_CAPABILITY), None),
-        ] {
-            let (resp, _, _) =
-                upstream_error_relay(RpcId::Number(1.into()), &err, &modern_era, None);
-            let body = error_body(resp).await;
-            assert!(
-                body["error"]["data"].get("requiredCapabilities").is_none(),
-                "{body}"
-            );
-        }
-    }
-
-    /// Each way an upstream's headers fail to resolve reaches the client as
-    /// its own code: the user connects (-32501), the client sends a header it
-    /// is told the name of (-32401), or the admin fixes the upstream (-32500).
-    /// A missing value or sign-in tells the user where to act: the tenant's
-    /// portal sign-ins page when the console URL is known, the portal by name
-    /// otherwise; an error the user cannot fix names no page.
-    #[test]
-    fn a_missing_value_or_sign_in_names_the_portal_sign_ins_page() {
-        let url = "https://console.example/portal/t/acme/mcp/connections";
-        for err in [
-            UpstreamError::UserInputsMissing,
-            UpstreamError::UserCredentialMissing,
-            UpstreamError::UserCredentialExpired,
-        ] {
-            let (_, with) = upstream_error_to_jsonrpc(&err, Some(url));
-            assert!(with.ends_with(&format!("sign-ins page: {url}")), "{with}");
-            let (_, without) = upstream_error_to_jsonrpc(&err, None);
-            assert!(without.ends_with("sign-ins page") && !without.contains("https://"), "{without}");
-        }
-        let (_, other) = upstream_error_to_jsonrpc(&UpstreamError::CredentialUnavailable, Some(url));
-        assert!(!other.contains(url), "{other}");
-
-        let mut cfg = streamscope_core::config::TenantConfig::default();
-        assert_eq!(portal_sign_ins_url(&cfg), None);
-        cfg.admin_public_url = Some("https://console.example/".into());
-        assert_eq!(portal_sign_ins_url(&cfg), None, "no tenant slug, no page");
-        cfg.tenant_slug = "acme".into();
-        assert_eq!(portal_sign_ins_url(&cfg).as_deref(), Some(url));
-    }
-
-    #[test]
-    fn each_input_failure_maps_to_who_can_fix_it() {
-        assert_eq!(
-            upstream_error_to_jsonrpc(&UpstreamError::UserInputsMissing, None).0,
-            AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING)
-        );
-        let (code, msg) = upstream_error_to_jsonrpc(&UpstreamError::ClientHeaderMissing("X-Token".into()), None);
-        assert_eq!(code, AnsweredCode::gateway(AUTH_REQUIRED));
-        assert!(msg.contains("X-Token"), "{msg}");
-        assert_eq!(
-            upstream_error_to_jsonrpc(&UpstreamError::CredentialUnavailable, None).0,
-            AnsweredCode::gateway(UPSTREAM_CREDENTIAL_UNAVAILABLE)
-        );
-    }
-
-    #[test]
-    fn the_fwd_refusal_names_the_mount_to_use() {
-        let msg = fwd_mount_required_message("jira");
-        assert!(msg.contains("/fwd/<gateway-key>/mcp/jira"), "{msg}");
-    }
-}
+#[path = "handler_tests.rs"]
+mod tests;

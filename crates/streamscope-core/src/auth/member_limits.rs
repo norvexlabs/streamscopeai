@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::RateLimitConfig;
+use crate::ids::{UserId, WorkspaceId};
 
 /// Namespace of the derived member scope id — see [`member_scope_id`].
 /// Never change it: counters recorded under one namespace are not found under
@@ -35,7 +36,7 @@ const MEMBER_SCOPE_NAMESPACE: Uuid = Uuid::from_u128(0x6d3f_4a0e_52b1_4c7e_9b0a_
 ///
 /// Derived from the TEXT `"{workspace_id}:{user_id}"` (not the raw bytes) so a
 /// consumer outside Rust reproduces it with a stock UUIDv5 over a string.
-pub fn member_scope_id(workspace_id: Uuid, user_id: Uuid) -> Uuid {
+pub fn member_scope_id(workspace_id: WorkspaceId, user_id: UserId) -> Uuid {
     Uuid::new_v5(&MEMBER_SCOPE_NAMESPACE, format!("{workspace_id}:{user_id}").as_bytes())
 }
 
@@ -281,10 +282,14 @@ mod tests {
 
     #[test]
     fn a_membership_id_is_distinct_per_workspace_and_stable() {
-        let (ws_a, ws_b, user) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let (ws_a, ws_b, user) = (
+            WorkspaceId::new(Uuid::from_u128(1)),
+            WorkspaceId::new(Uuid::from_u128(2)),
+            UserId::new(Uuid::from_u128(3)),
+        );
         assert_ne!(member_scope_id(ws_a, user), member_scope_id(ws_b, user));
         assert_eq!(member_scope_id(ws_a, user), member_scope_id(ws_a, user));
-        assert_ne!(member_scope_id(ws_a, user), user);
+        assert_ne!(member_scope_id(ws_a, user), user.uuid());
         // Pinned: the value Python's uuid.uuid5 produces over the same text,
         // which the e2e suite uses to find a member's counter.
         assert_eq!(

@@ -3,6 +3,8 @@ use std::sync::atomic::AtomicUsize;
 use streamscope_core::config::mcp::McpVirtualServer;
 use streamscope_sandbox::program::Cut;
 
+use uuid::Uuid;
+
 use super::*;
 
 const MIB: u64 = 1 << 20;
@@ -62,7 +64,7 @@ async fn run_on<F>(capacity: &Capacity, source: &str, names: &[&str], call: impl
 where
     F: Future<Output = Result<String, String>>,
 {
-    let place = capacity.place((Uuid::nil(), Uuid::nil()), WAIT).await.map_err(|_| "busy").unwrap();
+    let place = capacity.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::nil())), WAIT).await.map_err(|_| "busy").unwrap();
     let journal = Mutex::default();
     match drive(capacity, &place, source.into(), async { tools(names) }, call, &journal).await {
         Ok(End::Ended(ended)) => (ended, journal.into_inner().unwrap().made),
@@ -86,7 +88,7 @@ fn a_gateway_offers_programs_from_one_gibibyte_and_as_many_as_fit() {
 #[tokio::test]
 async fn a_person_takes_their_part_of_the_places_and_no_more() {
     let gateway = capacity();
-    let id = |n: u128| (Uuid::nil(), Uuid::from_u128(n));
+    let id = |n: u128| (TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(n)));
     let mut held = Vec::new();
     for _ in 0..16 {
         held.push(gateway.place(id(1), WAIT).await.map_err(|_| "busy").unwrap());
@@ -98,13 +100,13 @@ async fn a_person_takes_their_part_of_the_places_and_no_more() {
     assert!(gateway.place(id(1), WAIT).await.is_ok());
     // The same person in another tenant is another person.
     held.push(gateway.place(id(1), WAIT).await.map_err(|_| "busy").unwrap());
-    assert!(gateway.place((Uuid::from_u128(9), Uuid::from_u128(1)), WAIT).await.is_ok());
+    assert!(gateway.place((TenantId::from_config(Uuid::from_u128(9)), McpAccount::new(Uuid::from_u128(1))), WAIT).await.is_ok());
 }
 
 #[tokio::test]
 async fn a_person_who_leaves_while_a_program_computes_is_still_the_same_person() {
     let gateway = capacity();
-    let id = (Uuid::nil(), Uuid::from_u128(1));
+    let id = (TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(1)));
     let place = gateway.place(id, WAIT).await.map_err(|_| "busy").unwrap();
     let person = Arc::downgrade(&place.person);
     let (end, ended) = std::sync::mpsc::channel::<()>();
@@ -127,11 +129,11 @@ async fn a_full_gateway_says_so_and_forgets_who_left() {
     let gateway = capacity();
     let mut held = Vec::new();
     for n in 0..128 {
-        held.push(gateway.place((Uuid::nil(), Uuid::from_u128(n / 16)), WAIT).await.map_err(|_| "busy").unwrap());
+        held.push(gateway.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(n / 16))), WAIT).await.map_err(|_| "busy").unwrap());
     }
-    assert!(gateway.place((Uuid::nil(), Uuid::from_u128(99)), WAIT).await.err().unwrap().contains("too many programs"));
+    assert!(gateway.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(99))), WAIT).await.err().unwrap().contains("too many programs"));
     held.clear();
-    assert!(gateway.place((Uuid::nil(), Uuid::from_u128(99)), WAIT).await.is_ok());
+    assert!(gateway.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(99))), WAIT).await.is_ok());
     assert!(gateway.people.lock().unwrap().len() <= 2);
 }
 
@@ -154,7 +156,7 @@ async fn what_a_program_keeps_and_reads_is_counted_and_given_back() {
 #[tokio::test]
 async fn a_program_is_stopped_or_told_where_the_memory_is_full() {
     let gateway = capacity();
-    let id = (Uuid::nil(), Uuid::nil());
+    let id = (TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::nil()));
     // The same person's other work leaves 1 MiB of their part.
     let person = gateway.person(id);
     let other = gateway.memory.share(&person.memory);
@@ -176,7 +178,7 @@ async fn a_program_is_stopped_or_told_where_the_memory_is_full() {
     // Nor does one start with nothing left, and another person's does.
     other.grow_to(person.memory.limit_bytes()).unwrap();
     assert!(gateway.place(id, WAIT).await.err().unwrap().contains("No call was made"));
-    assert!(gateway.place((Uuid::nil(), Uuid::from_u128(1)), WAIT).await.is_ok());
+    assert!(gateway.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::from_u128(1))), WAIT).await.is_ok());
 }
 
 #[tokio::test]
@@ -210,7 +212,7 @@ async fn calls_run_a_few_at_a_time() {
 #[tokio::test]
 async fn a_stopped_program_names_the_calls_it_made_and_counts_the_others() {
     let gateway = capacity();
-    let place = gateway.place((Uuid::nil(), Uuid::nil()), WAIT).await.map_err(|_| "busy").unwrap();
+    let place = gateway.place((TenantId::from_config(Uuid::nil()), McpAccount::new(Uuid::nil())), WAIT).await.map_err(|_| "busy").unwrap();
     let source = "await asyncio.gather(*[git_hub__get_page(from_=n) for n in range(12)])".to_owned();
     let (journal, sent) = (Mutex::default(), AtomicUsize::new(0));
     let call = |_, _| {

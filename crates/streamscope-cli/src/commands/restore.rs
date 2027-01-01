@@ -158,6 +158,7 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
         put_back(part)?;
     }
     super::installed_skills::release();
+    crate::sandbox::claude_run::forget_files();
     crate::ui::success_out(
         "",
         format_args!(

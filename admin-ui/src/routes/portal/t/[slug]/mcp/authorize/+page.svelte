@@ -112,7 +112,7 @@
           <input type="hidden" name="scope" value={data.consent.scope} />
           <button
             type="submit"
-            class="w-full px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) rounded-lg text-sm font-medium transition-colors">
+            class="btn-primary w-full">
             {m.portal_consent_approve()}
           </button>
         </form>
@@ -132,7 +132,7 @@
           <input type="hidden" name="scope" value={data.consent.scope} />
           <button
             type="submit"
-            class="w-full px-4 py-2 rounded-lg border border-(--border) text-sm font-medium text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors">
+            class="btn-secondary w-full">
             {m.portal_consent_deny()}
           </button>
         </form>

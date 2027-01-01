@@ -12,7 +12,7 @@ const KINDS: AuditKind[] = ['all', 'llm', 'mcp', 'web', 'a2a'];
 const VALUE: Record<string, string> = {
   level: 'major', blocked: 'true', has_blocked: 'true', cache: 'looked_up', cache_mode: 'semantic', sort: 'oldest', badges: 'pii',
   detector_id: '00000000-0000-4000-8000-000000000001', detector_result: 'clean', expert_id: '00000000-0000-4000-8000-000000000002', expert_result: 'clean',
-  api_version: 'responses', operation: 'fetch', surface: 'mcp', task_state: 'TASK_STATE_FAILED', error_category: '_any', media_type: 'image', finish_reason: 'stop',
+  api_version: 'responses', operation: 'fetch', surface: 'mcp', task_state: 'TASK_STATE_FAILED', error_category: '_any', media_type: 'image', finish_reason: 'stop', client_ip: '10.0.0.1',
 };
 const every = (keys: readonly string[]) => Object.fromEntries(keys.map((k) => [k, VALUE[k] ?? 'x']));
 const said = (sent: Record<string, unknown>, kind?: AuditKind) => filterChips(sent, {}, kind).flatMap((c) => c.keys);

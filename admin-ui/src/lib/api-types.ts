@@ -8,15 +8,12 @@ import type { components } from './generated/api-types';
 
 // ─── Users ───
 export type UserResponse = components['schemas']['UserResponse'];
-export type AdminAccountResponse = components['schemas']['AdminAccountResponse'];
 
 // ─── API Keys ───
 export type KeyListItem = components['schemas']['KeyListItem'];
 
 // ─── Servers ───
 export type ServerResponse = components['schemas']['ServerResponse'];
-export type DiscoveredModel = components['schemas']['DiscoveredModel'];
-export type RemovedModelInfo = components['schemas']['RemovedModelInfo'];
 export type ModelSyncResponse = components['schemas']['ModelSyncResponse'];
 export type ModelResponse = components['schemas']['ModelResponse'];
 
@@ -133,7 +130,6 @@ export type WorkspaceMcpServer = components['schemas']['WorkspaceMcpServer'];
 export type WorkspaceA2aAgent = components['schemas']['WorkspaceA2aAgent'];
 
 // ─── A2A Gateway ───
-export type A2aAgentRow = components['schemas']['A2aAgentRow'];
 
 // ─── Auth Config ───
 export type AuthConfig = components['schemas']['AuthConfigResponse'];
@@ -161,5 +157,5 @@ export type WorkspaceMemberInfo = components['schemas']['WorkspaceMemberInfo'];
 export type WorkspaceMemberUsage = components['schemas']['WorkspaceMemberUsage'];
 
 // ─── Portal workspace automation (ak- keys) types ───
-export type WsAutomationAccount = components['schemas']['WsAutomationAccount'];
+export type WsServiceAccount = components['schemas']['WsServiceAccount'];
 export type WsAutomationKeyItem = components['schemas']['WsAutomationKeyItem'];

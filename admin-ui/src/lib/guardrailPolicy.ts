@@ -53,65 +53,56 @@ const NOTHING: Cell = { mode: null, on_error: null, level: null, notify: null, s
 
 // ── The texts ────────────────────────────────────────────────────────────
 
-/** What a text is called, which detectors can read it, and what Block does to
- *  it, as a sentence: for personal information, and for any other detector. */
-type TextInfo = { label: string; help: string; takes: readonly DetectorKind[]; block?: string; mask?: string };
+/** What a text is called, and what Block does to it, as a sentence: for personal
+ *  information, and for any other detector. */
+type TextInfo = { label: string; help: string; block?: string; mask?: string };
 
 /** Every text a detector can read, in the order of the page. */
 export const CHECK_INFO: Record<Checkpoint, TextInfo> = {
 	user_messages: {
 		get label() { return m.guardrail_text_user_messages(); },
 		get help() { return m.guardrail_text_user_messages_help(); },
-		takes: ['classifier', 'question', 'pii'],
 		get block() { return m.guardrail_block_user_messages(); },
 		get mask() { return m.guardrail_mask(); },
 	},
 	client_tool_results: {
 		get label() { return m.guardrail_text_client_tool_results(); },
 		get help() { return m.guardrail_text_client_tool_results_help(); },
-		takes: ['classifier', 'question'],
 		get block() { return m.guardrail_block_text(); },
 	},
 	mcp_results: {
 		get label() { return m.guardrail_text_mcp_results(); },
 		get help() { return m.guardrail_text_mcp_results_help(); },
-		takes: ['classifier', 'question'],
 		get block() { return m.guardrail_block_mcp_results(); },
 	},
 	web_pages: {
 		get label() { return m.guardrail_text_web_pages(); },
 		get help() { return m.guardrail_text_web_pages_help(); },
-		takes: ['classifier', 'question'],
 		get block() { return m.guardrail_block_web_pages(); },
 	},
 	agent_content: {
 		get label() { return m.guardrail_text_agent_content(); },
 		get help() { return m.guardrail_text_agent_content_help(); },
-		takes: ['classifier', 'question', 'pii'],
 		get block() { return m.guardrail_block_agent_content(); },
 		get mask() { return m.guardrail_mask_streamed(); },
 	},
 	tool_descriptions: {
 		get label() { return m.guardrail_text_tool_descriptions(); },
 		get help() { return m.guardrail_text_tool_descriptions_help(); },
-		takes: ['classifier'],
 		get block() { return m.guardrail_block_tool_descriptions(); },
 	},
 	tool_calls: {
 		get label() { return m.guardrail_text_tool_calls(); },
 		get help() { return m.guardrail_text_tool_calls_help(); },
-		takes: ['question'],
 	},
 	tool_arguments: {
 		get label() { return m.guardrail_text_tool_arguments(); },
 		get help() { return m.guardrail_text_tool_arguments_help(); },
-		takes: ['pii'],
 		get mask() { return m.guardrail_mask_tool_arguments(); },
 	},
 	model_responses: {
 		get label() { return m.guardrail_text_model_responses(); },
 		get help() { return m.guardrail_text_model_responses_help(); },
-		takes: ['pii'],
 		get mask() { return m.guardrail_mask_streamed(); },
 	},
 };
@@ -140,6 +131,12 @@ type Kinded = Pick<CheckView, 'kind'>;
 export function kindOf(view: Kinded): DetectorKind {
 	if (view.kind === 'pii') return 'pii';
 	return view.kind.startsWith('question:') ? 'question' : 'classifier';
+}
+
+/** What can be set for this kind of detector on this text; `undefined` where it
+ *  cannot read it. */
+export function readerOf(policy: Pick<Policy, 'texts'>, view: Pick<CheckView, 'check' | 'kind'>): Schemas['GuardrailReader'] | undefined {
+	return policy.texts.find((t) => t.check === view.check)?.readers.find((r) => r.kind === kindOf(view));
 }
 
 /** The id of the detector a line names; `null` for the built-in one. */
@@ -303,29 +300,27 @@ export type Addable = { kind: string; name: string; type: DetectorKind };
 /** The detectors that can read a text and do not yet, the built-in one last. */
 export function addable(saved: Saved, draft: Draft, text: Checkpoint, detectors: readonly NamedDetector[]): Addable[] {
 	const there = new Set(linesOf(saved, draft, text).map((view) => view.kind));
-	const { takes } = CHECK_INFO[text];
 	const all: Addable[] = [
 		...detectors.map((d) => ({ kind: `${d.kind}:${d.id}`, name: d.name, type: d.kind })),
 		{ kind: 'pii', name: piiName(), type: 'pii' },
 	];
-	return all.filter((d) => takes.includes(d.type) && !there.has(d.kind));
+	return all.filter((d) => readerOf(saved.policy, { check: text, kind: d.kind }) && !there.has(d.kind));
 }
 
 /** Put a detector on a text: it starts by recording what it finds, and tells
  *  nobody. */
 export function addTo(saved: Saved, draft: Draft, text: Checkpoint, detector: Addable): void {
 	const key = checkKey({ check: text, kind: detector.kind });
+	const reader = readerOf(saved.policy, { check: text, kind: detector.kind });
+	if (!reader) return;
 	const known = [...saved.policy.checks, ...draft.added].some((view) => checkKey(view) === key);
 	if (!known) {
-		const inherited: Check = {
-			mode: 'off', on_error: 'open',
-			level: detector.type === 'classifier' ? 'major' : 'minor', notify: false, spotlight: false,
-		};
+		const inherited = reader.built_in;
 		draft.added.push({
 			...NOTHING, check: text, kind: detector.kind, detector: detector.name, inherited, floor: null, effective: inherited,
 		});
 	}
-	draft.checks[key] = { ...NOTHING, mode: 'observe', spotlight: takesSpotlight({ check: text, kind: detector.kind }) ? true : null };
+	draft.checks[key] = { ...NOTHING, mode: 'observe', spotlight: reader.takes_spotlight ? true : null };
 }
 
 /** Take a detector off a text. A line the Default runs is not the profile's to
@@ -342,15 +337,6 @@ export function removeFrom(draft: Draft, view: CheckView): void {
 }
 
 // ── What a line offers ───────────────────────────────────────────────────
-
-/** A tool call is only recorded: nothing stops it. */
-function onlyRecords(view: Pick<CheckView, 'check'>): boolean {
-	return view.check === 'tool_calls';
-}
-
-export function takesSpotlight(view: Pick<CheckView, 'check' | 'kind'>): boolean {
-	return kindOf(view) === 'classifier' && view.check === 'web_pages';
-}
 
 export type LineView = {
 	mode: Mode | Follow;
@@ -373,8 +359,8 @@ export type LineView = {
 	about: string;
 };
 
-function aboutModes(view: CheckView): string {
-	if (onlyRecords(view)) return m.guardrail_tool_call_observed();
+function aboutModes(view: CheckView, canStop: boolean): string {
+	if (!canStop) return m.guardrail_tool_call_observed();
 	const info = Object.hasOwn(CHECK_INFO, view.check) ? CHECK_INFO[view.check] : null;
 	const block = kindOf(view) === 'pii' ? info?.mask : info?.block;
 	return [m.guardrail_observe_records(), block].filter(Boolean).join(' ');
@@ -385,7 +371,8 @@ export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
 	const { floor } = view;
 	const base = baseOf(view);
 	const now = runs(view, cell);
-	const canStop = !onlyRecords(view);
+	const reader = readerOf(saved.policy, view);
+	const canStop = reader?.can_stop ?? false;
 	// Off is offered over a line the Default runs. Any other is taken off the text.
 	const canBeOff = !floor && !cell.locked && (following || now.mode === 'off');
 	const options = <T extends string>(order: readonly T[], names: Record<T, string>, least: T | undefined, inherited: T): Option<T | Follow>[] => [
@@ -393,7 +380,7 @@ export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
 		...order.slice(least === undefined ? 0 : order.indexOf(least)).map((value) => ({ value, label: names[value] })),
 	];
 	const modes = options(MODES, MODE_NAME, floor?.mode, base.mode).filter((o) => (o.value !== 'off' || canBeOff) && (o.value !== 'enforce' || canStop));
-	const onErrors = kindOf(view) === 'pii' || !canStop || now.mode !== 'enforce' ? [] : options(ON_ERRORS, ON_ERROR_NAME, floor?.on_error, base.on_error);
+	const onErrors = !reader?.can_fail || now.mode !== 'enforce' ? [] : options(ON_ERRORS, ON_ERROR_NAME, floor?.on_error, base.on_error);
 	const shown = <T extends string>(own: T | null, value: T): T | Follow => (following && own === null ? FOLLOW : value);
 
 	const weaker: string[] = [];
@@ -419,7 +406,7 @@ export function lineView(saved: Saved, view: CheckView, cell: Cell): LineView {
 		runs: now,
 		held: floor !== null,
 		note: weaker.length > 0 ? weaker.join(' ') : null,
-		about: aboutModes(view),
+		about: aboutModes(view, canStop),
 	};
 }
 

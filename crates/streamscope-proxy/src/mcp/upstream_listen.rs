@@ -41,6 +41,8 @@ use serde_json::Value;
 use streamscope_core::api::sse::SseDecoder;
 use streamscope_core::mcp::header_inputs::UpstreamAuth;
 use tokio_util::codec::Decoder;
+use streamscope_core::config::TenantId;
+use streamscope_core::ids::{McpAccount, UpstreamId, VirtualServerId};
 use uuid::Uuid;
 
 use super::jsonrpc::METHOD_NOT_FOUND;
@@ -127,10 +129,10 @@ pub struct UpstreamListener {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ListenerKey {
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
-    pub virtual_server_id: Uuid,
-    pub upstream_id: Uuid,
+    pub tenant_id: TenantId,
+    pub account: McpAccount,
+    pub virtual_server_id: VirtualServerId,
+    pub upstream_id: UpstreamId,
     /// The route's namespace prefix.
     ///
     /// In the key because the sink re-envelopes `resources/updated` URIs under
@@ -445,7 +447,7 @@ fn count_attempt_end(end: AttemptEnd) {
 
 async fn run_listener(
     shared: Arc<ListenerShared>,
-    upstream_id: Uuid,
+    upstream_id: UpstreamId,
     upstream_url: String,
     transport: ListenTransport,
     filter: modern::SubscriptionFilter,
@@ -819,10 +821,10 @@ mod tests {
 
     fn nil_key() -> ListenerKey {
         ListenerKey {
-            tenant_id: Uuid::nil(),
-            user_id: Uuid::nil(),
-            virtual_server_id: Uuid::nil(),
-            upstream_id: Uuid::nil(),
+            tenant_id: TenantId::from_config(Uuid::nil()),
+            account: McpAccount::new(Uuid::nil()),
+            virtual_server_id: VirtualServerId::new(Uuid::nil()),
+            upstream_id: UpstreamId::new(Uuid::nil()),
             route_prefix: String::new(),
         }
     }
@@ -943,7 +945,7 @@ mod tests {
         *map.listeners.get(&nil_key()).unwrap().shared.acked.lock_or_poisoned() = Some(filter(true, &["r"]));
         assert_eq!(map.acknowledged(&nil_key()), Some(filter(true, &["r"])));
         let mut other = nil_key();
-        other.upstream_id = Uuid::from_u128(1);
+        other.upstream_id = UpstreamId::new(Uuid::from_u128(1));
         assert_eq!(map.acknowledged(&other), None, "no stream for that key");
     }
 

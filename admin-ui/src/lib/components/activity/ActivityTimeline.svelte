@@ -3,7 +3,7 @@
   // start to its end. Dragging across it picks a time range. One bar at a time
   // is in the tab order; the arrow keys move to the others.
   import { scaleTime } from 'd3-scale';
-  import { formatClockTooltip } from '#lib/chartHelpers.js';
+  import { formatClockTooltip, formatTimeTick } from '#lib/chartHelpers.js';
   import { kindOf } from '#lib/activity/kinds.js';
   import { neighbour, type Ev, type Lane } from '#lib/activity/model.js';
   import { SIGNALS } from '#lib/activity/signals.js';
@@ -47,7 +47,6 @@
   });
   const x = $derived(scaleTime(domain, [0, plot]).clamp(true));
   const ticks = $derived(x.ticks(Math.max(2, Math.floor(plot / 110))));
-  const tickText = $derived(x.tickFormat());
   const height = $derived(TOP + lanes.length * LANE);
   const requests = (n: number) => (n === 1 ? m.activity_requests_one() : m.activity_requests_many({ count: formatNumber(n) }));
   const says = (e: Ev) => [formatClockTooltip(new Date(e.t)), e.title, e.what, e.error, e.finding && signalTitle(e.finding)].filter(Boolean).join(' · ');
@@ -111,7 +110,7 @@
   <svg bind:this={surface} {width} {height} role="group" aria-label={m.activity_timeline_label()} onpointerdown={down} class="block cursor-crosshair">
     {#each ticks as t (+t)}
       <line x1={LEFT + x(t)} x2={LEFT + x(t)} y1={TOP - 4} y2={height} stroke="var(--border)" />
-      <text x={LEFT + x(t)} y={11} text-anchor="middle" font-size="10" fill="var(--text-tertiary)">{tickText(t)}</text>
+      <text x={LEFT + x(t)} y={11} text-anchor="middle" font-size="10" fill="var(--text-tertiary)">{formatTimeTick(t)}</text>
     {/each}
     {#each lanes as lane, i (lane.id)}
       {const y = $derived(TOP + i * LANE)}
@@ -131,7 +130,7 @@
             {#if lane.finding}<span class="shrink-0" title={signalTitle(lane.finding)} data-testid="activity-lane-finding"><Icon name={SIGNALS[lane.finding.level].icon} size="xs" tone={SIGNALS[lane.finding.level].tone} /></span>{/if}
             <span class="truncate">{lane.id === focus ? '★ ' : ''}{lane.label}</span>
           </span>
-          <span class="block truncate text-[10px] leading-tight text-(--text-tertiary)">{lane.sub ? `${lane.sub} · ` : ''}{requests(lane.events.length)}</span>
+          <span class="block truncate text-xs leading-tight text-(--text-tertiary)">{lane.sub ? `${lane.sub} · ` : ''}{requests(lane.events.length)}</span>
         </button>
       </foreignObject>
       {#each lane.events as e (e.id)}

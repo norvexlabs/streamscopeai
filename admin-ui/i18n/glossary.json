@@ -1174,6 +1174,13 @@
         "réglages"
       ]
     },
+    "severity": {
+      "use": "la gravité",
+      "refuse": [
+        "sévérité",
+        "sévérités"
+      ]
+    },
     "sign in / sign out": {
       "use": "se connecter / se déconnecter",
       "refuse": [
@@ -1207,6 +1214,15 @@
     "tool": {
       "use": "l’outil",
       "refuse": []
+    },
+    "prompt injection": {
+      "use": "l’injection de prompt; plural: les injections de prompt",
+      "refuse": [
+        "prompt injection",
+        "prompt injections",
+        "injection de prompts",
+        "injections de prompts"
+      ]
     },
     "tool call": {
       "use": "l’appel d’outil; plural: les appels d’outils",
@@ -1252,6 +1268,18 @@
     "create a key (mint)": {
       "use": "créer une clé",
       "refuse": []
+    },
+    "notification channel": {
+      "use": "le canal de notification",
+      "refuse": [
+        "chaîne de notification"
+      ]
+    },
+    "signing secret": {
+      "use": "le secret de signature",
+      "refuse": [
+        "clé secrète de signature"
+      ]
     }
   },
   "same": [
@@ -1326,6 +1354,7 @@
     "pipeline",
     "production",
     "question",
+    "rerank",
     "score",
     "script",
     "scripts",
@@ -1357,6 +1386,16 @@
     "wire"
   ],
   "names": [
+    "OpenID Connect",
+    "Content Safety",
+    "Dynamic Client Registration",
+    "Form post",
+    "form post",
+    "Post-logout redirect URI",
+    "post-logout redirect URI",
+    "realm role",
+    "bring-your-own-token",
+    "prompt caching",
     "Streamable HTTP",
     "Anthropic Messages",
     "Microsoft Entra ID",

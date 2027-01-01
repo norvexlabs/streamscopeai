@@ -6,6 +6,8 @@
 //! from `AUTH_SECRET`. Portal middleware extracts [`PortalUser`] for route handlers.
 
 use crate::db::Global;
+use crate::db::tenant::TenantId;
+use streamscope_core::ids::UserId;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -88,7 +90,7 @@ impl SessionTenant for PortalClaims {
 pub struct PortalUser {
     pub user_id: Uuid,
     pub email: String,
-    pub tenant_id: Uuid,
+    pub tenant_id: TenantId,
     /// `automation_keys.id` (plane=portal) when authenticated via an `ak-` portal key; `None`
     /// for a human session.
     pub key_id: Option<Uuid>,
@@ -165,6 +167,8 @@ pub struct PortalLoginRequest {
 #[derive(Serialize, ToSchema)]
 pub struct PortalLoginResponse {
     pub token: String,
+    /// How long the session lasts, in seconds: the life of its cookie.
+    pub expires_in: i64,
     pub user: PortalUserResponse,
     /// The organization the session is for. Under header auth the gateway
     /// decides it, so the console follows this rather than its own URL.
@@ -240,8 +244,7 @@ pub async fn portal_auth(
                 tracing::warn!(tenant_id = %portal_user.tenant_id, "portal key: hidden pages read failed: {e}");
                 super::db_read_error(&e, "session could not be checked")
             };
-            let tenant = crate::db::tenant::TenantId::from_credential(portal_user.tenant_id);
-            let mut db = crate::db::tenant::TenantConn::acquire(&state.db, tenant).await.map_err(unanswered)?;
+            let mut db = crate::db::tenant::TenantConn::acquire(&state.db, portal_user.tenant_id).await.map_err(unanswered)?;
             super::client_access_profiles::hidden_pages(db.conn(), &portal_user).await.map_err(unanswered)?
         };
         req.extensions_mut().insert(hidden);
@@ -398,7 +401,7 @@ pub async fn portal_auth(
         session_iat: Some(claims.iat),
         cli_login,
         email,
-        tenant_id,
+        tenant_id: TenantId::from_row(tenant_id),
         key_id: None,
         key_workspace_id: None,
     };
@@ -541,7 +544,7 @@ pub async fn authenticate_portal_key(
         cli_login: None,
         user_id: key.service_account_id,
         email: key.email,
-        tenant_id: key.tenant_id.as_uuid(),
+        tenant_id: key.tenant_id,
         key_id: Some(key.key_id),
         key_workspace_id: Some(workspace_id),
     }))
@@ -614,7 +617,7 @@ pub async fn portal_login(
 
     let mut db = crate::db::tenant::TenantConn::acquire(
         &state.db,
-        crate::db::tenant::TenantId::from_row(found_tenant_id),
+        found_tenant_id,
     )
     .await
     .map_err(|e| {
@@ -628,7 +631,7 @@ pub async fn portal_login(
     let tenant_auth_mode: Option<String> = sqlx::query_scalar(
         "SELECT auth_mode FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(found_tenant_id)
+    .bind(found_tenant_id.as_uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -671,12 +674,12 @@ pub async fn portal_login(
     };
     let mut db = crate::db::tenant::TenantConn::acquire_again(
         &state.db,
-        crate::db::tenant::TenantId::from_row(found_tenant_id),
+        found_tenant_id,
     )
     .await?;
 
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
-    let token = generate_portal_jwt(&id, &email, found_tenant_id, signed_in_at)?;
+    let token = generate_portal_jwt(UserId::new(id), &email, found_tenant_id, signed_in_at)?;
 
     if !super::admin_auth::record_login(db.conn(), super::admin_auth::LoginPlane::Portal, id, password_hash.as_deref())
         .await?
@@ -688,6 +691,7 @@ pub async fn portal_login(
 
     Ok(Json(PortalLoginResponse {
         token,
+        expires_in: super::admin_auth::session_seconds(),
         user: PortalUserResponse {
             id,
             email,
@@ -903,7 +907,7 @@ async fn header_me_session(
 
     let tenant_slug = crate::routes::admin_auth::header_auth_tenant_slug(headers);
 
-    let tenant_id: uuid::Uuid = sqlx::query_scalar(
+    let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM tenants WHERE slug = $1 AND is_active = true",
     )
     .bind(&tenant_slug)
@@ -912,13 +916,15 @@ async fn header_me_session(
     .map_err(|e| {
         tracing::error!("portal header-me tenant lookup: {e}");
         super::db_read_error(&e, "the tenant could not be looked up")
-    })?
-    .ok_or_else(|| ApiError::bad_request("unknown or inactive tenant").code(ApiErrorCode::TenantNotFound))?;
+    })?;
+    let tenant_id = found
+        .map(TenantId::from_row)
+        .ok_or_else(|| ApiError::bad_request("unknown or inactive tenant").code(ApiErrorCode::TenantNotFound))?;
 
     // Acquire a tenant-scoped connection to pass RLS.
     let mut db = crate::db::tenant::TenantConn::acquire(
         &state.db,
-        crate::db::tenant::TenantId::from_row(tenant_id),
+        tenant_id,
     )
     .await
     .map_err(|e| {
@@ -933,7 +939,7 @@ async fn header_me_session(
     let groups_claim: Option<String> = sqlx::query_scalar(
         "SELECT oidc_groups_claim FROM tenant_auth_configs WHERE tenant_id = $1",
     )
-    .bind(tenant_id)
+    .bind(tenant_id.as_uuid())
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
@@ -961,10 +967,11 @@ async fn header_me_session(
     .await?;
 
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
-    let token = generate_portal_jwt(&user.id, &user.email, tenant_id, signed_in_at)?;
+    let token = generate_portal_jwt(UserId::new(user.id), &user.email, tenant_id, signed_in_at)?;
 
     Ok(Json(PortalLoginResponse {
         token,
+        expires_in: super::admin_auth::session_seconds(),
         user: PortalUserResponse {
             id: user.id,
             email: user.email,
@@ -982,9 +989,9 @@ async fn header_me_session(
 /// A portal session that began at `signed_in_at`: a time read BEFORE the account
 /// was, so that whatever ends the account's sessions after that read ends this one.
 pub(crate) fn generate_portal_jwt(
-    id: &Uuid,
+    id: UserId,
     email: &str,
-    tenant_id: Uuid,
+    tenant_id: TenantId,
     signed_in_at: chrono::DateTime<Utc>,
 ) -> Result<String, ApiError> {
     let ring =
@@ -1121,7 +1128,7 @@ mod key_life_tests {
         let caller = |key_id: Option<Uuid>| PortalUser {
             user_id: Uuid::nil(),
             email: "u@example.com".into(),
-            tenant_id: Uuid::nil(),
+            tenant_id: TenantId::from_row(Uuid::nil()),
             key_id,
             key_workspace_id: key_id,
             session_iat: None,

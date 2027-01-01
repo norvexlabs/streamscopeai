@@ -70,8 +70,10 @@ pub fn extract_jsonrpc_interface(card: &Value) -> Option<JsonRpcInterface> {
 /// `mount_url` is the full public gateway endpoint
 /// (`<proxy_public_url>/a2a/<slug>`); `allow_streaming` gates the advertised
 /// `streaming` capability on gateway support (upstream value AND gateway
-/// support — never advertise what either side can't deliver).
-pub fn rewrite_card(upstream_card: &Value, mount_url: &str, allow_streaming: bool) -> Value {
+/// support — never advertise what either side can't deliver). `tenant` is the routing
+/// value of the registered card, the only one the gateway takes in a call: an extended
+/// card may give another.
+pub fn rewrite_card(upstream_card: &Value, mount_url: &str, tenant: Option<&str>, allow_streaming: bool) -> Value {
     let Some(upstream) = upstream_card.as_object() else {
         // A non-object "card" can't be rewritten; serve a minimal valid one
         // rather than leaking the upstream value.
@@ -92,14 +94,12 @@ pub fn rewrite_card(upstream_card: &Value, mount_url: &str, allow_streaming: boo
         );
     }
 
-    // Preserve the upstream interface's tenant routing value, if any.
-    let tenant = extract_jsonrpc_interface(upstream_card).and_then(|i| i.tenant);
     let mut iface = json!({
         "url": mount_url,
         "protocolBinding": "JSONRPC",
         "protocolVersion": "1.0",
     });
-    if let Some(t) = &tenant {
+    if let Some(t) = tenant {
         iface["tenant"] = json!(t);
     }
     card.insert("supportedInterfaces".into(), json!([iface]));
@@ -275,14 +275,14 @@ mod tests {
 
     #[test]
     fn rewrite_pins_interface_auth_and_capabilities() {
-        let card = rewrite_card(&upstream_card(), "https://gw.example.com/a2a/recipes", true);
+        let card = rewrite_card(&upstream_card(), "https://gw.example.com/a2a/recipes", Some("bar"), true);
 
         let ifaces = card["supportedInterfaces"].as_array().unwrap();
         assert_eq!(ifaces.len(), 1);
         assert_eq!(ifaces[0]["url"], "https://gw.example.com/a2a/recipes");
         assert_eq!(ifaces[0]["protocolBinding"], "JSONRPC");
         assert_eq!(ifaces[0]["protocolVersion"], "1.0");
-        assert_eq!(ifaces[0]["tenant"], "kitchen");
+        assert_eq!(ifaces[0]["tenant"], "bar", "the registered card's, not its own");
 
         // Gateway auth replaces upstream schemes, on both requirement keys.
         assert!(card["securitySchemes"][GATEWAY_SCHEME_NAME]["httpAuthSecurityScheme"].is_object());
@@ -327,7 +327,7 @@ mod tests {
             "params": {"endpoint": "https://agent.internal-partner.com/a2a"}
         }]);
 
-        let card = rewrite_card(&upstream, "https://gw.example.com/a2a/recipes", true);
+        let card = rewrite_card(&upstream, "https://gw.example.com/a2a/recipes", None, true);
         let served = serde_json::to_string(&card).unwrap();
         assert!(
             !served.contains("agent.internal-partner.com"),
@@ -342,18 +342,18 @@ mod tests {
 
     #[test]
     fn streaming_is_anded_with_gateway_support() {
-        let card = rewrite_card(&upstream_card(), "https://gw/a2a/r", false);
+        let card = rewrite_card(&upstream_card(), "https://gw/a2a/r", None, false);
         assert_eq!(card["capabilities"]["streaming"], false);
 
         let mut upstream = upstream_card();
         upstream["capabilities"]["streaming"] = json!(false);
-        let card = rewrite_card(&upstream, "https://gw/a2a/r", true);
+        let card = rewrite_card(&upstream, "https://gw/a2a/r", None, true);
         assert_eq!(card["capabilities"]["streaming"], false);
     }
 
     #[test]
     fn non_object_card_degrades_to_minimal() {
-        let card = rewrite_card(&json!("garbage"), "https://gw/a2a/x", true);
+        let card = rewrite_card(&json!("garbage"), "https://gw/a2a/x", None, true);
         assert_eq!(card["supportedInterfaces"][0]["url"], "https://gw/a2a/x");
         assert_eq!(card["capabilities"]["pushNotifications"], false);
     }

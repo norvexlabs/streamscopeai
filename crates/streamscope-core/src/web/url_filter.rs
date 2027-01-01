@@ -59,7 +59,7 @@ pub struct FilterContext {
     /// `"search"` or `"fetch"` — context about what triggered the URL check.
     pub operation: &'static str,
     /// Tenant id; useful for external HTTP filters that need to scope.
-    pub tenant_id: Option<uuid::Uuid>,
+    pub tenant_id: Option<crate::config::TenantId>,
     /// User id; same.
     pub user_id: Option<uuid::Uuid>,
 }

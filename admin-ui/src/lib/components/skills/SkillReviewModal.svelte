@@ -6,11 +6,12 @@
   import { untrack } from 'svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
+  import { ask } from '#lib/ask.svelte.js';
   import { formatBytes, formatDate } from '#lib/formatters.js';
   import { SKILL_FACTS, comparedWith, isSingleFile, orderedFacts, sourceLabel, versionLabel } from '#lib/skills.js';
   import { toast } from '#lib/toast.svelte.js';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
@@ -39,13 +40,12 @@
   let skill = $state(untrack(() => given));
   let versionId = $state(untrack(() => version ?? given.versions[0]?.id ?? ''));
   let review = $state<Review | null>(null);
-  let loadError = $state('');
+  let failure = $state<{ title: string; error: string } | null>(null);
   let path = $state('');
   let file = $state<FileText | null>(null);
   let fileError = $state('');
 
   let approving = $state(false);
-  let blocking = $state(false);
   let actionError = $state('');
 
   const facts = $derived(orderedFacts(review?.files.flatMap((f) => f.facts) ?? []));
@@ -70,13 +70,13 @@
     review = null;
     file = null;
     path = '';
-    loadError = '';
+    failure = null;
     const wanted = skill.versions.find((v) => v.id === id);
     if (wanted && !wanted.fetched) {
       const { data, error } = await adminApi.POST('/api/v1/admin/skill-versions/{id}/actions/fetch', { params: { path: { id } } });
       if (read !== reads) return;
       if (error || !data) {
-        loadError = extractError(error, m.skills_fetch_failed());
+        failure = { title: m.skills_fetch_failed(), error: extractError(error) };
         return;
       }
       skill = { ...skill, versions: skill.versions.map((v) => (v.id === id ? data : v)) };
@@ -87,7 +87,7 @@
     });
     if (read !== reads) return;
     if (error || !data) {
-      loadError = extractError(error, m.skills_skill_load_failed());
+      failure = { title: m.skills_skill_load_failed(), error: extractError(error) };
       return;
     }
     review = data;
@@ -109,7 +109,7 @@
     });
     // Every version has a SKILL.md: a late one must not stand under another.
     if (path !== next || versionId !== id) return;
-    if (error || !data) fileError = extractError(error, m.skills_file_load_failed());
+    if (error || !data) fileError = extractError(error);
     else file = data;
   }
 
@@ -131,7 +131,7 @@
   }
 
   async function block() {
-    blocking = false;
+    if (!(await ask({ title: m.skills_block_title(), message: m.skills_block_body({ name: skill.name }), confirmLabel: m.common_block(), destructive: true }))) return;
     const { error } = await adminApi.POST('/api/v1/admin/skill-blocks', { body: { name: skill.name, reason: '' } });
     if (error) {
       toast.error(m.skills_skill_block_failed(), { body: extractError(error), code: extractErrorCode(error) ?? undefined });
@@ -147,7 +147,7 @@
   <div class="flex items-end justify-between gap-4 flex-wrap">
     <div class="flex items-center gap-4">
       {#if onremove}<button type="button" onclick={onremove} class="text-sm text-(--error-text) hover:underline">{m.skills_remove_from_library()}</button>{/if}
-      <button type="button" onclick={() => (blocking = true)} class="text-sm text-(--error-text) hover:underline">{m.skills_block_everywhere()}</button>
+      <button type="button" onclick={() => void block()} class="text-sm text-(--error-text) hover:underline">{m.skills_block_everywhere()}</button>
     </div>
     <ApproveControls
       installedIn={skill.approved_in.filter((a) => a.installed).map((a) => a.profile_id)}
@@ -187,11 +187,12 @@
       <p class="text-xs text-(--text-secondary)">{m.skills_approved_in_sentence({ names: skill.approved_in.map((a) => a.profile_name).join(', ') })}</p>
     {/if}
     <FormError severity="warning" message={skill.warning} />
-    <FormError message={loadError} />
 
-    {#if !loadError && !review}
+    {#if failure}
+      <ReadFailure {...failure} onretry={() => void load(versionId)} />
+    {:else if !review}
       <Skeleton variant="card" />
-    {:else if review}
+    {:else}
       <div>
         <h4 class="text-sm font-medium text-(--text-primary)">{m.skills_look()}</h4>
         {#if facts.length === 0}
@@ -230,7 +231,7 @@
         </ul>
         <div class="overflow-auto p-3">
           {#if fileError}
-            <FormError message={fileError} />
+            <ReadFailure title={m.skills_file_load_failed()} error={fileError} onretry={() => void open(path)} />
           {:else if !file}
             <Skeleton variant="row" />
           {:else if file.text === null || file.text === undefined}
@@ -245,13 +246,3 @@
     <FormError message={actionError} />
   </div>
 </Modal>
-
-<ConfirmDialog
-  open={blocking}
-  title={m.skills_block_title()}
-  message={m.skills_block_body({ name: skill.name })}
-  confirmLabel={m.common_block()}
-  destructive
-  onconfirm={block}
-  oncancel={() => (blocking = false)}
-/>

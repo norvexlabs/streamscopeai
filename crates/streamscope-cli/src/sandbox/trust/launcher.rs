@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{after_run, at_launch, Found, OwnTrust, Reads, Roots, Run, Trust};
+use super::{after_run, at_launch, local_mcp, Found, FoundServer, OwnTrust, Reads, Roots, Run, Trust};
 use crate::sandbox::{profiles, protect, LaunchSpec, Tier};
 
 /// What a run is held against, read once before it starts.
@@ -64,6 +64,26 @@ impl Here {
     /// a launcher adds any. `account`: the Windows sandbox account's home,
     /// read beside the developer's own, and its environment.
     pub fn check(spec: &LaunchSpec, args: &[String], tier: Tier, account: Option<(PathBuf, Vec<(String, String)>)>) -> Result<Option<Here>> {
+        let Some(mut here) = Here::of(spec, args, tier, account)? else { return Ok(None) };
+        let check = here.with(|run| at_launch(run, &here.rules.trust, here.rules.own.as_ref()));
+        if let Some(text) = check.text(&spec.command) {
+            eprintln!("{text}");
+        }
+        if check.refuses() {
+            return Err(Refused.into());
+        }
+        here.before = check.found;
+        Ok(Some(here))
+    }
+
+    /// The MCP servers `spec`'s clients have here that are not the gateway's,
+    /// read from the developer's own home and project.
+    pub fn own_servers(spec: &LaunchSpec) -> Result<Vec<FoundServer>> {
+        let here = Here::of(spec, &spec.args, Tier::Native, None)?;
+        Ok(here.map(|h| h.with(|run| local_mcp::servers(run, &local_mcp::configs(run)))).unwrap_or_default())
+    }
+
+    fn of(spec: &LaunchSpec, args: &[String], tier: Tier, account: Option<(PathBuf, Vec<(String, String)>)>) -> Result<Option<Here>> {
         let Some(mut rules) = spec.rules.clone() else { return Ok(None) };
         let sandboxed = tier == Tier::Native;
         let home = crate::state::home_dir().context("find the home folder")?;
@@ -72,7 +92,7 @@ impl Here {
             rules.own = None;
         }
         let (homes, account) = account.unzip();
-        let mut here = Here {
+        Ok(Some(Here {
             account,
             rules,
             roots: Roots {
@@ -88,16 +108,7 @@ impl Here {
             args: args.to_vec(),
             env: spec.env.clone(),
             before: Found::default(),
-        };
-        let check = here.with(|run| at_launch(run, &here.rules.trust, here.rules.own.as_ref()));
-        if let Some(text) = check.text(&spec.command) {
-            eprintln!("{text}");
-        }
-        if check.refuses() {
-            return Err(Refused.into());
-        }
-        here.before = check.found;
-        Ok(Some(here))
+        }))
     }
 
     /// Say what is new or changed once the client has ended.

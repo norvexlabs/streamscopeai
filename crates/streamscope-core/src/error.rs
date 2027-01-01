@@ -549,7 +549,7 @@ impl AppError {
         match streamscope_mcp_auth::ssrf::refusal(e) {
             Some(streamscope_mcp_auth::ssrf::Refusal::Address) => {
                 return AppError::EgressRefused(
-                    "the provider's address is not on the platform's llm egress list".to_string(),
+                    "the provider's address is private, and the platform does not allow it (Settings → Egress → LLM providers)".to_string(),
                 );
             }
             Some(streamscope_mcp_auth::ssrf::Refusal::Downgrade) => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CATALOG_CAPABILITIES, catalogPatch, type CatalogForm } from './catalog-patch';
+import { CATALOG_CAPABILITIES, catalogForm, catalogPatch, newCatalogEntry } from './catalog-patch';
 import type { components } from './generated/api-types';
 
 type CatalogEntry = components['schemas']['CatalogEntry'];
@@ -18,17 +18,10 @@ const entry = {
   ...caps(null),
   supports_vision: true,
   supports_reasoning: false,
+  rates: { currency: 'EUR', units: { input_token: 3, output_token: 15 } },
 } as unknown as CatalogEntry;
 
-/** The form exactly as `openEditCatalog` fills it from `entry`. */
-const untouched = (): CatalogForm => ({
-  model_type: 'text',
-  context_window: 8192,
-  max_output_tokens: undefined,
-  output_vector_size: undefined,
-  ...(caps(false) as Record<(typeof CATALOG_CAPABILITIES)[number], boolean>),
-  supports_vision: true,
-});
+const untouched = () => catalogForm(entry);
 
 describe('catalogPatch', () => {
   it('sends nothing for a form nobody changed', () => {
@@ -58,5 +51,28 @@ describe('catalogPatch', () => {
   it('never clears the model type', () => {
     expect(catalogPatch(entry, { ...untouched(), model_type: '' })).toEqual({});
     expect(catalogPatch(entry, { ...untouched(), model_type: 'embedding' })).toEqual({ model_type: 'embedding' });
+  });
+
+  it('leaves the prices out when none changed, and sends the whole list when one did', () => {
+    expect(catalogPatch(entry, untouched())).not.toHaveProperty('rates');
+    const form = untouched();
+    form.rates.units.input_token = 4;
+    const body = catalogPatch(entry, form);
+    expect(Object.keys(body)).toEqual(['rates']);
+    expect(body.rates).toMatchObject({ currency: 'EUR', units: { input_token: 4, output_token: 15 } });
+  });
+
+  it('sends nothing for an entry that has no type and no price', () => {
+    const bare = { ...entry, model_type: null, rates: { units: {} } } as unknown as CatalogEntry;
+    expect(catalogForm(bare).model_type).toBe('');
+    expect(catalogPatch(bare, catalogForm(bare))).toEqual({});
+  });
+});
+
+describe('newCatalogEntry', () => {
+  it('states only what was filled in', () => {
+    const body = newCatalogEntry({ ...catalogForm(null), context_window: 8192, supports_vision: true });
+    expect(body).toMatchObject({ context_window: 8192, supports_vision: true, rates: { units: {} } });
+    expect(Object.keys(body).sort()).toEqual(['context_window', 'rates', 'supports_vision']);
   });
 });

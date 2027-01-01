@@ -123,7 +123,7 @@
     {const chainArr = $derived(Array.isArray(row.filter_chain) ? row.filter_chain : [])}
     {#if chainArr.length > 0}
       <div class="flex flex-wrap items-center gap-2 text-[11px]">
-        <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
+        <span class="text-xs font-semibold text-(--text-secondary)">
           {m.browse_detail_url_filter_chain()}
         </span>
         {#each chainArr as id}
@@ -137,7 +137,7 @@
 
   <!-- ─── Call detail (canonical event component) ──────────────────── -->
   <div class="pt-3 border-t border-(--border)">
-    <p class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">
+    <p class="text-xs font-semibold text-(--text-secondary) mb-2">
       {m.browse_detail_call()}
     </p>
     {@render found?.()}

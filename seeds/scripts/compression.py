@@ -3,7 +3,6 @@
 # phase = "request"
 # scope = "global"
 # priority = 900
-# enabled = false
 # app_filter = "!streamscope-agent"
 
 BEFORE = '''Your task is to internally create a detailed summary of the conversation so far, then execute the user's request below.

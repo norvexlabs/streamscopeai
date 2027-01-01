@@ -7,9 +7,9 @@
    * `/fwd/{key}/…` mount. The workspace allowlist gates which providers and
    * MCP servers the key reaches; there is no per-protocol or per-provider key.
    */
-  import { onMount } from 'svelte';
-  import { onRefresh } from '#lib/hooks.svelte.js';
-  import type { PortalMe, PortalKey, PortalStats } from '#lib/api-types.js';
+  import { onMount, untrack } from 'svelte';
+  import { onRefresh, usePagination } from '#lib/hooks.svelte.js';
+  import type { PortalKey, PortalStats } from '#lib/api-types.js';
   import { portalApi } from '#lib/portal-client.js';
   import { extractError } from '#lib/api-helpers.js';
   import { portalScope } from '#lib/scope.svelte.js';
@@ -17,8 +17,16 @@
   import AccessNote from '#lib/components/portal/AccessNote.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import RichText from '#lib/components/RichText.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import { ask } from '#lib/ask.svelte.js';
+  import ListCard from '#lib/components/ListCard.svelte';
+  import ListRow from '#lib/components/ListRow.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import KeyStatusChip from '#lib/components/KeyStatusChip.svelte';
+  import TagBadge from '#lib/components/TagBadge.svelte';
+  import RowMenu from '#lib/components/menu/RowMenu.svelte';
+  import DataTable, { type DataColumn } from '#lib/components/dashboard/DataTable.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
   import CreateKeyForm from '#lib/components/CreateKeyForm.svelte';
   import ByokBadge from '#lib/components/ByokBadge.svelte';
   import { budgetSummary, spendVsCap } from '#lib/keyBudget.js';
@@ -33,21 +41,23 @@
 
   let { params }: PageProps = $props();
 
-  let me = $state<PortalMe | null>(null);
   let keys = $state<PortalKey[]>([]);
   let loading = $state(true);
+  /** Why the keys could not be read; empty while there are keys to show. */
+  let keysError = $state('');
   let showCreate = $state(false);
-  const workspaces = $derived(me?.workspaces ?? []);
+  const workspaces = $derived(portalScope.workspaces);
   // Where a key can be made: elsewhere `ssai` obtains them, and none is offered.
   const keyWorkspaces = $derived(workspaces.filter((w) => w.personal_keys));
   // BYOK pass-through downstreams a vk- key can bind to, scoped to the SELECTED
   // workspace (the binding is validated against it, so the caller's whole union
   // would offer providers that then 400).
   async function loadByokProviders(workspaceId: string): Promise<{ id: string; name: string }[]> {
-    const { data } = await portalApi.GET('/api/v1/portal/auth/me', {
+    const { data, error: err } = await portalApi.GET('/api/v1/portal/auth/me', {
       params: { query: { workspace_id: workspaceId } },
     });
-    return (data?.downstream_providers ?? [])
+    if (err) throw new Error(extractError(err));
+    return data.downstream_providers
       .filter((p) => p.byok)
       .map((p) => ({ id: p.id, name: p.name }));
   }
@@ -60,33 +70,24 @@
   const keysMadeHere = $derived(
     activeWsId ? workspaces.find((w) => w.id === activeWsId)?.personal_keys !== false : keyWorkspaces.length > 0 || workspaces.length === 0,
   );
-  const visibleKeys = $derived(
-    activeWsId ? keys.filter((k) => k.workspace_id === activeWsId) : keys
-  );
+  const pager = usePagination();
 
   // Only the latest load writes: a refresh never lands under a newer one.
   let loadGen = 0;
 
-  /** A `reload` (a refresh) keeps the page shown until the new data lands,
-   *  and a part that fails to re-read keeps what it showed (`keep`): an
-   *  auto-refresh tick never blanks it. */
+  /** A `reload` (a refresh) keeps the page shown until the new keys land, and
+   *  keeps it when the read fails (`keep`): an auto-refresh tick never blanks it. */
   async function loadData(reload = false, keep = reload) {
     const gen = ++loadGen;
     if (!reload) loading = true;
-    try {
-      const [meRes, keysRes] = await Promise.all([
-        portalApi.GET('/api/v1/portal/auth/me'),
-        portalApi.GET('/api/v1/portal/keys'),
-      ]);
-      if (gen !== loadGen) return;
-      if (meRes.data) me = meRes.data;
-      if (keysRes.data || !keep) keys = keysRes.data?.items ?? [];
-      if (keysRes.error) toast.error(extractError(keysRes.error));
-    } catch (e) {
-      if (gen === loadGen) toast.error(extractError(e));
-    } finally {
-      if (gen === loadGen) loading = false;
-    }
+    const { data, error: err } = await portalApi.GET('/api/v1/portal/keys', {
+      params: { query: { workspace_id: activeWsId ?? undefined, limit: pager.limit, offset: pager.offset } },
+    });
+    if (gen !== loadGen) return;
+    if (data || !keep) keys = pager.absorbTotal(data);
+    keysError = err && keys.length === 0 ? extractError(err) : '';
+    if (err && keys.length > 0) toast.error(m.portal_team_err_keys(), { body: extractError(err) });
+    loading = false;
   }
 
   // Each live key's traffic over the picked period: the caller's own rows
@@ -102,8 +103,7 @@
     { value: 'last_7_days', label: m.portal_keys_usage_7d() },
     { value: 'last_30_days', label: m.portal_keys_usage_30d() },
   ]);
-  const visibleIds = $derived(new Set(visibleKeys.map((k) => k.id)));
-  const visibleUsage = $derived((usage ?? []).filter((u) => visibleIds.has(u.key_id)));
+  const visibleUsage = $derived((usage ?? []).filter((u) => !activeWsId || u.workspace_id === activeWsId));
 
   /** A `reload` keeps the rows shown until the new ones land, and a failed
    *  one keeps them too, saying so in a toast; a period change shows the
@@ -129,9 +129,16 @@
     usageLoading = false;
   }
 
-  onMount(() => {
-    void loadData();
-    void loadUsage();
+  onMount(() => void loadUsage());
+  // The first read, and one for each workspace chosen in the header after it.
+  let readFor: string | null | undefined;
+  $effect(() => {
+    const workspace = activeWsId;
+    // Until the layout has set the memberships, the workspace is not known yet.
+    if (!portalScope.membershipsLoaded || workspace === readFor) return;
+    readFor = workspace;
+    pager.reset();
+    untrack(() => void loadData());
   });
   // Every refresh re-reads in place (`loadData(true)`) — not while the page's
   // own load is under way, which it would supersede.
@@ -169,230 +176,189 @@
     return { id: data.id, key: data.key, name: data.name ?? null, proxy_base_url: data.proxy_base_url };
   }
 
-  let revokeKeyId = $state<string | null>(null);
-
-  async function confirmRevokeKey() {
-    const keyId = revokeKeyId;
-    revokeKeyId = null;
-    if (!keyId) return;
-    try {
-      const { error: err } = await portalApi.POST('/api/v1/portal/keys/{id}/actions/revoke', {
-        params: { path: { id: keyId } },
-      });
-      if (err) {
-        toast.error(extractError(err, m.portal_keys_err_revoke()));
-      } else {
-        toast.success(m.portal_keys_toast_revoked());
-        await refreshKeys();
-      }
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : m.portal_keys_err_revoke_retry());
+  async function revokeKey(key: PortalKey) {
+    if (!(await ask({
+      title: m.portal_keys_confirm_revoke_title(),
+      message: m.portal_keys_confirm_revoke_named({ name: keyName(key) }),
+      confirmLabel: m.portal_keys_revoke(),
+      destructive: true,
+    }))) return;
+    const { error: err } = await portalApi.POST('/api/v1/portal/keys/{id}/actions/revoke', {
+      params: { path: { id: key.id } },
+    });
+    if (err) {
+      toast.error(m.portal_keys_err_revoke(), { body: extractError(err) });
+      return;
     }
+    toast.success(m.portal_keys_toast_revoked());
+    await refreshKeys();
   }
 
-  function keyStatus(key: PortalKey): { label: string; color: string } {
-    if (key.revoked_at) return { label: m.portal_keys_status_revoked(), color: 'text-(--error) bg-(--error-bg)' };
-    if (key.expires_at && new Date(key.expires_at) < new Date()) return { label: m.portal_keys_status_expired(), color: 'text-(--error) bg-(--error-bg)' };
-    if (key.expires_at) {
-      const daysLeft = Math.ceil((new Date(key.expires_at).getTime() - Date.now()) / 86400000);
-      if (daysLeft <= 7) return { label: m.portal_keys_status_days_left({ days: daysLeft }), color: 'text-(--warning) bg-(--warning-bg)' };
-    }
-    return { label: m.portal_keys_status_active(), color: 'text-(--success) bg-(--success-bg)' };
-  }
+  const keyName = (key: PortalKey): string => key.name || `${key.key_prefix}…`;
+
+  const usageColumns = $derived<DataColumn[]>([
+    { key: 'key', label: m.portal_keys_usage_col_key() },
+    { key: 'workspace', label: m.portal_keys_col_workspace() },
+    { key: 'requests', label: m.portal_keys_usage_col_requests(), numeric: true },
+    { key: 'tokens', label: m.portal_keys_usage_col_tokens(), numeric: true },
+    { key: 'spend', label: m.portal_keys_usage_col_spend(), numeric: true },
+    { key: 'last_used', label: m.portal_keys_usage_col_last_used(), numeric: true },
+  ]);
+
 </script>
 
 <Page title={m.portal_keys_title()}>
   {#snippet description()}
     <RichText text={m.portal_keys_desc()} />
   {/snippet}
-<div>
 
-{#if loading}
-  <div class="flex items-center justify-center py-20">
-    <div class="w-6 h-6 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
+{#if activeWsName}
+  <p class="text-xs text-(--text-secondary)">
+    {m.portal_keys_showing()} <span class="font-medium text-(--text-primary)">{activeWsName}</span>{#if workspaces.length > 1}{' '}{m.portal_keys_showing_switch()}{/if}
+  </p>
+{/if}
+
+<section class="space-y-3">
+  <div class="flex items-center justify-between gap-3">
+    <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_keys()}</h2>
+    {#if keysMadeHere}
+      <button type="button" onclick={() => (showCreate = true)} disabled={workspaces.length === 0} class="btn-primary">
+        {m.portal_keys_create_button()}
+      </button>
+    {/if}
   </div>
-{:else if me}
-  {#if activeWsName}
-    <p class="text-xs text-(--text-secondary) mb-3">
-      {m.portal_keys_showing()} <span class="text-(--text-primary) font-medium">{activeWsName}</span>{#if workspaces.length > 1} {m.portal_keys_showing_switch()}{/if}
-    </p>
-  {/if}
-
-  <!-- My Keys -->
-  <div class="card mb-6">
-    <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
-      <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_keys()}</h2>
-      {#if keysMadeHere}
-        <button
-          onclick={() => showCreate = true}
-          disabled={workspaces.length === 0}
-          class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
-        >
-          {m.portal_keys_create_button()}
-        </button>
-      {/if}
-    </div>
-    {#if !keysMadeHere}
-      <p class="px-6 py-4 text-sm text-(--text-secondary) border-b border-(--border)" data-testid="no-personal-keys">
+  {#if !keysMadeHere}
+    <div class="card space-y-2 px-4 py-3">
+      <p class="text-sm text-(--text-secondary)" data-testid="no-personal-keys">
         {m.portal_keys_not_made_here()}
         <a href={pthref(params.slug, '/portal/quickstart')} class="text-(--accent) hover:underline">{m.portal_keys_set_up_ssai()}</a>
       </p>
-      <div class="px-6 py-3 border-b border-(--border)"><AccessNote text={m.portal_note_keys()} kind="automation_key" workspaceId={activeWsId} /></div>
-    {/if}
-
-    {#if visibleKeys.length > 0}
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="border-b border-(--border) bg-(--bg-primary)/30">
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_name()}</th>
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_workspace()}</th>
-            <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_prefix()}</th>
-            <th class="px-6 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_type()}</th>
-            <th class="px-6 py-2.5 text-center text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_status()}</th>
-            <th class="px-6 py-2.5 text-right text-xs text-(--text-secondary) uppercase tracking-wider">{m.portal_keys_col_actions()}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each visibleKeys as key (key.id)}
-            {const status = $derived(keyStatus(key))}
-            <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
-              <td class="px-6 py-3 text-(--text-primary)">
-                {key.name || '--'}
-                <!-- Read-only: members see their own cap but can't set it. -->
-                {#if budgetSummary(key.daily_budget, key.monthly_budget)}
-                  <span class="flex items-center gap-1 mt-0.5 text-[10px] text-(--text-secondary)">
-                    <Icon name="cost" size="sm" tone={key.budget_mode === 'alert_only' ? 'warning' : 'neutral'} />
-                    <span class="tabular-nums">{budgetSummary(key.daily_budget, key.monthly_budget)}</span>
-                    {#if key.budget_mode === 'alert_only'}<span class="text-(--warning)">{m.portal_keys_alert_only()}</span>{/if}
-                  </span>
-                  {#if spendVsCap(key.daily_budget, key.daily_spent) || spendVsCap(key.monthly_budget, key.monthly_spent)}
-                    <span class="block mt-0.5 text-[10px] text-(--text-secondary) tabular-nums">
-                      {#if spendVsCap(key.daily_budget, key.daily_spent)}{m.portal_keys_spend_day()} {spendVsCap(key.daily_budget, key.daily_spent)}{/if}
-                      {#if spendVsCap(key.monthly_budget, key.monthly_spent)}{#if spendVsCap(key.daily_budget, key.daily_spent)}{' · '}{/if}{m.portal_keys_spend_month()} {spendVsCap(key.monthly_budget, key.monthly_spent)}{/if}
-                    </span>
-                  {/if}
-                {/if}
-              </td>
-              <td class="px-6 py-3">
-                <span class="inline-flex items-center gap-1.5 text-(--text-secondary)">
-                  <Icon name="building" size="sm" tone="neutral" />
-                  <span>{key.workspace_name}</span>
-                </span>
-              </td>
-              <td class="px-6 py-3 font-mono text-(--text-secondary)">{key.key_prefix}…</td>
-              <td class="px-6 py-3 text-center">
-                {#if key.forward_auth}
-                  <ByokBadge testid="byok-badge" />
-                {:else}
-                  <span class="px-2 py-0.5 text-[10px] font-medium rounded-full bg-(--accent)/10 text-(--accent) border border-(--accent)">{m.portal_keys_type_standard()}</span>
-                {/if}
-              </td>
-              <td class="px-6 py-3 text-center">
-                <span class="px-2 py-0.5 text-[10px] font-medium rounded-full {status.color}">{status.label}</span>
-              </td>
-              <td class="px-6 py-3 text-right">
-                {#if !key.revoked_at}
-                  <button onclick={() => revokeKeyId = key.id} class="text-xs text-(--error) hover:underline">{m.portal_keys_revoke()}</button>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {:else if keysMadeHere}
-      <div class="px-6 py-8 text-center text-sm text-(--text-secondary)">
-        {m.portal_keys_empty({ ws: activeWsName ?? m.portal_keys_this_workspace() })}
-      </div>
-    {/if}
-  </div>
-
-  <!-- Usage by key, over the picked period -->
-  <div class="mb-6" data-testid="key-usage">
-    <Panel
-      title={m.portal_keys_usage_title()}
-      flush
-      loading={usageLoading}
-      error={usageError}
-      empty={!usageLoading && visibleUsage.length === 0}
-      emptyMessage={m.portal_keys_usage_empty()}>
-      {#snippet headerExtra()}
-        <SegmentedControl
-          options={periodOptions}
-          bind:value={period}
-          label={m.portal_keys_usage_period()}
-          size="xs"
-          onchange={() => void loadUsage()} />
-      {/snippet}
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="text-[10px] uppercase tracking-wider text-(--text-secondary) border-b border-(--border)">
-            <th class="text-left font-medium px-5 py-2">{m.portal_keys_usage_col_key()}</th>
-            <th class="text-left font-medium px-5 py-2">{m.portal_keys_col_workspace()}</th>
-            <th class="text-right font-medium px-5 py-2">{m.portal_keys_usage_col_requests()}</th>
-            <th class="text-right font-medium px-5 py-2">{m.portal_keys_usage_col_tokens()}</th>
-            <th class="text-right font-medium px-5 py-2">{m.portal_keys_usage_col_spend()}</th>
-            <th class="text-right font-medium px-5 py-2">{m.portal_keys_usage_col_last_used()}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each visibleUsage as k (k.key_id)}
-            <tr class="border-b border-(--border) last:border-0" data-testid="key-usage-row" data-key-id={k.key_id}>
-              <td class="px-5 py-2 text-(--text-primary)">{formatKeyLabel(k.name, k.prefix)}</td>
-              <td class="px-5 py-2 text-(--text-secondary)">{k.workspace}</td>
-              <td class="px-5 py-2 text-right tabular-nums" data-testid="key-usage-requests">{formatCount(k.requests)}</td>
-              <td class="px-5 py-2 text-right font-mono">{formatTokens(k.tokens)}</td>
-              <td class="px-5 py-2 text-right font-mono">{formatSpend(k.spend)}</td>
-              <td class="px-5 py-2 text-right text-(--text-secondary)">{k.last_used ? formatTimeAgo(k.last_used) : '--'}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </Panel>
-  </div>
-
-  <!-- My Workspaces -->
-  <div class="card">
-    <div class="px-6 py-4 border-b border-(--border)">
-      <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_workspaces()}</h2>
+      <AccessNote text={m.portal_note_keys()} kind="automation_key" workspaceId={activeWsId} />
     </div>
-    {#if workspaces.length > 0}
-      <div class="divide-y divide-(--border)">
-        {#each workspaces as ws (ws.id)}
-          <div class="px-6 py-3 flex items-center justify-between">
-            <span class="inline-flex items-center gap-2 text-sm text-(--text-primary)">
-              <Icon name="building" size="sm" tone="neutral" />
-              {ws.name}
+  {/if}
+
+  {#if keysMadeHere || loading || keysError || keys.length > 0}
+    <ListCard
+      {loading}
+      error={keysError}
+      errorTitle={m.portal_team_err_keys()}
+      onretry={() => void loadData()}
+      empty={keys.length === 0}
+      emptyTitle={m.portal_keys_empty({ ws: activeWsName ?? m.portal_keys_this_workspace() })}
+      label={m.portal_keys_my_keys()}
+    >
+      {#each keys as key (key.id)}
+        {const budget = $derived(budgetSummary(key.daily_budget, key.monthly_budget))}
+        {const day = $derived(spendVsCap(key.daily_budget, key.daily_spent))}
+        {const month = $derived(spendVsCap(key.monthly_budget, key.monthly_spent))}
+        <ListRow
+          testid="portal-key"
+          name={keyName(key)}
+          code={key.name ? `${key.key_prefix}…` : undefined}
+          off={key.status === 'revoked' || key.status === 'expired'}
+        >
+          {#snippet badges()}
+            {#if key.forward_auth}
+              <ByokBadge testid="byok-badge" />
+            {:else}
+              <TagBadge color="blue">{m.portal_keys_type_standard()}</TagBadge>
+            {/if}
+            <KeyStatusChip status={key.status} />
+            <span class="inline-flex min-w-0 items-center gap-1 text-xs text-(--text-secondary)" title={m.portal_keys_col_workspace()}>
+              <Icon name="building" size="xs" tone="neutral" />
+              <span class="truncate">{key.workspace_name}</span>
             </span>
-            <span class="px-2 py-0.5 text-[10px] font-medium rounded-full {ws.role === 'manager' ? 'text-(--warning) bg-(--warning-bg)' : 'text-(--text-secondary) bg-(--bg-primary) border border-(--border)'}">{ws.role === 'manager' ? m.portal_keys_role_manager() : m.portal_keys_role_member()}</span>
-          </div>
-        {/each}
-      </div>
+          {/snippet}
+          {#snippet figures()}
+            <!-- Read-only: a member sees the cap of their key and cannot set it. -->
+            {#if budget}
+              <span class="text-right">
+                {budget}{#if key.budget_mode === 'alert_only'}{' '}<span class="text-(--warning-text)">{m.portal_keys_alert_only()}</span>{/if}
+                {#if day || month}
+                  <span class="block text-(--text-tertiary)">
+                    {#if day}{m.portal_keys_spend_day()} {day}{/if}{#if day && month}{' · '}{/if}{#if month}{m.portal_keys_spend_month()} {month}{/if}
+                  </span>
+                {/if}
+              </span>
+            {/if}
+          {/snippet}
+          {#snippet actions()}
+            {#if !key.revoked_at}
+              <RowMenu name={keyName(key)} actions={[{ label: m.portal_keys_revoke(), run: () => void revokeKey(key), danger: true }]} />
+            {/if}
+          {/snippet}
+        </ListRow>
+      {/each}
+    </ListCard>
+    {#if keys.length > 0}<Pagination state={pager} itemsShown={keys.length} onchange={() => loadData(true)} />{/if}
+  {/if}
+</section>
+
+<!-- Usage by key, over the picked period -->
+<div data-testid="key-usage">
+  <Panel
+    title={m.portal_keys_usage_title()}
+    flush
+    loading={usageLoading}
+    empty={!usageLoading && !usageError && visibleUsage.length === 0}
+    emptyMessage={m.portal_keys_usage_empty()}>
+    {#snippet headerExtra()}
+      <SegmentedControl
+        options={periodOptions}
+        bind:value={period}
+        label={m.portal_keys_usage_period()}
+        size="xs"
+        onchange={() => void loadUsage()} />
+    {/snippet}
+    {#if usageError}
+      <div class="p-4"><ReadFailure title={m.portal_keys_usage_err()} error={usageError} onretry={() => void loadUsage()} /></div>
     {:else}
-      <div class="px-6 py-6 text-center text-sm text-(--text-secondary)">
-        {m.portal_keys_no_workspaces()}
-      </div>
+      <DataTable columns={usageColumns} items={visibleUsage} getKey={(k) => k.key_id}>
+        {#snippet cell(k, column)}
+          {#if column === 'key'}
+            <span data-testid="key-usage-row" data-key-id={k.key_id}>{formatKeyLabel(k.name, k.prefix)}</span>
+          {:else if column === 'workspace'}
+            {k.workspace}
+          {:else if column === 'requests'}
+            <span data-testid="key-usage-requests">{formatCount(k.requests)}</span>
+          {:else if column === 'tokens'}
+            {formatTokens(k.tokens)}
+          {:else if column === 'spend'}
+            {formatSpend(k.spend)}
+          {:else}
+            {k.last_used ? formatTimeAgo(k.last_used) : '--'}
+          {/if}
+        {/snippet}
+      </DataTable>
     {/if}
-  </div>
-
-  <Modal open={showCreate} title={m.portal_keys_modal_create()} onclose={() => showCreate = false} maxWidth="max-w-lg">
-    <CreateKeyForm
-      workspaces={keyWorkspaces}
-      {loadByokProviders}
-      defaultWorkspaceId={activeWsId ?? undefined}
-      onSubmit={handleCreateKeySubmit}
-      onDone={() => showCreate = false}
-    />
-  </Modal>
-
-  <ConfirmDialog
-    open={revokeKeyId !== null}
-    title={m.portal_keys_confirm_revoke_title()}
-    message={m.portal_keys_confirm_revoke_body()}
-    confirmLabel={m.portal_keys_revoke()}
-    destructive
-    onconfirm={confirmRevokeKey}
-    oncancel={() => revokeKeyId = null}
-  />
-{/if}
+  </Panel>
 </div>
+
+<section class="space-y-3">
+  <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_workspaces()}</h2>
+  <ListCard
+    loading={!portalScope.membershipsLoaded}
+    empty={workspaces.length === 0}
+    emptyTitle={m.portal_keys_no_workspaces()}
+    label={m.portal_keys_my_workspaces()}
+  >
+    {#each workspaces as ws (ws.id)}
+      <ListRow name={ws.name}>
+        {#snippet badges()}
+          <TagBadge>{ws.role === 'manager' ? m.portal_keys_role_manager() : m.portal_keys_role_member()}</TagBadge>
+        {/snippet}
+      </ListRow>
+    {/each}
+  </ListCard>
+</section>
+
+<Modal open={showCreate} title={m.portal_keys_modal_create()} onclose={() => (showCreate = false)} maxWidth="max-w-lg">
+  <CreateKeyForm
+    workspaces={keyWorkspaces}
+    {loadByokProviders}
+    defaultWorkspaceId={activeWsId ?? undefined}
+    onSubmit={handleCreateKeySubmit}
+    onDone={() => (showCreate = false)}
+  />
+</Modal>
 </Page>

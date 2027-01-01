@@ -1,20 +1,23 @@
 <script lang="ts">
   import { m } from '#lib/paraglide/messages.js';
-  import RichText from '#lib/components/RichText.svelte';
-  import FormError from '#lib/components/forms/FormError.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
-  import { useDirtyForm } from '#lib/hooks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import Modal from '#lib/components/Modal.svelte';
-  import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import { useDirtyForm } from '#lib/hooks.svelte.js';
   import Copyable from '#lib/components/Copyable.svelte';
-  import TextInput from '#lib/components/forms/TextInput.svelte';
-  import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import ReadFailure from '#lib/components/ReadFailure.svelte';
+  import RichText from '#lib/components/RichText.svelte';
+  import FormError from '#lib/components/forms/FormError.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import FormModal from '#lib/components/forms/FormModal.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
+  import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
+  import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import OauthProviderGuide from '#lib/components/mcp/OauthProviderGuide.svelte';
   import RemoteHeadersEditor from '#lib/components/mcp/RemoteHeadersEditor.svelte';
   import AdminInputValues from '#lib/components/mcp/AdminInputValues.svelte';
+  import { OauthUrls } from '#lib/components/mcp/oauthUrls.svelte.js';
   import {
     adminValuesPatch,
     declaredInputs,
@@ -29,6 +32,7 @@
     type SecretEdit,
   } from '#lib/mcp/headerInputs.js';
   import { changedUrlValues, previewUrl, urlVariables } from '#lib/mcp/serverJson.js';
+  import { untrack } from 'svelte';
 
   type UpstreamRow = components['schemas']['McpUpstreamServerRow'];
 
@@ -58,8 +62,9 @@
     oauth_client_secret: string;
     oauth_default_scopes_csv: string;
     enabled: boolean;
-    connect_timeout_ms: number;
-    request_timeout_ms: number;
+    /** Absent while its field is empty. */
+    connect_timeout_ms: number | undefined;
+    request_timeout_ms: number | undefined;
   };
 
   function blankForm(): FormState {
@@ -95,19 +100,21 @@
   /// when the edited one differs.
   let baseline = $state<string>('');
   let formError = $state('');
+  let saving = $state(false);
+  const uid = $props.id();
 
   // OAuth endpoint discovery — the gateway probes the upstream's RFC 9728 +
   // RFC 8414/OIDC metadata and fills the URL fields for review (it persists
   // nothing). Servers without OAuth metadata fail cleanly → manual entry.
   let discovering = $state(false);
-  let discoverMsg = $state<{ kind: 'ok' | 'warn'; text: string } | null>(null);
+  let discoverMsg = $state<{ kind: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   // RFC 7591 dynamic client registration — for providers that advertise a
   // registration endpoint, the gateway self-registers an OAuth client and fills
   // the Client ID/Secret below. Providers without DCR (e.g. GitHub) return a
   // clear "register manually" error.
   let registering = $state(false);
-  let registerMsg = $state<{ kind: 'ok' | 'warn'; text: string } | null>(null);
+  let registerMsg = $state<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   // What the last discovery learned about DCR, tagged with the server it was
   // about. Registration re-discovers server-side and remains the authority, so
@@ -150,54 +157,42 @@
       !discovered.dcr,
   );
 
+  const typedScopes = () => form.oauth_default_scopes_csv.split(/[\s,]+/).filter(Boolean);
+
   async function registerClient() {
-    formError = '';
     registerMsg = null;
     if (finishedUrl === '') {
-      formError = m.mcp_upstream_url_first();
+      registerMsg = { kind: 'error', text: m.mcp_upstream_url_first() };
       return;
     }
     registering = true;
     try {
-      const scopes = form.oauth_default_scopes_csv
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
       const { data, error } = await adminApi.POST(
         '/api/v1/admin/mcp/upstream-servers/actions/register-oauth-client',
         {
           body: {
             upstream_url: finishedUrl,
             issuer_url: form.oauth_issuer_url.trim() || undefined,
-            default_scopes: scopes,
+            default_scopes: typedScopes(),
           },
         },
       );
       if (error || !data) {
-        formError = extractError(
-          error,
-          m.mcp_upstream_register_failed(),
-        );
+        registerMsg = { kind: 'error', text: extractError(error, m.mcp_upstream_register_failed()) };
         return;
       }
       form.oauth_client_id = data.client_id;
       form.oauth_client_secret = data.client_secret ?? '';
-      registerMsg = {
-        kind: 'ok',
-        text: data.client_secret
-          ? m.mcp_upstream_registered()
-          : m.mcp_upstream_registered_public(),
-      };
+      registerMsg = { kind: 'success', text: m.mcp_upstream_registered() };
     } finally {
       registering = false;
     }
   }
 
   async function discoverEndpoints() {
-    formError = '';
     discoverMsg = null;
     if (finishedUrl === '') {
-      formError = m.mcp_upstream_url_first();
+      discoverMsg = { kind: 'error', text: m.mcp_upstream_url_first() };
       return;
     }
     discovering = true;
@@ -212,7 +207,7 @@
         },
       );
       if (error || !data) {
-        formError = extractError(error, m.mcp_upstream_discovery_failed());
+        discoverMsg = { kind: 'error', text: extractError(error, m.mcp_upstream_discovery_failed()) };
         return;
       }
       form.oauth_issuer_url = data.issuer_url;
@@ -246,34 +241,20 @@
       }
       discoverMsg =
         warnings.length > 0
-          ? { kind: 'warn', text: m.mcp_upstream_discovered_but({ warnings: warnings.join('; ') }) }
-          : { kind: 'ok', text: m.mcp_upstream_discovered() };
+          ? { kind: 'warning', text: m.mcp_upstream_discovered_but({ warnings: warnings.join('; ') }) }
+          : { kind: 'success', text: m.mcp_upstream_discovered() };
     } finally {
       discovering = false;
     }
   }
 
-  // The exact redirect URI to register at the IdP — server-derived
-  // (`GET /settings` → `mcp_oauth_redirect_uri`): it rides the tenant's
-  // resolved API origin, which on split-vhost deploys differs from the
-  // origin the browser sees. Never derive it from `window.location`.
-  // `null` while loading or when no public URL is configured. Fetched once
-  // per component lifetime (retried on reopen only while still null).
-  let oauthRedirectUri = $state<string | null>(null);
-  // Gateway homepage for the provider's "Homepage URL" field (admin origin,
-  // API origin as fallback). Fetched alongside the redirect URI.
-  let oauthHomepage = $state<string | null>(null);
+  const oauthUrls = new OauthUrls();
   $effect(() => {
-    if (!open || oauthRedirectUri !== null) return;
-    adminApi.GET('/api/v1/admin/settings').then(({ data }) => {
-      oauthRedirectUri = data?.mcp_oauth_redirect_uri ?? null;
-      oauthHomepage = data?.admin_public_url ?? data?.api_public_url ?? null;
-    });
+    if (open && form.auth_mode === 'per_user_oauth') untrack(() => void oauthUrls.load());
   });
 
-  // Unsaved-changes guard — see FieldProfile / RuleEdit / OAuthClient /
-  // Downstream for the same pattern. Named `dirty` since the existing state
-  // is already `form`.
+  // The parts of this form write into it themselves, so it is compared with what
+  // it held when it opened rather than marked by each field.
   const dirty = useDirtyForm();
   let snapshot = $state<string | null>(null);
   function fieldSignature() {
@@ -355,7 +336,7 @@
   async function save() {
     formError = '';
     if (form.name.trim() === '') {
-      formError = m.skills_server_name_required();
+      formError = m.form_name_required();
       return;
     }
     if (!/^https?:\/\//.test(form.url.trim())) {
@@ -373,22 +354,20 @@
       formError = m.mcp_value_missing({ names: missing.join(', ') });
       return;
     }
-    const oauth_client_secret =
-      form.oauth_client_secret.trim() !== '' ? form.oauth_client_secret : undefined;
-    const oauth_default_scopes = isOauth
-      ? form.oauth_default_scopes_csv
-          .split(/[\s,]+/)
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0)
-      : undefined;
-    const oauth = {
-      oauth_issuer_url: isOauth ? form.oauth_issuer_url || undefined : undefined,
-      oauth_authorization_url: isOauth ? form.oauth_authorization_url || undefined : undefined,
-      oauth_token_url: isOauth ? form.oauth_token_url || undefined : undefined,
-      oauth_client_id: isOauth ? form.oauth_client_id || undefined : undefined,
-      oauth_client_secret: isOauth ? oauth_client_secret : undefined,
-      oauth_default_scopes,
-    };
+    // Sent as typed: the API refuses an empty value it needs, and names it. A blank
+    // secret is absent instead: the stored one is never shown, so blank keeps it.
+    const oauth = isOauth
+      ? {
+          oauth_issuer_url: form.oauth_issuer_url.trim(),
+          oauth_authorization_url: form.oauth_authorization_url.trim(),
+          oauth_token_url: form.oauth_token_url.trim(),
+          oauth_revocation_url: form.oauth_revocation_url.trim(),
+          oauth_client_id: form.oauth_client_id.trim(),
+          oauth_client_secret: form.oauth_client_secret.trim() || undefined,
+          oauth_default_scopes: typedScopes(),
+        }
+      : {};
+    saving = true;
     if (editing) {
       // auth_mode is locked post-create, so it is never sent. Description is
       // sent verbatim: "" clears it, absent would keep it.
@@ -409,13 +388,16 @@
           url_variables: urlVariablesBody(),
           ...values,
           ...oauth,
-          oauth_revocation_url: isOauth ? form.oauth_revocation_url || null : undefined,
           enabled: form.enabled,
           connect_timeout_ms: form.connect_timeout_ms,
           request_timeout_ms: form.request_timeout_ms,
         },
       });
-      if (error) { formError = extractError(error); return; }
+      saving = false;
+      if (error) {
+        formError = extractError(error);
+        return;
+      }
     } else {
       const secretValues = Object.fromEntries(
         Object.entries(secrets).map(([id, e]) => [id, e.action === 'replace' ? e.value : '']),
@@ -431,257 +413,175 @@
           inputs: values.inputs,
           secret_inputs: values.secret_inputs,
           ...oauth,
-          oauth_revocation_url: isOauth ? form.oauth_revocation_url || undefined : undefined,
           enabled: form.enabled,
           connect_timeout_ms: form.connect_timeout_ms,
           request_timeout_ms: form.request_timeout_ms,
         },
       });
-      if (error) { formError = extractError(error); return; }
+      saving = false;
+      if (error) {
+        formError = extractError(error);
+        return;
+      }
     }
     dirty.markClean();
     onsaved();
   }
 </script>
 
-{#if open}
-  <Modal {open} title={editing ? m.mcp_upstream_edit_title() : m.mcp_upstream_new_title()} {onclose} onCloseRequest={dirty.confirmDiscard}>
-    <FormError message={formError} class="mb-3" />
-    <div class="space-y-3">
-      <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">{m.common_name()}</span>
-        <TextInput bind:value={form.name} />
-      </label>
-      <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">{m.common_description()}</span>
-        <TextInput bind:value={form.description} />
-      </label>
-      <label class="block">
-        <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_url()}</span>
-        <TextInput mono placeholder="https://example.com/mcp" bind:value={form.url} data-testid="upstream-url" />
-      </label>
-      {#if urlVars.length > 0}
-        <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="url-variables">
-          <div class="text-xs uppercase tracking-wide text-(--text-secondary)">{m.mcp_upstream_url_vars()}</div>
-          {#if editing}
-            <p class="text-xs text-(--text-secondary)">
-              {m.mcp_upstream_current_url()} <code class="font-mono text-(--text-primary)">{editing.upstream_url}</code>. {m.mcp_upstream_url_vars_help()}
-            </p>
-          {/if}
-          {#each urlVars as v (v.name)}
-            <label class="block">
-              <span class="text-xs font-mono text-(--text-primary)">{v.name}{#if v.input.isRequired}<span class="text-(--warning-text)"> *</span>{/if}</span>
-              {#if v.input.description}<span class="text-xs text-(--text-secondary) ml-1">{v.input.description}</span>{/if}
-              <TextInput
-                mono
-                bind:value={urlValues[v.name]}
-                placeholder={editing
-                  ? Object.hasOwn(storedUrlValues, v.name)
-                    ? ''
-                    : m.mcp_upstream_no_stored_value()
-                  : (v.input.default ?? v.input.placeholder ?? '')} />
-            </label>
-          {/each}
-          <p class="text-xs text-(--text-secondary)">{m.mcp_requests_go_to()} <code class="font-mono">{finishedUrl}</code></p>
-        </div>
+{#snippet optional()}<span class="font-normal text-(--text-tertiary)">{m.common_optional_suffix()}</span>{/snippet}
+
+<FormModal
+  {open}
+  title={editing ? m.mcp_upstream_edit_title() : m.mcp_upstream_new_title()}
+  form={dirty}
+  {saving}
+  error={formError}
+  saveLabel={editing ? m.common_save() : m.common_create()}
+  saveDisabled={typeof form.connect_timeout_ms !== 'number' || typeof form.request_timeout_ms !== 'number'}
+  saveDisabledHint={m.form_numbers_missing()}
+  {onclose}
+  onsave={save}
+>
+  <FormField label={m.common_name()} for="{uid}-name">
+    <TextInput id="{uid}-name" bind:value={form.name} />
+  </FormField>
+  <FormField label={m.common_description()} for="{uid}-description" hint={optional}>
+    <TextInput id="{uid}-description" bind:value={form.description} />
+  </FormField>
+  <FormField label={m.mcp_upstream_url()} for="{uid}-url">
+    <TextInput id="{uid}-url" mono placeholder="https://example.com/mcp" bind:value={form.url} data-testid="upstream-url" />
+  </FormField>
+  {#if urlVars.length > 0}
+    <div class="space-y-3 rounded-lg border border-(--border) p-3" data-testid="url-variables">
+      <h4 class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_url_vars()}</h4>
+      {#if editing}
+        <p class="text-xs text-(--text-secondary)">
+          {m.mcp_upstream_current_url()} <code class="font-mono text-(--text-primary)">{editing.upstream_url}</code>. {m.mcp_upstream_url_vars_help()}
+        </p>
       {/if}
-      <div class="grid grid-cols-2 gap-3">
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">{m.common_transport()}</span>
-          <SelectInput bind:value={form.type}>
-            <option value="streamable-http">{'Streamable HTTP' /* i18n-ok: the name of a transport */}</option>
-            <option value="sse">HTTP+SSE</option>
-          </SelectInput>
-        </label>
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">
-            {m.mcp_sign_in()}{#if editing}<span class="text-xs text-(--text-secondary) ml-2 font-normal">{m.mcp_sign_in_locked()}</span>{/if}
-          </span>
-          {#if editing}
-            <!-- Raw input, not <TextInput>: a muted, read-only mirror of the
-                 locked auth_mode — TextInput hardcodes the primary text color. -->
-            <input
-              data-testid="auth-mode"
-              readonly
-              value={form.auth_mode === 'per_user_oauth' ? m.mcp_sign_in_oauth() : m.mcp_sign_in_none()}
-              class="w-full px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-secondary) cursor-not-allowed"
-            />
-          {:else}
-            <SelectInput bind:value={form.auth_mode} data-testid="auth-mode">
-              <option value="headers">{m.mcp_sign_in_none()}</option>
-              <option value="per_user_oauth">{m.mcp_sign_in_oauth()}</option>
-            </SelectInput>
-          {/if}
-        </label>
-      </div>
-      <RemoteHeadersEditor bind:rows withFillers oauth={form.auth_mode === 'per_user_oauth'} />
-      <AdminInputValues
-        inputs={adminInputs}
-        bind:plain
-        bind:secrets
-        storedSecrets={editing?.secret_input_ids ?? []} />
-      {#if form.auth_mode === 'per_user_oauth'}
-        <div class="border border-(--info-border) bg-(--info-bg) rounded-sm p-3 space-y-3">
-          <div class="text-sm font-semibold text-(--text-primary)">{m.mcp_upstream_oauth_title()}</div>
-          <p class="text-xs text-(--text-secondary)">
-            <RichText text={m.mcp_upstream_oauth_help()} codeClass="" />
-          </p>
-          <div data-testid="oauth-redirect-uri" class="bg-(--bg-primary) border border-(--info-border) rounded-sm p-2 text-xs break-all">
-            {#if oauthRedirectUri}
-              <Copyable value={oauthRedirectUri} />
+      {#each urlVars as v (v.name)}
+        <FormField label={v.name} for="{uid}-var-{v.name}" help={v.input.description || undefined}>
+          {#snippet hint()}{#if v.input.isRequired}<span class="text-(--warning-text)" title={m.common_required()}>*</span>{/if}{/snippet}
+          <TextInput
+            id="{uid}-var-{v.name}"
+            mono
+            bind:value={urlValues[v.name]}
+            placeholder={editing
+              ? Object.hasOwn(storedUrlValues, v.name)
+                ? ''
+                : m.mcp_upstream_no_stored_value()
+              : (v.input.default ?? v.input.placeholder ?? '')} />
+        </FormField>
+      {/each}
+      <p class="text-xs text-(--text-secondary)">{m.mcp_requests_go_to()} <code class="font-mono break-all">{finishedUrl}</code></p>
+    </div>
+  {/if}
+  <div class="grid grid-cols-2 gap-3">
+    <FormField label={m.common_transport()} for="{uid}-transport">
+      <SelectInput id="{uid}-transport" bind:value={form.type}>
+        <option value="streamable-http">{'Streamable HTTP' /* i18n-ok: the name of a transport */}</option>
+        <option value="sse">HTTP+SSE</option>
+      </SelectInput>
+    </FormField>
+    <FormField label={m.mcp_sign_in()} for="{uid}-auth" help={editing ? m.mcp_sign_in_locked() : undefined}>
+      <SelectInput id="{uid}-auth" bind:value={form.auth_mode} disabled={editing !== null} data-testid="auth-mode">
+        <option value="headers">{m.mcp_sign_in_none()}</option>
+        <option value="per_user_oauth">{m.mcp_sign_in_oauth()}</option>
+      </SelectInput>
+    </FormField>
+  </div>
+  <RemoteHeadersEditor bind:rows withFillers oauth={form.auth_mode === 'per_user_oauth'} />
+  <AdminInputValues
+    inputs={adminInputs}
+    bind:plain
+    bind:secrets
+    storedSecrets={editing?.secret_input_ids ?? []} />
+  {#if form.auth_mode === 'per_user_oauth'}
+    <div class="space-y-4 rounded-lg border border-(--border) p-3">
+      <div class="space-y-2">
+        <h4 class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_oauth_title()}</h4>
+        <p class="text-xs text-(--text-secondary)"><RichText text={m.mcp_upstream_oauth_help()} /></p>
+        {#if oauthUrls.failure}
+          <ReadFailure title={m.mcp_redirect_load_failed()} error={oauthUrls.failure} onretry={() => void oauthUrls.load()} />
+        {:else}
+          <div data-testid="oauth-redirect-uri" class="rounded-lg border border-(--border) bg-(--bg-primary) p-2 text-xs break-all">
+            {#if oauthUrls.redirectUri}
+              <Copyable value={oauthUrls.redirectUri} />
             {:else}
-              <span class="text-(--text-secondary)">
-                {m.mcp_upstream_redirect_missing()}
-              </span>
+              <span class="text-(--text-secondary)">{m.mcp_upstream_redirect_missing()}</span>
             {/if}
           </div>
-          <p class="text-xs text-(--text-secondary)">
-            <RichText text={m.mcp_upstream_redirect_help()} codeClass="" />
-          </p>
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="discover-oauth"
-              onclick={() => void discoverEndpoints()}
-              disabled={discovering}
-              class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors disabled:opacity-60">
-              {discovering ? m.mcp_upstream_discovering() : m.mcp_upstream_discover()}
-            </button>
-            <span class="text-xs text-(--text-secondary)">
-              {m.mcp_upstream_discover_help()}
-            </span>
-          </div>
-          {#if discoverMsg}
-            <div
-              data-testid="discover-status"
-              class="rounded p-2 text-xs border {discoverMsg.kind === 'ok'
-                ? 'border-(--success-border) bg-(--success-bg) text-(--success)'
-                : 'border-(--warning-border) bg-(--warning-bg) text-(--warning)'}">
-              {discoverMsg.text}
-            </div>
-          {/if}
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="register-oauth-client"
-              onclick={() => void registerClient()}
-              disabled={registering || dcrUnsupported}
-              class="px-3 py-2 text-sm border border-(--border) rounded-lg hover:bg-(--bg-elevated) transition-colors disabled:opacity-60">
-              {registering ? m.mcp_registering() : m.mcp_register_auto()}
-            </button>
-            <span class="text-xs text-(--text-secondary)">
-              {#if dcrUnsupported}
-                {m.mcp_upstream_register_unsupported()}
-              {:else}
-                {m.mcp_upstream_register_help()}
-              {/if}
-            </span>
-          </div>
-          {#if registerMsg}
-            <div
-              data-testid="register-status"
-              class="rounded p-2 text-xs border {registerMsg.kind === 'ok'
-                ? 'border-(--success-border) bg-(--success-bg) text-(--success)'
-                : 'border-(--warning-border) bg-(--warning-bg) text-(--warning)'}">
-              {registerMsg.text}
-            </div>
-          {/if}
-          <OauthProviderGuide
-            upstreamUrl={finishedUrl}
-            issuerUrl={form.oauth_issuer_url}
-            redirectUri={oauthRedirectUri}
-            homepage={oauthHomepage}
-            onfillScopes={(scopes) => (form.oauth_default_scopes_csv = scopes.join(', '))} />
-          <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_issuer_url()} <span class="text-(--text-secondary)">{m.mcp_oauth_issuer_note()}</span></span>
-            <TextInput
-              mono
-              placeholder="https://idp.example.com"
-              bind:value={form.oauth_issuer_url} />
-          </label>
-          <div class="grid grid-cols-2 gap-2">
-            <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_authorization_url()}</span>
-              <TextInput
-                mono
-                placeholder="https://idp.example.com/oauth/authorize"
-                bind:value={form.oauth_authorization_url} />
-            </label>
-            <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_token_url()}</span>
-              <TextInput
-                mono
-                placeholder="https://idp.example.com/oauth/token"
-                bind:value={form.oauth_token_url} />
-            </label>
-          </div>
-          <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_revocation_url()} <span class="text-(--text-secondary)">{m.mcp_oauth_revocation_note()}</span></span>
-            <TextInput
-              mono
-              placeholder="https://idp.example.com/oauth/revoke"
-              bind:value={form.oauth_revocation_url} />
-          </label>
-          <div class="grid grid-cols-2 gap-2">
-            <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_client_id()}</span>
-              <TextInput mono bind:value={form.oauth_client_id} />
-            </label>
-            <label class="block">
-              <span class="text-xs font-medium text-(--text-secondary)">
-                {m.mcp_oauth_client_secret()}
-                {#if editing && editing.has_oauth_client_secret}
-                  <span class="text-(--text-secondary) ml-1">{m.mcp_oauth_client_secret_set()}</span>
-                {/if}
-              </span>
-              <TextInput
-                type="password"
-                mono
-                placeholder={editing && editing.has_oauth_client_secret
-                  ? m.mcp_oauth_client_secret_stored()
-                  : ''}
-                autocomplete="off"
-                bind:value={form.oauth_client_secret} />
-            </label>
-          </div>
-          <label class="block">
-            <span class="text-xs font-medium text-(--text-secondary)">{m.mcp_oauth_scopes()} <span class="text-(--text-secondary)">{m.mcp_oauth_scopes_note()}</span></span>
-            <TextInput
-              mono
-              placeholder={'read:user, repo' /* i18n-ok: example scopes */}
-              bind:value={form.oauth_default_scopes_csv} />
-          </label>
-        </div>
-      {/if}
-      <div class="grid grid-cols-2 gap-3">
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_connect_timeout()}</span>
-          <NumberInput bind:value={form.connect_timeout_ms} />
-        </label>
-        <label class="block">
-          <span class="text-sm font-medium text-(--text-primary)">{m.mcp_upstream_request_timeout()}</span>
-          <NumberInput bind:value={form.request_timeout_ms} />
-        </label>
+          <p class="text-xs text-(--text-secondary)"><RichText text={m.mcp_upstream_redirect_help()} /></p>
+        {/if}
       </div>
-      <label class="flex items-center gap-2">
-        <input type="checkbox" bind:checked={form.enabled} />
-        <span class="text-sm">{m.common_enabled()}</span>
-      </label>
+      <div class="space-y-2">
+        <div class="flex items-center gap-3">
+          <button type="button" data-testid="discover-oauth" onclick={() => void discoverEndpoints()} disabled={discovering} class="btn-secondary shrink-0">
+            {discovering ? m.mcp_upstream_discovering() : m.mcp_upstream_discover()}
+          </button>
+          <span class="text-xs text-(--text-secondary)">{m.mcp_upstream_discover_help()}</span>
+        </div>
+        <FormError severity={discoverMsg?.kind} message={discoverMsg?.text} data-testid="discover-status" />
+        <div class="flex items-center gap-3">
+          <button type="button" data-testid="register-oauth-client" onclick={() => void registerClient()} disabled={registering || dcrUnsupported} class="btn-secondary shrink-0">
+            {registering ? m.mcp_registering() : m.mcp_register_auto()}
+          </button>
+          <span class="text-xs text-(--text-secondary)">
+            {dcrUnsupported ? m.mcp_upstream_register_unsupported() : m.mcp_upstream_register_help()}
+          </span>
+        </div>
+        <FormError severity={registerMsg?.kind} message={registerMsg?.text} data-testid="register-status" />
+      </div>
+      <OauthProviderGuide
+        upstreamUrl={finishedUrl}
+        issuerUrl={form.oauth_issuer_url}
+        redirectUri={oauthUrls.redirectUri}
+        homepage={oauthUrls.homepage}
+        onfillScopes={(scopes) => (form.oauth_default_scopes_csv = scopes.join(', '))} />
+      <FormField label={m.mcp_oauth_issuer_url()} for="{uid}-issuer">
+        <TextInput id="{uid}-issuer" mono placeholder="https://idp.example.com" bind:value={form.oauth_issuer_url} />
+      </FormField>
+      <div class="grid grid-cols-2 gap-3">
+        <FormField label={m.mcp_oauth_authorization_url()} for="{uid}-authorize">
+          <TextInput id="{uid}-authorize" mono placeholder="https://idp.example.com/oauth/authorize" bind:value={form.oauth_authorization_url} />
+        </FormField>
+        <FormField label={m.mcp_oauth_token_url()} for="{uid}-token">
+          <TextInput id="{uid}-token" mono placeholder="https://idp.example.com/oauth/token" bind:value={form.oauth_token_url} />
+        </FormField>
+      </div>
+      <FormField label={m.mcp_oauth_revocation_url()} for="{uid}-revoke">
+        {#snippet hint()}<span class="font-normal text-(--text-tertiary)">{m.mcp_oauth_revocation_note()}</span>{/snippet}
+        <TextInput id="{uid}-revoke" mono placeholder="https://idp.example.com/oauth/revoke" bind:value={form.oauth_revocation_url} />
+      </FormField>
+      <div class="grid grid-cols-2 gap-3">
+        <FormField label={m.mcp_oauth_client_id()} for="{uid}-client-id">
+          <TextInput id="{uid}-client-id" mono bind:value={form.oauth_client_id} />
+        </FormField>
+        <FormField label={m.mcp_oauth_client_secret()} for="{uid}-client-secret">
+          {#snippet hint()}{#if editing?.has_oauth_client_secret}<span class="font-normal text-(--text-tertiary)">{m.mcp_oauth_client_secret_set()}</span>{/if}{/snippet}
+          <TextInput
+            id="{uid}-client-secret"
+            type="password"
+            mono
+            placeholder={editing?.has_oauth_client_secret ? m.mcp_oauth_client_secret_stored() : ''}
+            autocomplete="off"
+            bind:value={form.oauth_client_secret} />
+        </FormField>
+      </div>
+      <FormField label={m.mcp_oauth_scopes()} for="{uid}-scopes">
+        {#snippet hint()}<span class="font-normal text-(--text-tertiary)">{m.mcp_oauth_scopes_note()}</span>{/snippet}
+        <TextInput id="{uid}-scopes" mono placeholder={'read:user, repo' /* i18n-ok: example scopes */} bind:value={form.oauth_default_scopes_csv} />
+      </FormField>
     </div>
-    <div class="flex justify-end gap-2 mt-4">
-      <button type="button" class="px-3 py-1 rounded-lg border border-(--border) text-sm text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" onclick={async () => { if (await dirty.confirmDiscard()) onclose(); }}>{m.common_cancel()}</button>
-      <button type="button" class="btn-primary px-3 py-1" onclick={save}>{m.common_save()}</button>
-    </div>
-  </Modal>
-{/if}
-
-<ConfirmDialog
-  open={dirty.confirmOpen}
-  title={m.common_discard_title()}
-  message={m.common_discard_body()}
-  confirmLabel={m.common_discard()}
-  cancelLabel={m.common_keep_editing()}
-  destructive
-  onconfirm={dirty.acceptDiscard}
-  oncancel={dirty.rejectDiscard}
-/>
+  {/if}
+  <div class="grid grid-cols-2 gap-3">
+    <FormField label={m.mcp_upstream_connect_timeout()} for="{uid}-connect">
+      <NumberInput id="{uid}-connect" bind:value={form.connect_timeout_ms} />
+    </FormField>
+    <FormField label={m.mcp_upstream_request_timeout()} for="{uid}-request">
+      <NumberInput id="{uid}-request" bind:value={form.request_timeout_ms} />
+    </FormField>
+  </div>
+  <ToggleSetting label={m.common_enabled()} bind:value={form.enabled} />
+</FormModal>

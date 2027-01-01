@@ -44,13 +44,15 @@
     badge?: Snippet<[string]>;
   } = $props();
 
+  const uid = $props.id();
+
   function handleChange(next: string) {
     onTabChange(next as T);
   }
 </script>
 
 <Page {title} {subtitle} {description} {actions} {filterBar}>
-  <Tabs {tabs} active={activeTab} onchange={handleChange} {badge} />
+  <Tabs {tabs} active={activeTab} onchange={handleChange} {badge} label={title} panel="{uid}-panel" />
 
-  {@render children(activeTab)}
+  <div id="{uid}-panel" role="tabpanel" aria-label={tabs.find((t) => t.id === activeTab)?.label} class="contents">{@render children(activeTab)}</div>
 </Page>

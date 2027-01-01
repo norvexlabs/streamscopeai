@@ -176,7 +176,7 @@
     <div class="overflow-x-auto">
       <table class="w-full text-sm" data-server-fleet>
         <thead>
-          <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
+          <tr class="border-b border-(--border) text-xs text-(--text-secondary)">
             <th class="px-5 py-2.5 text-left font-medium">{m.dash_server()}</th>
             <th class="px-3 py-2.5 text-left font-medium">{m.dash_fleet_health()}</th>
             <th class="px-3 py-2.5 text-right font-medium" title={m.dash_fleet_attempts_hint()}>{m.dash_attempts()}</th>
@@ -227,7 +227,7 @@
                 {#if s.entry?.live?.gated}
                   <LimitMeter label={m.dash_in_flight()} used={s.entry.live.in_flight} cap={s.entry.live.capacity} fmt={formatCount} />
                   {#if s.entry.live.held > 0 || s.entry.live.engines_silent > 0}
-                    <p class="text-[10px] mt-0.5 text-(--warning-text)">
+                    <p class="text-xs mt-0.5 text-(--warning-text)">
                       {#if s.entry.live.held > 0}{m.dash_held({ count: formatCount(s.entry.live.held) })}{/if}
                       {#if s.entry.live.held > 0 && s.entry.live.engines_silent > 0}{' · '}{/if}
                       {#if s.entry.live.engines_silent > 0}{s.entry.live.engines_silent === 1 ? m.dash_fleet_silent_one() : m.dash_fleet_silent_other({ count: s.entry.live.engines_silent })}{/if}

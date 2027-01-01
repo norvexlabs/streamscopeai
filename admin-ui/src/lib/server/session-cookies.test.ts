@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import type { Cookies } from '@sveltejs/kit';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ID_TOKEN_OMITTED,
   MAX_ID_TOKEN_CHUNKS,
@@ -6,6 +7,7 @@ import {
   idTokenChunks,
   idTokenHint,
   joinIdToken,
+  openSession,
 } from './session-cookies';
 
 describe('ID-token cookie', () => {
@@ -45,5 +47,16 @@ describe('ID-token cookie', () => {
   it('offers no hint when there is no cookie', () => {
     expect(idTokenHint(undefined)).toBeNull();
     expect(idTokenHint('')).toBeNull();
+  });
+});
+
+describe('openSession', () => {
+  it('keeps each plane and tenant apart, for as long as the gateway says', () => {
+    const set = vi.fn();
+    openSession({ set } as unknown as Cookies, 'portal', 'acme', { token: 't', expires_in: 1200 });
+    expect(set).toHaveBeenCalledWith('portal_session', 't', expect.objectContaining({ path: '/portal/t/acme', maxAge: 1200, httpOnly: true }));
+    expect(set).toHaveBeenCalledWith('portal_tenant', 'acme', expect.objectContaining({ path: '/' }));
+    openSession({ set } as unknown as Cookies, 'admin', 'acme', { token: 't', expires_in: 60 });
+    expect(set).toHaveBeenCalledWith('session', 't', expect.objectContaining({ path: '/t/acme', maxAge: 60 }));
   });
 });

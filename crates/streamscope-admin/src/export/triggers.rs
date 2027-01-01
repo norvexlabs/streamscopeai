@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use streamscope_core::audit::{AlertLevel, FindingLevel, Signal};
+use streamscope_core::ids::WorkspaceId;
 use uuid::Uuid;
 
-use super::queue::{self, Request, SecurityEvent};
+use super::queue::{self, EventRequest, Request, SecurityEvent};
 use super::rules::{Rule, TenantRules};
 use crate::audit_store::exports::{self, Detection, ExportSession, Finding};
 use crate::audit_store::sessions::{forget_foreign_stamps, landed_keys, landing_bound, LandedKey};
 use crate::audit_store::AuditScope;
-use crate::db::tenant::{Scoped, TenantTx};
+use crate::db::tenant::{Scoped, TenantId, TenantTx};
 
 /// How many landed sessions one pass reads per organisation.
 const PAGE: i64 = 200;
@@ -39,7 +40,7 @@ impl Matched {
         }
     }
 
-    async fn request(self, conn: &mut Scoped, tenant_id: Uuid, session_id: Uuid) -> sqlx::Result<()> {
+    async fn request(self, conn: &mut Scoped, tenant_id: TenantId, session_id: Uuid) -> sqlx::Result<()> {
         for (destination_id, (rules, at_once)) in self.0 {
             let rules: Vec<Uuid> = rules.into_iter().collect();
             queue::request(conn, quiet(), Request { tenant_id, destination_id, session_id, rules: &rules, manual: false, at_once }).await?;
@@ -50,14 +51,19 @@ impl Matched {
 
 /// An alert was raised on `session`, by the expert of `axis` or, with none, by an
 /// administrator. Called in the transaction that stores it.
-pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: Option<&str>, level: AlertLevel) -> sqlx::Result<()> {
+pub async fn on_alert(conn: &mut Scoped, tenant_id: TenantId, session: Uuid, axis: Option<&str>, level: AlertLevel) -> sqlx::Result<()> {
     let rules = TenantRules::load(&mut *conn).await?;
     if !rules.automatic() {
         return Ok(());
     }
     let Some(session) = exports::session(&mut *conn, session).await?.filter(|s| !s.by_agent) else { return Ok(()) };
+    // An axis is one expert's, for good.
+    let raiser: Option<Uuid> = match axis {
+        Some(axis) => sqlx::query_scalar("SELECT id FROM agent_experts WHERE axis = $1").bind(axis).fetch_optional(&mut *conn).await?,
+        None => None,
+    };
     let mut matched = Matched::default();
-    for rule in rules.of(session.workspace_id).into_iter().filter(|r| r.trigger.on_alert(axis, level)) {
+    for rule in rules.of(session.workspace_id).into_iter().filter(|r| r.trigger.on_alert(raiser, level)) {
         matched.add(rule);
         if rule.sends.event() {
             let event = SecurityEvent {
@@ -70,7 +76,8 @@ pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: O
                 category: None,
                 blocked: false,
             };
-            queue::request_event(&mut *conn, tenant_id, rule.destination_id, session.session_id, rule.id, &event).await?;
+            let asked = EventRequest { tenant_id, destination_id: rule.destination_id, session_id: session.session_id, rule: rule.id, event: &event };
+            queue::request_event(&mut *conn, asked).await?;
         }
     }
     matched.request(conn, tenant_id, session.session_id).await
@@ -78,7 +85,7 @@ pub async fn on_alert(conn: &mut Scoped, tenant_id: Uuid, session: Uuid, axis: O
 
 /// Queue what one landed session calls for. `found` is what the pass read on
 /// it.
-async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, session: &ExportSession, found: &[Detection]) -> sqlx::Result<()> {
+async fn on_landing(conn: &mut Scoped, tenant_id: TenantId, rules: &TenantRules, session: &ExportSession, found: &[Detection]) -> sqlx::Result<()> {
     if session.by_agent {
         return Ok(());
     }
@@ -113,11 +120,12 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
         }
         for (rule, finding) in hits.iter().filter(|(r, _)| r.sends.event()) {
             let event = event_of(rule.trigger.name(), found, finding.clone());
-            queue::request_event(&mut *conn, tenant_id, rule.destination_id, session.session_id, rule.id, &event).await?;
+            let asked = EventRequest { tenant_id, destination_id: rule.destination_id, session_id: session.session_id, rule: rule.id, event: &event };
+            queue::request_event(&mut *conn, asked).await?;
         }
         // A call is shown in the conversation under way when it was made, not
         // in the client session that only holds calls.
-        let shown_in = if found.call { exports::conversation_at(&mut *conn, session.session_id, found.timestamp, found.workspace_id).await? } else { None };
+        let shown_in = if found.call { exports::conversation_at(&mut *conn, session.session_id, found.timestamp, WorkspaceId::new(found.workspace_id)).await? } else { None };
         // A session is sent with its own workspace's requests alone, so a call is sent
         // with the conversation only where both are of one workspace. A request in a
         // session of another workspace is sent as its event, above, alone.
@@ -149,7 +157,7 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
                 .fetch_all(&mut *conn)
                 .await?;
         for (destination_id, asked) in before {
-            if rules.level(carrier.workspace_id, destination_id, &asked, false).is_some() {
+            if rules.level(WorkspaceId::new(carrier.workspace_id), destination_id, &asked, false).is_some() {
                 queue::request(&mut *conn, quiet(), Request { tenant_id, destination_id, session_id: id, rules: &[], manual: false, at_once: false }).await?;
             }
         }
@@ -162,7 +170,7 @@ fn event_of(trigger: &str, found: &Detection, finding: Finding) -> SecurityEvent
     let (axis, category, signal) = match finding {
         Finding::Guardrail { category, signal } => (None, Some(category), signal),
         Finding::ToolBlocked => (None, None, Signal { level: FindingLevel::Major, blocked: true }),
-        Finding::Expert { axis, signal } => (Some(axis), None, signal),
+        Finding::Question { name, signal, .. } => (Some(name), None, signal),
     };
     SecurityEvent {
         trigger: trigger.into(),
@@ -195,10 +203,10 @@ async fn asked_since(conn: &mut Scoped, session: Uuid, matched: &Matched, at: Da
 /// Start reading what lands from now on, unless the organisation's landings are
 /// read already. With the rule that needs it, in its transaction: what lands
 /// between the save and the worker's next pass is then read.
-pub async fn start_reading(conn: &mut Scoped, tenant_id: Uuid) -> anyhow::Result<()> {
+pub async fn start_reading(conn: &mut Scoped, tenant_id: TenantId) -> anyhow::Result<()> {
     let start = LandedKey::before(landing_bound(&mut *conn).await?);
     sqlx::query("INSERT INTO export_cursors (tenant_id, landed_xid, session_id, read_at) VALUES ($1, $2, $3, now()) ON CONFLICT DO NOTHING")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(start.xid)
         .bind(start.session_id)
         .execute(&mut *conn)
@@ -216,14 +224,14 @@ pub async fn start_reading(conn: &mut Scoped, tenant_id: Uuid) -> anyhow::Result
 /// expert and profile, as the rules of every workspace are applied to each
 /// session read; and it starts from now, where the agent starts over, as what
 /// was read before must not be sent again.
-pub async fn discover(tx: &mut TenantTx<'_>, tenant_id: Uuid, rules: &TenantRules) -> anyhow::Result<bool> {
+pub async fn discover(tx: &mut TenantTx<'_>, tenant_id: TenantId, rules: &TenantRules) -> anyhow::Result<bool> {
     if !rules.automatic() {
         // As the rules stand now: one may have been saved since they were read.
         sqlx::query(
             "DELETE FROM export_cursors WHERE tenant_id = $1 \
                AND NOT EXISTS (SELECT 1 FROM export_rules WHERE tenant_id = $1 AND trigger->>'type' <> 'manual')",
         )
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .execute(&mut **tx)
         .await?;
         return Ok(false);
@@ -234,7 +242,7 @@ pub async fn discover(tx: &mut TenantTx<'_>, tenant_id: Uuid, rules: &TenantRule
     // where this one ended.
     let (xid, session_id, read_at): (i64, Uuid, DateTime<Utc>) =
         sqlx::query_as("SELECT landed_xid, session_id, read_at FROM export_cursors WHERE tenant_id = $1 FOR UPDATE")
-            .bind(tenant_id)
+            .bind(tenant_id.as_uuid())
             .fetch_one(&mut **tx)
             .await?;
     let mut after = LandedKey { xid, session_id };
@@ -269,7 +277,7 @@ pub async fn discover(tx: &mut TenantTx<'_>, tenant_id: Uuid, rules: &TenantRule
     // The reading is up to date once nothing is left: until then its records
     // are read from where it last was.
     sqlx::query("UPDATE export_cursors SET landed_xid = $2, session_id = $3, read_at = CASE WHEN $4 THEN read_at ELSE now() END WHERE tenant_id = $1")
-        .bind(tenant_id)
+        .bind(tenant_id.as_uuid())
         .bind(next.xid)
         .bind(next.session_id)
         .bind(page.full)

@@ -15,9 +15,11 @@ use super::is_unique_violation;
 
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::mcp::McpAuthMode;
-use streamscope_core::mcp::header_inputs::{self as hi, Filler, InputsMeta, RemoteMeta, ServerJson};
+use streamscope_core::mcp::header_inputs::{self as hi, Filler, InputsMeta, Remote, RemoteMeta, ServerJson};
 use streamscope_core::mcp::local_server::{self as local, LocalLaunch};
 use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use super::mcp_inputs;
@@ -75,10 +77,59 @@ pub struct McpCatalogEntry {
     /// The document's `packages[]`, each as adopting it would start the
     /// local-server form. Empty for a document that declares none.
     pub packages: Vec<McpCatalogPackage>,
+    /// How the first remote signs in.
+    pub auth_kind: McpCatalogAuthKind,
+    /// The slug adopting the entry gives its endpoint when none is sent.
+    pub suggested_slug: String,
+    /// For each of the document's `remotes[]`, who fills each input it declares
+    /// when adopting it without `fillers`.
+    pub default_fillers: Vec<BTreeMap<String, Filler>>,
     /// The local servers adopted from this entry, by name. Empty when none is.
     pub adopted_local_servers: Vec<McpCatalogAdoptedLocalServer>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a catalog entry's first remote signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCatalogAuthKind {
+    /// Each user signs in with OAuth.
+    Oauth,
+    /// A secret goes in a header.
+    Key,
+    /// Headers with no secret among them.
+    Headers,
+    None,
+}
+
+fn auth_kind(doc: &ServerJson) -> McpCatalogAuthKind {
+    if doc.catalog_meta().oauth.is_some() {
+        return McpCatalogAuthKind::Oauth;
+    }
+    let Some(remote) = doc.remotes.first() else { return McpCatalogAuthKind::None };
+    let inputs = declared(remote);
+    if inputs.is_empty() {
+        McpCatalogAuthKind::None
+    } else if inputs.iter().any(|d| remote.headers.iter().any(|h| h.name == d.header && d.is_secret(h))) {
+        McpCatalogAuthKind::Key
+    } else {
+        McpCatalogAuthKind::Headers
+    }
+}
+
+/// The inputs of a catalog document's remote. A stored document validated on
+/// save, so one that does not read declares nothing.
+fn declared(remote: &Remote) -> Vec<hi::DeclaredInput> {
+    hi::declared_inputs(remote).unwrap_or_default()
+}
+
+/// The slug of the endpoint adopted from a document: its title, else the last
+/// part of its name.
+fn suggested_slug(doc: &ServerJson) -> String {
+    slugify(doc.title.as_deref().filter(|t| !t.is_empty()).unwrap_or_else(|| {
+        doc.name.rsplit('/').next().unwrap_or(&doc.name)
+    }))
 }
 
 /// One upstream adopted from a catalog entry.
@@ -153,6 +204,9 @@ impl From<CatalogRow> for McpCatalogEntry {
     fn from(r: CatalogRow) -> Self {
         Self {
             packages: packages_of(&r.server_json.0),
+            auth_kind: auth_kind(&r.server_json.0),
+            suggested_slug: suggested_slug(&r.server_json.0),
+            default_fillers: r.server_json.0.remotes.iter().map(|m| hi::default_fillers(&declared(m))).collect(),
             adopted_local_servers: Vec::new(),
             id: r.id,
             source: r.source,
@@ -240,7 +294,7 @@ pub struct OauthProviderRecipesResponse {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/oauth-provider-recipes",
+    path = "/mcp/oauth-provider-recipes",
     tag = "MCP Catalog",
     responses(
         (status = 200, description = "Provider OAuth-app setup guides", body = OauthProviderRecipesResponse),
@@ -287,7 +341,7 @@ const CATALOG_LISTED: &str = "NOT suppressed \
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/catalog",
+    path = "/mcp/catalog",
     tag = "MCP Catalog",
     params(CatalogQuery),
     responses(
@@ -340,7 +394,7 @@ pub async fn list_mcp_catalog(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/admin/mcp/catalog/{id}",
+    path = "/mcp/catalog/{id}",
     tag = "MCP Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     responses(
@@ -415,9 +469,10 @@ pub struct AdoptCatalogEntry {
     #[serde(default)]
     pub auth_mode: Option<String>,
     /// Who fills each input the remote declares: input id → `admin` | `user`
-    /// | `client`. Every declared input needs one.
+    /// | `client`. Every declared input needs one. Absent: the entry's
+    /// `default_fillers`.
     #[serde(default)]
-    pub fillers: BTreeMap<String, Filler>,
+    pub fillers: Option<BTreeMap<String, Filler>>,
     /// Values of the NON-secret admin-filled inputs: input id → value.
     #[serde(default)]
     pub inputs: HashMap<String, String>,
@@ -484,7 +539,7 @@ struct OauthEndpoints {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/catalog/{id}/actions/adopt",
+    path = "/mcp/catalog/{id}/actions/adopt",
     tag = "MCP Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     request_body = AdoptCatalogEntry,
@@ -535,7 +590,8 @@ pub async fn adopt_mcp_catalog_entry(
     })?;
     // The admin's fillers; the remote's other `_meta` namespaces are kept.
     let other = remote.meta.take().map(|m| m.other).unwrap_or_default();
-    remote.meta = Some(RemoteMeta { inputs: InputsMeta { fillers: req.fillers.clone() }, other });
+    let fillers = req.fillers.clone().unwrap_or_else(|| hi::default_fillers(&declared(&remote)));
+    remote.meta = Some(RemoteMeta { inputs: InputsMeta { fillers }, other });
     let specs = mcp_inputs::specs_of(&remote, auth_mode.as_str())?;
     let upstream_url =
         hi::finish_url(&remote, &req.url_variables).map_err(|e| mcp_inputs::remote_error(&e))?;
@@ -647,7 +703,7 @@ pub async fn adopt_mcp_catalog_entry(
             }
             s.to_string()
         }
-        None => slugify(&display_name),
+        None => suggested_slug(doc),
     };
     let slug = unique_slug(&mut db, &base_slug).await?;
     // Upstream names are UNIQUE per tenant — adopting the same entry twice must
@@ -831,7 +887,7 @@ async fn unique_upstream_name(db: &mut TenantConn, base: &str) -> Result<String,
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/admin/mcp/catalog/{id}",
+    path = "/mcp/catalog/{id}",
     tag = "MCP Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     responses(
@@ -879,7 +935,7 @@ pub async fn delete_mcp_catalog_entry(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/catalog/actions/reset",
+    path = "/mcp/catalog/actions/reset",
     tag = "MCP Catalog",
     responses(
         (status = 200, description = "Catalog reset and reseeded", body = ActionResponse),
@@ -891,7 +947,7 @@ pub async fn delete_mcp_catalog_entry(
 pub async fn reset_mcp_catalog(
     mut db: TenantConn,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    let tid = db.tenant_uuid();
+    let tid = db.tenant_id();
 
     // The seed is read before anything is deleted: a seed that does not parse
     // or validate must leave the tenant's catalog as it is.
@@ -1016,7 +1072,7 @@ pub struct CreateMcpCatalogEntry {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/admin/mcp/catalog",
+    path = "/mcp/catalog",
     tag = "MCP Catalog",
     request_body = CreateMcpCatalogEntry,
     responses(
@@ -1083,7 +1139,7 @@ pub struct UpdateMcpCatalogEntry {
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/admin/mcp/catalog/{id}",
+    path = "/mcp/catalog/{id}",
     tag = "MCP Catalog",
     params(("id" = Uuid, Path, description = "Catalog entry ID")),
     request_body = UpdateMcpCatalogEntry,
@@ -1133,9 +1189,22 @@ pub async fn update_mcp_catalog_entry(
     Ok(Json(entry))
 }
 
+/// This feature's routes under `/api/v1/admin`.
+pub fn admin_api() -> OpenApiRouter<Arc<AdminState>> {
+    OpenApiRouter::new()
+        // MCP server catalog — browse `server.json` entries; adopt a remote.
+        .routes(routes!(list_mcp_catalog, create_mcp_catalog_entry))
+        // Read-only, sourced from `seeds/mcp_servers/oauth_provider_recipes.json`.
+        // The upstream-server modal uses these to guide OAuth-app registration.
+        .routes(routes!(list_oauth_provider_recipes))
+        .routes(routes!(reset_mcp_catalog))
+        .routes(routes!(get_mcp_catalog_entry, update_mcp_catalog_entry, delete_mcp_catalog_entry))
+        .routes(routes!(adopt_mcp_catalog_entry))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::slugify;
+    use super::{McpCatalogAuthKind, ServerJson, auth_kind, slugify, suggested_slug};
     use crate::routes::mcp::is_valid_slug;
 
     /// Every `slugify` output must satisfy `is_valid_slug` (1–31 chars, leading
@@ -1162,6 +1231,42 @@ mod tests {
                 "slugify({c:?}) = {s:?} is not a valid slug",
             );
         }
+    }
+
+    fn doc(extra: serde_json::Value) -> ServerJson {
+        let mut doc = serde_json::json!({ "name": "io.acme/jira-tools", "description": "d", "version": "1" });
+        for (key, value) in extra.as_object().expect("an object") {
+            doc[key] = value.clone();
+        }
+        serde_json::from_value(doc).expect("a server.json")
+    }
+
+    #[test]
+    fn a_document_is_offered_under_its_title_else_the_last_part_of_its_name() {
+        assert_eq!(suggested_slug(&doc(serde_json::json!({ "title": "Jira Cloud" }))), "jira-cloud");
+        assert_eq!(suggested_slug(&doc(serde_json::json!({}))), "jira-tools");
+        assert_eq!(suggested_slug(&doc(serde_json::json!({ "title": "" }))), "jira-tools");
+    }
+
+    #[test]
+    fn an_entry_says_how_its_first_remote_signs_in() {
+        let with = |headers: serde_json::Value| {
+            auth_kind(&doc(serde_json::json!({
+                "remotes": [{ "type": "streamable-http", "url": "https://x.example/mcp", "headers": headers }]
+            })))
+        };
+        let token = serde_json::json!({ "t": { "isSecret": true } });
+        assert_eq!(
+            with(serde_json::json!([{ "name": "X-Key", "value": "Key {t}", "variables": token }])),
+            McpCatalogAuthKind::Key
+        );
+        assert_eq!(with(serde_json::json!([{ "name": "X-Org" }])), McpCatalogAuthKind::Headers);
+        assert_eq!(with(serde_json::json!([{ "name": "X-Fixed", "value": "v" }])), McpCatalogAuthKind::None);
+        assert_eq!(auth_kind(&doc(serde_json::json!({}))), McpCatalogAuthKind::None);
+        assert_eq!(
+            auth_kind(&doc(serde_json::json!({ "_meta": { "ai.streamscope/catalog": { "oauth": {} } } }))),
+            McpCatalogAuthKind::Oauth
+        );
     }
 
     #[test]
