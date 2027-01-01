@@ -2131,6 +2131,22 @@ export interface paths {
         patch: operations["patch_egress"];
         trace?: never;
     };
+    "/api/v1/admin/global/encryption-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["encryption_key_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/global/portal-audit": {
         parameters: {
             query?: never;
@@ -2163,6 +2179,22 @@ export interface paths {
         patch: operations["patch_runtime_config"];
         trace?: never;
     };
+    "/api/v1/admin/global/secret-stores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_secret_stores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/global/security-audit": {
         parameters: {
             query?: never;
@@ -2174,6 +2206,38 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/global/tenants/{tenant_id}/secret-store-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_secret_store_grants"];
+        put?: never;
+        post: operations["create_secret_store_grant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/global/tenants/{tenant_id}/secret-store-grants/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_secret_store_grant"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3329,7 +3393,7 @@ export interface paths {
         };
         /**
          * The keys "No personal keys" leaves working until they are revoked: every
-         *     live `vk-` key of a person, and every other one `ssai` does not hold.
+         *     live key of a person that `ssai` does not hold.
          */
         get: operations["list_profile_personal_keys"];
         put?: never;
@@ -3570,6 +3634,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_route_policy"];
+        trace?: never;
+    };
+    "/api/v1/admin/secret-stores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_own_secret_stores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/secret-stores/actions/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["check_secret_reference"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/security-audit": {
@@ -5787,6 +5883,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/internal/encryption-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_encryption_key"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/internal/maintenance/platform-purge": {
         parameters: {
             query?: never;
@@ -7264,6 +7376,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             credential_header?: string | null;
+            /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+            credential_reference?: string | null;
             description?: string | null;
             enabled: boolean;
             has_credential: boolean;
@@ -8469,7 +8583,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "notification_channel_not_found" | "notification_channel_name_taken" | "notification_channel_limit" | "notification_send_failed" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "expert_in_use" | "transform_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists" | "personal_keys_need_enforce" | "no_personal_keys" | "personal_keys_allowed" | "access_request_key_collected" | "access_request_above_pool" | "app_not_found" | "app_id_taken" | "app_pattern_taken";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "notification_channel_not_found" | "notification_channel_name_taken" | "notification_channel_limit" | "notification_send_failed" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused" | "mcp_search_not_supported" | "guardrail_check_locked" | "detector_not_found" | "detector_name_taken" | "detector_in_use" | "expert_in_use" | "transform_in_use" | "access_request_not_found" | "access_request_invalid" | "access_request_exists" | "access_request_limit" | "access_request_decided" | "access_request_needs_person" | "access_request_list_blocks" | "skill_not_found" | "skill_invalid" | "skill_not_fetched" | "profile_changed" | "skill_source_changed" | "skill_source_unreachable" | "skill_block_exists" | "mcp_local_block_exists" | "personal_keys_need_enforce" | "no_personal_keys" | "personal_keys_allowed" | "access_request_key_collected" | "access_request_above_pool" | "app_not_found" | "app_id_taken" | "app_pattern_taken" | "secret_reference_invalid" | "secret_not_granted" | "secret_store_grant_not_found" | "secret_store_grant_exists" | "secret_unavailable";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -10478,6 +10592,8 @@ export interface components {
              *     presence flag, never any part of the value.
              */
             oidc_client_secret_masked?: string | null;
+            /** @description Where the secret is, when it stays in a secret store (`secret://…`). */
+            oidc_client_secret_reference?: string | null;
             /**
              * @description The ID-token claim the account is keyed on — it must hold exactly one
              *     address. Default `email`; `upn` for a directory without mailboxes.
@@ -11493,6 +11609,11 @@ export interface components {
          * @enum {string}
          */
         CheckMode: "off" | "observe" | "enforce";
+        /** @description Body for `POST /secret-stores/actions/check`. */
+        CheckSecretReference: {
+            /** @description `secret://<store>/<path>`, with `#<field>` when the secret has named fields. */
+            reference: string;
+        };
         /**
          * @description Where a text comes from. The names are stored: append only.
          * @enum {string}
@@ -11673,6 +11794,8 @@ export interface components {
              *     secret: shown so a new key can be entered with it).
              */
             credential_project_id?: string | null;
+            /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+            credential_reference?: string | null;
             /** @description The hosted classifier's credential, never its value. */
             credential_state: components["schemas"]["DetectorCredentialState"];
             /**
@@ -13453,6 +13576,12 @@ export interface components {
             /** @description The key (`rk-…`), shown once. */
             key: string;
         };
+        /** @description Body for `POST …/secret-store-grants`: `prefix`, or `whole_store: true`. */
+        CreateSecretStoreGrant: {
+            prefix?: string | null;
+            store: string;
+            whole_store?: boolean;
+        };
         CreateServerRequest: {
             api_key?: string | null;
             /**
@@ -15099,6 +15228,8 @@ export interface components {
             notifications: string[];
             /** @description OpenID Connect identity providers. */
             oidc: string[];
+            /** @description The secret stores the deployment declares, and where the gateway signs in to them. */
+            secret_store: string[];
             /** @description Upstream token endpoints a minting transport exchanges its credential at. */
             upstream_token: string[];
             /** @description The built-in web tool's fetches (URLs an end user or a model supplies). */
@@ -15130,6 +15261,18 @@ export interface components {
             server: string;
             upstream_model: string;
         };
+        /** @description Where a change of `ENCRYPTION_KEY` stands. */
+        EncryptionKeyStatus: {
+            /** @description The step the change is at. It is finished only from `swapped`. */
+            step: components["schemas"]["EncryptionKeyStep"];
+            /** @description The stored values, counted now. `left` must be 0 before the change is finished. */
+            values: components["schemas"]["Tally"];
+        };
+        /**
+         * @description The step of a change of `ENCRYPTION_KEY`.
+         * @enum {string}
+         */
+        EncryptionKeyStep: "none" | "staged" | "swapped";
         EndSessionRequest: {
             /**
              * @description The ID token from the login being ended, so the provider knows which
@@ -18322,6 +18465,8 @@ export interface components {
             name: string;
             oauth_authorization_url?: string | null;
             oauth_client_id?: string | null;
+            /** @description Where that secret is, when it stays in a secret store (`secret://…`). */
+            oauth_client_secret_reference?: string | null;
             oauth_default_scopes: string[];
             oauth_issuer_url?: string | null;
             /**
@@ -18346,6 +18491,13 @@ export interface components {
             required_user_input_ids: string[];
             /** @description The secret admin-filled inputs that have a value (never the value). */
             secret_input_ids: string[];
+            /**
+             * @description The secret admin-filled inputs whose value stays in a secret store: input id →
+             *     its `secret://` reference.
+             */
+            secret_references: {
+                [key: string]: string;
+            };
             /** @description Derived from `remote.type`. */
             transport: string;
             /** Format: date-time */
@@ -21458,10 +21610,7 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
                 email: string;
-                /**
-                 * @description A `vk-` key, which passes the person's own provider key through. It
-                 *     works outside the sandbox even at `enforce`.
-                 */
+                /** @description A `vk-` key, which passes the person's own provider key through. */
                 forward_auth: boolean;
                 /** Format: uuid */
                 id: string;
@@ -21813,6 +21962,39 @@ export interface components {
                 name: string;
                 /** Format: uuid */
                 workspace_id: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_SecretStoreGrant: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                /** Format: uuid */
+                id: string;
+                /** @description The kind of the store; `null` when no store of this name is declared now. */
+                kind?: string | null;
+                /** @description Whether a reference to a secret of this store must name a field. */
+                needs_field: boolean;
+                /** @description The start of the path of the secrets, in whole parts; `null` with `whole_store`. */
+                prefix?: string | null;
+                store: string;
+                /** @description Every secret of the store. */
+                whole_store: boolean;
             }[];
             /** Format: int64 */
             limit: number;
@@ -23267,10 +23449,7 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             email: string;
-            /**
-             * @description A `vk-` key, which passes the person's own provider key through. It
-             *     works outside the sandbox even at `enforce`.
-             */
+            /** @description A `vk-` key, which passes the person's own provider key through. */
             forward_auth: boolean;
             /** Format: uuid */
             id: string;
@@ -25856,6 +26035,60 @@ export interface components {
              */
             total_filtered: number;
         };
+        /** @description Whether the admin API reads the secret now. The gateways read it on their own. */
+        SecretReferenceCheck: {
+            /** @description Why there is no value. */
+            reason?: string | null;
+            /** @description The store's own name for the version that was read, if it has one. */
+            version?: string | null;
+            works: boolean;
+        };
+        /** @description A store as it is declared. */
+        SecretStore: {
+            /**
+             * @description Whether it answered the last read of this replica of the admin API; `null` when
+             *     none of its secrets was read here.
+             */
+            answers?: boolean | null;
+            /** @description Why it does not answer. */
+            failing?: string | null;
+            kind: string;
+            name: string;
+            /** @description Why it cannot be used: its declaration has an error. */
+            problem?: string | null;
+            /**
+             * Format: int32
+             * @description The most reads one process makes in a minute.
+             */
+            reads_per_minute?: number | null;
+            /**
+             * Format: int64
+             * @description How often a secret in use is read again.
+             */
+            refresh_secs?: number | null;
+        };
+        /** @description The secrets of one store that an organisation may use. */
+        SecretStoreGrant: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /** @description The kind of the store; `null` when no store of this name is declared now. */
+            kind?: string | null;
+            /** @description Whether a reference to a secret of this store must name a field. */
+            needs_field: boolean;
+            /** @description The start of the path of the secrets, in whole parts; `null` with `whole_store`. */
+            prefix?: string | null;
+            store: string;
+            /** @description Every secret of the store. */
+            whole_store: boolean;
+        };
+        /** @description The stores the deployment declares. */
+        SecretStores: {
+            /** @description What is wrong with the files themselves. */
+            problems: string[];
+            stores: components["schemas"]["SecretStore"][];
+        };
         /** @description One row in `GET /api/v1/admin/security-audit`. */
         SecurityAuditRow: {
             action: string;
@@ -25998,6 +26231,8 @@ export interface components {
              * @description When the credential stops working, as an administrator stated it.
              */
             credential_expires_at?: string | null;
+            /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+            credential_reference?: string | null;
             enabled: boolean;
             /**
              * Format: int64
@@ -26296,6 +26531,8 @@ export interface components {
              * @description When the credential stops working, as an administrator stated it.
              */
             credential_expires_at?: string | null;
+            /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+            credential_reference?: string | null;
             enabled: boolean;
             /**
              * Format: int64
@@ -27282,6 +27519,24 @@ export interface components {
             rows: number;
             /** Format: int64 */
             size_bytes: number;
+        };
+        /** @description How many stored values stand where. */
+        Tally: {
+            /**
+             * Format: int64
+             * @description Sealed with the newest key: the next one while a change is staged.
+             */
+            current: number;
+            /**
+             * Format: int64
+             * @description Sealed with the key that the change removes: they are lost without it.
+             */
+            left: number;
+            /**
+             * Format: int64
+             * @description Neither key opens them. They were unreadable before; give them again.
+             */
+            unreadable: number;
         };
         /** @description One thing a condition can read, and how it can be compared. */
         TargetChoice: {
@@ -28557,6 +28812,8 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
                 credential_header?: string | null;
+                /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+                credential_reference?: string | null;
                 description?: string | null;
                 enabled: boolean;
                 has_credential: boolean;
@@ -29045,6 +29302,8 @@ export interface components {
                 name: string;
                 oauth_authorization_url?: string | null;
                 oauth_client_id?: string | null;
+                /** @description Where that secret is, when it stays in a secret store (`secret://…`). */
+                oauth_client_secret_reference?: string | null;
                 oauth_default_scopes: string[];
                 oauth_issuer_url?: string | null;
                 /**
@@ -29069,6 +29328,13 @@ export interface components {
                 required_user_input_ids: string[];
                 /** @description The secret admin-filled inputs that have a value (never the value). */
                 secret_input_ids: string[];
+                /**
+                 * @description The secret admin-filled inputs whose value stays in a secret store: input id →
+                 *     its `secret://` reference.
+                 */
+                secret_references: {
+                    [key: string]: string;
+                };
                 /** @description Derived from `remote.type`. */
                 transport: string;
                 /** Format: date-time */
@@ -29709,6 +29975,8 @@ export interface components {
                  * @description When the credential stops working, as an administrator stated it.
                  */
                 credential_expires_at?: string | null;
+                /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+                credential_reference?: string | null;
                 enabled: boolean;
                 /**
                  * Format: int64
@@ -30457,6 +30725,7 @@ export interface components {
             mcp?: string[] | null;
             notifications?: string[] | null;
             oidc?: string[] | null;
+            secret_store?: string[] | null;
             upstream_token?: string[] | null;
             web?: string[] | null;
         };
@@ -31777,6 +32046,8 @@ export interface components {
          *     is presence-only — the plaintext credential is never echoed back.
          */
         WebSettingsResponse: components["schemas"]["WebSettings"] & {
+            /** @description Where the credential is, when it stays in a secret store (`secret://…`). */
+            credential_reference?: string | null;
             /**
              * @description The destination lists the Web tool attaches: an allow list narrows the
              *     URLs it considers to what it names, a block list removes what it names.
@@ -31899,6 +32170,11 @@ export interface components {
             sandbox: components["schemas"]["SandboxPolicy"];
             /** @description The skills the workspace trusts, and what a run does with another. */
             skills: components["schemas"]["SkillTrust"];
+            /**
+             * @description The workspace's name: a tool is set up in a workspace of its own, and a
+             *     person names it by this.
+             */
+            workspace_name: string;
         };
         WorkspaceDetail: {
             /**
@@ -40774,6 +41050,53 @@ export interface operations {
             };
         };
     };
+    encryption_key_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where the change stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EncryptionKeyStatus"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not a platform administrator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The stored values could not all be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_global_portal_audit: {
         parameters: {
             query?: {
@@ -40949,6 +41272,44 @@ export interface operations {
             };
         };
     };
+    list_secret_stores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stores the deployment declares, and whether each can be used */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretStores"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Super-admin only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_global_security_audit: {
         parameters: {
             query?: {
@@ -41005,6 +41366,212 @@ export interface operations {
                 };
             };
             /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_secret_store_grants: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Organization id */
+                tenant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The secrets the organization may use */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SecretStoreGrant"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Super-admin only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_secret_store_grant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization id */
+                tenant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSecretStoreGrant"];
+            };
+        };
+        responses: {
+            /** @description The organization may use these secrets */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretStoreGrant"];
+                };
+            };
+            /** @description No such store, or a prefix it cannot hold; or neither a prefix nor the whole store */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Super-admin only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description It has this grant (`secret_store_grant_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_secret_store_grant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization id */
+                tenant_id: string;
+                /** @description Grant id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Taken back: what used these secrets has no credential within seconds */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Super-admin only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No such organization or grant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -46947,6 +47514,109 @@ export interface operations {
             };
             /** @description Route policy not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_own_secret_stores: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The secrets this organization may use */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SecretStoreGrant"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    check_secret_reference: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckSecretReference"];
+            };
+        };
+        responses: {
+            /** @description Whether the secret can be read now, never what it is */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretReferenceCheck"];
+                };
+            };
+            /** @description Not a reference (`secret_reference_invalid`), or one outside what the organization may use (`secret_not_granted`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description A read-only account */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55739,6 +56409,44 @@ export interface operations {
             };
             /** @description CLI not available from this deployment */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_encryption_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where a change of the encryption key stands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EncryptionKeyStatus"];
+                };
+            };
+            /** @description Missing or invalid service secret */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The stored values could not all be read */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

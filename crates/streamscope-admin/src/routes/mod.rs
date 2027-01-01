@@ -51,6 +51,7 @@ pub mod oauth_common;
 pub mod oauth_error;
 pub mod oidc_rp;
 pub mod notification_channels;
+pub mod secret_stores;
 pub mod people;
 pub mod notifications_feed;
 pub mod personal_keys;
@@ -80,6 +81,7 @@ pub mod cache_settings;
 pub mod route_policies;
 pub mod runtime_config;
 pub mod egress;
+pub mod encryption_key;
 pub mod catalog;
 pub(crate) mod stored_secret;
 pub mod service_accounts;
@@ -1875,6 +1877,7 @@ pub fn admin_router() -> OpenApiRouter<Arc<AdminState>> {
         .nest("/detector-results", detector_results::detector_results_router())
         .merge(crate::edge_v2::status::admin_api())
         .merge(changelog::admin_api())
+        .merge(secret_stores::admin_api())
 }
 
 /// Edge node management routes (super-admin only — guard applied at route layer).
@@ -1895,6 +1898,9 @@ pub fn super_admin_global_router() -> OpenApiRouter<Arc<AdminState>> {
         .routes(routes!(crate::edge_v2::status::edge_sync_status))
         .routes(routes!(runtime_config::get_runtime_config, runtime_config::patch_runtime_config))
         .routes(routes!(egress::get_egress, egress::patch_egress))
+        .routes(routes!(encryption_key::encryption_key_status))
+        // Secret stores: what the deployment declares, and each organisation's grants.
+        .merge(secret_stores::global_api())
         // Cross-tenant audit feeds — merge every non-SYSTEM tenant's rows in
         // one chronological feed; carry `tenant_slug` per row so the UI can
         // render a tenant column. The security feed additionally surfaces

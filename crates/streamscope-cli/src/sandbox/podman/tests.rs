@@ -207,6 +207,7 @@ fn home_file(path: PathBuf) -> crate::sandbox::HomeFile {
 fn spec(home_files: Vec<PathBuf>) -> LaunchSpec {
     LaunchSpec {
         run_keys: None,
+        passes: vec![],
         opencode_servers: None,
         claude: Default::default(),
         forward: Vec::new(),

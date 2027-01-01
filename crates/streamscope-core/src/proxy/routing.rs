@@ -13,7 +13,8 @@ use crate::api::ApiRequest;
 use crate::auth::UserContext;
 use crate::config::model_map::{ModelKind, Provider, UpstreamModel};
 use crate::error::AppError;
-use crate::config::credentials::ServerCredentials;
+use crate::config::credentials::{CredentialMiss, ServerCredentials};
+use crate::secret_store::credential::Secret;
 
 /// Resolved capability flags for an upstream model.
 #[derive(Clone, Debug, Default)]
@@ -116,6 +117,9 @@ impl ModelCapabilities {
 pub struct UpstreamTarget {
     pub url: String,
     pub api_key: String,
+    /// The secret of a store that `api_key` was read from: read again when the
+    /// provider refuses it.
+    pub secret: Option<Secret>,
     pub model: String,
     pub provider: String,
     pub context_window: Option<i32>,
@@ -313,6 +317,7 @@ impl UpstreamTarget {
         crate::proxy::client::UpstreamEndpoint {
             url: &self.url,
             api_key: &self.api_key,
+            secret: self.secret.as_ref(),
             transport: self.transport,
         }
     }
@@ -387,41 +392,58 @@ pub(crate) fn no_route_target(downstream_provider_id: &str) -> AppError {
     }
 }
 
+/// The credential a route target presents, and the secret of a store behind it.
+#[derive(Clone)]
+pub(crate) struct RouteCredential {
+    pub text: String,
+    pub secret: Option<Secret>,
+}
+
 /// The credential a route target presents: its server's stored one, else —
 /// keyless — the caller's own. A stored credential this configuration cannot
-/// produce is reported, and the target goes out with none.
+/// open is reported, and the target goes out with none; one that its secret
+/// store does not give is an error, so nothing is sent.
 pub(crate) fn route_credential(
     upstream_model: &UpstreamModel,
     user: &UserContext,
     credentials: &ServerCredentials,
-) -> String {
+) -> Result<RouteCredential, AppError> {
+    let text = |text: String| Ok(RouteCredential { text, secret: None });
     if !upstream_model.has_credential {
-        return user.real_api_key.clone();
+        return text(user.real_api_key.clone());
     }
     // A target is only built for a server with endpoints, so it has an id.
     let Some(server) = upstream_model.upstream_server_id.as_deref() else {
-        return String::new();
+        return text(String::new());
     };
-    match credentials.get(server) {
-        Ok(credential) => credential.to_string(),
-        Err(miss) => {
-            if crate::log_throttle::due(&format!("credential:{server}"), std::time::Instant::now()) {
-                tracing::warn!(
-                    server,
-                    "upstream credential {} — sent without one (logged once per server every {} s)",
-                    miss.as_str(),
-                    crate::log_throttle::EVERY.as_secs()
-                );
-            }
-            String::new()
+    let miss = match credentials.get(server) {
+        Ok(credential) => {
+            return Ok(RouteCredential { text: credential.to_string(), secret: credentials.secret(server).cloned() });
         }
+        Err(miss) => miss,
+    };
+    let of_a_store = matches!(miss, CredentialMiss::Store(_));
+    if crate::log_throttle::due(&format!("credential:{server}"), std::time::Instant::now()) {
+        tracing::warn!(
+            server,
+            "upstream credential {miss} — {} (logged once per server every {} s)",
+            if of_a_store { "nothing is sent" } else { "sent without one" },
+            crate::log_throttle::EVERY.as_secs()
+        );
     }
+    if of_a_store {
+        return Err(AppError::Unroutable {
+            reason: "the secret store does not give the provider's key now: an administrator sees why on the provider's page",
+            model: None,
+        });
+    }
+    text(String::new())
 }
 
 /// The target for a route target on one endpoint of its server.
 fn build_target(
     upstream_model: &UpstreamModel,
-    api_key: String,
+    credential: RouteCredential,
     ep: &crate::config::endpoints::EndpointConfig,
     route_slot: usize,
 ) -> UpstreamTarget {
@@ -436,7 +458,8 @@ fn build_target(
 
     UpstreamTarget {
         url: ep.url.clone(),
-        api_key,
+        api_key: credential.text,
+        secret: credential.secret,
         model: upstream_model.model.clone(),
         provider: upstream_model.provider.to_string(),
         context_window: upstream_model.context_window,
@@ -504,6 +527,7 @@ fn build_passthrough_target(
     UpstreamTarget {
         url: pt.upstream_url.clone(),
         api_key: String::new(),
+        secret: None,
         model: model.to_string(),
         provider: pt.provider.to_string(),
         context_window: None,
@@ -1017,7 +1041,13 @@ fn collect_targets(
             refused = Some(no_serving_endpoint(m.upstream_model_id.as_deref()));
             continue;
         }
-        let api_key = route_credential(m, user, credentials);
+        let credential = match route_credential(m, user, credentials) {
+            Ok(credential) => credential,
+            Err(e) => {
+                refused = Some(e);
+                continue;
+            }
+        };
         let salt = m.upstream_model_id.as_deref().unwrap_or(&m.model);
         // The guard is dropped at the end of this statement: no other counter
         // of the map is taken while it is held.
@@ -1028,7 +1058,7 @@ fn collect_targets(
             lb_counters.entry(format!("endpoint:{salt}")).or_insert_with(|| AtomicUsize::new(0)).value(),
         );
         for ep in ordered {
-            targets.push(build_target(m, api_key.clone(), ep, slot));
+            targets.push(build_target(m, credential.clone(), ep, slot));
         }
     }
     match refused {

@@ -1049,6 +1049,17 @@ pub enum ApiErrorCode {
     AppIdTaken,
     /// Another client app of the organisation has this pattern. Append-only.
     AppPatternTaken,
+    /// A `secret://` reference that is not valid, or is not accepted there; the
+    /// message says why. Append-only.
+    SecretReferenceInvalid,
+    /// The organisation may not use that secret of a store. Append-only.
+    SecretNotGranted,
+    /// No grant with that id in that organisation. Append-only.
+    SecretStoreGrantNotFound,
+    /// The organisation has that grant already. Append-only.
+    SecretStoreGrantExists,
+    /// The secret store gives no value now; the message says why. Append-only.
+    SecretUnavailable,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

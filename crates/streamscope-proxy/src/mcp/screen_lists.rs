@@ -31,6 +31,7 @@ use streamscope_core::config::mcp::{McpUpstreamServer, McpVirtualRoute};
 use streamscope_core::guardrail::reported::{self, Described, DescribedOutcome};
 use streamscope_core::guardrail::tool_text::{self, ToolKind, ToolText};
 use streamscope_core::guardrail::{Checkpoint, DetectorCheck, GuardrailSettings, Reader, ToolReading, by_mode};
+use streamscope_core::pipeline::inbound_scan::beside;
 use streamscope_core::pipeline::tool_descriptions::STEP_PREFIX;
 
 use super::jsonrpc::{McpScope, classify_method};
@@ -276,7 +277,10 @@ impl ListGuard {
         let results = reader.results().clone();
         // Before the answer leaves: the request that carries it may come first.
         let printed = printed.map(|text| ToolReading::announce(&reader, text, checks.iter().map(DetectorCheck::kind)));
+        let bytes = 3 * said.iter().map(|one| (one.text.main.len() + one.text.extra.len()) as u64).sum::<u64>();
+        let (reader, holds) = beside(&reader, bytes);
         let reading = tokio::spawn(async move {
+            let _until_read = holds;
             let mut found = reported::scan(&checks, &said, &reader, None, began).await;
             if let Some(printed) = printed {
                 let flagged = |check: &DetectorCheck| reader.results().all().iter().any(|r| r.flagged && Some(r.detector_id) == check.kind().detector());

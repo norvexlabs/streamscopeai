@@ -27,6 +27,8 @@ const FOLDER_FILES: usize = 10_000;
 /// One configuration a client reads.
 pub(super) struct Config {
     pub client: &'static AgentProfile,
+    /// Where it is, for a file.
+    at: Option<PathBuf>,
     /// As printed.
     place: String,
     /// The project's own file.
@@ -105,7 +107,7 @@ pub(super) fn configs(run: &Run) -> Vec<Config> {
             return;
         }
         let Some(Read { doc, script }) = read_doc(&path) else { return };
-        out.push(Config { client, place: shown_path(&run.roots, &path), project, servers, doc, script });
+        out.push(Config { client, place: shown_path(&run.roots, &path), at: Some(path), project, servers, doc, script });
     };
     for &client in &run.clients {
         let loads = &client.loads;
@@ -145,10 +147,58 @@ pub(super) fn configs(run: &Run) -> Vec<Config> {
                 (Some(doc), Some(key)) if !whole => Some(Value::Object(Map::from_iter([(key.to_string(), doc)]))),
                 (doc, _) => doc,
             };
-            out.push(Config { client, place: format!("${name}"), project: false, servers: true, doc, script: None });
+            out.push(Config { client, at: None, place: format!("${name}"), project: false, servers: true, doc, script: None });
         }
     }
+    // A client reads no server either from a folder it does not load.
+    for &client in &run.clients {
+        let off: Vec<PathBuf> = switched_off(run, client, &out).flat_map(|folder| state_folders(run, client, folder)).collect();
+        out.retain(|c| c.client.names != client.names || !c.at.as_ref().is_some_and(|at| off.iter().any(|dir| at.starts_with(dir))));
+    }
     out
+}
+
+/// `folder` under each state folder of `client`.
+fn state_folders(run: &Run, client: &AgentProfile, folder: &str) -> Vec<PathBuf> {
+    let dirs = client.state_dirs.iter().chain(client.loads.more_state);
+    dirs.flat_map(|dir| run.roots.homes.iter().flat_map(move |home| home_places(client, dir, Some(home), run.var)))
+        .map(|(_, path)| path.join(folder))
+        .collect()
+}
+
+/// The folders of `client` ([`profiles::Loads::switched`]) it does not load on
+/// this run: a configuration of its own, not the project's, turns the setting
+/// off, and no other one and no argument may turn it on.
+pub(super) fn switched_off<'a>(run: &'a Run, client: &'static AgentProfile, configs: &'a [Config]) -> impl Iterator<Item = &'static str> + 'a {
+    let args: Vec<&str> = run.args.iter().map(String::as_str).take_while(|a| *a != "--").collect();
+    let off = move |switch: &profiles::Switched| {
+        let Some(name) = switch.key.last() else { return false };
+        // A flag, or the word after one: a prompt may say the same word.
+        let given = args.iter().enumerate().any(|(i, arg)| {
+            let of_flag = arg.starts_with('-') || i.checked_sub(1).and_then(|i| args.get(i)).is_some_and(|a| a.starts_with('-'));
+            (of_flag && std::iter::once(name).chain(switch.elsewhere).any(|name| arg.contains(name))) || switch.args.iter().any(|flag| arg.starts_with(flag))
+        });
+        let folders = state_folders(run, client, switch.folder);
+        let mut own = false;
+        for config in configs.iter().filter(|c| c.client.names == client.names) {
+            // What the folder itself holds says nothing of the setting.
+            if config.at.as_ref().is_some_and(|at| folders.iter().any(|dir| at.starts_with(dir))) {
+                continue;
+            }
+            let Some(doc) = &config.doc else { return false };
+            if switch.elsewhere.iter().any(|key| doc.get(key).is_some()) {
+                return false;
+            }
+            let mut said = Vec::new();
+            crate::sandbox::config_watch::lookup(doc, switch.key, String::new(), &mut said);
+            if said.iter().any(|(_, value)| **value != Value::Bool(false)) {
+                return false;
+            }
+            own |= !said.is_empty() && !config.project;
+        }
+        own && !given
+    };
+    client.loads.switched.iter().filter(move |s| off(s)).map(|s| s.folder)
 }
 
 /// The files a container's init installed above the client's own, which hold

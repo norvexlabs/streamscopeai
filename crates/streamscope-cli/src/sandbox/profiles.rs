@@ -230,6 +230,8 @@ pub struct Loads {
     /// skill folders: a client that changes its layout then costs a notice
     /// too many, not a missed skill.
     pub not_loaded: &'static [&'static str],
+    /// Folders it loads only while a setting is on.
+    pub switched: &'static [Switched],
     /// The skills the client brings: their folder, a home path, and the marker
     /// file in it. Without the marker, the client writes the folder
     /// whole from its own program as it starts. `ssai` deletes the folder before
@@ -253,6 +255,21 @@ pub struct Loads {
     pub project_args: &'static [&'static str],
 }
 
+/// A folder under a state folder whose skills and servers a client loads only
+/// while a setting is on. It is off where the client's own configuration says
+/// `false` and nothing else speaks of it: whatever is unclear is searched.
+#[derive(Debug, Clone, Copy)]
+pub struct Switched {
+    pub folder: &'static str,
+    /// The setting, a path of keys in the files of the [`RunsCommands`] rows.
+    pub key: &'static [&'static str],
+    /// Settings that bring others from elsewhere, which may turn it on.
+    pub elsewhere: &'static [&'static str],
+    /// Arguments that do the same. One that gives the setting itself is known by
+    /// the last of `key`, or by its name in `elsewhere`.
+    pub args: &'static [&'static str],
+}
+
 /// A variable that brings a client MCP servers.
 #[derive(Debug, Clone, Copy)]
 pub enum ServerVar {
@@ -273,6 +290,7 @@ pub const NO_LOADS: Loads = Loads {
     more_state: &[],
     moved: &[],
     not_loaded: &[],
+    switched: &[],
     own_skills: None,
     skill_dirs: &[],
     commands: false,
@@ -312,10 +330,14 @@ const CLAUDE_LOADS: Loads = Loads {
 };
 
 const CODEX_LOADS: Loads = Loads {
-    server_keys: &[&["mcp_servers"]],
+    // The second is a plugin's spelling (`PluginMcpFile`, codex-rs/codex-mcp).
+    server_keys: &[&["mcp_servers"], &["mcpServers"]],
     server_files: &["~/.codex/plugins/cache/*/*/*/.mcp.json"],
     unread_args: &[("-c", "mcp_servers"), ("-c", "plugins"), ("--config", "mcp_servers"), ("--config", "plugins")],
     not_loaded: &[".tmp"],
+    // `plugins_for_config` (codex-rs/core-plugins) answers no plugin, skills
+    // and servers alike, before it reads the folder.
+    switched: &[Switched { folder: "plugins", key: &["features", "plugins"], elsewhere: &["profile"], args: &["-p"] }],
     // `install_system_skills` (codex-rs/skills): an edited file is not put
     // back while the marker stands.
     own_skills: Some(("~/.codex/skills/.system", ".codex-system-skills.marker")),

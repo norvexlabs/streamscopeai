@@ -156,6 +156,7 @@ impl GuardrailSurface {
 /// `id` anchors the finding to its content so the caller can map a withhold back
 /// to the right block (the web tool-result's `tool_use_id`, or a synthetic
 /// request-side message/block ref).
+#[derive(Debug, Clone)]
 pub struct GuardrailInput {
     pub id: String,
     pub classifiable: String,
@@ -331,7 +332,7 @@ pub(super) fn without_notices(text: &str) -> std::borrow::Cow<'_, str> {
 /// failing or not answering in time, not a text it could not be sent whole.
 fn is_outage(reason: &str) -> bool {
     reason != INCOMPLETE_SCAN_REASON
-        && ![GuardrailError::RoundBudget, GuardrailError::Refused].iter().any(|soft| soft.reason_token() == reason)
+        && ![GuardrailError::TooMuchText, GuardrailError::OutOfTime, GuardrailError::Refused].iter().any(|soft| soft.reason_token() == reason)
 }
 
 /// Why an enforce check withheld a message, as the caller is told it: the
@@ -678,7 +679,7 @@ fn fold_enforce_error(
 }
 
 /// Read `inputs` for each of `checks`, every one ending within its detector's
-/// time.
+/// time ([`Reader::unhurried`] gives it more).
 ///
 /// An enforcing check is awaited *before* the caller folds the content, so what
 /// it withholds ([`CheckOutcome::strips`]) never reaches the model; an observing
@@ -714,7 +715,7 @@ pub async fn run_checks(
         }
     }
     let scans = groups.into_iter().map(|group| async move {
-        let deadline = group[0].deadline();
+        let deadline = group[0].deadline_from(tokio::time::Instant::now(), reader);
         let (of, named): (Vec<&DetectorCheck>, Vec<&GuardrailInput>) =
             inputs.iter().flat_map(|input| group.iter().map(move |check| (*check, input))).unzip();
         let out = read_for(&of, &named, surface, reader, deadline).await;

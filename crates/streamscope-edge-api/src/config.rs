@@ -7,6 +7,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+/// The secrets of `store` whose path starts with the segments of `prefix`; empty: all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeSecretStoreGrant {
+    pub store: String,
+    pub prefix: String,
+}
+
 /// One tenant's config body — the payload of a `tenant:<id>` resource.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ConfigResponse {
@@ -15,6 +22,10 @@ pub struct ConfigResponse {
     /// admin call. Always populated — the proxy requires it.
     pub tenant_slug: String,
     pub model_mappings: Vec<EdgeModelMapping>,
+    /// Which secrets of the declared stores the tenant may use. A stored credential
+    /// that names another is refused.
+    #[serde(default)]
+    pub secret_store_grants: Vec<EdgeSecretStoreGrant>,
     pub api_keys: Vec<EdgeApiKey>,
     /// The tenant's enabled apps, each baked like a key of its workspace, with
     /// the provider whose tokens they take and the members those tokens may

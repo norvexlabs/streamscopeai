@@ -186,6 +186,9 @@ pub struct BundleResponse {
 /// `client_access`).
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 pub struct ClientAccess {
+    /// Empty from a gateway of an earlier release.
+    #[serde(default)]
+    pub workspace_name: String,
     /// The ids of the clients the workspace is offered.
     pub clients: Vec<String>,
     pub sandbox: SandboxPolicy,
@@ -503,6 +506,10 @@ pub struct ClientBundle {
     pub launch_command: Option<String>,
     /// The selected MCP servers this client's config leaves out, and why.
     pub warnings: Vec<McpServerWarning>,
+    /// The gateway's own address, where this client's was moved to the
+    /// sandbox's ([`crate::gateway_address`]).
+    #[serde(skip)]
+    pub gateway_origin: Option<String>,
 }
 
 /// A selected MCP server a rendered config leaves out. The CLI prints the
@@ -890,9 +897,26 @@ pub fn http_client(origin: &str, portal: &str) -> Result<reqwest::Client> {
     if let Some(client) = clients.get(&names) {
         return Ok(client.clone());
     }
-    let client = client_trusting(captured_roots(&names))?;
+    let client = client_trusting(captured_roots(&names), || {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(user_agent(&hostname()))
+    })?;
     clients.insert(names, client.clone());
     Ok(client)
+}
+
+/// A client of `builder`'s making for the gateway at `origin`, trusting what
+/// [`http_client`] does and the certificates of `files`.
+pub fn client_for(
+    origin: &str,
+    portal: &str,
+    files: &[std::path::PathBuf],
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client> {
+    let names = gateway_root_names(origin, portal, &crate::state::HostsFile::load().unwrap_or_default());
+    client_trusting(captured_roots(&names).into_iter().chain(files.iter().cloned()).collect(), builder)
 }
 
 /// [`root_names`] of the gateway, with the API address `hosts` records for it
@@ -933,14 +957,9 @@ fn captured_roots(names: &[String]) -> Vec<std::path::PathBuf> {
     names.iter().map(|n| dir.join(format!("{n}.pem"))).filter(|p| p.is_file()).collect()
 }
 
-/// A client trusting the OS store and the certificates of `files`.
-fn client_trusting(files: Vec<std::path::PathBuf>) -> Result<reqwest::Client> {
-    let builder = || {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .user_agent(user_agent(&hostname()))
-    };
+/// A client of `builder`'s making that trusts the OS store and the
+/// certificates of `files`.
+fn client_trusting(files: Vec<std::path::PathBuf>, builder: impl Fn() -> reqwest::ClientBuilder) -> Result<reqwest::Client> {
     // reqwest's Display stops at "builder error": the cause is in the chain.
     let chain = |e: reqwest::Error| format!("{:#}", anyhow::Error::from(e));
     let mut roots = Vec::new();

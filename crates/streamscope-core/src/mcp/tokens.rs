@@ -26,7 +26,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::config::TenantId;
-use crate::crypto::get_encryption_key;
+use crate::crypto::{ring, Ring};
 use crate::ids::{McpAccount, UpstreamId, VirtualServerId};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -342,25 +342,33 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn token_secret(domain: &[u8]) -> Result<[u8; 32], TokenError> {
-    let root = get_encryption_key().ok_or(TokenError::SecretUnavailable)?;
-    let hk = hkdf::Hkdf::<Sha256>::new(None, &root);
-    let mut okm = [0u8; 32];
-    hk.expand(domain, &mut okm)
-        .map_err(|_| TokenError::SecretUnavailable)?;
-    Ok(okm)
+/// The signing keys of one kind of token, made from the process's ring: a token
+/// is signed with the active one and accepted under either.
+fn token_secret(domain: &[u8]) -> Result<Ring, TokenError> {
+    let root = ring().ok_or(TokenError::SecretUnavailable)?;
+    Ok(root.derived(|key| {
+        let mut okm = [0u8; 32];
+        hkdf::Hkdf::<Sha256>::new(None, key)
+            .expand(domain, &mut okm)
+            .expect("HKDF expand: 32 bytes is always valid for SHA-256");
+        okm
+    }))
 }
 
-fn sign(secret: &[u8; 32], payload: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+fn sign(secret: &Ring, payload: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(secret.active()).expect("HMAC accepts any key length");
     mac.update(payload);
     mac.finalize().into_bytes().to_vec()
 }
 
-fn verify(secret: &[u8; 32], payload: &[u8], tag: &[u8]) -> bool {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(payload);
-    mac.verify_slice(tag).is_ok()
+fn verify(secret: &Ring, payload: &[u8], tag: &[u8]) -> bool {
+    secret
+        .find(|key| {
+            let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+            mac.update(payload);
+            mac.verify_slice(tag).ok()
+        })
+        .is_some()
 }
 
 /// The `Mcp-Session-Id` a client is given for `session`:
@@ -786,6 +794,17 @@ mod tests {
         }
     }
 
+    /// A client keeps its session id for as long as the session: one signed before
+    /// the encryption key was changed is accepted until the old key is gone.
+    #[test]
+    fn a_token_signed_before_the_key_changed_is_accepted_until_the_old_key_is_gone() {
+        let tag = sign(&Ring::for_test([1; 32]), b"payload");
+        assert!(verify(&Ring::for_test_swapped([2; 32], [1; 32]), b"payload", &tag));
+        assert!(!verify(&Ring::for_test_swapped([2; 32], [1; 32]), b"another", &tag));
+        assert!(!verify(&Ring::for_test([2; 32]), b"payload", &tag));
+        assert!(sign(&Ring::for_test_swapped([2; 32], [1; 32]), b"payload") == sign(&Ring::for_test([2; 32]), b"payload"));
+    }
+
     #[test]
     fn session_round_trip() {
         with_test_secret(|| {
@@ -1072,9 +1091,9 @@ mod tests {
             let s1 = token_secret(SESSION_DOMAIN).unwrap();
             let s2 = token_secret(REQUEST_DOMAIN).unwrap();
             let s3 = token_secret(EVENT_DOMAIN).unwrap();
-            assert_ne!(s1, s2);
-            assert_ne!(s1, s3);
-            assert_ne!(s2, s3);
+            assert!(s1 != s2);
+            assert!(s1 != s3);
+            assert!(s2 != s3);
         });
     }
 

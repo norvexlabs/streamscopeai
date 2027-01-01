@@ -25,7 +25,7 @@ use dashmap::DashMap;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::request_memory::RequestMemory;
+use super::request_memory::WAITING_ROWS;
 use super::{AppState, send_audit};
 use crate::audit::AuditRecord;
 use crate::memory_budget::{Hold, MemoryBudget};
@@ -38,22 +38,22 @@ pub struct LateRows {
     /// Cancelled when the process stops: a row then leaves with what is known.
     pub due: CancellationToken,
     /// What the rows waiting hold of the request memory.
-    held: MemoryBudget,
+    held: Arc<MemoryBudget>,
     /// Cancelled, and replaced, when `held` has no room for another.
     full: Mutex<CancellationToken>,
 }
 
 impl Default for LateRows {
     fn default() -> Self {
-        Self::within(RequestMemory::global().limit_bytes() / 4)
+        Self::within(WAITING_ROWS.clone())
     }
 }
 
 impl LateRows {
-    fn within(bytes: u64) -> Self {
+    fn within(held: Arc<MemoryBudget>) -> Self {
         let due = CancellationToken::new();
         let full = Mutex::new(due.child_token());
-        Self { waiting: DashMap::new(), due, held: MemoryBudget::exactly(bytes), full }
+        Self { waiting: DashMap::new(), due, held, full }
     }
 
     /// Room for a row that holds `bytes`, and when it must leave; `follows` when
@@ -143,7 +143,7 @@ mod tests {
     /// A scan that ends when told to, or dies when its sender is dropped.
     async fn held() -> (tokio::sync::oneshot::Sender<()>, Option<Scan>) {
         let (tell, told) = tokio::sync::oneshot::channel();
-        let scan = InboundScan::start(&[&crate::memory_budget::MemoryBudget::exactly(1 << 20)], 1, Vec::new(), async move {
+        let scan = InboundScan::start(crate::pipeline::inbound_scan::Room::of(&[&crate::memory_budget::MemoryBudget::exactly(1 << 20)], 1), Vec::new(), async move {
             told.await.expect("told");
             let badge = AuditBadge::GuardrailError { reason: "found".to_string(), withheld: false };
             Outcome { badges: vec![badge], ..Default::default() }
@@ -288,7 +288,7 @@ mod tests {
     #[tokio::test]
     async fn rows_that_wait_leave_when_they_hold_too_much() {
         let (state, mut rx) = state(8);
-        let state = AppState { late_rows: Arc::new(LateRows::within(10 << 10)), ..Arc::into_inner(state).unwrap() };
+        let state = AppState { late_rows: Arc::new(LateRows::within(Arc::new(MemoryBudget::exactly(10 << 10)))), ..Arc::into_inner(state).unwrap() };
         let memory = MemoryBudget::exactly(1 << 20);
         let of = |kib: u64| {
             let mut hold = memory.hold();

@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use streamscope_core::secret_store::credential::{Credential, Grants};
+use streamscope_core::secret_store::reference::Stored;
 use streamscope_core::ids::WorkspaceId;
 use uuid::Uuid;
 
@@ -202,17 +204,34 @@ struct DestinationRow {
     failures: i32,
 }
 
-/// A destination's address and headers, as a request needs them.
-pub fn target(url: String, encrypted_headers: Option<&str>) -> Result<Target, SendError> {
-    let given = match encrypted_headers {
+/// A destination's address and headers. A header whose value stays in a secret store is
+/// read by [`Addressed::open`], once no database connection is held.
+pub struct Addressed {
+    url: String,
+    headers: BTreeMap<String, Credential>,
+}
+
+impl Addressed {
+    pub async fn open(self) -> Result<Target, SendError> {
+        Target::open(self.url, self.headers).await
+    }
+}
+
+/// `encrypted_headers`: the whole map, sealed. A value in it is itself, or a reference.
+pub fn target(url: String, encrypted_headers: Option<&str>, grants: &Grants) -> Result<Addressed, SendError> {
+    let given: BTreeMap<String, String> = match encrypted_headers {
         None => BTreeMap::new(),
         Some(stored) => {
-            let key = streamscope_core::crypto::get_encryption_key().ok_or(SendError::Headers)?;
-            let text = streamscope_core::crypto::decrypt(stored, &key).map_err(|_| SendError::Headers)?;
+            let key = streamscope_core::crypto::ring().ok_or(SendError::Headers)?;
+            let text = key.open(stored).map_err(|_| SendError::Headers)?;
             serde_json::from_str(&text).map_err(|_| SendError::Headers)?
         }
     };
-    Ok(Target { url, headers: send::headers(&given).map_err(|_| SendError::Headers)? })
+    let value = |text: String| match Stored::parse(&text) {
+        Ok(Stored::Value(_)) => Credential::Text(text.into()),
+        _ => crate::secret_refs::held(Credential::of(&text, grants)),
+    };
+    Ok(Addressed { url, headers: given.into_iter().map(|(name, text)| (name, value(text))).collect() })
 }
 
 /// What there is to send for a row.
@@ -240,10 +259,15 @@ async fn deliver(pool: &Db, tenant: TenantId, console: &Console, row: &Delivery,
     // Read now, not when the row was queued: what it leaves with is what the
     // rules say now.
     let rules = TenantRules::load(db.conn()).await?;
+    let grants = crate::secret_refs::grants(db.conn()).await.map_err(|e| anyhow::anyhow!(e.message))?;
     let Some(parcel) = prepare(pool, db, &rules, &destination, console, row).await? else { return Ok(true) };
 
     let url = destination.url.clone();
-    let outcome = match target(destination.url, destination.encrypted_headers.as_deref()) {
+    let target = match target(destination.url, destination.encrypted_headers.as_deref(), &grants) {
+        Ok(target) => target.open().await,
+        Err(e) => Err(e),
+    };
+    let outcome = match target {
         Ok(target) => hand_over(pool, tenant, &target, &parcel, row, (round, &destination.name)).await?,
         Err(e) => Err(e),
     };
@@ -306,17 +330,23 @@ async fn prepare(
         let clear = own.iter().any(|r| r.destination_id == row.destination_id && r.sends.session() && r.level == ExportLevel::Full);
         let workspace: Option<String> =
             sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1").bind(workspace_id).fetch_optional(db.conn()).await?;
-        let key = pseudonym_key(row.destination_id);
-        let named = |kind: &str, value: String| match (clear, &key) {
-            (true, _) => Some(value),
-            (false, Some(key)) => Some(keyed_pseudonym(key, kind, &value)),
-            (false, None) => None,
+        let user = match session.user_email {
+            Some(user) if !clear => match pseudonym_key(db.conn(), row.destination_id).await {
+                Ok(key) => Some(keyed_pseudonym(&key, "USER", &user)),
+                // Never sent without its person: it waits, as a session does.
+                Err(e) => {
+                    let given_up = queue::failed(db.conn(), row, &destination.url, &e.message, false).await?;
+                    count(if given_up { GIVEN_UP } else { RETRIED });
+                    return Ok(None);
+                }
+            },
+            user => user,
         };
         let about = EventContext {
             session_id: session.session_id,
             workspace_id,
             workspace,
-            user: session.user_email.and_then(|u| named("USER", u)),
+            user,
             url: console.session(session.session_id),
         };
         return Ok(Some(Parcel::Event(Box::new(send::event_log(&event.0, about, chrono::Utc::now())))));
@@ -444,7 +474,7 @@ mod tests {
 
     #[test]
     fn headers_that_do_not_read_are_said_and_not_sent_without() {
-        assert!(target("http://x".into(), None).is_ok());
-        assert_eq!(target("http://x".into(), Some("not a ciphertext")).err(), Some(SendError::Headers));
+        assert!(target("http://x".into(), None, &Grants::default()).is_ok());
+        assert_eq!(target("http://x".into(), Some("not a ciphertext"), &Grants::default()).err(), Some(SendError::Headers));
     }
 }

@@ -18,6 +18,7 @@ use crate::api::{
     RequestedLaunch, RequestedVariable,
 };
 use crate::commands::session::{ask_text, confirm_no, pick_many_ticked, Choice};
+use crate::commands::run::At;
 use crate::commands::trusted;
 use crate::sandbox::refused;
 use crate::sandbox::trust::{never_approved, plain, FoundServer, Item, Starts, Why};
@@ -43,9 +44,8 @@ pub enum RequestCommand {
         /// Send without asking (needs --reason).
         #[arg(long, short)]
         yes: bool,
-        /// Gateway, when several are provisioned (origin or origin#slug).
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Ask for a skill your clients can load here, at the content it has now.
     /// Its files are sent: your administrator reads them.
@@ -116,8 +116,8 @@ pub enum RequestCommand {
     Withdraw {
         /// Its number in `ssai request`, or its id.
         request: String,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
 }
 
@@ -129,9 +129,8 @@ pub struct How {
     /// Send without asking.
     #[arg(long, short)]
     yes: bool,
-    /// Gateway, when several are provisioned (origin or origin#slug).
-    #[arg(long)]
-    host: Option<String>,
+    #[command(flatten)]
+    at: At,
 }
 
 impl How {
@@ -159,10 +158,10 @@ impl How {
     }
 }
 
-pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Result<()> {
+pub async fn run(command: Option<RequestCommand>, outer: At) -> Result<()> {
     match command {
         None => {
-            let (target, api) = open(host.as_deref()).await?;
+            let (target, api) = open(&outer).await?;
             let all = mine(&api, target.workspace_id).await?;
             print!("{}", list_text(&all));
             if std::io::stdout().is_terminal() {
@@ -171,8 +170,8 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             }
             Ok(())
         }
-        Some(RequestCommand::Withdraw { request, host: at }) => {
-            let (target, api) = open(at.or(host).as_deref()).await?;
+        Some(RequestCommand::Withdraw { request, at }) => {
+            let (target, api) = open(&at.or(outer)).await?;
             let all = mine(&api, target.workspace_id).await?;
             let found = pick(&all, &request)?;
             api.withdraw_access_request(found.id).await?;
@@ -180,7 +179,7 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             Ok(())
         }
         Some(RequestCommand::Skill { name, how }) => {
-            let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+            let (target, api) = open(&how.at.clone().or(outer)).await?;
             let here = trusted::here(&target)?;
             let (skill, item) = trusted::named(&here.skills, &name, "skill", "ssai skills")?;
             may_ask(item)?;
@@ -196,7 +195,7 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             Ok(())
         }
         Some(RequestCommand::Mcp { name, command, how }) => {
-            let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+            let (target, api) = open(&how.at.clone().or(outer)).await?;
             let launch = match command.split_first() {
                 Some((command, args)) => RequestedLaunch { command: command.clone(), args: args.to_vec(), env: vec![] },
                 None => {
@@ -221,21 +220,21 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             send(&target, &api, AccessRequestContent::LocalServer { name, launch }, how.settle(false)?).await
         }
         Some(RequestCommand::Model { name, how }) => {
-            by_name(host, how, false, format!("You ask for the model {}.", plain(&name)), AccessRequestContent::Model { name }).await
+            by_name(outer, how, false, format!("You ask for the model {}.", plain(&name)), AccessRequestContent::Model { name }).await
         }
         Some(RequestCommand::Server { name, how }) => {
             let shown = format!(
                 "You ask for the remote MCP server {}.\nYour administrator reads this line: it must hold no password or token.",
                 plain(&name)
             );
-            by_name(host, how, true, shown, AccessRequestContent::McpServer { name }).await
+            by_name(outer, how, true, shown, AccessRequestContent::McpServer { name }).await
         }
         Some(RequestCommand::Client { name, how }) => {
-            by_name(host, how, false, format!("You ask for the client {}.", plain(&name)), AccessRequestContent::Client { name }).await
+            by_name(outer, how, false, format!("You ask for the client {}.", plain(&name)), AccessRequestContent::Client { name }).await
         }
         Some(RequestCommand::Limit { limit, amount, how }) => {
             let content = AccessRequestContent::Limit { metric: limit, amount };
-            by_name(host, how, false, format!("You ask for {}, for yourself.", in_short(&content)), content).await
+            by_name(outer, how, false, format!("You ask for {}, for yourself.", in_short(&content)), content).await
         }
         Some(RequestCommand::Key { name, days, how }) => {
             let shown = format!(
@@ -243,16 +242,16 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
                 plain(&name),
                 in_days(days)
             );
-            by_name(host, how, true, shown, AccessRequestContent::AutomationKey { name, days }).await
+            by_name(outer, how, true, shown, AccessRequestContent::AutomationKey { name, days }).await
         }
         Some(RequestCommand::NetworkProfile { name, how }) => {
-            let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+            let (target, api) = open(&how.at.clone().or(outer)).await?;
             let (name, document) = super::network::to_share(&target.access, &target.host_key, &name)?;
             print!("{}", profile_text(&name, &document));
             send(&target, &api, AccessRequestContent::NetworkProfile { name, document }, how.settle(true)?).await
         }
-        Some(RequestCommand::Network { destinations, last, profile, reason, yes, host: at }) => {
-            let (target, api) = open(at.or(host).as_deref()).await?;
+        Some(RequestCommand::Network { destinations, last, profile, reason, yes, at }) => {
+            let (target, api) = open(&at.or(outer)).await?;
             let (entries, network_profile) = if last {
                 from_last_run(&target)?
             } else if let Some(name) = profile {
@@ -262,7 +261,7 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
             };
             let entries = canonical(&entries)?;
             print!("{}", shown(&entries));
-            let reason = How { reason, yes, host: None }.settle(true)?;
+            let reason = How { reason, yes, at: At::default() }.settle(true)?;
             send(&target, &api, AccessRequestContent::Network { entries, network_profile }, reason).await
         }
     }
@@ -270,8 +269,8 @@ pub async fn run(command: Option<RequestCommand>, host: Option<String>) -> Resul
 
 /// Ask for something by its name alone. Whether it exists is not said: the
 /// gateway takes any name.
-async fn by_name(host: Option<String>, how: How, why: bool, shown: String, content: AccessRequestContent) -> Result<()> {
-    let (target, api) = open(how.host.as_deref().or(host.as_deref())).await?;
+async fn by_name(outer: At, how: How, why: bool, shown: String, content: AccessRequestContent) -> Result<()> {
+    let (target, api) = open(&how.at.clone().or(outer)).await?;
     println!("{shown}");
     send(&target, &api, content, how.settle(why)?).await
 }
@@ -425,8 +424,8 @@ fn packed(files: &skill::SkillFiles) -> Result<Vec<u8>> {
     Ok(zip)
 }
 
-async fn open(host: Option<&str>) -> Result<(super::run::WorkspaceTarget, ApiClient)> {
-    let target = super::run::workspace_target(host).await?;
+async fn open(at: &At) -> Result<(super::run::WorkspaceTarget, ApiClient)> {
+    let target = super::run::workspace_target(at).await?;
     let api = target.open().await?;
     Ok((target, api))
 }

@@ -27,6 +27,7 @@ macro_rules! eprintln {
 
 mod api;
 mod commands;
+mod gateway_address;
 mod oauth;
 mod opencode_global;
 mod output;
@@ -258,9 +259,8 @@ enum Command {
     /// What you have in your workspace, what you do there on your own, and what
     /// you ask your administrator for.
     Access {
-        /// Gateway, when several are provisioned (origin or origin#slug).
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: commands::run::At,
     },
     /// Ask your administrator for what you do not have, and see the
     /// answers. Alone, it lists your requests.
@@ -268,9 +268,8 @@ enum Command {
     Request {
         #[command(subcommand)]
         command: Option<commands::request::RequestCommand>,
-        /// Gateway, when several are provisioned (origin or origin#slug).
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: commands::run::At,
     },
     /// The skills your clients can load here: how each stands in your
     /// workspace, and the ones you trust yourself.
@@ -651,8 +650,8 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             run_keys::print_key(&client, workspace, form).await
         }
         Command::Network(command) => commands::network::run(command).await,
-        Command::Access { host } => commands::access::run(host).await,
-        Command::Request { command, host } => commands::request::run(command, host).await,
+        Command::Access { at } => commands::access::run(at).await,
+        Command::Request { command, at } => commands::request::run(command, at).await,
         Command::Skills { command } => commands::trusted::skills(command).await,
         Command::Mcp { command } => commands::trusted::mcp(command).await,
         Command::Sandbox(command) => commands::sandbox::run(command).await,

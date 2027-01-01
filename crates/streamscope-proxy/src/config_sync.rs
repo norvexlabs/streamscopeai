@@ -5,6 +5,7 @@
 //! — keys and opened credentials included — published in the [`TenantRegistry`]
 //! the proxy reads on every request. Pricing is carried on each model mapping entry.
 
+use streamscope_core::secret_store::credential::{Credential, Grants};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -106,6 +107,7 @@ static APP_PATTERNS: Interned<[streamscope_core::config::AppPattern]> = Interned
 
 /// Build a `TenantConfig` from a per-tenant `ConfigResponse`.
 fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::TenantConfig {
+    let grants = Grants::from_rows(resp.secret_store_grants.iter().map(|g| (g.store.as_str(), g.prefix.as_str())));
     // Build model map from ALL mappings (no tenant_id filtering — each ConfigResponse
     // is already scoped to one tenant in the multi-tenant format).
     let mut mappings: HashMap<String, Vec<UpstreamModel>> = HashMap::new();
@@ -304,7 +306,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         use streamscope_core::guardrail::checks::{GuardrailProfileOwn, Place, settle};
         use streamscope_core::guardrail::{Detectors, GuardrailSettings};
         // Each credential is opened once, whichever checks ask its detector.
-        let detectors = Detectors::open(&resp.classifiers, &resp.questions, streamscope_core::crypto::get_encryption_key().as_ref());
+        let detectors = Detectors::open(&resp.classifiers, &resp.questions, streamscope_core::crypto::ring(), &grants);
         let unknown = unknown_guardrail_checks(&resp.guardrail_profiles);
         if !unknown.is_empty() {
             tracing::error!(
@@ -395,8 +397,8 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         media_blob_max_size_mb: setting_u64(s, "media_blob_max_size_mb")
             .unwrap_or(defaults.media_blob_max_size_mb)
             .min(blob_max_mb()),
-        mcp: build_mcp_config(resp),
-        a2a: build_a2a_config(resp),
+        mcp: build_mcp_config(resp, &grants),
+        a2a: build_a2a_config(resp, &grants),
         tenant_slug: resp.tenant_slug.clone(),
         workspace_rate_limits: resp.workspace_rate_limits.clone(),
         tenant_budget: resp.tenant_budget.clone(),
@@ -516,7 +518,8 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
             } else {
                 streamscope_core::config::credentials::ServerCredentials::open(
                     stored,
-                    streamscope_core::crypto::get_encryption_key().as_ref(),
+                    streamscope_core::crypto::ring(),
+                    &grants,
                 )
             }
         },
@@ -565,7 +568,7 @@ fn tenant_keys(resp: &ConfigResponse) -> HashMap<[u8; 32], Arc<streamscope_core:
 /// proxy's hot-path `McpConfig` (slug index + ordered routes per virtual
 /// server). Disabled rows and routes whose dependencies are missing are
 /// dropped at this layer so the proxy never has to think about them.
-fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::McpConfig {
+fn build_mcp_config(resp: &ConfigResponse, grants: &Grants) -> streamscope_core::config::mcp::McpConfig {
     use streamscope_core::config::mcp::{
         McpAuthMode, McpRouteFilter, McpTransport, McpUpstreamServer, McpUserCredential,
         McpUserInputs, McpVirtualRoute, McpVirtualServer, SamplingInterceptConfig,
@@ -600,6 +603,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
         }
     }
 
+    let credential = |stored: &str| Credential::of(stored, grants);
     let upstreams = resp
         .mcp_upstream_servers
         .iter()
@@ -618,7 +622,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
                     return None;
                 }
             };
-            let encrypted_admin_inputs = match serde_json::from_value(u.encrypted_admin_inputs.clone()) {
+            let admin_inputs: HashMap<String, String> = match serde_json::from_value(u.encrypted_admin_inputs.clone()) {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::warn!(upstream = %u.id, error = %e, "MCP upstream skipped: unreadable admin inputs");
@@ -634,15 +638,15 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
                 transport: parse_transport(&u.transport),
                 auth_mode,
                 cred_version: u.cred_version,
-                encrypted_credential: u.encrypted_credential.clone(),
+                credential: u.encrypted_credential.as_deref().map(credential),
                 remote,
-                encrypted_admin_inputs,
+                admin_inputs: admin_inputs.into_iter().map(|(id, stored)| (id, credential(&stored))).collect(),
                 oauth_issuer_url: u.oauth_issuer_url.clone(),
                 oauth_authorization_url: u.oauth_authorization_url.clone(),
                 oauth_token_url: u.oauth_token_url.clone(),
                 oauth_revocation_url: u.oauth_revocation_url.clone(),
                 oauth_client_id: u.oauth_client_id.clone(),
-                encrypted_oauth_client_secret: u.encrypted_oauth_client_secret.clone(),
+                oauth_client_secret: u.encrypted_oauth_client_secret.as_deref().map(credential),
                 oauth_default_scopes: u.oauth_default_scopes.clone(),
                 enabled: u.enabled,
                 connect_timeout_ms: u.connect_timeout_ms,
@@ -749,7 +753,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
 /// Translate the per-tenant A2A rows from a `ConfigResponse` into the
 /// proxy's hot-path `A2aConfig` (slug index + workspace allowlist). Disabled
 /// agents and grants referencing them are dropped at this layer.
-fn build_a2a_config(resp: &ConfigResponse) -> streamscope_core::config::a2a::A2aConfig {
+fn build_a2a_config(resp: &ConfigResponse, grants: &Grants) -> streamscope_core::config::a2a::A2aConfig {
     use streamscope_core::config::a2a::{A2aAuthMode, A2aConfig, A2aUpstreamAgent};
 
     fn parse_auth_mode(s: &str) -> A2aAuthMode {
@@ -772,7 +776,7 @@ fn build_a2a_config(resp: &ConfigResponse) -> streamscope_core::config::a2a::A2a
             agent_card: a.agent_card.clone(),
             card_fetched_at: a.card_fetched_at,
             auth_mode: parse_auth_mode(&a.auth_mode),
-            encrypted_credential: a.encrypted_credential.clone(),
+            credential: a.encrypted_credential.as_deref().map(|stored| Credential::of(stored, grants)),
             credential_header: a.credential_header.clone(),
             enabled: a.enabled,
         })
@@ -930,6 +934,7 @@ pub fn install_egress(lists: &std::collections::BTreeMap<String, Vec<String>>) {
                 tracing::info!(surfaces = lists.len(), "applying the internal-egress allowlists");
             }
             streamscope_mcp_auth::egress::install(parsed);
+            streamscope_core::secret_store::cells::cells().open();
         }
         Err((surface, e)) => tracing::error!(
             surface = surface.as_str(),
@@ -952,14 +957,33 @@ pub struct ConfigTargets {
 /// meets a key of one version and the config it routes on of another — then
 /// the merged transform programs. Readiness is the caller's to decide: one
 /// change may be only part of the config.
-pub fn apply_update(targets: &ConfigTargets, update: &IncrementalConfigUpdate) {
-    if !apply_incremental_update(&targets.tenant_registry, update) {
+pub fn publish_built(targets: &ConfigTargets, update: &IncrementalConfigUpdate, built: BuiltTenants) {
+    if !publish_update(&targets.tenant_registry, update, built) {
         return;
     }
 
     let programs = collect_programs_from_registry(&targets.tenant_registry);
     tracing::info!(count = programs.len(), "applying transform programs (incremental)");
     targets.active_programs.store(Arc::new(programs));
+}
+
+/// The changed tenants of an update, ready to be published.
+pub type BuiltTenants = Vec<(TenantId, Arc<streamscope_core::config::TenantConfig>)>;
+
+/// Build the changed tenants. From here the secrets that they name in the stores are
+/// held, and read.
+pub fn build_tenants(update: &IncrementalConfigUpdate) -> BuiltTenants {
+    update
+        .updates
+        .iter()
+        .filter_map(|(tenant, body)| match uuid::Uuid::parse_str(tenant) {
+            Ok(uuid) => Some((TenantId::from_config(uuid), Arc::new(build_tenant_config(body)))),
+            Err(e) => {
+                tracing::warn!(%tenant, "skipping tenant with invalid UUID: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Apply an incremental config update — only modify affected tenants.
@@ -975,25 +999,15 @@ pub fn apply_update(targets: &ConfigTargets, update: &IncrementalConfigUpdate) {
 /// lookups and authentication are O(1) on the request path. An update that
 /// changes no tenant (the global resource alone) publishes nothing. Returns
 /// whether it published.
-pub fn apply_incremental_update(
+fn publish_update(
     registry: &TenantRegistry,
     update: &IncrementalConfigUpdate,
+    built: BuiltTenants,
 ) -> bool {
     let default_config = streamscope_core::config::TenantConfig::default();
     let current_map = registry.load();
     let mut new_map = (**current_map).clone();
-
-    for (tenant_uuid_str, config_response) in &update.updates {
-        let tenant_id = match uuid::Uuid::parse_str(tenant_uuid_str) {
-            Ok(uuid) => TenantId::from_config(uuid),
-            Err(e) => {
-                tracing::warn!(tenant = %tenant_uuid_str, "skipping tenant with invalid UUID: {e}");
-                continue;
-            }
-        };
-        let tenant_config = build_tenant_config(config_response);
-        new_map.insert(tenant_id, Arc::new(tenant_config));
-    }
+    new_map.extend(built);
 
     for tenant_uuid_str in &update.removed_tenants {
         if let Ok(uuid) = uuid::Uuid::parse_str(tenant_uuid_str) {

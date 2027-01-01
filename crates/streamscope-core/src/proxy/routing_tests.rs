@@ -1202,15 +1202,39 @@ fn a_target_presents_its_servers_credential() {
     let request = make_request("test-model");
     let lb = make_lb_counters();
 
-    let key = [3u8; 32];
-    let sealed = crate::crypto::encrypt("sk-upstream-key", &key).unwrap();
-    let credentials = ServerCredentials::open([(server_at(UPSTREAM).to_string(), sealed.as_str())], Some(&key));
+    let key = crate::crypto::Ring::for_test([3u8; 32]);
+    let sealed = key.seal("sk-upstream-key").unwrap();
+    let credentials = ServerCredentials::open([(server_at(UPSTREAM).to_string(), sealed.as_str())], Some(&key), &Default::default());
     let target = resolve_upstream(&request, &user, &credentials, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &served(&[UPSTREAM])).unwrap();
     assert_eq!(target.api_key, "sk-upstream-key");
 
-    let other = ServerCredentials::open([("another-server".to_string(), sealed.as_str())], Some(&key));
+    let other = ServerCredentials::open([("another-server".to_string(), sealed.as_str())], Some(&key), &Default::default());
     let target = resolve_upstream(&request, &user, &other, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &served(&[UPSTREAM])).unwrap();
     assert_eq!(target.api_key, "", "another server's credential is never presented");
+}
+
+/// A reference that gives no key stops the request: it is sent neither without a key,
+/// nor with the reference, and another server of the alias still answers.
+#[test]
+fn a_target_whose_secret_store_gives_no_key_is_not_sent() {
+    let mut keyed = at(test_upstream_model(Provider::OpenAi, "gpt-4o"), UPSTREAM);
+    keyed.has_credential = true;
+    keyed.priority = 9;
+    let request = make_request("test-model");
+    let lb = make_lb_counters();
+    let stored = [(server_at(UPSTREAM).to_string(), "secret://main/acme/openai#key")];
+    let credentials = ServerCredentials::open(stored, None, &Default::default());
+    let resolve = |models: Vec<UpstreamModel>, at: &[&str]| {
+        let mut map = ModelMap::default();
+        map.mappings.insert("test-model".to_string(), models);
+        resolve_all_upstreams(&request, &make_user_context(map), &credentials, &lb, None, crate::api::sse::ApiVersion::ChatCompletions, None, &served(at))
+    };
+    assert!(matches!(resolve(vec![keyed.clone()], &[UPSTREAM]), Err(AppError::Unroutable { .. })));
+
+    const OTHER: &str = "https://other.example.com";
+    let open = at(test_upstream_model(Provider::OpenAi, "gpt-4o"), OTHER);
+    let targets = resolve(vec![keyed, open], &[UPSTREAM, OTHER]).unwrap();
+    assert_eq!(targets.iter().map(|t| t.url.as_str()).collect::<Vec<_>>(), [OTHER]);
 }
 
 #[tokio::test]

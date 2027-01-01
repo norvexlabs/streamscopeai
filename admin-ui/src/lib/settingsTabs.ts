@@ -1,6 +1,8 @@
 /** The tabs of the Settings page and who has them: read by the page and by Ctrl+K. */
 import { m } from '#lib/paraglide/messages.js';
 
+/** `system`: the platform's operator. `tenant`: an organization's. `operator`: both of these.
+ *  `both`: every one of the two planes, a read-only account of the platform included. */
 const TABS = [
 	{ id: 'system', label: m.common_system, audience: 'system' },
 	{ id: 'egress', label: m.settings_tab_egress, audience: 'system' },
@@ -15,6 +17,7 @@ const TABS = [
 	{ id: 'agents', label: m.settings_tab_agent, audience: 'tenant' },
 	{ id: 'cache', label: m.settings_tab_cache, audience: 'tenant' },
 	{ id: 'priority', label: m.common_priority, audience: 'tenant' },
+	{ id: 'secret-stores', label: m.settings_tab_secret_stores, audience: 'operator' },
 ] as const;
 
 export type SettingsTab = (typeof TABS)[number]['id'];
@@ -23,6 +26,7 @@ export type SettingsTab = (typeof TABS)[number]['id'];
 export function settingsTabs(viewer: { isSystemTenant: boolean; isSuperAdmin: boolean }): { id: SettingsTab; label: string }[] {
 	return TABS.filter((t) => {
 		if (t.audience === 'system') return viewer.isSystemTenant && viewer.isSuperAdmin;
+		if (t.audience === 'operator') return !viewer.isSystemTenant || viewer.isSuperAdmin;
 		return t.audience === 'both' || !viewer.isSystemTenant;
 	}).map((t) => ({ id: t.id, label: t.label() }));
 }

@@ -124,7 +124,7 @@ pub async fn create_run_key(
 
     let parent: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
         "SELECT key_hash, expires_at FROM api_keys \
-          WHERE id = $1 AND user_id = $2 AND workspace_id = $3 AND NOT forward_auth \
+          WHERE id = $1 AND user_id = $2 AND workspace_id = $3 \
             AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
     )
     .bind(body.key_id)

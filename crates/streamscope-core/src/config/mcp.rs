@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::ids::{McpAccount, UpstreamId, VirtualServerId};
 use crate::mcp::header_inputs;
+use crate::secret_store::credential::Credential;
 
 /// Transport currently spoken to the upstream MCP server. Only
 /// `streamable_http` is honored; `sse` rejects with
@@ -82,18 +83,17 @@ pub struct McpUpstreamServer {
     pub auth_mode: McpAuthMode,
     #[serde(default)]
     pub cred_version: i64,
-    /// AES-256-GCM ciphertext, base64-encoded (matches `crypto::encrypt`
-    /// output). Set only on the built-in web upstream, where it holds the
+    /// Set only on the built-in web upstream, where it holds the
     /// search backend's API key; it is never upstream auth.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encrypted_credential: Option<String>,
+    #[serde(skip)]
+    pub credential: Option<Credential>,
     /// The adopted `server.json` remote: its declared headers and, in its
     /// `_meta`, each input's filler. `upstream_url` is its finished URL.
     #[serde(default)]
     pub remote: header_inputs::Remote,
-    /// Admin-filled input id → AES-256-GCM ciphertext (base64), one per input.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub encrypted_admin_inputs: HashMap<String, String>,
+    /// The value of each input an administrator filled, by the input's id.
+    #[serde(skip)]
+    pub admin_inputs: HashMap<String, Credential>,
 
     // ── Per-user OAuth client config ──
     // Populated when `auth_mode = PerUserOauth`. The portal initiates the
@@ -115,10 +115,8 @@ pub struct McpUpstreamServer {
     pub oauth_revocation_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
-    /// AES-256-GCM ciphertext (base64-encoded UTF-8 bytes, same shape as
-    /// `encrypted_credential`). Decrypted at request time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encrypted_oauth_client_secret: Option<String>,
+    #[serde(skip)]
+    pub oauth_client_secret: Option<Credential>,
     /// Default scopes requested at the IdP. Operator-configured; the portal
     /// connect flow ships them verbatim into the authorization URL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,8 +198,7 @@ impl McpUpstreamServer {
 /// pair. Synced to the proxy in the per-tenant snapshot so the dispatcher can
 /// resolve a user's bearer token at request time without a round-trip.
 ///
-/// All token fields are AES-256-GCM ciphertext (base64-encoded UTF-8 bytes,
-/// same shape as `McpUpstreamServer::encrypted_credential`). The proxy
+/// All token fields are AES-256-GCM ciphertext (base64-encoded UTF-8 bytes). The proxy
 /// decrypts on-use with the process `ENCRYPTION_KEY`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpUserCredential {
@@ -303,8 +300,7 @@ pub struct MergedConnection {
 /// credential and model alias are set; the admin handler validates this.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplingInterceptConfig {
-    /// AES-256-GCM ciphertext (base64-encoded UTF-8 bytes, same shape as
-    /// `McpUpstreamServer::encrypted_credential`). Decrypted at request time
+    /// AES-256-GCM ciphertext (base64-encoded UTF-8 bytes). Decrypted at request time
     /// to obtain the LLM-family bearer token used for the loopback.
     pub encrypted_credential: String,
     /// Model alias to request on the synthetic `/v1/messages` call (e.g.
@@ -725,11 +721,11 @@ mod tests {
                 id: up_id, tenant_id, name: "u".into(), description: None,
                 upstream_url: "http://u".into(), transport: McpTransport::StreamableHttp,
                 auth_mode: McpAuthMode::Headers, cred_version: 1,
-                encrypted_credential: None, remote: Default::default(),
-                encrypted_admin_inputs: HashMap::new(),
+                credential: None, remote: Default::default(),
+                admin_inputs: HashMap::new(),
                 oauth_issuer_url: None, oauth_authorization_url: None,
                 oauth_token_url: None, oauth_revocation_url: None,
-                oauth_client_id: None, encrypted_oauth_client_secret: None,
+                oauth_client_id: None, oauth_client_secret: None,
                 oauth_default_scopes: vec![],
                 enabled: true, connect_timeout_ms: 10000, request_timeout_ms: 60000,
                 input_specs_cache: Default::default(),
@@ -763,11 +759,11 @@ mod tests {
                 id: up_id, tenant_id, name: "u".into(), description: None,
                 upstream_url: "http://u".into(), transport: McpTransport::StreamableHttp,
                 auth_mode: McpAuthMode::Headers, cred_version: 1,
-                encrypted_credential: None, remote: Default::default(),
-                encrypted_admin_inputs: HashMap::new(),
+                credential: None, remote: Default::default(),
+                admin_inputs: HashMap::new(),
                 oauth_issuer_url: None, oauth_authorization_url: None,
                 oauth_token_url: None, oauth_revocation_url: None,
-                oauth_client_id: None, encrypted_oauth_client_secret: None,
+                oauth_client_id: None, oauth_client_secret: None,
                 oauth_default_scopes: vec![],
                 enabled: false, connect_timeout_ms: 10000, request_timeout_ms: 60000,
                 input_specs_cache: Default::default(),

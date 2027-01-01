@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::config::TenantId;
+use crate::crypto::Ring;
 use crate::ids::UserId;
 
 /// The prefix every seal starts with; a value without it is not opened.
@@ -92,11 +93,11 @@ fn tenant_key(master: &[u8; 32], tenant_id: TenantId) -> [u8; 32] {
     okm
 }
 
-/// Seal `call` for `binding` under `master` (the process's derived
-/// `ENCRYPTION_KEY`). `None` only when encryption itself fails.
-pub fn seal_with(master: &[u8; 32], binding: SealBinding<'_>, call: &SealedCall) -> Option<String> {
+/// Seal `call` for `binding` under the active key of `master` (the process's
+/// ring). `None` only when encryption itself fails.
+pub fn seal_with(master: &Ring, binding: SealBinding<'_>, call: &SealedCall) -> Option<String> {
     let plaintext = serde_json::to_vec(call).ok()?;
-    let key = tenant_key(master, binding.tenant_id);
+    let key = tenant_key(master.active(), binding.tenant_id);
     let cipher = Aes256Gcm::new((&key).into());
     let nonce = Nonce::<Aes256Gcm>::try_generate().ok()?;
     let aad = binding.aad();
@@ -112,8 +113,8 @@ pub fn seal_with(master: &[u8; 32], binding: SealBinding<'_>, call: &SealedCall)
 }
 
 /// Open `sealed` for `binding` under `master`. `None` for anything that is
-/// not a seal this key made for exactly this tenant, user, call id and tool.
-pub fn open_with(master: &[u8; 32], binding: SealBinding<'_>, sealed: &str) -> Option<SealedCall> {
+/// not a seal one of its keys made for exactly this tenant, user, call id and tool.
+pub fn open_with(master: &Ring, binding: SealBinding<'_>, sealed: &str) -> Option<SealedCall> {
     let body = sealed.strip_prefix(SEAL_PREFIX)?;
     let combined = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?;
     if combined.len() < 12 {
@@ -121,21 +122,22 @@ pub fn open_with(master: &[u8; 32], binding: SealBinding<'_>, sealed: &str) -> O
     }
     let (nonce_bytes, ct) = combined.split_at(12);
     let nonce = Nonce::<Aes256Gcm>::try_from(nonce_bytes).ok()?;
-    let key = tenant_key(master, binding.tenant_id);
-    let cipher = Aes256Gcm::new((&key).into());
     let aad = binding.aad();
-    let plaintext = cipher.decrypt(&nonce, Payload { msg: ct, aad: &aad }).ok()?;
+    let plaintext = master.find(|key| {
+        let cipher = Aes256Gcm::new((&tenant_key(key, binding.tenant_id)).into());
+        cipher.decrypt(&nonce, Payload { msg: ct, aad: &aad }).ok()
+    })?;
     serde_json::from_slice(&plaintext).ok()
 }
 
 /// [`seal_with`] under the process key; `None` when no key is configured.
 pub fn seal(binding: SealBinding<'_>, call: &SealedCall) -> Option<String> {
-    seal_with(&crate::crypto::get_encryption_key()?, binding, call)
+    seal_with(crate::crypto::ring()?, binding, call)
 }
 
 /// [`open_with`] under the process key; `None` when no key is configured.
 pub fn open(binding: SealBinding<'_>, sealed: &str) -> Option<SealedCall> {
-    open_with(&crate::crypto::get_encryption_key()?, binding, sealed)
+    open_with(crate::crypto::ring()?, binding, sealed)
 }
 
 #[cfg(test)]
@@ -143,7 +145,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const KEY: [u8; 32] = [7u8; 32];
+    const KEY: Ring = Ring::for_test([7u8; 32]);
 
     fn call() -> SealedCall {
         SealedCall {
@@ -181,7 +183,10 @@ mod tests {
         assert_eq!(open_with(&KEY, binding(1, 9, "toolu_1", "web_search"), &s), None);
         assert_eq!(open_with(&KEY, binding(1, 2, "toolu_2", "web_search"), &s), None);
         assert_eq!(open_with(&KEY, binding(1, 2, "toolu_1", "web_fetch"), &s), None);
-        assert_eq!(open_with(&[8u8; 32], b, &s), None);
+        assert_eq!(open_with(&Ring::for_test([8u8; 32]), b, &s), None);
+        // The client keeps the seal for as long as its conversation: one made
+        // before the swap opens until the old key is gone.
+        assert_eq!(open_with(&Ring::for_test_swapped([8u8; 32], [7u8; 32]), b, &s), Some(call()));
     }
 
     #[test]

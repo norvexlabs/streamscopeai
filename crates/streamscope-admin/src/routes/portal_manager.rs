@@ -510,7 +510,7 @@ pub async fn mint_member_key(
         ApiError::internal("internal error")
     })?;
     // A key for a person, whoever makes it: an automation key's as well.
-    refuse_personal_key(&mut tx, workspace_id, KeyMaker::Manager, forward_auth).await?;
+    refuse_personal_key(&mut tx, workspace_id, KeyMaker::Manager).await?;
     sqlx::query(
         r#"INSERT INTO api_keys
                (id, tenant_id, workspace_id, user_id, minted_by, minted_by_user_id,

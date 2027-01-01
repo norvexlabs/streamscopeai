@@ -233,6 +233,11 @@ pub(crate) fn plan_value_patch(
             (false, None) => ops.push(ValueOp::Remove(id.to_string())),
             (true, None) => {}
             (true, Some("")) => ops.push(ValueOp::Remove(id.to_string())),
+            // An administrator's secret may stay in a secret store: what it is there
+            // is checked against the declaration when it is sent.
+            (true, Some(v)) if secret && filler == Filler::Admin && crate::secret_refs::refuse_reference(v).is_err() => {
+                ops.push(ValueOp::Set { id: id.to_string(), value: v.to_string() });
+            }
             (_, Some(v)) => {
                 hi::validate_value(id, &spec.declared.input, v).map_err(PatchRefusal::Invalid)?;
                 ops.push(ValueOp::Set { id: id.to_string(), value: v.to_string() });
@@ -281,6 +286,7 @@ pub(crate) fn require_stored_values_valid(
     for spec in specs.iter().filter(|s| s.filler == filler) {
         let id = &spec.declared.id;
         if let Some(value) = plain.get(id)
+            && crate::secret_refs::shown(stored.get(id).map(String::as_str)).is_none()
             && streamscope_core::mcp::header_inputs::validate_value(id, &spec.declared.input, value).is_err()
         {
             return Err(ApiError::bad_request(format!(
@@ -292,27 +298,42 @@ pub(crate) fn require_stored_values_valid(
     Ok(())
 }
 
-/// Encrypt one secret for storage: the base64 AES-256-GCM ciphertext string
+/// Encrypt one secret for storage. A `secret://` text is refused: where one is
+/// accepted, [`crate::secret_refs::sealed_or_reference`] takes it. What comes out is the base64 AES-256-GCM ciphertext string
 /// kept in a JSONB object (an input value) or as bytes (`encrypt_mcp_credential`).
 pub(crate) fn encrypt_value(plain: &str) -> Result<String, ApiError> {
-    let key = streamscope_core::crypto::get_encryption_key().ok_or_else(|| {
+    crate::secret_refs::refuse_reference(plain)?;
+    let key = streamscope_core::crypto::ring().ok_or_else(|| {
         tracing::error!("ENCRYPTION_KEY not set — refusing to store an MCP secret");
         ApiError::server_misconfigured("ENCRYPTION_KEY not configured")
     })?;
-    streamscope_core::crypto::encrypt(plain, &key).map_err(|e| {
+    key.seal(plain).map_err(|e| {
         tracing::error!("encrypt mcp secret: {e}");
         ApiError::internal("failed to encrypt")
     })
 }
 
-/// The ops' `Set` values encrypted, and the ids they remove.
-pub(crate) fn encrypt_ops(ops: &[ValueOp]) -> Result<(HashMap<String, String>, Vec<String>), ApiError> {
+/// What [`encrypt_ops`] needs for an administrator's values.
+pub(crate) async fn grants_for_ops(
+    conn: &mut crate::db::tenant::Scoped,
+    ops: &[ValueOp],
+) -> Result<streamscope_core::secret_store::credential::Grants, ApiError> {
+    let given = ops.iter().filter_map(|op| if let ValueOp::Set { value, .. } = op { Some(value.as_str()) } else { None });
+    crate::secret_refs::grants_for(conn, given).await
+}
+
+/// The ops' `Set` values as they are stored, and the ids they remove. A reference is
+/// one that `grants` cover; a member's values have none.
+pub(crate) fn encrypt_ops(
+    ops: &[ValueOp],
+    grants: &streamscope_core::secret_store::credential::Grants,
+) -> Result<(HashMap<String, String>, Vec<String>), ApiError> {
     let mut set = HashMap::new();
     let mut remove = Vec::new();
     for op in ops {
         match op {
             ValueOp::Set { id, value } => {
-                set.insert(id.clone(), encrypt_value(value)?);
+                set.insert(id.clone(), crate::secret_refs::sealed_or_reference(value, grants)?);
             }
             ValueOp::Remove(id) => remove.push(id.clone()),
         }
@@ -320,7 +341,8 @@ pub(crate) fn encrypt_ops(ops: &[ValueOp]) -> Result<(HashMap<String, String>, V
     Ok((set, remove))
 }
 
-/// Decrypt a stored value map. A value that does not decrypt is left out
+/// Decrypt a stored value map, to show it or to check it. A secret that stays in a
+/// store is its reference there: only [`crate::secret_refs::fresh_values`] gives what is sent. A value that does not decrypt is left out
 /// (logged): the caller then sees it as unset.
 pub(crate) fn decrypt_values(stored: &HashMap<String, String>) -> HashMap<String, String> {
     decrypt_values_with(stored, true)
@@ -331,13 +353,14 @@ pub(crate) fn decrypt_values_with(stored: &HashMap<String, String>, log: bool) -
     if stored.is_empty() {
         return HashMap::new();
     }
-    let Some(key) = streamscope_core::crypto::get_encryption_key() else {
+    let Some(key) = streamscope_core::crypto::ring() else {
         tracing::error!("ENCRYPTION_KEY not set — cannot read stored MCP inputs");
         return HashMap::new();
     };
     stored
         .iter()
-        .filter_map(|(id, ct)| match streamscope_core::crypto::decrypt(ct, &key) {
+        .filter_map(|(id, ct)| match key.open(ct) {
+            Err(_) if crate::secret_refs::shown(Some(ct)).is_some() => Some((id.clone(), ct.clone())),
             Ok(v) => Some((id.clone(), v)),
             Err(_) => {
                 if log {

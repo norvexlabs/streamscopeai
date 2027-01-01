@@ -571,6 +571,7 @@ async fn run_container(
         gateway: super::allow_targets(&spec.proxy_origins)?,
         destinations: spec.destinations.clone(),
         run_keys: spec.run_keys.clone(),
+        passes: spec.passes.clone(),
     };
     let guard = guard::start_unix(egress, verbose, &socket, admit).await?;
     // The host's end of each forward, listening before the container starts

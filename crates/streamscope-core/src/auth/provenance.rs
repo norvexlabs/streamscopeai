@@ -12,8 +12,7 @@
 //! | Credential | `observe` | `enforce` |
 //! |---|---|---|
 //! | a run key | its attestation recorded | same |
-//! | a person's `sk-` key, an each-user app | recorded unattested | refused |
-//! | a person's `vk-` key | recorded unattested | recorded unattested |
+//! | a person's `sk-` or `vk-` key, an each-user app | recorded unattested | refused |
 //! | a service account's key or app | not asked | not asked |
 //! | the Agent and Inline AI workspaces' keys | their requirement is `off` | same |
 //! | an MCP OAuth token | not asked: it does not pass here | same |
@@ -133,7 +132,7 @@ pub(super) fn settle(mut ctx: TenantRequestCtx, run: Option<Run>) -> Result<Tena
         (Some(run), _) => Provenance::Run(run),
         (None, SandboxRequirement::Off) => Provenance::NotAsked,
         (None, _) if ctx.user.service_principal => Provenance::NotAsked,
-        (None, SandboxRequirement::Enforce) if !ctx.user.forward_auth => {
+        (None, SandboxRequirement::Enforce) => {
             return Err(AppError::Auth(AuthError::AttestationRequired(Box::new(RefusedCaller {
                 tenant_id: ctx.user.tenant_id,
                 workspace_id: ctx.user.workspace_id,
@@ -142,7 +141,7 @@ pub(super) fn settle(mut ctx: TenantRequestCtx, run: Option<Run>) -> Result<Tena
                 currency: ctx.config.pricing.accounting_currency,
             }))));
         }
-        (None, SandboxRequirement::Observe | SandboxRequirement::Enforce) => Provenance::Unattested,
+        (None, SandboxRequirement::Observe) => Provenance::Unattested,
     };
     Ok(ctx)
 }
@@ -177,8 +176,8 @@ pub(super) fn authenticate_run_key(bearer: &str, registry: &Registry, now: i64) 
     if parent.tenant_id != claims.tenant_id || parent.user_id != claims.sub || parent.workspace_id != claims.workspace_id {
         return Err(refuse("its parent key is another principal's"));
     }
-    if parent.forward_auth || parent.inline_ai || parent.service_principal {
-        return Err(refuse("its parent is not a person's gateway key"));
+    if parent.inline_ai || parent.service_principal {
+        return Err(refuse("its parent is not a person's key"));
     }
     if parent.expires_at.is_some_and(|at| at.timestamp() <= now) {
         return Err(AppError::Auth(AuthError::KeyExpired(shown())));

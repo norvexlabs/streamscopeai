@@ -21,6 +21,7 @@
 //! while it is no wider than the developer approved it (`ssai network trust`,
 //! `ssai run --trust-network`; [`super::project_network`]).
 
+use crate::commands::run::At;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -532,17 +533,15 @@ pub enum NetworkCommand {
     /// administrator's presets, yours (`network.json`), the one a run picks
     /// marked ★.
     List {
-        /// Gateway, when several are provisioned (origin or origin#slug).
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// The destination lists your administrator defines, to name in your own
     /// profiles (`allow_lists`, `block_lists`): their entries, and which of
     /// the workspace profile and the presets allow or block each.
     Lists {
-        /// Gateway, when several are provisioned (origin or origin#slug).
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// What a profile allows and blocks, by group.
     Show {
@@ -552,8 +551,8 @@ pub enum NetworkCommand {
         /// approved it as it resolves now.
         #[arg(long, conflicts_with = "name")]
         project: bool,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Approve the network profile the project's sandbox.json names (or the
     /// one named), as it resolves now, for this project folder in every
@@ -568,8 +567,8 @@ pub enum NetworkCommand {
         /// Required off a terminal; at one, you are asked instead.
         #[arg(long)]
         digest: Option<String>,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// The sandbox's verdict on a destination, without a run, and what
     /// decided it.
@@ -579,8 +578,8 @@ pub enum NetworkCommand {
         /// The profile (default: the one a run picks).
         #[arg(long)]
         network: Option<String>,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
 }
 
@@ -615,8 +614,8 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
         crate::places::check(&super::run::sandbox_root(None)?)?;
     }
     match command {
-        NetworkCommand::List { host } => {
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::List { at } => {
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             let local = load_for_choice(&access, &host_key, None)?;
             let project = project_here_or_default(&host_key);
             // A choice that refuses the run still leaves the list to read:
@@ -634,8 +633,8 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             print!("{}", list_text(&access, local.as_ref(), Some(&project), &picked));
             Ok(())
         }
-        NetworkCommand::Lists { host } => {
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::Lists { at } => {
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             // A file that does not read only loses the note on what it replaces.
             let local = load_for_choice(&access, &host_key, None).unwrap_or_else(|e| {
                 crate::ui::warn("", format_args!("{e:#} — not read"));
@@ -644,8 +643,8 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             print!("{}", lists_text(&access, local.as_ref()));
             Ok(())
         }
-        NetworkCommand::Show { name: _, project: true, host } => {
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::Show { name: _, project: true, at } => {
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             let project = project_here(&host_key)?;
             let local = load_for_choice(&access, &host_key, project.named.as_deref())?;
             let Some(name) = project.named.as_deref() else {
@@ -658,17 +657,17 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             print!("{}", show_named_text(&access, local.as_ref(), &project, name, Source::SandboxFile)?);
             Ok(())
         }
-        NetworkCommand::Show { name: Some(name), project: false, host } => {
+        NetworkCommand::Show { name: Some(name), project: false, at } => {
             // A profile named is shown whether or not a run would apply it:
             // what a project profile allows is read before it is approved.
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             let project = project_here_without_choice(&host_key)?;
             let local = load_for_choice(&access, &host_key, Some(&name))?;
             print!("{}", show_named_text(&access, local.as_ref(), &project, &name, Source::Flag)?);
             Ok(())
         }
-        NetworkCommand::Show { name: None, project: false, host } => {
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::Show { name: None, project: false, at } => {
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             let project = project_here(&host_key)?;
             let local = load_for_choice(&access, &host_key, project.named.as_deref())?;
             let choice = choose(&access, local.as_ref(), None, Some(&project))?;
@@ -678,8 +677,8 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             print!("{}", show_text(&choice.resolved, Some(choice.source)));
             Ok(())
         }
-        NetworkCommand::Trust { name, digest, host } => {
-            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::Trust { name, digest, at } => {
+            let (host_key, access, _) = super::run::access_for_host(&at).await?;
             // A profile named is approved without the project's own choice read.
             let mut project = if name.is_some() { project_here_without_choice(&host_key)? } else { project_here(&host_key)? };
             let local = load_for_choice(&access, &host_key, name.as_deref().or(project.named.as_deref()))?;
@@ -689,8 +688,8 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             };
             approve(&project_network::trust_path()?, &host_key, &mut project, target, Consent::Asked { digest: digest.as_deref() })
         }
-        NetworkCommand::Check { destination, network, host } => {
-            let (host_key, access, gateways) = super::run::access_for_host(host.as_deref()).await?;
+        NetworkCommand::Check { destination, network, at } => {
+            let (host_key, access, gateways) = super::run::access_for_host(&at).await?;
             // With `--network`, the project's choice is not read.
             let project = if network.is_some() { project_here_without_choice(&host_key)? } else { project_here(&host_key)? };
             let local = load_for_choice(&access, &host_key, network.as_deref().or(project.named.as_deref()))?;

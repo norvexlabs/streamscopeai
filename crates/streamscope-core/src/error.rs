@@ -196,7 +196,7 @@ pub enum AuthError {
 
     /// The key's workspace takes a person's requests only from a sandboxed
     /// run. Surfaces as 403.
-    #[error("this workspace only accepts requests from a sandboxed run: start your client with `ssai run` (an older setup needs `ssai sync` first)")]
+    #[error("this workspace only accepts requests from a sandboxed run: start your client with `ssai run` (an older setup needs `ssai update`, then `ssai sync`)")]
     AttestationRequired(Box<RefusedCaller>),
 
     #[error("cache error: {0}")]

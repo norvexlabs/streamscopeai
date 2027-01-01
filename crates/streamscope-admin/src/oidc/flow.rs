@@ -98,10 +98,10 @@ impl FlowState {
 /// that protects the stored OIDC client secret. Authenticated, so a tampered
 /// blob fails to open rather than yielding attacker-chosen contents.
 pub fn seal(flow: &FlowState) -> Result<String, OidcError> {
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or(OidcError::EncryptionUnavailable)?;
     let json = serde_json::to_string(flow).map_err(|e| OidcError::Flow(e.to_string()))?;
-    streamscope_core::crypto::encrypt(&json, &key).map_err(|e| OidcError::Flow(e.to_string()))
+    key.seal(&json).map_err(|e| OidcError::Flow(e.to_string()))
 }
 
 /// Open a sealed flow, rejecting anything tampered, stale, or from another
@@ -110,9 +110,9 @@ pub fn seal(flow: &FlowState) -> Result<String, OidcError> {
 /// `now` is passed in rather than read here so expiry is testable without
 /// waiting.
 pub fn open(token: &str, now: i64) -> Result<FlowState, OidcError> {
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or(OidcError::EncryptionUnavailable)?;
-    let json = streamscope_core::crypto::decrypt(token, &key)
+    let json = key.open(token)
         .map_err(|_| OidcError::Flow("login state could not be opened".into()))?;
     let flow: FlowState = serde_json::from_str(&json)
         .map_err(|_| OidcError::Flow("login state is malformed".into()))?;

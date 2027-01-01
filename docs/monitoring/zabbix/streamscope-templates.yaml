@@ -1730,6 +1730,22 @@ zabbix_export:
               error_handler_params: "0"
           master_item:
             key: "streamscope.gateway.metrics"
+        - uuid: "a2b1b1509e80414c8fc3ad609aab2563"
+          name: "Raw value: stored_secrets state=~last_value|unavailable"
+          type: "DEPENDENT"
+          key: "streamscope.gateway.stored_secrets.value[\"last_value|unavailable\"]"
+          delay: "0"
+          value_type: "FLOAT"
+          description: "Secrets this gateway reads from secret stores, by what it has of each."
+          preprocessing:
+            - type: "PROMETHEUS_PATTERN"
+              parameters:
+                - "streamscope_proxy_stored_secrets{state=~\"last_value|unavailable\"}"
+                - "function"
+                - "sum"
+              error_handler: "DISCARD_VALUE"
+          master_item:
+            key: "streamscope.gateway.metrics"
         - uuid: "c272b6a85d404d6abbd05634c0280e06"
           name: "Raw gained: mcp_server_operation_duration_seconds_count error_type=jsonrpc_error"
           type: "DEPENDENT"
@@ -5360,7 +5376,7 @@ zabbix_export:
                 - "streamscope_admin_worker_interval_seconds"
             - type: "JAVASCRIPT"
               parameters:
-                - "var words = {\"retention\": \"Retention\", \"alerts\": \"Alerts\", \"agent\": \"Expert analysis\", \"model_autosync\": \"Model sync\", \"usage_janitor\": \"Usage clean-up\", \"export\": \"Export\", \"mcp_oauth_cleanup\": \"MCP sign-in clean-up\", \"idp_keys\": \"Identity provider keys\", \"appliance_upgrade\": \"Appliance upgrade\", \"seed_sync\": \"Seed sync\"};\nvar rows = {};\nJSON.parse(value).forEach(function (s) {\n    if (s.labels[\"worker\"] === undefined) { return; }\n    rows[JSON.stringify({\"{#V}\": s.labels[\"worker\"], \"{#NAME}\": words[s.labels[\"worker\"]] || s.labels[\"worker\"]})] = true;\n});\nreturn '[' + Object.keys(rows).sort().join(',') + ']';"
+                - "var words = {\"retention\": \"Retention\", \"alerts\": \"Alerts\", \"agent\": \"Expert analysis\", \"model_autosync\": \"Model sync\", \"usage_janitor\": \"Usage clean-up\", \"export\": \"Export\", \"mcp_oauth_cleanup\": \"MCP sign-in clean-up\", \"idp_keys\": \"Identity provider keys\", \"appliance_upgrade\": \"Appliance upgrade\", \"seed_sync\": \"Seed sync\", \"reseal\": \"Encryption key change\"};\nvar rows = {};\nJSON.parse(value).forEach(function (s) {\n    if (s.labels[\"worker\"] === undefined) { return; }\n    rows[JSON.stringify({\"{#V}\": s.labels[\"worker\"], \"{#NAME}\": words[s.labels[\"worker\"]] || s.labels[\"worker\"]})] = true;\n});\nreturn '[' + Object.keys(rows).sort().join(',') + ']';"
             - type: "DISCARD_UNCHANGED_HEARTBEAT"
               parameters:
                 - "10m"
@@ -5912,6 +5928,15 @@ zabbix_export:
       description: "Parts of the configuration could not be read by this gateway in 15 minutes, and are not applied there.\n\nPanel: Configuration age"
       tags:
         - {tag: "alert", value: "StreamscopeConfigRefused"}
+        - {tag: "service", value: "gateway"}
+    - uuid: "e841616091e748a8bc89aaac03f87c89"
+      expression: "min(/Streamscope AI Gateway by HTTP/streamscope.gateway.stored_secrets.value[\"last_value|unavailable\"],10m)>0"
+      name: "StreamscopeSecretStoreFailing: a secret store does not answer"
+      url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesecretstorefailing"
+      priority: "WARNING"
+      description: "Secrets could not be read again. The gateway uses the last value of each for a day, then the requests that need it are refused."
+      tags:
+        - {tag: "alert", value: "StreamscopeSecretStoreFailing"}
         - {tag: "service", value: "gateway"}
     - uuid: "e305d8f203a5455380b288fb86cb05e1"
       expression: "min(/Streamscope AI Gateway by HTTP/streamscope.gateway.panel.guardrail_unread[\"Not answered\"],10m)>10 and sum(/Streamscope AI Gateway by HTTP/streamscope.gateway.guardrail_scan_seconds_count.gained[\"unread\"],10m)>=5"

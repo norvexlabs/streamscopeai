@@ -88,6 +88,7 @@ With the default settings, only your computer can reach the services.
   - [Advanced & reference](#advanced--reference)
   - [Secrets & security model](#secrets--security-model)
   - [Rotating `AUTH_SECRET`](#rotating-auth_secret)
+  - [Changing `ENCRYPTION_KEY`](#changing-encryption_key)
   - [Replacing `INTERNAL_SERVICE_SECRET`](#replacing-internal_service_secret)
   - [TLS modes](#tls-modes)
   - [First-boot lifecycle](#first-boot-lifecycle)
@@ -113,6 +114,12 @@ With the default settings, only your computer can reach the services.
   - [Extensions: web search and the prompt-injection classifier](#extensions-web-search-and-the-prompt-injection-classifier)
   - [Public URLs and caller addresses](#public-urls-and-caller-addresses)
   - [Allow access to private services](#allow-access-to-private-services)
+  - [Secret stores](#secret-stores)
+    - [Set up a store](#set-up-a-store)
+    - [Choose the kind](#choose-the-kind)
+    - [Kubernetes: no secret to keep](#kubernetes-no-secret-to-keep)
+    - [Secrets that are files](#secrets-that-are-files)
+    - [When a key or the store changes](#when-a-key-or-the-store-changes)
   - [Browser access and proxy authentication](#browser-access-and-proxy-authentication)
   - [Limit where administrators connect from](#limit-where-administrators-connect-from)
   - [Request limits, memory and cache capacity](#request-limits-memory-and-cache-capacity)
@@ -648,8 +655,9 @@ database backup and the original encryption key.
   gets the Cloudflare token and reads it only in `dns-cloudflare` mode. You cannot change this
   allocation. None of these three services has the database passwords or signing secret.
 
-- **Keep `ENCRYPTION_KEY` permanently.** It protects provider credentials in PostgreSQL with
-  AES-256-GCM. Without the original key, you cannot read those credentials after a restore.
+- **Never lose `ENCRYPTION_KEY`.** It protects provider credentials in PostgreSQL with
+  AES-256-GCM. Without the key a backup was made with, you cannot read its credentials after a restore.
+  To replace it, follow [Changing `ENCRYPTION_KEY`](#changing-encryption_key).
 
 - **Export the secrets for disaster recovery.** The VM holds the only copy until you export one:
 
@@ -713,6 +721,79 @@ finish earlier, users who still rely on the old secret must sign in again.
 credentials as soon as it restarts after retirement. For MCP OAuth, each gateway must receive the
 updated configuration from the admin API. This normally takes a second or two. Check the sync
 indicator in the console to confirm that every gateway has updated.
+
+#### Changing `ENCRYPTION_KEY`
+
+**The idea.** This key encrypts every credential that Streamscope stores: provider keys, sign-in secrets, MCP
+tokens. For a short time the services hold two keys. During it, everything stored is encrypted again with the
+new key, and nobody enters a credential again.
+
+**Example.** A person who knew the key leaves your company. You change the key the same day.
+
+**Before you start**, export the secrets, and keep that file with the backups you already have. A backup made
+before the change needs the old key.
+
+```bash
+ssai-stow secrets rotate ENCRYPTION_KEY --stage        # 1. a new key: every service can read with it, none writes with it
+ssai-stow secrets rotate ENCRYPTION_KEY                # 2. swap: services write with the new key and read with both
+#                                                        3. wait until nothing is left (below)
+ssai-stow secrets rotate ENCRYPTION_KEY --finish       # 4. remove the old key
+```
+
+| Deployment | How to run each command | What your users notice |
+|---|---|---|
+| VM | Over SSH | Each command restarts the gateway: requests fail for a moment, and one that is running ends. Choose a quiet time. |
+| Docker | Add `--dir <dir>` | The same |
+| Kubernetes | `ssai-stow k8s secrets rotate ENCRYPTION_KEY …` | Pods restart one at a time, so new requests are answered. A long one can end with its pod. |
+
+**Step 3 is the important one.** After the swap, the admin API encrypts the stored values again, in the background.
+Ask it how many are left, with the platform's [operator key](#automating-the-admin-api-operator-key):
+
+```bash
+curl -s -H "Authorization: Bearer $OPERATOR_AK" https://ai.example.com/api/v1/admin/global/encryption-key
+```
+
+```json
+{"step":"swapped","values":{"current":42,"left":0,"unreadable":0}}
+```
+
+| Field | Meaning | What to do |
+|---|---|---|
+| `step` | `staged` after command 1, `swapped` after command 2, `none` when no change is under way | Finish only when it is `swapped`. |
+| `left` | Values that still need the old key. Before the swap this is all of them | **Do not finish while it is not 0.** It is counted at each call. A minute is usually enough. |
+| `unreadable` | Values that neither key can read. They did not work before the change either | Enter those credentials again. For a product of the session export, open it and save it too. They do not block the change. |
+| `current` | Values under the new key | Nothing |
+
+**The installer checks too.** Before command 4 removes the old key, it asks the admin API the same question. If values are
+left, or if the API does not answer, it stops and keeps the old key. Wait a minute, then run command 4 again.
+
+**How long to wait before `--finish`.** `left` at 0 is enough for everything that is stored. Some things are kept by
+the clients and not by Streamscope. When the old key goes:
+
+| What the client keeps | After `--finish` |
+|---|---|
+| Results of the web search that the gateway ran, inside an old conversation | The model no longer sees them as tool results |
+| An open MCP session | The client opens a new one |
+| A sign-in that is under way in the browser | The person starts it again |
+
+Wait some days if your users continue long conversations. If the old key is known to somebody else, do not wait.
+
+**After `--finish`, export the secrets again.** The file from before does not have the new key. Keep it with the
+backups that you make from now on, and the old file with the older backups.
+
+**If the old key is known to somebody else**, changing it is not enough:
+
+- They can read the credentials in every copy of the database that they already have. Replace those credentials at your providers.
+- A product of the session export that you added before the change keeps the names it gives to people, such as
+  `<USER_9f3a01c2b4d5>`. A person who has the old key can find out who is behind one. To get new names, delete the product and add it
+  again.
+
+**Good to know**
+
+- Do not go back to an earlier release between the swap and `left` at 0: that release reads with one key only.
+- Every gateway must be running and connected before you finish. One that starts later without the admin API
+  has no credentials until it reaches it.
+- Names in a redacted session export stay the same after the change.
 
 #### Replacing `INTERNAL_SERVICE_SECRET`
 
@@ -1502,10 +1583,11 @@ On the VM (over SSH):
 | `sudo ssai-stow registry-login FILE\|- \| --remove` | Record or remove the VM's own registry login (§ A) |
 | `ssai-stow secrets export --recipient age1… [-o FILE\|-]` | The install's secrets, encrypted, for disaster recovery |
 | `ssai-stow secrets rotate AUTH_SECRET [--stage \| --finish]` | Rotate the signing secret (see *Rotating `AUTH_SECRET`*) |
+| `ssai-stow secrets rotate ENCRYPTION_KEY [--stage \| --finish]` | Change the key of the stored credentials (see *Changing `ENCRYPTION_KEY`*) |
 | `ssai-stow secrets rotate INTERNAL_SERVICE_SECRET [--yes]` | Replace the internal service secret in one pass (see *Replacing `INTERNAL_SERVICE_SECRET`*) |
 | `ssai-stow network [set \| confirm \| revert \| reset]` | The network settings (see below) |
 | `ssai-stow ssh-allow [set CIDR,… \| confirm \| revert]` | The sources SSH accepts (see *Changing the SSH sources*) |
-| `ssai-stow provision [--set KEY=VALUE]…` | Run provisioning again (idempotent); `--set` corrects a value it recorded (§ E) |
+| `ssai-stow provision [--set KEY=VALUE]…` | Run provisioning again (idempotent); `--set` corrects a password or a key it recorded (§ E). An input such as `TENANT_NAME` is changed with `sudo ssai-stow install --set KEY=VALUE` |
 | `sudo ssai-stow install [--set KEY=VALUE]… [--tls …] [--domains …] [--cert … --key …]` | Change the install's settings (see below); on a VM without an install, make it |
 | `sudo ssai-stow install --given FILE\|-` | Read YAML from a file or standard input to keep secrets out of command history. Supply `project: streamscopeai`, `inputs` as `KEY: value` and `tls` with PEM `cert`, `key` and `ca`. This delivers the `.given` file from `vm create`. Docker accepts it too. Omit `tls` for `k8s install` and `k8s upgrade`. |
 | `ssai-stow reset-db [--yes] [--no-provision]` | **Deletes the database and gateway buffers.** Keeps certificates. A fresh setup generates new passwords unless you skip provisioning. |
@@ -1638,6 +1720,7 @@ default.
 | Authentication | `AUTH_MODE`, `FORWARD_AUTH_ADDRESS`, `FORWARD_AUTH_URI`, `AUTHELIA_LOGOUT_URL` |
 | Identity and tenant selection | `HEADER_AUTH_TRUSTED_PROXY`, `HEADER_AUTH_TENANT_SLUG`, `HEADER_AUTH_TRUST_TENANT_HEADER`, `ALLOW_OIDC_CLAIM_EXCHANGE` |
 | Where administrators connect from | `ADMIN_ALLOW`, `SYSTEM_ALLOW` (see [Limit where administrators connect from](#limit-where-administrators-connect-from)) |
+| Secret stores | `SECRET_STORES` and `SECRET_STORE_SIGN_IN`, two files given with `--set-file`, also on Kubernetes; `SECRETS_DIR`, on Docker only (see [Secret stores](#secret-stores)) |
 | API documentation, browser access and logging | `API_DOCS_PUBLIC`, `PROXY_CORS_ORIGIN`, `RUST_LOG` |
 
 The deployment determines internal listening ports, storage paths, edge connection timeouts and CPU
@@ -1650,7 +1733,7 @@ installation directory on VM and Docker, or in the release Secret on Kubernetes.
 
 | Secret | Purpose |
 |---|---|
-| `ENCRYPTION_KEY` | Encrypts upstream API keys at rest. Permanent: rotating it would leave stored credentials unreadable |
+| `ENCRYPTION_KEY` | Encrypts the stored credentials. Changed with `secrets rotate`, in steps (see *Changing `ENCRYPTION_KEY`*) |
 | `AUTH_SECRET` | Signs sessions and tokens. Rotated with `secrets rotate` (see *Rotating `AUTH_SECRET`*), which holds the incoming or outgoing secret in a verify-only second slot while a rotation is under way |
 | `INTERNAL_SERVICE_SECRET` | Authenticates the platform's own services to the admin API. Replaced in one pass with `secrets rotate INTERNAL_SERVICE_SECRET` on Docker and the VM (see *Replacing `INTERNAL_SERVICE_SECRET`*) |
 | `EDGE_TOKEN` | Authenticates the gateways to the admin API |
@@ -1839,6 +1922,7 @@ These lists apply across organisations. Organisation administrators cannot edit 
 | `extensions` | The web-search backend and the guardrail classifier | An organisation administrator | Moderate |
 | `export` | The products organisations send their sessions to | An organisation administrator | High: conversations are sent to the listed addresses |
 | `upstream_token` | The sign-in endpoints an Azure OpenAI (Entra ID) or Google Vertex AI provider exchanges its stored credential at | A fixed list of Microsoft and Google endpoints | Low reach, but the request carries a live credential: list only a private stand-in |
+| `secret_store` | Your [secret stores](#secret-stores), and where the gateway signs in to them | The operator, in a file | Low |
 | `web` | The `web_fetch` tool | Any end user, or a model | High: list only what users may read |
 | `cimd` | An MCP client's published details | **Anyone, without signing in** | Highest: an anonymous caller makes the gateway fetch from the listed addresses |
 
@@ -1867,6 +1951,214 @@ the [Admin Guide](ADMIN_GUIDE.md).
 | The certificate authority that issued AD FS's certificate | *Trusted CAs*, Settings → System | AD FS usually has a certificate from the company's own authority. The admin service uses an imported authority at once, with no restart. |
 
 Your firewall must also let the admin service reach AD FS on the port of its issuer URL (usually 443).
+
+### Secret stores
+
+**The idea.** Streamscope encrypts each credential that an administrator types in the console. But many companies already
+have a secret store, for example OpenBao or AWS Secrets Manager, and want each key to stay there. You can declare your stores.
+In the console, an administrator then writes *where* the key is, not the key. The gateway reads it in the store, keeps it only
+in memory, and takes the new value when it changes.
+
+**Example.** The key of a provider is in OpenBao, at `acme/openai`, in the field `key`. In the console, the API key of the
+provider is `secret://main/acme/openai#key`. When you replace the key in OpenBao, nothing has to change in Streamscope.
+
+| Word | What it means |
+|---|---|
+| Store | One secret store that you declare, with a name. `main` in the example |
+| Reference | The text `secret://<store>/<path>#<field>`. It says where a secret is |
+| Allowed secrets | The start of the paths that one organisation may use. Without it, an organisation can use nothing |
+
+#### Set up a store
+
+This example uses OpenBao. HashiCorp Vault takes the same steps, with the command `vault`.
+
+**1. In the store, give the gateway the right to read.** Use an identity made only for the gateway.
+
+```bash
+bao policy write streamscope - <<'EOF'
+path "secret/data/*" { capabilities = ["read"] }
+EOF
+bao auth enable approle
+bao write auth/approle/role/streamscope token_policies=streamscope token_ttl=1h token_max_ttl=24h
+bao read auth/approle/role/streamscope/role-id
+bao write -f auth/approle/role/streamscope/secret-id
+```
+
+The last two commands print the `role_id` and the `secret_id`:
+
+```
+role_id    e29a7150-b5c5-c3a5-4f62-6682b53d4868
+secret_id             0b5183c3-e562-b63f-7d46-50a8ec19db45
+```
+
+**2. Write two files.** `stores.yaml` names the stores. It holds no secret.
+
+```yaml
+stores:
+  - name: main
+    kind: openbao
+    address: https://bao.example.com
+    mount: secret
+    sign_in: { method: approle, role_id: e29a7150-b5c5-c3a5-4f62-6682b53d4868 }
+```
+
+`sign-in.yaml` holds the secret of each sign-in, under the name of its store.
+
+```yaml
+main: { secret_id: 0b5183c3-e562-b63f-7d46-50a8ec19db45 }
+```
+
+**3. Give both files to the installer.** It keeps their content with its other secrets, so you can delete the second file after.
+
+| Deployment | Command |
+|---|---|
+| Docker | `<dir>/ssai-stow --dir <dir> --set-file SECRET_STORES=stores.yaml --set-file SECRET_STORE_SIGN_IN=sign-in.yaml` |
+| VM appliance | `sudo ssai-stow install --set-file SECRET_STORES=stores.yaml --set-file SECRET_STORE_SIGN_IN=sign-in.yaml`, on the VM, after you copied the two files there |
+| Kubernetes | `ssai-stow k8s upgrade --set-file SECRET_STORES=stores.yaml --set-file SECRET_STORE_SIGN_IN=sign-in.yaml` |
+
+The gateway and the admin service restart. Both read the stores, so both need a network route to them.
+
+**4. Allow a private address.** If the store has a private address, open **Settings → Egress** at `https://<console-host>/system` and
+add its host name to **Secret stores**. See [Allow access to private services](#allow-access-to-private-services). On Kubernetes, a
+store on another port than 443 also needs a rule in `networkPolicy.extraEgress`.
+
+**5. Look at the result.** At `https://<console-host>/system`, open **Settings → Secret stores**. The store is **Not read yet**, or the page says
+what is wrong in its declaration. The gateway reads a store when the first secret is used, so the state becomes **Answers** or
+**Does not answer** after step 6. On Kubernetes, the admin service runs as several copies, and each one shows only what it read itself: if the
+page still says **Not read yet**, load it again.
+
+**6. Allow an organisation to use secrets.** Open the organisation, then **Secret stores**. The
+[Admin Guide](ADMIN_GUIDE.md#keep-keys-in-your-own-secret-store) continues from there.
+
+#### Choose the kind
+
+A secret in the second column goes in `sign-in.yaml`. Every other setting goes in `stores.yaml`.
+
+| `kind` | Settings, and the secret of the sign-in | Path and field |
+|---|---|---|
+| `openbao`, `vault` | `address`, `mount` (default `secret`), `namespace`. Key-value engine version 2. Sign-in `approle`: `role_id`, secret `secret_id`. Sign-in `token`: secret `token`. Keep the policy `default` on the token or on the role: with it, the gateway can tell a token that ended from a secret that it may not read. Without it, a secret that you close to the gateway stays in use for up to 24 hours | The path in the engine. A field is needed |
+| `aws_secrets_manager` | `region`. Sign-in `client`: `access_key_id`, secret `secret_access_key`; `role_arn` to take a role | The name. A field only for a JSON secret |
+| `aws_parameter_store` | The same | The name without its first `/` |
+| `google` | `project`; `location` for regional secrets. Sign-in `client`: secret `service_account_key`, the JSON key as text | The name. A field only for a JSON secret |
+| `azure` | `address` (`https://<name>.vault.azure.net`). Sign-in `client`: `tenant`, `client_id`, secret `client_secret` | The name, in lower case. A field only for a JSON secret |
+| `doppler` | `project`, optional. Secret `token`, with no `sign_in` | `project/config`, or `config` when the store has a project. A field is needed |
+| `akeyless` | `address` of your own gateway, optional. Sign-in `access_key`: `access_id`, secret `access_key` | The name without its first `/` |
+| `delinea_dsv` | `address`. Sign-in `client`: `client_id`, secret `client_secret` | Folders with `/`. A field is needed |
+| `delinea_secret_server` | `address`. Sign-in `password`: `username`, secret `password`. Sign-in `client`: `client_id`, `platform`, secret `client_secret` | `folder/name`. The field is the slug of the field |
+| `onepassword` | `address` of your Connect server. Secret `token`, with no `sign_in` | `vault/item`, by their ids. A field is needed |
+| `infisical` | `address`, `project_id`. Sign-in `client`: `client_id`, secret `client_secret` | `environment/folder`. The field is the name of the secret |
+| `conjur` | `address`, `account`. Sign-in `client`: `login` (`host/…`), secret `api_key` | The id of the variable. No field |
+| `cyberark_ccp` | `address`, `app_id`. No secret: the vault knows the gateway by its address. A client certificate is not supported | `safe/object`. No field |
+| `file` | `root`, a directory. On Kubernetes and Docker, not on the VM: see [Secrets that are files](#secrets-that-are-files) | The file, or a directory and a file in it |
+
+A path is made of letters, digits, `_`, `-` and `.`, with `/` between its parts. A secret with a space in its name cannot be used.
+
+**What was tested with a real server.** OpenBao, HashiCorp Vault, Infisical, Conjur and files. The other kinds follow the
+vendor's published interface and were tested against a copy of it that we wrote, not with a real account. Use **Check** in the console before you
+depend on one.
+
+**More settings, for every kind:**
+
+| Setting | What it does |
+|---|---|
+| `name` | Lower-case letters, digits and `-`. **Never change it**: every reference holds it |
+| `refresh_secs` | How often a secret in use is read again: 5 minutes for most kinds, 15 minutes for AWS Secrets Manager, Google and Azure, 1 hour for Akeyless and Delinea DevOps Secrets Vault, 30 seconds for files |
+| `reads_per_minute` | The most reads that one gateway makes in a minute |
+
+Several stores can be in one file. An error in one store stops only that store.
+
+#### Kubernetes: no secret to keep
+
+A pod can prove who it is, so no `secret_id` or key is needed. Kubernetes writes a short token in a file and replaces it. The store checks it.
+
+```yaml
+# values.yaml
+secretStores:
+  tokens:
+    - { name: main, audience: https://bao.example.com }
+```
+
+```yaml
+# stores.yaml
+    sign_in: { method: workload, mount: kubernetes, role: streamscope, token_file: /run/secrets/tokens/main/token }
+```
+
+In the store, the role must name the same audience. This sign-in exists for these kinds:
+
+| `kind` | Settings of `workload`, with `token_file` |
+|---|---|
+| `openbao`, `vault` | `mount`, `role` |
+| `aws_secrets_manager`, `aws_parameter_store` | `role_arn` |
+| `google` | `audience`: the provider of the workload identity pool |
+| `azure` | `tenant`, `client_id` |
+| `akeyless` | `access_id` |
+| `conjur` | `service_id`, and `host` when the token does not name it |
+
+`secretStores.serviceAccountName` gives the pods a service account that you made.
+
+#### Secrets that are files
+
+Another tool can write your keys as files, for example the agent of your secret store. The gateway reads them every 30 seconds, so a
+new key needs no restart.
+
+**On Kubernetes**, a tool such as External Secrets writes your keys into Kubernetes Secrets. The gateway reads them from there.
+
+```yaml
+# values.yaml
+secretStores:
+  secrets:
+    - { name: acme, secretName: acme-provider-keys }
+```
+
+```yaml
+# stores.yaml
+  - { name: cluster, kind: file, root: /etc/streamscope/secrets }
+```
+
+The key `openai` of that Secret is then `secret://cluster/acme#openai`.
+
+**On Docker**, give the directory where the tool writes:
+
+```yaml
+# stores.yaml
+stores:
+  - { name: host, kind: file, root: /run/external-secrets }
+```
+
+```bash
+<dir>/ssai-stow --dir <dir> --set SECRETS_DIR=/srv/ai-secrets --set-file SECRET_STORES=stores.yaml
+```
+
+The file `/srv/ai-secrets/acme/openai` is then `secret://host/acme/openai`.
+
+| Rule | Why |
+|---|---|
+| Write an absolute path, and check it | Docker creates a directory that does not exist. The store then says that its root is empty |
+| The user id `65532` must be able to read the files | The gateway runs with this id, and never as root |
+| The tool replaces the files, not the directory itself | The gateway keeps the directory that it had at its start |
+| The tool writes a new file, then renames it over the old one | A file that is written in place is empty for a moment. A request that comes then is refused |
+| Keep the keys in a folder, such as `acme/`, and leave the folder when you delete a key | The gateway then stops using the key at the next read. If the whole directory is empty, it looks like a disk that is not mounted, and the gateway keeps the last value for up to 24 hours |
+| The directory is not in the backups of Streamscope | It belongs to the other tool |
+
+On the VM this kind cannot be used.
+
+#### When a key or the store changes
+
+| What happens | What the gateway does |
+|---|---|
+| You replace a key in the store | It reads the new value at the next read. If the provider refuses the old key before that, it reads at once and sends the request again, one time |
+| The store does not answer | It keeps the last value for 24 hours (`SECRET_STALE_MAX_SECS`), and an [alert](#streamscopesecretstorefailing) starts. After that, or when it never had the value, the request is refused |
+| The secret is deleted, or the store refuses the gateway | It stops using the value at the next read |
+| You remove the allowed secrets of an organisation | Its next requests are refused, in a few seconds |
+| The gateway starts while the store is down | It starts, at most 30 seconds later than usual. Only the requests that need this store are refused |
+
+**Replace the sign-in before it ends.** Note the end date of a `secret_id` or a client secret. Make the new one, run the installer again with the
+new `sign-in.yaml`, look at **Settings → Secret stores**, then delete the old one. No request fails.
+
+**What the gateway never does.** It does not write a value to its database, its disk, a log or an audit record. It does not follow a
+redirect from a store. It does not write to a store.
+
+**Going back to an earlier release.** An earlier release does not know references: what uses one is refused there. It works again after you upgrade.
 
 ### Browser access and proxy authentication
 
@@ -2421,6 +2713,17 @@ The gateway received a part of the configuration that it cannot read, and does n
 part. This can happen during an update, while the gateway is older than the admin API: complete the update, and
 check that the alert ends.
 
+##### StreamscopeSecretStoreFailing
+
+For 10 minutes, this gateway could not read some secrets again from a [secret store](#secret-stores). It uses the
+last value of each for a day. After that, or if it never had a value, the requests that need the secret are
+refused.
+
+1. The gateway log has one line for each secret: the store, the path and the reason.
+2. In the console, open **Settings → Secret stores**. It shows the stores that do not answer, and why.
+3. If the reason is the sign-in, check the credential of the gateway in the store. If it is the address, check
+   **Settings → Egress**.
+
 ##### StreamscopeGuardrailScansUnread
 
 For 10 minutes, more than one guardrail check in ten got no answer. Those messages went to the model unchecked,
@@ -2494,6 +2797,7 @@ Search the admin API log for the name of the job.
 | `model_autosync` | New models of your providers do not appear. | Set in the console |
 | `idp_keys` | The sign-in keys of your identity provider are not refreshed. | Fixed |
 | `mcp_oauth_cleanup` | Expired sign-ins are not deleted. | Fixed |
+| `reseal` | After you [changed `ENCRYPTION_KEY`](#changing-encryption_key), stored credentials stay under the old key: do not finish the change. | Fixed, only during a change |
 
 A long run, such as the first clean-up of old data, can last more than three intervals.
 
@@ -2986,6 +3290,9 @@ Recover from the pre-upgrade restore point.
 repeat without the flag. Each pass restarts the affected pods one at a time. Follow the [waiting
 period](#rotating-auth_secret) before `--finish` to avoid signing users out.
 
+**Change `ENCRYPTION_KEY`.** The same passes with `ssai-stow k8s secrets rotate ENCRYPTION_KEY`. [Check that nothing is
+left](#changing-encryption_key) before `--finish`.
+
 ### Day-2 — Diagnostics & recovery
 
 Use `ssai-stow k8s`, `kubectl` and `helm` for diagnostics. You need no separate host daemon.
@@ -3464,7 +3771,8 @@ restarts services and provisions new passwords.
 
 **Rotate secrets.** Follow the [three signing key passes](#rotating-auth_secret) with
 `streamscopeai/ssai-stow secrets rotate AUTH_SECRET --dir ./streamscopeai`. Use `--stage`
-first and `--finish` last. To [replace the internal service
+first and `--finish` last. [Change `ENCRYPTION_KEY`](#changing-encryption_key) with the same passes, and check that
+nothing is left before the last one. To [replace the internal service
 secret](#replacing-internal_service_secret) in one pass, run
 `streamscopeai/ssai-stow secrets rotate INTERNAL_SERVICE_SECRET --dir ./streamscopeai`.
 
@@ -3586,6 +3894,7 @@ Choose the topic that matches your setup. You can skip these procedures for a lo
 | Automate VM creation | [Use OpenTofu](#creating-the-vm-with-opentofu-truenas-and-others) |
 | Keep storage credentials off the VM | [Pull backups over SSH](#backups-kept-on-the-appliance) |
 | Use an authentication proxy | [Protect the console and API](#browser-access-and-proxy-authentication) |
+| Keep provider keys in your own secret store | [Declare a secret store](#secret-stores) |
 | Accept administrators only from your networks | [Limit where administrators connect from](#limit-where-administrators-connect-from) |
 | Run your own inference engines | [Configure vLLM](#h-serving-your-own-models-with-vllm) |
 

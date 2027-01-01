@@ -144,6 +144,7 @@ mod middleware;
 mod notifications;
 mod off_runtime;
 mod oidc;
+mod reseal;
 mod retention;
 mod routes;
 /// In-process tests over the production router built by `build_app`.
@@ -153,6 +154,7 @@ mod router_tests;
 #[cfg(test)]
 mod api_conformance_tests;
 mod safe_start;
+mod secret_refs;
 mod seed_loader;
 mod seed_scripts;
 mod service_account;
@@ -585,6 +587,7 @@ async fn advance_cors_origins(
         routes::oidc_rp::callback,
         routes::oidc_rp::end_session_url,
         // Internal platform-host callbacks
+        routes::internal_platform::get_encryption_key,
         routes::internal_platform::post_platform_purge,
     ),
     // An endpoint brings the types of its bodies by itself. Listed here is only what it does
@@ -822,7 +825,7 @@ where
 
 async fn bring_up() -> anyhow::Result<()> {
     // Require encryption key at startup — refuse to start without it.
-    streamscope_core::crypto::require_encryption_key()
+    streamscope_core::crypto::require_ring()
         .map_err(|msg| anyhow::anyhow!(msg))?;
 
     // AUTH_SECRET is required at startup. Mirrors ENCRYPTION_KEY: a missing
@@ -1324,6 +1327,10 @@ async fn bring_up() -> anyhow::Result<()> {
     // Session export — leader-elected. Sends the sessions the export profiles
     // name to the destinations organisations set.
     worker_handles.push(("export", tokio::spawn(crate::export::worker::run(state.db.clone(), root_token.child_token()))));
+
+    // The change of ENCRYPTION_KEY — leader-elected. Seals the stored credentials
+    // again while a second key is set.
+    worker_handles.push(("reseal", tokio::spawn(crate::reseal::run(state.db.clone(), root_token.child_token()))));
 
     // App key refresh — leader-elected. Re-reads the discovery document and signing
     // keys of the identity provider of every organisation with an enabled app,

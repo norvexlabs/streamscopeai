@@ -8,7 +8,7 @@
 //! hold tokens and key plaintext
 //! (the same plaintext the provisioned tool configs themselves hold).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -1110,6 +1110,11 @@ pub struct ManagedLocalMcp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedClient {
     pub client_id: String,
+    /// The workspace it was set up in: its key, its models and its MCP servers
+    /// are of that one, whatever the other tools of the gateway use. `None`
+    /// only on a record that never named one: `provision` sets it.
+    #[serde(default)]
+    pub workspace_id: Option<uuid::Uuid>,
     pub template_index: usize,
     /// Integration mode this client was provisioned in: `"gateway"` (a
     /// proxy-issued `sk-` key + curated routes) or `"byok"` (a `vk-` key bound
@@ -1126,6 +1131,10 @@ pub struct ManagedClient {
     /// answer, changed bundle or not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in: bool,
+    /// The gateway's own address, where the client's files hold the one of a
+    /// sandbox ([`crate::gateway_address`]): `ssai run` forwards there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_origin: Option<String>,
     /// Which key in the workspace `keys` pool this client embeds — a shared
     /// gateway `sk-` across gateway clients, or a per-downstream `vk-`.
     pub key_id: Option<uuid::Uuid>,
@@ -1170,9 +1179,11 @@ pub struct ManagedClient {
     pub run_mcp: streamscope_client_templates::run_mcp::Servers,
 }
 
+/// What one manifest records of one gateway. Its tools may be of several
+/// workspaces: each names its own ([`ManagedClient::workspace_id`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "StoredWorkspaceManifest")]
 pub struct WorkspaceManifest {
-    pub workspace_id: Option<uuid::Uuid>,
     /// Keys the managed clients embed, by key id: each tool its own — a
     /// gateway `sk-`, or a `vk-` bound to its BYOK downstream (an out-of-band
     /// `STREAMSCOPE_GATEWAY_KEY` is the one key several tools share). Each
@@ -1194,6 +1205,37 @@ pub struct WorkspaceManifest {
     /// `run` asks the user to re-sync.
     pub proxy_origins: Vec<String>,
     pub clients: Vec<ManagedClient>,
+}
+
+impl WorkspaceManifest {
+    /// The workspace each of its tools named by `wanted` was set up in, once
+    /// each.
+    pub fn workspaces(&self, wanted: impl Fn(&str) -> bool) -> BTreeSet<uuid::Uuid> {
+        self.clients.iter().filter(|c| wanted(&c.client_id)).filter_map(|c| c.workspace_id).collect()
+    }
+}
+
+/// [`WorkspaceManifest`] as it is stored. A record written before each tool
+/// named its workspace has one for the whole gateway: it is the tools'.
+#[derive(Deserialize)]
+struct StoredWorkspaceManifest {
+    #[serde(default)]
+    workspace_id: Option<uuid::Uuid>,
+    keys: BTreeMap<uuid::Uuid, ManifestKey>,
+    external_key_sha256: Option<String>,
+    group_etags: BTreeMap<String, String>,
+    proxy_origins: Vec<String>,
+    clients: Vec<ManagedClient>,
+}
+
+impl From<StoredWorkspaceManifest> for WorkspaceManifest {
+    fn from(stored: StoredWorkspaceManifest) -> Self {
+        let StoredWorkspaceManifest { workspace_id, keys, external_key_sha256, group_etags, proxy_origins, mut clients } = stored;
+        for client in &mut clients {
+            client.workspace_id = client.workspace_id.or(workspace_id);
+        }
+        Self { keys, external_key_sha256, group_etags, proxy_origins, clients }
+    }
 }
 
 /// A gateway's answer about what a workspace is offered, and when it came.
@@ -2350,6 +2392,30 @@ mod manifest_tests {
             }
         }))
         .unwrap()
+    }
+
+    /// A record with one workspace for the whole gateway is the tools', a tool
+    /// that names its own keeps it, and the next save stores it with each.
+    #[test]
+    fn a_gateway_wide_workspace_becomes_each_tools_own() {
+        let [all, own] = [1, 2].map(uuid::Uuid::from_u128);
+        let client = |id: &str, workspace: serde_json::Value| {
+            serde_json::json!({
+                "client_id": id, "workspace_id": workspace, "template_index": 0, "mode": "gateway", "provider_id": null, "key_id": null,
+                "mcp_server_ids": [], "mcp_local_servers": [], "mcp_local_commands": {}, "files": [],
+                "last_provisioned": "2026-10-09T12:00:00Z", "launch_command": null
+            })
+        };
+        let m: Manifest = serde_json::from_value(serde_json::json!({ "hosts": { "https://gw#acme": {
+            "workspace_id": all, "keys": {}, "external_key_sha256": null, "group_etags": {}, "proxy_origins": [],
+            "clients": [client("old", serde_json::Value::Null), client("new", own.to_string().into())]
+        }}}))
+        .unwrap();
+        let of = |m: &Manifest| m.hosts["https://gw#acme"].clients.iter().map(|c| c.workspace_id).collect::<Vec<_>>();
+        assert_eq!(of(&m), [Some(all), Some(own)]);
+        let stored = serde_json::to_value(&m).unwrap();
+        assert!(stored["hosts"]["https://gw#acme"].get("workspace_id").is_none(), "{stored}");
+        assert_eq!(of(&serde_json::from_value(stored).unwrap()), [Some(all), Some(own)]);
     }
 
     /// A project's manifest carries no say in what limits a run: an access

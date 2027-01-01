@@ -68,10 +68,10 @@ pub struct PortalMeResponse {
 /// Whether the portal lists the key `k`, as a SQL condition; `$without` binds
 /// the workspaces with no personal keys, or none for a caller who sees them all.
 /// Where nobody makes a key of their own, the ones `ssai` holds are not theirs to
-/// manage. A `vk-` one stays, for it works outside a run as well.
+/// manage.
 macro_rules! listed_key_sql {
     ($without:literal) => {
-        concat!("NOT (k.workspace_id = ANY(", $without, ") AND k.cli_login_chain IS NOT NULL AND NOT k.forward_auth)")
+        concat!("NOT (k.workspace_id = ANY(", $without, ") AND k.cli_login_chain IS NOT NULL)")
     };
 }
 pub(super) use listed_key_sql;
@@ -335,9 +335,10 @@ pub async fn me(
     // A workspace-bound `ak-` key's binding is authoritative; otherwise the
     // optional query param scopes the provider list to the selected workspace.
     let provider_scope = user.key_workspace_id.or(q.workspace_id);
-    // A pass-through is used with a key of one's own: where a person makes none, it is
-    // not theirs to choose. A service account keeps its keys.
-    let without_byok: &[Uuid] = if KeyMaker::of(&user).is_some() { &without_keys } else { &[] };
+    // In the portal a pass-through is chosen for a key of one's own: where a person
+    // makes none, it is not offered there. `ssai` makes its own, and a service account
+    // keeps its keys.
+    let without_byok: &[Uuid] = if KeyMaker::of(&user) == Some(KeyMaker::Person) { &without_keys } else { &[] };
     let providers = accessible_providers(db.conn(), UserId::new(user_id), provider_scope.map(WorkspaceId::new), without_byok).await?;
     let accounting_currency = crate::routes::pricing::accounting_currency(db.conn()).await;
     let session_export_allowed = hidden.export_allowed();
@@ -584,7 +585,7 @@ pub async fn create_key(
         tx.lock(super::cli_oauth::LiveLogin(login)).await?;
     }
     if let Some(maker) = KeyMaker::of(&user) {
-        refuse_personal_key(&mut tx, body.workspace_id, maker, forward_auth).await?;
+        refuse_personal_key(&mut tx, body.workspace_id, maker).await?;
     }
     sqlx::query(
         r#"INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id, minted_by, cli_login_chain, cli_device_name)

@@ -170,7 +170,8 @@ fn only_a_failing_detector_is_an_outage() {
     for (cause, why) in [
         (Some(GuardrailError::Timeout(1)), Withheld::Unavailable),
         (Some(GuardrailError::CredentialRefused(401)), Withheld::Unavailable),
-        (Some(GuardrailError::RoundBudget), Withheld::Incomplete),
+        (Some(GuardrailError::TooMuchText), Withheld::Incomplete),
+        (Some(GuardrailError::OutOfTime), Withheld::Incomplete),
         (Some(GuardrailError::Refused), Withheld::Incomplete),
         (None, Withheld::Incomplete),
     ] {
@@ -288,9 +289,9 @@ fn a_budget_cut_is_read_again_and_withheld_as_incomplete() {
         &results,
         crate::guardrail::GuardrailFailMode::Closed,
         GuardrailSurface::WebFetch,
-        &[Some(crate::guardrail::GuardrailError::RoundBudget)],
+        &[Some(crate::guardrail::GuardrailError::OutOfTime)],
     );
-    assert_eq!(out.steps[0].error.as_deref(), Some("round_budget"), "not incomplete_scan: never recorded as final");
+    assert_eq!(out.steps[0].error.as_deref(), Some("out_of_time"), "not incomplete_scan: never recorded as final");
     assert_eq!(out.strips["tu_a"], GuardrailStripReason::Incomplete.notice(), "withheld as not read whole, not as an outage");
 }
 

@@ -892,10 +892,25 @@ fn row_key(v: &serde_json::Value) -> Vec<String> {
 /// expiry the two cannot be ordered, and the rotation is taken. A connection
 /// deleted since (the user disconnected, or the server moved) stays deleted, and
 /// one made since keeps its own tokens. The
-/// tokens are ciphertext strings, stored as their bytes.
+/// tokens are ciphertext strings, stored as their bytes, sealed with the key in
+/// use: a gateway sends again the refresh token it was given, and its outbox can
+/// arrive after `ENCRYPTION_KEY` was changed. One that no key opens is dropped, so
+/// it never replaces one that works.
 async fn upsert_rotated_credential(conn: &mut IngestConn, cred: &serde_json::Value) -> Result<(), sqlx::Error> {
     let cred: streamscope_core::config::mcp::McpUserCredential =
         serde_json::from_value(cred.clone()).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let ring = streamscope_core::crypto::ring()
+        .ok_or_else(|| sqlx::Error::Configuration("ENCRYPTION_KEY not configured".into()))?;
+    let (Some(access), Some(refresh)) = (
+        ring.current(&cred.encrypted_access_token),
+        cred.encrypted_refresh_token.as_deref().map(|sealed| ring.current(sealed)).map_or(Some(None), |r| r.map(Some)),
+    ) else {
+        tracing::warn!(
+            tenant_id = %cred.tenant_id, upstream_server_id = %cred.upstream_server_id,
+            "a renewed MCP token no key of this install opens was dropped"
+        );
+        return Ok(());
+    };
     sqlx::query(
         "UPDATE mcp_user_credentials \
             SET encrypted_access_token = $4, \
@@ -910,8 +925,8 @@ async fn upsert_rotated_credential(conn: &mut IngestConn, cred: &serde_json::Val
     .bind(cred.tenant_id)
     .bind(cred.user_id)
     .bind(cred.upstream_server_id)
-    .bind(cred.encrypted_access_token.as_bytes())
-    .bind(cred.encrypted_refresh_token.as_deref().map(str::as_bytes))
+    .bind(access.as_bytes())
+    .bind(refresh.as_deref().map(str::as_bytes))
     .bind(cred.expires_at)
     .bind(&cred.scope)
     .bind(cred.connected_at)

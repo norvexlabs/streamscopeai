@@ -41,6 +41,13 @@ tests:
         values: "0x60"
       - series: "process_start_time_seconds{job=\"gw\",instance=\"gw-3:9464\"}"
         values: "2400x60"
+      # gw-1: a store stops at 8m, with two values held and one that never was. gw-2: one names no secret.
+      - series: "streamscope_proxy_stored_secrets{job=\"gw\",instance=\"gw-1:9464\",state=\"last_value\"}"
+        values: "0x7 2x50"
+      - series: "streamscope_proxy_stored_secrets{job=\"gw\",instance=\"gw-1:9464\",state=\"unavailable\"}"
+        values: "0x7 1x50"
+      - series: "streamscope_proxy_stored_secrets{job=\"gw\",instance=\"gw-2:9464\",state=\"missing\"}"
+        values: "1x60"
       - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-1:9464\"}"
         values: "0x10 1+1x40"
       - series: "streamscope_proxy_config_refused_bodies_total{job=\"gw\",instance=\"gw-2:9464\"}"
@@ -128,6 +135,20 @@ tests:
               panel: "Configuration age"
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
               summary: "Gateway gw-3:9464 has not held current configuration for 15m 0s"
+      - eval_time: 14m
+        alertname: StreamscopeSecretStoreFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StreamscopeSecretStoreFailing
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "3 secrets could not be read again. The gateway uses the last value of each for a day, then the requests that need it are refused."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesecretstorefailing"
+              summary: "Gateway gw-1:9464 gets no answer from a secret store"
       - eval_time: 8m
         alertname: StreamscopeConfigRefused
         exp_alerts: []

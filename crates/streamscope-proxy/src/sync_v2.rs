@@ -2,7 +2,7 @@
 //! held, apply what the answer sends, persist it, and serve from it offline.
 //!
 //! Applied bodies reach the process through the same path every config change
-//! takes ([`config_sync::apply_update`]) and the same on-disk snapshot; the
+//! takes ([`config_sync::publish_built`]) and the same on-disk snapshot; the
 //! digests this instance holds are persisted beside it
 //! (`config_held_v2.json`), written AFTER the snapshot — a crash between the
 //! two leaves a held set older than the bodies on disk, which costs one
@@ -285,7 +285,10 @@ impl SyncV2 {
             }
         }
 
-        config_sync::apply_update(&self.targets, &update);
+        let built = config_sync::build_tenants(&update);
+        // So that no request meets a secret that was not read yet.
+        streamscope_core::secret_store::cells::cells().first_reads().await;
+        config_sync::publish_built(&self.targets, &update, built);
 
         // A tenant applied for the first time flushes nothing: there is no
         // older body whose generations could have moved.

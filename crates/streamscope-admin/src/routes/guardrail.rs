@@ -539,7 +539,8 @@ pub(crate) async fn load_default_resolved(
     tenant_id: TenantId,
 ) -> Result<GuardrailSettings, ApiError> {
     let (classifiers, questions) = super::detectors::load_used(conn, tenant_id).await?;
-    let detectors = Detectors::open(&classifiers, &questions, streamscope_core::crypto::get_encryption_key().as_ref());
+    let grants = crate::secret_refs::grants(conn).await?;
+    let detectors = Detectors::open(&classifiers, &questions, streamscope_core::crypto::ring(), &grants);
     let profiles = GuardrailProfiles::load(conn, tenant_id).await?;
     Ok(GuardrailSettings::resolve(&settle(profiles.default_own(), None, Place::Default), &detectors))
 }

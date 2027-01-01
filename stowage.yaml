@@ -8,7 +8,7 @@ name: streamscopeai                       # repositories streamscopeai-<key>
 short_name: ssai                          # the installer ssai-stow
 
 stowage:
-  requires: ">=0.76 <1"                   # exact runtime pinned in stowage.lock
+  requires: ">=0.79 <1"                   # exact runtime pinned in stowage.lock
 
 version:
   source: { provider: changelog, file: CHANGELOG.md }
@@ -50,7 +50,7 @@ images:
       - { path: artifacts/cli/ssai-darwin-arm64, required: true }
       - { path: artifacts/cli/ssai-windows-x86_64.exe, required: true }
   admin-ui:   { context: ., dockerfile: admin-ui/Dockerfile }
-  provision:  { context: ., dockerfile: deploy/docker/Dockerfile.provision, inputs: [deploy/docker/Dockerfile.provision, deploy/docker/provision.sh, LICENSE, NOTICE] }
+  provision:  { context: ., dockerfile: deploy/docker/Dockerfile.provision, inputs: [deploy/docker/Dockerfile.provision, deploy/docker/provision.sh, deploy/docker/encryption-key-check.sh, LICENSE, NOTICE] }
   postgres:   { ref: "postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5" }
 
 audit: { fail_on: high, fixable_only: true, allow: audit-allow.yaml }
@@ -150,7 +150,9 @@ data:
   reset: [postgres, proxy]
 
 secrets:
-  - { key: ENCRYPTION_KEY,          gen: hex32 }
+  # The stored credentials are encrypted again after the swap: the previous key goes
+  # only once the check finds none left under it.
+  - { key: ENCRYPTION_KEY,          gen: hex32, rotation: true, finish_check: { image: provision, cmd: [/bin/bash, /opt/streamscope/encryption-key-check.sh], env: [INTERNAL_SERVICE_SECRET] } }
   - { key: AUTH_SECRET,             gen: hex32, rotation: true }
   # Shared by admin-api, the console and the disk-pressure hook (read per call);
   # nothing stored derives from it: `secrets rotate INTERNAL_SERVICE_SECRET`
@@ -174,6 +176,12 @@ inputs:
   - { key: METRICS_ALLOW,         prompt: "Addresses allowed to scrape metrics (CIDRs; empty refuses everyone)", optional: true, shapes: [docker, kairos] }
   # Advanced: never asked; the compose file's default unless --set, --answers or
   # the VM's settings give one.
+  # The secret stores the gateway reads keys from, and what it signs in to them
+  # with. Not given, no store is declared and every key is typed in the console.
+  - { key: SECRET_STORES,         prompt: "Secret stores file", type: file, advanced: true }
+  - { key: SECRET_STORE_SIGN_IN,  prompt: "Secret store sign-ins file", type: file, secret: true, advanced: true }
+  # A directory where a tool of the host keeps secrets as files, for a store of the kind file.
+  - { key: SECRETS_DIR,           prompt: "Directory of the secrets kept as files", advanced: true, shapes: [docker] }
   - { key: AUTH_MODE,             prompt: "Console sign-in (standard or header)", advanced: true, shapes: [docker, kairos] }
   - { key: FORWARD_AUTH_ADDRESS,  prompt: "Forward-auth service host:port", advanced: true, shapes: [docker, kairos] }
   - { key: FORWARD_AUTH_URI,      prompt: "Forward-auth path (e.g. /api/authz/forward-auth)", advanced: true, shapes: [docker, kairos] }

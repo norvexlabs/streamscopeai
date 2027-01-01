@@ -230,3 +230,62 @@ preferredDuringSchedulingIgnoredDuringExecution:
 {{- end -}}
 {{- toYaml $ctx -}}
 {{- end -}}
+
+{{/*
+  The secret stores, for the two services that read them (admin-api and the
+  proxy). The declaration and the sign-ins are file inputs of the release, which
+  the installer keeps in one Secret; an input left empty is an empty file, which
+  declares no store.
+*/}}
+{{- define "streamscope.secretStores.env" -}}
+{{- if .Values.stowage.files }}
+- name: SECRET_STORES_FILE
+  value: /etc/streamscope/stores/secret-stores.yaml
+- name: SECRET_STORE_SIGN_IN_FILE
+  value: /etc/streamscope/stores/sign-in.yaml
+{{- end }}
+{{- end -}}
+
+{{- define "streamscope.secretStores.mounts" -}}
+{{- if .Values.stowage.files }}
+- name: secret-stores
+  mountPath: /etc/streamscope/stores
+  readOnly: true
+{{- end }}
+{{- range .Values.secretStores.secrets }}
+# A directory, never one file of it: only a directory follows the Secret's changes.
+- name: store-secret-{{ .name }}
+  mountPath: /etc/streamscope/secrets/{{ .name }}
+  readOnly: true
+{{- end }}
+{{- range .Values.secretStores.tokens }}
+- name: store-token-{{ .name }}
+  mountPath: /run/secrets/tokens/{{ .name }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "streamscope.secretStores.volumes" -}}
+{{- if .Values.stowage.files }}
+- name: secret-stores
+  secret:
+    secretName: {{ .Values.stowage.files }}
+    items:
+      - { key: SECRET_STORES, path: secret-stores.yaml }
+      - { key: SECRET_STORE_SIGN_IN, path: sign-in.yaml }
+{{- end }}
+{{- range .Values.secretStores.secrets }}
+- name: store-secret-{{ .name }}
+  secret:
+    secretName: {{ .secretName }}
+{{- end }}
+{{- range .Values.secretStores.tokens }}
+- name: store-token-{{ .name }}
+  projected:
+    sources:
+      - serviceAccountToken:
+          audience: {{ required "secretStores.tokens[].audience is not set" .audience | quote }}
+          expirationSeconds: 3600
+          path: token
+{{- end }}
+{{- end -}}

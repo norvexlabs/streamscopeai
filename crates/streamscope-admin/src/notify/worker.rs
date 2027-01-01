@@ -31,8 +31,8 @@ pub struct Stored {
 
 impl Stored {
     pub fn target(&self) -> Result<Target, SendError> {
-        let key = streamscope_core::crypto::get_encryption_key().ok_or(SendError::Unreadable)?;
-        let read = |stored: &str| streamscope_core::crypto::decrypt(stored, &key).map_err(|_| SendError::Unreadable);
+        let key = streamscope_core::crypto::ring().ok_or(SendError::Unreadable)?;
+        let read = |stored: &str| key.open(stored).map_err(|_| SendError::Unreadable);
         Ok(Target {
             kind: ChannelKind::parse(&self.kind).ok_or(SendError::Unreadable)?,
             url: read(&self.encrypted_url)?,

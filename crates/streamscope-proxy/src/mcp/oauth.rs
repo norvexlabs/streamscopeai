@@ -208,13 +208,13 @@ async fn renew_user_bearer(
     let refresh_token = decrypt_refresh_token(&cred)?;
     let refreshed = call_token_endpoint(&upstream, &refresh_token).await?;
 
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or(UpstreamError::CredentialUnavailable)?;
-    let encrypted_access = streamscope_core::crypto::encrypt(&refreshed.access_token, &key)
+    let encrypted_access = key.seal(&refreshed.access_token)
         .map_err(UpstreamError::UserOauthRefreshFailed)?;
     let encrypted_refresh = match refreshed.refresh_token.as_deref() {
         Some(rt) => Some(
-            streamscope_core::crypto::encrypt(rt, &key)
+            key.seal(rt)
                 .map_err(UpstreamError::UserOauthRefreshFailed)?,
         ),
         None => cred.encrypted_refresh_token.clone(),
@@ -248,9 +248,9 @@ async fn renew_user_bearer(
 /// Decrypt a credential's stored access token. Errors collapse to
 /// `UserCredentialExpired` so the agent prompts the user to reconnect.
 fn decrypt_access_token(cred: &McpUserCredential) -> Result<String, UpstreamError> {
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or(UpstreamError::CredentialUnavailable)?;
-    streamscope_core::crypto::decrypt(&cred.encrypted_access_token, &key).map_err(|e| {
+    key.open(&cred.encrypted_access_token).map_err(|e| {
         tracing::error!(user = %cred.user_id, upstream = %cred.upstream_server_id,
             "decrypt access_token failed: {e}");
         UpstreamError::UserCredentialExpired
@@ -262,9 +262,9 @@ fn decrypt_refresh_token(cred: &McpUserCredential) -> Result<String, UpstreamErr
         .encrypted_refresh_token
         .as_deref()
         .ok_or(UpstreamError::UserCredentialExpired)?;
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or(UpstreamError::CredentialUnavailable)?;
-    streamscope_core::crypto::decrypt(token, &key).map_err(|e| {
+    key.open(token).map_err(|e| {
         tracing::error!(user = %cred.user_id, upstream = %cred.upstream_server_id,
             "decrypt refresh_token failed: {e}");
         UpstreamError::UserCredentialExpired
@@ -318,22 +318,13 @@ async fn call_token_endpoint(
 
     // Retained past the call so any echo of the secret can be stripped out of
     // an error body before it reaches a log line or the agent.
-    let client_secret = match upstream.encrypted_oauth_client_secret.as_deref() {
-        Some(secret_ct) => {
-            let key = streamscope_core::crypto::get_encryption_key()
-                .ok_or(UpstreamError::CredentialUnavailable)?;
-            Some(
-                streamscope_core::crypto::decrypt(secret_ct, &key).map_err(|e| {
-                    tracing::error!(upstream = %upstream.id, "decrypt oauth_client_secret failed: {e}");
-                    UpstreamError::CredentialUnavailable
-                })?,
-            )
-        }
+    let client_secret = match &upstream.oauth_client_secret {
+        Some(secret) => Some(secret.get().await.map_err(|miss| {
+            tracing::error!(upstream = %upstream.id, "the OAuth client secret: {miss}");
+            UpstreamError::CredentialUnavailable
+        })?),
         None => None,
     };
-
-    let client = oauth_client::upstream_token_client(client_id, client_secret.as_deref(), token_url)
-        .map_err(UpstreamError::UserOauthRefreshFailed)?;
 
     // The guarded client pins the resolved IP at DNS time and re-vets redirect
     // hops, so the refresh_token + client_secret in the form body can't be
@@ -350,42 +341,53 @@ async fn call_token_endpoint(
         Some(Duration::from_millis(upstream.request_timeout_ms.max(1) as u64)),
     );
 
-    let token = RefreshToken::new(refresh_token.to_string());
-    let mut request = client.exchange_refresh_token(&token);
-    if !upstream.oauth_default_scopes.is_empty() {
-        request = request.add_scopes(
-            upstream
-                .oauth_default_scopes
-                .iter()
-                .map(|s| Scope::new(s.clone())),
-        );
+    let ask = |secret| ask_token_endpoint(upstream, token_url, client_id, secret, refresh_token, &http);
+    let mut answer = ask(client_secret.as_deref()).await;
+    // The refresh token was not used: the same is asked with the secret that replaces the
+    // refused one in its store.
+    if let (Err(oauth_client::UpstreamTokenError::InvalidClient(_)), Some(stored), Some(used)) = (&answer, &upstream.oauth_client_secret, &client_secret)
+        && let Some(current) = stored.refused(used).await
+    {
+        answer = ask(Some(&current)).await;
     }
-
-    // Anything an error message could echo — the IdP sees all of these.
-    let secrets = [refresh_token, client_secret.as_deref().unwrap_or("")];
-
-    // The refresh token has been revoked — surface as Expired so the agent
-    // prompts the user to reconnect. Retrying cannot help.
-    let to_upstream_error = |e| match e {
+    let tokens = answer.map_err(|e| match e {
+        // The refresh token has been revoked — surface as Expired so the agent
+        // prompts the user to reconnect. Retrying cannot help.
         oauth_client::UpstreamTokenError::InvalidGrant => UpstreamError::UserCredentialExpired,
-        oauth_client::UpstreamTokenError::Failed(msg) => {
+        oauth_client::UpstreamTokenError::InvalidClient(msg) | oauth_client::UpstreamTokenError::Failed(msg) => {
             tracing::warn!(upstream = %upstream.id, "MCP: a user's sign-in could not be renewed: {msg}");
+            // Some providers do not say that it is the client secret: the next renewal
+            // takes a new one.
+            if let Some(secret) = upstream.oauth_client_secret.as_ref().and_then(|secret| secret.secret()) {
+                secret.ask();
+            }
             UpstreamError::UserOauthRefreshFailed(msg)
         }
-    };
-
-    let response = request
-        .request_async(&http)
-        .await
-        .map_err(|e| to_upstream_error(oauth_client::classify_token_error(e, &secrets)))?;
-
-    let tokens = oauth_client::into_tokens(response, &secrets).map_err(to_upstream_error)?;
+    })?;
     Ok(RefreshedTokens {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
         expires_at: tokens.expires_at,
         scope: tokens.scope,
     })
+}
+
+/// One refresh-token grant, with this client secret.
+async fn ask_token_endpoint(
+    upstream: &McpUpstreamServer,
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+    http: &GuardedOauthHttpClient,
+) -> Result<oauth_client::UpstreamTokens, oauth_client::UpstreamTokenError> {
+    let client = oauth_client::upstream_token_client(client_id, client_secret, token_url).map_err(oauth_client::UpstreamTokenError::Failed)?;
+    let token = RefreshToken::new(refresh_token.to_string());
+    let request = client.exchange_refresh_token(&token).add_scopes(upstream.oauth_default_scopes.iter().map(|s| Scope::new(s.clone())));
+    // Anything an error message could echo — the IdP sees all of these.
+    let secrets = [refresh_token, client_secret.unwrap_or("")];
+    let response = request.request_async(http).await.map_err(|e| oauth_client::classify_token_error(e, &secrets))?;
+    oauth_client::into_tokens(response, &secrets)
 }
 
 #[cfg(test)]

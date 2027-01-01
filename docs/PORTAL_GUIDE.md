@@ -210,9 +210,9 @@ https://ai.example.com (organization acme)
   global:
     gateway sk- key: opencode (3049f4f2-084b-4fc3-aafc-84ee084df1df)
     gateway sk- key: claude-code (55d5457c-260f-442d-ac13-5d7f35e464fc)
-    claude-code [gateway] (provisioned 2026-12-16 06:59 UTC)
+    claude-code [gateway] in the workspace Default (provisioned 2026-12-16 06:59 UTC)
       ~/.claude/settings.json — ok
-    opencode [gateway] (provisioned 2026-12-16 06:59 UTC)
+    opencode [gateway] in the workspace Default (provisioned 2026-12-16 06:59 UTC)
       ~/.config/opencode/opencode.json — ok
 ```
 
@@ -328,6 +328,9 @@ Good to know:
   added for a BYOK provider). Your usage and the records then show which tool made each request.
   The same tool uses the same key in every project on this computer. If someone revokes the key,
   the next `provision` or `sync` makes a new one.
+- **Each tool keeps its own workspace.** To set one tool up in another workspace, name both:
+  `ssai provision --client codex --workspace research`. Your other tools stay where they are, and `ssai status` shows the
+  workspace of each one.
 - **Your settings are kept.** The CLI merges its entries into the tool's existing file. Your themes,
   options and other providers stay. Running it again changes only the gateway's entries.
 - **Supported tools**: Claude Code, Codex, Gemini CLI, OpenCode 2, Mistral Vibe, Qwen Code, Goose,
@@ -1805,6 +1808,10 @@ run, run `ssai login` in another terminal: the tool goes on.
 | you started the tool directly | it works, and your administrator sees that these requests came from outside the sandbox | refused: start it with `ssai run` |
 | you set the tool up before your administrator asked for the sandbox | the tool sends your normal key: its requests count as sent from outside the sandbox, and `ssai run` tells you to run `ssai sync` | refused: run `ssai sync`, then `ssai run` again |
 | `ssai run` cannot reach the gateway for the key | the tool starts with your normal key, and `ssai` says so | `ssai run` stops and says why |
+
+**With your own provider account (BYOK)**, the same rules apply. Where your administrator enforces the sandbox, `ssai`
+writes the address `http://gateway.ssai.invalid/…` in the tool's file. This address exists only inside a run, so the tool works with
+`ssai run` and nowhere else. Did you set the tool up before your administrator enforced the sandbox? Run `ssai sync` once.
 
 Goose and Qwen Code read their key from `OPENAI_API_KEY`. In a run, the commands they start see the
 run's key there too. To keep your own, start the run with `-e OPENAI_API_KEY=<your key>` — the tool then

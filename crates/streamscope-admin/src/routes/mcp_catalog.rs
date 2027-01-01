@@ -27,7 +27,7 @@ use super::mcp_local;
 use super::{ActionImpact, ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::AdminState;
 use crate::db::tenant::{Scoped, TenantConn};
-use crate::routes::mcp::{encrypt_mcp_credential, is_valid_slug};
+use crate::routes::mcp::{is_valid_slug, stored_mcp_credential};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -607,7 +607,8 @@ pub async fn adopt_mcp_catalog_entry(
         &mcp_inputs::as_patch(&req.secret_inputs),
     )
     .map_err(mcp_inputs::PatchRefusal::into_api)?;
-    let (admin_values, _) = mcp_inputs::encrypt_ops(&ops)?;
+    let grants = mcp_inputs::grants_for_ops(db.conn(), &ops).await?;
+    let (admin_values, _) = mcp_inputs::encrypt_ops(&ops, &grants)?;
     mcp_inputs::require_filled(&specs, Filler::Admin, &admin_values)?;
     let required_user_input_ids = hi::required_user_input_ids(&specs);
 
@@ -619,7 +620,7 @@ pub async fn adopt_mcp_catalog_entry(
         )
         .code(ApiErrorCode::McpUpstreamOauthClientNotAllowed));
     }
-    let encrypted_oauth_secret = encrypt_mcp_credential(oauth_client_secret)?;
+    let encrypted_oauth_secret = stored_mcp_credential(db.conn(), oauth_client_secret).await?;
 
     // A per-user-OAuth upstream needs its endpoints: the entry's hints, else
     // what the server publishes (RFC 9728 → 8414).

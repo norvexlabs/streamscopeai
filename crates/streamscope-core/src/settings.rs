@@ -124,6 +124,10 @@ pub struct CoreSettings {
     pub upstream_pool_idle_timeout: Duration,
     /// TCP connect timeout to upstream. Env: `UPSTREAM_CONNECT_TIMEOUT_SECS`.
     pub upstream_connect_timeout: Duration,
+    /// How long the last value read from a secret store is used while the store does
+    /// not answer. Never less than two intervals of the store. Env:
+    /// `SECRET_STALE_MAX_SECS`.
+    pub secret_stale_max: Duration,
     /// Total request timeout including response body. Env: `UPSTREAM_REQUEST_TIMEOUT_SECS`.
     pub upstream_request_timeout: Duration,
     /// Exponential retry base delay. Env: `UPSTREAM_RETRY_BACKOFF_MS`.
@@ -204,6 +208,7 @@ impl Default for CoreSettings {
             upstream_pool_max_idle: 256,
             upstream_pool_idle_timeout: Duration::from_secs(90),
             upstream_connect_timeout: Duration::from_secs(10),
+            secret_stale_max: Duration::from_secs(86_400),
             upstream_request_timeout: Duration::from_secs(300),
             upstream_retry_backoff_ms: 500,
             upstream_probe_timeout: Duration::from_secs(10),
@@ -270,6 +275,7 @@ impl CoreSettings {
         parse_setting!("UPSTREAM_POOL_MAX_IDLE", cfg.upstream_pool_max_idle);
         parse_setting!("UPSTREAM_POOL_IDLE_TIMEOUT_SECS", cfg.upstream_pool_idle_timeout, secs);
         parse_setting!("UPSTREAM_CONNECT_TIMEOUT_SECS", cfg.upstream_connect_timeout, secs);
+        parse_setting!("SECRET_STALE_MAX_SECS", cfg.secret_stale_max, secs);
         parse_setting!("UPSTREAM_REQUEST_TIMEOUT_SECS", cfg.upstream_request_timeout, secs);
         parse_setting!("UPSTREAM_RETRY_BACKOFF_MS", cfg.upstream_retry_backoff_ms);
         parse_setting!("UPSTREAM_PROBE_TIMEOUT_SECS", cfg.upstream_probe_timeout, secs);
@@ -388,6 +394,10 @@ impl CoreSettings {
             (
                 "UPSTREAM_CONNECT_TIMEOUT_SECS".to_string(),
                 self.upstream_connect_timeout.as_secs().to_string(),
+            ),
+            (
+                "SECRET_STALE_MAX_SECS".to_string(),
+                self.secret_stale_max.as_secs().to_string(),
             ),
             (
                 "UPSTREAM_REQUEST_TIMEOUT_SECS".to_string(),

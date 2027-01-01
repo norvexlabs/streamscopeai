@@ -48,6 +48,8 @@ pub struct EgressSettings {
     pub export: Vec<String>,
     /// The chat channels and webhooks a tenant has its notifications sent to.
     pub notifications: Vec<String>,
+    /// The secret stores the deployment declares, and where the gateway signs in to them.
+    pub secret_store: Vec<String>,
 }
 
 /// `PATCH /api/v1/admin/global/egress` — absent leaves a list, `null` or `[]`
@@ -85,6 +87,9 @@ pub struct UpdateEgressSettings {
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<Vec<String>>)]
     pub notifications: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub secret_store: Option<Option<Vec<String>>>,
 }
 
 impl UpdateEgressSettings {
@@ -101,6 +106,7 @@ impl UpdateEgressSettings {
             (Surface::Extensions, self.extensions),
             (Surface::Export, self.export),
             (Surface::Notifications, self.notifications),
+            (Surface::SecretStore, self.secret_store),
         ]
         .into_iter()
         .filter_map(|(surface, change)| change.map(|list| (surface, list.unwrap_or_default())))
@@ -122,6 +128,7 @@ impl EgressSettings {
             extensions: take(Surface::Extensions),
             export: take(Surface::Export),
             notifications: take(Surface::Notifications),
+            secret_store: take(Surface::SecretStore),
         }
     }
 }

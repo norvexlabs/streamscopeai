@@ -51,10 +51,12 @@ pub enum Surface {
     Export,
     /// The chat channels and webhooks a tenant has its notifications sent to.
     Notifications,
+    /// The secret stores the operator declares, and what they sign in at.
+    SecretStore,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 10] = [
+    pub const ALL: [Surface; 11] = [
         Surface::Llm,
         Surface::Mcp,
         Surface::A2a,
@@ -65,6 +67,7 @@ impl Surface {
         Surface::Extensions,
         Surface::Export,
         Surface::Notifications,
+        Surface::SecretStore,
     ];
 
     /// The name of this surface's list on the console's Egress page: what a refusal tells an
@@ -81,6 +84,7 @@ impl Surface {
             Surface::Extensions => "Extensions",
             Surface::Export => "Session export",
             Surface::Notifications => "Notification channels",
+            Surface::SecretStore => "Secret stores",
         }
     }
 
@@ -96,6 +100,7 @@ impl Surface {
             Surface::Extensions => "extensions",
             Surface::Export => "export",
             Surface::Notifications => "notifications",
+            Surface::SecretStore => "secret_store",
         }
     }
 

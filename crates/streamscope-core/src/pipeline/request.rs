@@ -624,7 +624,7 @@ pub async fn transform_request(
     let replay = match request {
         ApiRequest::AnthropicMessages(req) => Some(crate::pipeline::web_replay::restore(
             req,
-            crate::crypto::get_encryption_key().as_ref(),
+            crate::crypto::ring(),
             user.tenant(),
             user.user(),
             &intercept_bindings,
@@ -1453,7 +1453,7 @@ async fn read_part(texts: &ToRead, reader: &crate::guardrail::Reader, began: imp
     use futures::StreamExt;
     let mut read = TextsRead::default();
     let Some(check) = texts.of.first() else { return read };
-    let deadline = check.deadline_from(began(check));
+    let deadline = check.deadline_from(began(check), reader);
     let asked_at = tokio::time::Instant::now();
     let (prose, own) = texts.latest_of;
     let (batches, first_batches) = inbound_batches(check.protocol(), &texts.inputs, prose, own);
@@ -1955,10 +1955,10 @@ pub async fn scan_inbound_request(
             let item_of = messages.iter().map(|m| m.item).collect();
             let claimed = items.iter().map(|(claim, ..)| std::sync::Arc::clone(claim)).collect();
             let unread = texts.unread();
-            let reading = Beside { texts, deciding, reader: reader.clone(), began, fingerprint, classifier_known, anchors, item_of, items };
+            let (patient, room) = crate::pipeline::inbound_scan::beside_request(reader, bytes, over_limit);
+            let reading = Beside { texts, deciding, reader: patient, began, fingerprint, classifier_known, anchors, item_of, items };
             let started = std::time::Instant::now();
-            let budgets = crate::proxy::request_memory::RequestMemory::beside(over_limit);
-            out.beside = Some(InboundScan::start(&budgets, bytes, claimed, reading.read()).await.or_unread(unread));
+            out.beside = Some(InboundScan::start(room, claimed, reading.read()).await.or_unread(unread));
             out.waited = started.elapsed();
         }
     }

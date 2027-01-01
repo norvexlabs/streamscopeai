@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -496,7 +497,8 @@
     inputs={adminInputs}
     bind:plain
     bind:secrets
-    storedSecrets={editing?.secret_input_ids ?? []} />
+    storedSecrets={editing?.secret_input_ids ?? []}
+    references={editing?.secret_references ?? {}} />
   {#if form.auth_mode === 'per_user_oauth'}
     <div class="space-y-4 rounded-lg border border-(--border) p-3">
       <div class="space-y-2">
@@ -567,6 +569,7 @@
             placeholder={editing?.has_oauth_client_secret ? m.mcp_oauth_client_secret_stored() : ''}
             autocomplete="off"
             bind:value={form.oauth_client_secret} />
+          <SecretReferenceNote reference={editing?.oauth_client_secret_reference} typed={form.oauth_client_secret} />
         </FormField>
       </div>
       <FormField label={m.mcp_oauth_scopes()} for="{uid}-scopes">

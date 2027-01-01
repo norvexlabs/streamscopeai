@@ -448,6 +448,8 @@ impl ProxyStats {
         gauge(buf, &c::PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS, self.config_synced_at.load(Ordering::Relaxed));
         // Decided where the sync applies an answer, read where it is kept.
         counter(buf, &c::PROXY_CONFIG_REFUSED_BODIES_TOTAL, crate::sync_v2::refused_bodies());
+        let secrets = streamscope_core::secret_store::cells::cells().states();
+        labelled_values(buf, &c::PROXY_STORED_SECRETS, "state", &c::SECRET_STATES, &secrets);
         gauge(buf, &c::PROXY_CONFIG_RESTART_PENDING, u64::from(crate::config_snapshot::restart_pending()));
 
         self.mcp_operations.render(buf, &c::MCP_SERVER_OPERATION_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {

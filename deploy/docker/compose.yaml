@@ -98,6 +98,14 @@ services:
       # outside a rotation.
       AUTH_SECRET_SECONDARY: "${AUTH_SECRET_ACCEPTED:-}"
       ENCRYPTION_KEY: "${ENCRYPTION_KEY}"
+      # The keys that only decrypt while ENCRYPTION_KEY is changed: the staged next
+      # one, then the previous one after the swap. Empty outside a change.
+      ENCRYPTION_KEY_NEXT: "${ENCRYPTION_KEY_NEXT:-}"
+      ENCRYPTION_KEY_PREVIOUS: "${ENCRYPTION_KEY_PREVIOUS:-}"
+      # The secret stores the operator declared, and their sign-ins. Both services
+      # read the stores themselves; an empty file declares none.
+      SECRET_STORES_FILE: /etc/streamscope/secret-stores.yaml
+      SECRET_STORE_SIGN_IN_FILE: /run/secrets/secret_store_sign_in
       INTERNAL_SERVICE_SECRET: "${INTERNAL_SERVICE_SECRET}"
       # Shared with the proxy below. admin-api auto-provisions the matching
       # edge_nodes row on first boot, so no operator ever pastes a token.
@@ -130,6 +138,9 @@ services:
       RUST_LOG: "${RUST_LOG:-streamscope_admin=info,streamscope=info}"
     volumes:
       - cli-ca:/cli-ca:ro
+      - { type: bind, source: "${STOWAGE_INPUT_FILE_SECRET_STORES}", target: /etc/streamscope/secret-stores.yaml, read_only: true }
+      - { type: bind, source: "${STOWAGE_INPUT_FILE_SECRET_STORE_SIGN_IN}", target: /run/secrets/secret_store_sign_in, read_only: true }
+      - ${SECRETS_DIR:-/dev/null}:/run/external-secrets:ro
     networks:
       - db
       - default
@@ -162,6 +173,14 @@ services:
       DATA_DIR: /var/lib/streamscope
       # Decrypts the upstream credentials carried on the config snapshot.
       ENCRYPTION_KEY: "${ENCRYPTION_KEY}"
+      # The keys that only decrypt while ENCRYPTION_KEY is changed: the staged next
+      # one, then the previous one after the swap. Empty outside a change.
+      ENCRYPTION_KEY_NEXT: "${ENCRYPTION_KEY_NEXT:-}"
+      ENCRYPTION_KEY_PREVIOUS: "${ENCRYPTION_KEY_PREVIOUS:-}"
+      # The secret stores the operator declared, and their sign-ins. Both services
+      # read the stores themselves; an empty file declares none.
+      SECRET_STORES_FILE: /etc/streamscope/secret-stores.yaml
+      SECRET_STORE_SIGN_IN_FILE: /run/secrets/secret_store_sign_in
       # Authenticates this edge to admin-api.
       EDGE_TOKEN: "${EDGE_TOKEN}"
       # Must agree with admin-api's: it describes the deployment's topology, not
@@ -173,6 +192,9 @@ services:
       RUST_LOG: "${RUST_LOG:-streamscope_admin=info,streamscope=info}"
     volumes:
       - proxy:/var/lib/streamscope
+      - { type: bind, source: "${STOWAGE_INPUT_FILE_SECRET_STORES}", target: /etc/streamscope/secret-stores.yaml, read_only: true }
+      - { type: bind, source: "${STOWAGE_INPUT_FILE_SECRET_STORE_SIGN_IN}", target: /run/secrets/secret_store_sign_in, read_only: true }
+      - ${SECRETS_DIR:-/dev/null}:/run/external-secrets:ro
     # `default` only. The proxy holds no database credential and opens no
     # database connection — it polls admin-api over HTTP. Postgres lives on `db`
     # alone, which is what makes the absent credential mean something.

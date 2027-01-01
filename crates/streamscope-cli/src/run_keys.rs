@@ -87,6 +87,9 @@ enum Source {
     /// key, or lets a run go on without one. A config that asks
     /// `ssai run-key` then still works.
     Parent(String),
+    /// A new key for each request, the last one kept.
+    #[cfg(test)]
+    Listed(std::sync::Mutex<Vec<String>>),
 }
 
 /// Never the key.
@@ -95,6 +98,8 @@ impl std::fmt::Debug for RunKeys {
         match &self.source {
             Source::Minted { identity, .. } => write!(f, "RunKeys(run {})", identity.run_id),
             Source::Parent(_) => f.write_str("RunKeys(the config's key)"),
+            #[cfg(test)]
+            Source::Listed(_) => f.write_str("RunKeys(listed)"),
         }
     }
 }
@@ -111,9 +116,25 @@ impl RunKeys {
         }))
     }
 
+    /// Keys asked for when one is first needed: a tool the client may never
+    /// start must not hold up, or refuse, its launch.
+    pub fn later(identity: RunIdentity) -> Arc<Self> {
+        Arc::new(Self {
+            workspace: Some(identity.workspace_id),
+            source: Source::Minted { identity, held: tokio::sync::Mutex::new(None) },
+            secret: new_secret(),
+        })
+    }
+
     /// A run on the key its client's config stands for.
     pub fn parent(key: String, workspace: Option<uuid::Uuid>) -> Arc<Self> {
         Arc::new(Self { source: Source::Parent(key), workspace, secret: new_secret() })
+    }
+
+    #[cfg(test)]
+    pub fn listed(keys: &[&str]) -> Arc<Self> {
+        let keys = std::sync::Mutex::new(keys.iter().map(ToString::to_string).collect());
+        Arc::new(Self { source: Source::Listed(keys), workspace: None, secret: new_secret() })
     }
 
     /// Whether the keys are the run's own: with the config's key there is
@@ -145,6 +166,8 @@ impl RunKeys {
         }
         match &self.source {
             Source::Parent(key) => Ok(key.clone()),
+            #[cfg(test)]
+            Source::Listed(keys) => listed_next(keys),
             Source::Minted { identity, held } => renewed(held, || mint(identity, true)).await,
         }
     }
@@ -153,9 +176,22 @@ impl RunKeys {
     pub async fn for_variable(&self) -> Result<String> {
         match &self.source {
             Source::Parent(key) => Ok(key.clone()),
+            #[cfg(test)]
+            Source::Listed(keys) => listed_next(keys),
             Source::Minted { identity, .. } => Ok(mint(identity, false).await?.key),
         }
     }
+}
+
+#[cfg(test)]
+fn listed_next(keys: &std::sync::Mutex<Vec<String>>) -> Result<String> {
+    let mut keys = keys.lock().unwrap();
+    let last = keys.len() == 1;
+    let next = keys.first().cloned().context("the gateway refused")?;
+    if !last {
+        keys.remove(0);
+    }
+    Ok(next)
 }
 
 async fn renewed<F: Future<Output = Result<Held>>>(
@@ -369,9 +405,43 @@ async fn ask_guard(secret: &str, workspace: Option<uuid::Uuid>) -> Result<String
     }
 }
 
+/// Whether this is a CI job, on a service account's key: never asked where it
+/// runs.
+pub(crate) fn ci_job() -> bool {
+    std::env::var("STREAMSCOPE_AK").is_ok_and(|v| !v.is_empty())
+}
+
+/// Whether a config asks `ssai run-key` for its key. Codex holds the command
+/// and its argument apart.
+pub(crate) fn asks_for_a_run_key(contents: &str) -> bool {
+    contents.contains("ssai") && contents.contains(COMMAND)
+}
+
+/// Such a config names `ssai` alone, and a tool started directly finds it only
+/// on its `PATH` (`ssai run` adds it for its own). Said once.
+pub(crate) fn warn_if_ssai_is_not_on_path() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if crate::program::find("ssai").is_some() {
+        return;
+    }
+    SAID.call_once(|| {
+        let folder = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.display().to_string())).unwrap_or_default();
+        crate::ui::warn("", format_args!(
+            "ssai is not on your PATH, and your tools ask it for their key: one you start without `ssai run` gets none — add {folder} to your PATH"
+        ));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_that_asks_for_the_key_is_known_however_it_writes_the_command() {
+        assert!(asks_for_a_run_key(r#"{"apiKeyHelper": "ssai run-key claude-code --workspace w"}"#));
+        assert!(asks_for_a_run_key("command = \"ssai\"\nargs = [\"run-key\", \"codex\"]"));
+        assert!(!asks_for_a_run_key(r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "sk-x"}}"#));
+    }
 
     fn held(key: &str, age: Duration) -> Held {
         Held {

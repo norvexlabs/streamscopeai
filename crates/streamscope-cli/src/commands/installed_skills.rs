@@ -57,7 +57,7 @@ fn still_set_up(manifest: &Path, wanted: &str) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
         Ok(bytes) => serde_json::from_slice::<crate::state::Manifest>(&bytes).map_or(true, |m| {
-            m.hosts.iter().any(|(gateway, ws)| !ws.clients.is_empty() && ws.workspace_id.is_some_and(|w| source(gateway, w) == wanted))
+            m.hosts.iter().any(|(gateway, ws)| ws.workspaces(|_| true).into_iter().any(|w| source(gateway, w) == wanted))
         }),
     }
 }
@@ -580,12 +580,12 @@ mod tests {
         d.run(&of("gw#a"), &trust(&one.0, true), std::slice::from_ref(&one));
         let write = |gateway: &str, clients: serde_json::Value| {
             let mut m = crate::state::Manifest::default();
-            m.hosts.insert(gateway.into(), crate::state::WorkspaceManifest { workspace_id: Some(ws), ..Default::default() });
+            m.hosts.insert(gateway.into(), crate::state::WorkspaceManifest::default());
             let mut m = serde_json::to_value(&m).unwrap();
             m["hosts"][gateway]["clients"] = clients;
             std::fs::write(d.dir.join("manifest.json"), m.to_string()).unwrap();
         };
-        let client = serde_json::json!([{ "client_id": "claude", "template_index": 0, "mode": "byok", "provider_id": null, "key_id": null, "mcp_server_ids": [], "mcp_local_servers": [], "mcp_local_commands": {}, "launch_command": null, "files": [], "last_provisioned": "2026-01-01T00:00:00Z" }]);
+        let client = serde_json::json!([{ "client_id": "claude", "workspace_id": ws, "template_index": 0, "mode": "byok", "provider_id": null, "key_id": null, "mcp_server_ids": [], "mcp_local_servers": [], "mcp_local_commands": {}, "launch_command": null, "files": [], "last_provisioned": "2026-01-01T00:00:00Z" }]);
         write("gw#a", client.clone());
         let reads = |d: &Disk| serde_json::from_slice::<crate::state::Manifest>(&std::fs::read(d.dir.join("manifest.json")).unwrap()).is_ok();
         assert!(reads(&d) && still_set_up(&d.dir.join("manifest.json"), &of("gw#a")), "positive control");
@@ -643,7 +643,7 @@ mod tests {
         // tools are not set up any more; the second's are.
         let manifest = d.dir.join("second.json");
         let mut m = crate::state::Manifest::default();
-        m.hosts.insert("gw".into(), crate::state::WorkspaceManifest { workspace_id: Some(uuid::Uuid::from_u128(2)), ..Default::default() });
+        m.hosts.insert("gw".into(), crate::state::WorkspaceManifest::default());
         let mut m = serde_json::to_value(&m).unwrap();
         m["hosts"]["gw"]["clients"] = serde_json::json!({ "claude-code": {} });
         std::fs::write(&manifest, m.to_string()).unwrap();

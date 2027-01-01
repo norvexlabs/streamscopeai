@@ -16,8 +16,13 @@ use crate::state::{
 use streamscope_client_templates::destination::Policy;
 use streamscope_client_templates::network_profile::GATEWAY;
 
+mod keys;
+
+pub(crate) use keys::key_outside_a_run;
+use keys::{passes, run_keys, Asked, KeyReader, ParentKey, PassKey};
+
 /// How long a recorded "no sandbox asked for" is taken as it is by the key
-/// command, which a client may run for each request ([`enforced_now`]).
+/// command, which a client may run for each request ([`keys::enforced_now`]).
 const ACCESS_MAX_AGE_MINUTES: i64 = 60;
 /// How long that question may take: a gateway that does not answer leaves the
 /// run on its record.
@@ -375,8 +380,16 @@ pub async fn run(args: RunArgs) -> Result<()> {
         .chain(tool_clients.iter().map(|t| KeyReader { agent: t.profile.names[0], files: &t.files }))
         .collect();
     let mut notices = Vec::new();
-    let run_keys =
-        run_keys(resolved.run_key_parent.take(), &command, &readers, &host_key, access.as_ref(), tier, &mut env, &mut notices).await?;
+    let asked = Asked {
+        host_key: &host_key,
+        requirement: access.as_ref().map_or(Requirement::Off, |a| a.sandbox.settings.requirement),
+        tier,
+        run_id: uuid::Uuid::new_v4(),
+    };
+    // The agent's own trust, for a connection made in its place.
+    let roots: Vec<PathBuf> = gw_ca.iter().chain(&args.ca_file).cloned().collect();
+    let passes = passes(std::mem::take(&mut resolved.pass_keys), &command, &asked, &roots, &mut notices).await?;
+    let run_keys = run_keys(resolved.run_key_parent.take(), &command, &readers, &asked, &mut env, &mut notices).await?;
     for notice in &notices {
         crate::ui::warn("", notice);
     }
@@ -440,6 +453,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let spec = LaunchSpec {
         claude: sandbox::claude_run::ClaudeRun { settings: claude_settings, servers: resolved.run_mcp },
         run_keys,
+        passes,
         opencode_servers,
         forward,
         command,
@@ -536,302 +550,9 @@ pub async fn run(args: RunArgs) -> Result<()> {
 /// MCP servers are.
 pub(crate) fn gateway_origins(host_key: &str, proxy_origins: &[String]) -> Vec<String> {
     let own = host_key.split('#').next().unwrap_or(host_key).to_string();
-    std::iter::once(own).chain(proxy_origins.iter().cloned()).collect()
-}
-
-/// The gateway (`sk-`) key a client's config embeds: what a run key stands in
-/// for.
-#[derive(Clone)]
-struct ParentKey {
-    /// The workspace and the key's id; `None` where no workspace is recorded,
-    /// and the key can have no run key.
-    named: Option<(uuid::Uuid, uuid::Uuid)>,
-    plaintext: String,
-    /// The launched client's own. Not, where it runs on the developer's own
-    /// provider key and only a tool it may start holds a gateway key: the
-    /// client's variables are then left alone.
-    own: bool,
-    /// Whether the client's models come from the gateway, not only its MCP
-    /// servers.
-    models: bool,
-}
-
-impl ParentKey {
-    fn of(ws: &crate::state::WorkspaceManifest, client: &ManagedClient) -> Option<Self> {
-        // A client written with an out-of-band key (`STREAMSCOPE_GATEWAY_KEY`)
-        // records no id. `external_key_sha256` says nothing of this client: it
-        // is the workspace's, set by whichever tool was written last.
-        let key = ws.keys.get(&client.key_id?).filter(|k| !k.forward_auth)?;
-        let named = ws.workspace_id.map(|w| (w, key.id));
-        Some(Self { named, plaintext: key.plaintext.clone(), own: true, models: client.provider_id.is_some() })
-    }
-
-    /// The key a run of `client` stands in for: the client's, else that of a
-    /// tool it may start (`tools`, by client id), which asks the run for it.
-    fn of_run(ws: &crate::state::WorkspaceManifest, client: &ManagedClient, tools: &[sandbox::ToolClient]) -> Option<Self> {
-        Self::of(ws, client).or_else(|| {
-            ws.clients
-                .iter()
-                .filter(|c| tools.iter().any(|t| t.client_id == c.client_id))
-                .find_map(|c| Self::of(ws, c))
-                .map(|key| Self { own: false, ..key })
-        })
-    }
-}
-
-/// The key of `client`'s config, for `ssai run-key` outside a run. Refused
-/// here too where the workspace enforces: a client may retry a refusal of the
-/// gateway's for minutes before it says anything, and it shows this one at once.
-pub(crate) async fn key_outside_a_run(client: &str, workspace: Option<uuid::Uuid>) -> Result<String> {
-    let mut scopes = vec![resolve_scope(None, false, false)?];
-    if !matches!(scopes[0], ManifestScope::Global) {
-        scopes.push(ManifestScope::Global);
-    } else if let Some(left) = crate::places::still_keyed_in_home() {
-        // Last: tools set up again globally are on their new key.
-        scopes.push(left.scope);
-    }
-    // One provisioned on a pass-through key holds none to give: the config
-    // that asks is another scope's.
-    let (mut found, mut keyless) = (None, false);
-    for scope in scopes {
-        let manifest = Manifest::load_whoever_wrote(&Paths::for_scope(&scope)?)?;
-        found = manifest
-            .hosts
-            .iter()
-            .filter(|(_, ws)| workspace.is_none() || ws.workspace_id == workspace)
-            .find_map(|(host_key, ws)| {
-                let named = clients_named(&ws.clients, client);
-                keyless |= !named.is_empty();
-                let key = named.into_iter().find_map(|c| ParentKey::of(ws, c))?;
-                let source = AccessSource {
-                    host_key: host_key.clone(),
-                    workspace_id: ws.workspace_id,
-                    named: None,
-                    session: Default::default(),
-                };
-                Some((key, source))
-            });
-        if found.is_some() {
-            break;
-        }
-    }
-    let (key, source) = found.with_context(|| {
-        if keyless {
-            format!("{client} holds no gateway key — run: ssai sync")
-        } else {
-            format!("{client} isn't provisioned here any more, so ssai holds no key for it — run: ssai provision")
-        }
-    })?;
-    if enforced_now(&source).await {
-        bail!("your administrator only accepts requests from the sandbox: start this tool with `ssai run {client}`");
-    }
-    Ok(key.plaintext)
-}
-
-/// Whether the workspace refuses a request from outside the sandbox. Asked of
-/// the gateway unless a fresh record says the mode is off, since a client may
-/// ask for its key at every request: an enforcement started since is then the
-/// gateway's to tell, which refuses the request itself. Where it cannot be asked, the record
-/// decides while it is fresh, then the gateway does, on the request itself.
-async fn enforced_now(source: &AccessSource) -> bool {
-    let fresh = source
-        .recorded()
-        .filter(|r| record_is_fresh(r.fetched_at, chrono::Utc::now()))
-        .map(|r| r.access.sandbox.settings.requirement);
-    if fresh == Some(Requirement::Off) {
-        return false;
-    }
-    // Not recorded: a client may run several of these at once.
-    let now = ask_access(source).await.ok().map(|a| a.sandbox.settings.requirement);
-    now.or(fresh) == Some(Requirement::Enforce)
-}
-
-/// The clients `name` stands for in a config's key command: the one of that
-/// id, then those of the same program, whose profile an administrator made
-/// from that one.
-fn clients_named<'a>(clients: &'a [ManagedClient], name: &str) -> Vec<&'a ManagedClient> {
-    let agent = crate::run_keys::agent(name);
-    let same_program =
-        |c: &&ManagedClient| !agent.is_empty() && c.launch_command.as_deref().is_some_and(|l| crate::run_keys::agent(l) == agent);
-    let by_id = clients.iter().filter(|c| c.client_id == name);
-    by_id.chain(clients.iter().filter(|c| c.client_id != name).filter(same_program)).collect()
-}
-
-/// A client of the run whose config holds a gateway key: its program, and the
-/// files it was provisioned with.
-struct KeyReader<'a> {
-    agent: &'a str,
-    files: &'a [PathBuf],
-}
-
-impl KeyReader<'_> {
-    /// Whether the client's models are asked with the run's key: its config
-    /// asks `ssai run-key` or reads the key's variable, or it reads a variable
-    /// that wins over the config. A config written before run keys has none of
-    /// these and sends the key it holds. (`SSAI_MCP_AUTH`, Codex's, is for its
-    /// MCP servers alone.)
-    fn sends_the_run_key(&self) -> bool {
-        !crate::run_keys::model_variables(self.agent, "").is_empty()
-            || self.names(crate::run_keys::COMMAND)
-            || self.names(crate::run_keys::KEY_VAR)
-    }
-
-    /// Whether one of its files names `word`.
-    fn names(&self, word: &str) -> bool {
-        self.files.iter().any(|f| std::fs::read_to_string(f).is_ok_and(|text| text.contains(word)))
-    }
-}
-
-/// The run's keys, where the workspace asks for a sandboxed run; the variables
-/// a client without a key command reads are added to `env`.
-///
-/// Under `observe` a run that cannot have one starts all the same, on the key
-/// in the client's config, and its requests are marked. Under `enforce` the
-/// gateway would refuse every one of them, so the run stops here. `notices`
-/// receives what the developer must know of the run's requests.
-#[expect(clippy::too_many_arguments)]
-async fn run_keys(
-    parent: Option<ParentKey>,
-    command: &str,
-    readers: &[KeyReader<'_>],
-    host_key: &str,
-    access: Option<&ClientAccess>,
-    tier: sandbox::Tier,
-    env: &mut Vec<(String, String)>,
-    notices: &mut Vec<String>,
-) -> Result<Option<std::sync::Arc<crate::run_keys::RunKeys>>> {
-    let requirement = access.map_or(Requirement::Off, |a| a.sandbox.settings.requirement);
-    let sandbox = match tier {
-        sandbox::Tier::Native => "native",
-        sandbox::Tier::Docker => "docker",
-        // Not a sandbox: such a run has no sandbox to state.
-        sandbox::Tier::Off | sandbox::Tier::Learn => return Ok(None),
-    };
-    let Some(parent) = parent else { return Ok(None) };
-    let workspace = parent.named.map(|(w, _)| w);
-    // The run goes on with the key its client's config stands for, given only
-    // where a config asks for it: one written while the workspace enforced may
-    // hold no key beside it, and any other run is as it is without run keys —
-    // the developer's lasting key is not in its environment.
-    let on_parent = |env: &mut Vec<(String, String)>| {
-        let asked: Vec<_> = readers
-            .iter()
-            .flat_map(|r| {
-                let vars = crate::run_keys::gateway_variables(r.agent, &parent.plaintext);
-                // One that asks for the key is in use either way: a tool beside it
-                // may take the variable where it cannot ask.
-                vars.into_iter().filter(|(name, _)| r.names(name) || r.names(crate::run_keys::COMMAND))
-            })
-            .collect();
-        if requirement == Requirement::Off && asked.is_empty() && !readers.iter().any(|r| r.names(crate::run_keys::COMMAND)) {
-            return Ok(None);
-        }
-        before_the_runs_own(env, asked);
-        let keys = crate::run_keys::RunKeys::parent(parent.plaintext.clone(), workspace);
-        env.push((crate::run_keys::IN_RUN.to_string(), keys.secret().to_string()));
-        Ok(Some(keys))
-    };
-    // A CI job runs as a service account, which is never asked.
-    let ci = std::env::var("STREAMSCOPE_AK").is_ok_and(|v| !v.is_empty());
-    let Some((workspace_id, key_id)) = parent.named.filter(|_| requirement != Requirement::Off && !ci) else {
-        return on_parent(env);
-    };
-    let identity = crate::run_keys::RunIdentity {
-        host_key: host_key.to_string(),
-        workspace_id,
-        key_id,
-        run_id: uuid::Uuid::new_v4(),
-        sandbox,
-    };
-    let started = async {
-        let keys = match crate::run_keys::RunKeys::start(identity.clone()).await {
-            Err(e) if needs_sign_in(&e) && crate::ui::styled_prompts() => {
-                crate::ui::ssai(format_args!("this workspace asks you to sign in again"));
-                // Nothing is refused while it only observes, so nothing waits
-                // on the sign-in either.
-                if requirement == Requirement::Observe {
-                    if !super::session::confirm("Sign in now? (No: start the tool without)")? {
-                        return Err(e);
-                    }
-                    tokio::time::timeout(SIGN_IN_WAIT, sign_in_again(host_key)).await.context("the sign-in was not completed")??;
-                } else {
-                    sign_in_again(host_key).await?;
-                }
-                crate::run_keys::RunKeys::start(identity).await?
-            }
-            started => started?,
-        };
-        let variables = |key: &str| -> Vec<(String, String)> {
-            let mut vars: Vec<_> = readers.iter().flat_map(|r| crate::run_keys::gateway_variables(r.agent, key)).collect();
-            if parent.own && parent.models {
-                vars.extend(crate::run_keys::model_variables(command, key));
-            }
-            vars
-        };
-        // Asked only for a client that reads one.
-        if !variables("").is_empty() {
-            let key = keys.for_variable().await?;
-            before_the_runs_own(env, variables(&key));
-        }
-        env.push((crate::run_keys::IN_RUN.to_string(), keys.secret().to_string()));
-        anyhow::Ok(keys)
-    }
-    .await;
-    match started {
-        Ok(keys) => {
-            if parent.own && parent.models && !readers.first().is_none_or(KeyReader::sends_the_run_key) {
-                notices.push(format!(
-                    "{command}'s configuration is from before this workspace asked for a sandboxed run: its requests are \
-                     {}. Set it up again: ssai sync",
-                    marked_or_refused(requirement)
-                ));
-            }
-            Ok(Some(keys))
-        }
-        // The client itself would be refused every request. One on the
-        // developer's own provider key is not: only its tool is.
-        Err(e) if requirement == Requirement::Enforce && parent.own => {
-            Err(e.context("this workspace only accepts requests from a sandboxed run, and this run could not get its key"))
-        }
-        Err(e) => {
-            let whose = if parent.own { "its requests" } else { "the requests of the tools it starts" };
-            notices.push(format!("this run has no key of its own ({e:#}): {whose} are {}", marked_or_refused(requirement)));
-            on_parent(env)
-        }
-    }
-}
-
-/// What becomes of a request without a run's key, for a sentence to end on.
-fn marked_or_refused(requirement: Requirement) -> &'static str {
-    match requirement {
-        Requirement::Enforce => "refused by the gateway",
-        _ => "recorded without a confirmed sandbox",
-    }
-}
-
-/// Put `vars` before everything the run already sets: of two values the last
-/// wins, so an `-e` of the developer's keeps the one it names.
-fn before_the_runs_own(env: &mut Vec<(String, String)>, vars: Vec<(String, String)>) {
-    env.splice(0..0, vars);
-}
-
-/// Whether signing in again is what gets a run its key.
-fn needs_sign_in(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<crate::AuthRequired>().is_some() || crate::api::error_code(e) == Some("sign_in_too_old")
-}
-
-/// How long a run waits for a sign-in it can do without.
-const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Sign in again to the gateway `host_key` names. Told on stderr: stdout is
-/// the tool's.
-async fn sign_in_again(host_key: &str) -> Result<()> {
-    let hosts = crate::state::HostsFile::load()?;
-    // No entry after a logout: the key itself names the gateway.
-    let device = hosts.hosts.get(host_key).and_then(|e| e.device_name.clone());
-    super::login::sign_in(Some(portal_of(host_key)?), false, false, device, super::login::Tell::Stderr, super::login::Account::TheSame)
-        .await
-        .context("the sign-in did not complete")
+    // Inside a sandbox it has one more, which leads to it alone.
+    let inside = crate::gateway_address::ORIGIN.to_string();
+    std::iter::once(own).chain(proxy_origins.iter().cloned()).chain([inside]).collect()
 }
 
 /// The portal a host key (`origin#slug`) names.
@@ -890,6 +611,8 @@ const UPDATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 struct ResolvedClient {
     /// The gateway key its config embeds. `None`: a pass-through key, or none.
     run_key_parent: Option<ParentKey>,
+    /// The pass-through keys of it and of the tools it may run.
+    pass_keys: Vec<PassKey>,
     /// An OpenCode client's provisioned main config, whatever it registers.
     opencode_config: Option<PathBuf>,
     client_id: String,
@@ -993,6 +716,7 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
         let (tool_clients, unknown_tools) = tool_clients_of(ws, managed, *is_project);
         return Ok(ResolvedClient {
             run_key_parent: ParentKey::of_run(ws, managed, &tool_clients),
+            pass_keys: PassKey::of_run(ws, managed, &tool_clients),
             opencode_config: (crate::run_keys::agent(managed.launch_command.as_deref().unwrap_or_default()) == "opencode")
                 .then(|| crate::state::expand_tilde(&managed.files.first()?.path).ok())
                 .flatten(),
@@ -1003,7 +727,7 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
             command,
             proxy_origins: ws.proxy_origins.clone(),
             host_key: host_key.clone(),
-            workspace_id: ws.workspace_id,
+            workspace_id: managed.workspace_id,
             confine_root,
             project_config_dir,
             opencode: crate::opencode_global::gateway_of(managed).map(|(provider, config)| sandbox::OpencodeLaunch {
@@ -1234,8 +958,8 @@ type Chosen = (Policy, String, Option<String>);
 /// workspace offers, for `ssai network`: from the project's manifest, else
 /// the global one; asked again when the record is stale, as `ssai run` does.
 /// With them, the gateway's origins a run always reaches.
-pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, ClientAccess, Vec<String>)> {
-    let (source, access, origins, _) = source_for_host(host).await?;
+pub(crate) async fn access_for_host(at: &At) -> Result<(String, ClientAccess, Vec<String>)> {
+    let (source, access, origins, _) = source_for_host(at).await?;
     Ok((source.host_key, access, origins))
 }
 
@@ -1252,8 +976,8 @@ pub(crate) struct WorkspaceTarget {
 
 /// What the workspace offers now, for a command that shows it or changes what
 /// the developer has of it: the gateway is asked each time.
-pub(crate) async fn workspace_target(host: Option<&str>) -> Result<WorkspaceTarget> {
-    let (source, access, proxy_origins, manifest) = source_for_host(host).await?;
+pub(crate) async fn workspace_target(at: &At) -> Result<WorkspaceTarget> {
+    let (source, access, proxy_origins, manifest) = source_for_host(at).await?;
     let workspace_id = source.workspace_id.context("no workspace is recorded — re-run: ssai sync")?;
     Ok(WorkspaceTarget { host_key: source.host_key.clone(), source, workspace_id, manifest, access, proxy_origins })
 }
@@ -1264,17 +988,78 @@ impl WorkspaceTarget {
     }
 }
 
-async fn source_for_host(host: Option<&str>) -> Result<(AccessSource, ClientAccess, Vec<String>, PathBuf)> {
+/// Which set-up a command that names no tool speaks for.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct At {
+    /// Gateway, when several are provisioned (origin or origin#slug).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Workspace (name or id), when your tools are set up in several.
+    #[arg(long)]
+    pub workspace: Option<String>,
+}
+
+impl At {
+    /// Each of the two as given here, else as `outer`, the command around this
+    /// one, was given it.
+    pub(crate) fn or(self, outer: Self) -> Self {
+        Self { host: self.host.or(outer.host), workspace: self.workspace.or(outer.workspace) }
+    }
+
+    /// The one of `of`, the workspaces the tools of `host_key` are set up in,
+    /// each with its name where the gateway said it.
+    fn pick(&self, host_key: &str, of: &[(uuid::Uuid, Option<String>)]) -> Result<Option<uuid::Uuid>> {
+        let shown = || {
+            of.iter().map(|(id, name)| name.as_ref().map_or_else(|| id.to_string(), |n| crate::sandbox::trust::plain(n))).collect::<Vec<_>>().join(", ")
+        };
+        let Some(wanted) = &self.workspace else {
+            return match of {
+                [] => Ok(None),
+                [(one, _)] => Ok(Some(*one)),
+                _ => bail!("your tools for {host_key} are set up in several workspaces — pick one with --workspace: {}", shown()),
+            };
+        };
+        let named = |(id, name): &&(uuid::Uuid, Option<String>)| {
+            id.to_string().eq_ignore_ascii_case(wanted) || name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+        };
+        match of.iter().find(named) {
+            Some((id, _)) => Ok(Some(*id)),
+            None => bail!("no tool for {host_key} is set up in the workspace {wanted:?} — they are in: {}", shown()),
+        }
+    }
+}
+
+async fn source_for_host(at: &At) -> Result<(AccessSource, ClientAccess, Vec<String>, PathBuf)> {
+    let host = at.host.as_deref();
     let scope = resolve_scope(None, false, false)?;
     let mut scopes = Vec::new();
     if matches!(scope, ManifestScope::Project(_)) {
         scopes.push(scope);
     }
     scopes.push(ManifestScope::Global);
-    for manifest_scope in scopes {
-        let paths = Paths::for_scope(&manifest_scope)?;
-        let manifest = Manifest::load(&paths)?;
-        let entries = host_entries(&manifest, host);
+    let mut files = Vec::new();
+    for scope in scopes {
+        let paths = Paths::for_scope(&scope)?;
+        files.push((Manifest::load(&paths)?, paths));
+    }
+    let Some((i, host_key, workspace_id)) = find(at, files.iter().map(|(manifest, _)| manifest))? else {
+        bail!("no provisioned gateway here{} — `ssai status` lists them", host.map(|h| format!(" matches --host {h:?}")).unwrap_or_default())
+    };
+    let (manifest, paths) = &files[i];
+    let origins = host_entries(manifest, host).into_iter().find(|(key, _)| *key == host_key).map(|(_, ws)| ws.proxy_origins.clone());
+    let source = AccessSource { host_key: host_key.clone(), workspace_id, named: host.map(String::from), session: Default::default() };
+    let access = current_access(&source).await?.context(
+        "what this workspace offers is not recorded, and the gateway did not answer — run: ssai sync",
+    )?;
+    Ok((source, access, origins.unwrap_or_default(), paths.manifest()))
+}
+
+/// The first of `manifests`, by its place, with the gateway and the workspace
+/// that `at` names, or the only ones there.
+fn find<'a>(at: &At, manifests: impl Iterator<Item = &'a Manifest>) -> Result<Option<(usize, &'a String, Option<uuid::Uuid>)>> {
+    let mut elsewhere = None;
+    for (i, manifest) in manifests.enumerate() {
+        let entries = host_entries(manifest, at.host.as_deref());
         let (host_key, ws) = match entries.as_slice() {
             [] => continue,
             [one] => *one,
@@ -1283,18 +1068,21 @@ async fn source_for_host(host: Option<&str>) -> Result<(AccessSource, ClientAcce
                 several.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
             ),
         };
-        let source = AccessSource {
-            host_key: host_key.clone(),
-            workspace_id: ws.workspace_id,
-            named: host.map(String::from),
-            session: Default::default(),
-        };
-        let access = current_access(&source).await?.context(
-            "what this workspace offers is not recorded, and the gateway did not answer — run: ssai sync",
-        )?;
-        return Ok((source, access, ws.proxy_origins.clone(), paths.manifest()));
+        let of: Vec<_> = ws
+            .workspaces(|_| true)
+            .into_iter()
+            .map(|id| (id, crate::state::recorded_access(host_key, id).map(|r| r.access.workspace_name).filter(|n| !n.is_empty())))
+            .collect();
+        match at.pick(host_key, &of) {
+            Ok(workspace) => return Ok(Some((i, host_key, workspace))),
+            // The workspace named may be the next manifest's.
+            Err(e) if at.workspace.is_some() => {
+                elsewhere.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    bail!("no provisioned gateway here{} — `ssai status` lists them", host.map(|h| format!(" matches --host {h:?}")).unwrap_or_default())
+    elsewhere.map_or(Ok(None), Err)
 }
 
 /// The files `managed` was provisioned with, as canonical paths on disk (a
@@ -1334,8 +1122,7 @@ fn home_files_of(managed: &ManagedClient) -> Vec<sandbox::HomeFile> {
 }
 
 /// The clients of `ws` — the launched client's own manifest and workspace,
-/// never the other manifest, which may name another gateway or workspace —
-/// other than `launched` whose template is `usable_as_tool`, each with the
+/// never the other manifest, nor one set up in another workspace — other than `launched` whose template is `usable_as_tool`, each with the
 /// files it was provisioned with; and, by client id, those flagged that the
 /// sandbox has no profile row for (the run names them; nothing reaches
 /// them). None from a project's record (`in_project`): it can come with the
@@ -1346,7 +1133,9 @@ fn tool_clients_of(ws: &WorkspaceManifest, launched: &ManagedClient, in_project:
     if in_project {
         return (tools, unknown);
     }
-    for c in ws.clients.iter().filter(|c| c.usable_as_tool && c.client_id != launched.client_id) {
+    for c in ws.clients.iter().filter(|c| {
+        c.usable_as_tool && c.client_id != launched.client_id && c.workspace_id == launched.workspace_id
+    }) {
         let profile = c
             .launch_command
             .as_deref()
@@ -1589,6 +1378,7 @@ fn select_client<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::keys::{before_the_runs_own, clients_named, Named};
 
     #[test]
     fn an_automation_key_goes_to_the_gateway_the_job_names_alone() {
@@ -1629,7 +1419,7 @@ mod tests {
             let parent = ParentKey { named: None, plaintext: "sk-lasting".into(), own: true, models: true };
             let mut env = Vec::new();
             let readers = [KeyReader { agent, files: &files }];
-            let keys = run_keys(Some(parent), agent, &readers, "https://gw.test#t", None, sandbox::Tier::Native, &mut env, &mut Vec::new()).await;
+            let keys = run_keys(Some(parent), agent, &readers, &asked(Requirement::Off, sandbox::Tier::Native), &mut env, &mut Vec::new()).await;
             (keys.unwrap().is_some(), env.into_iter().map(|(k, _)| k).collect::<Vec<_>>())
         };
         assert_eq!(run("codex", "key = \"sk-lasting\"").await, (false, vec![]));
@@ -1694,8 +1484,132 @@ mod tests {
         w["external_key_sha256"] = "digest".into();
         w["keys"][id.to_string()] = serde_json::json!({ "id": id, "name": "k", "plaintext": "sk-x", "forward_auth": false });
         let w: crate::state::WorkspaceManifest = serde_json::from_value(w).unwrap();
-        assert_eq!(ParentKey::of(&w, &w.clients[0]).unwrap().named, Some((workspace, id)));
+        assert_eq!(ParentKey::of(&w, &w.clients[0]).unwrap().named, Some(Named { workspace, key: id }));
         assert!(ParentKey::of(&w, &w.clients[1]).is_none());
+    }
+
+    fn asked(requirement: Requirement, tier: sandbox::Tier) -> Asked<'static> {
+        Asked { host_key: "https://gw.test#t", requirement, tier, run_id: uuid::Uuid::from_u128(1) }
+    }
+
+    /// A pass-through client and the tools it may run, each with its own key.
+    fn passing(origin: Option<&str>) -> Vec<PassKey> {
+        let tool = |id: &str, key: u128, origin: Option<&str>| {
+            let mut c = client(id);
+            c["workspace_id"] = uuid::Uuid::from_u128(1).to_string().into();
+            c["key_id"] = uuid::Uuid::from_u128(key).to_string().into();
+            c["usable_as_tool"] = true.into();
+            c["gateway_origin"] = origin.into();
+            c
+        };
+        let mut w = ws(vec![tool("codex", 11, origin), tool("opencode", 12, origin), tool("crush", 11, origin), tool("pi", 13, origin)]);
+        for (key, text, forward_auth) in [(11, "vk-a", true), (12, "vk-b", true), (13, "sk-c", false)] {
+            let id = uuid::Uuid::from_u128(key);
+            w["keys"][id.to_string()] = serde_json::json!({ "id": id, "name": "k", "plaintext": text, "forward_auth": forward_auth });
+        }
+        let w: crate::state::WorkspaceManifest = serde_json::from_value(w).unwrap();
+        let (tools, _) = tool_clients_of(&w, &w.clients[0], false);
+        PassKey::of_run(&w, &w.clients[0], &tools)
+    }
+
+    #[test]
+    fn a_run_holds_each_pass_through_key_once_its_own_first() {
+        let keys = passing(Some("https://gw.test"));
+        assert_eq!(keys.iter().map(|k| (k.plaintext.as_str(), k.own)).collect::<Vec<_>>(), [("vk-a", true), ("vk-b", false)]);
+    }
+
+    /// What a run does with files that lead to the sandbox, and with ones from
+    /// before, by what the workspace asks now and how the tool is started.
+    #[tokio::test]
+    async fn files_that_lead_to_the_sandbox_work_in_every_sandbox_and_say_so_elsewhere() {
+        use sandbox::Tier::{Docker, Learn, Native, Off};
+        let run = async |origin: Option<&str>, requirement, tier| {
+            let mut notices = Vec::new();
+            let passes = passes(passing(origin), "codex", &asked(requirement, tier), &[], &mut notices).await.unwrap();
+            let mut given = Vec::new();
+            for p in &passes {
+                given.push((p.written.clone(), p.keys.minted(), p.keys.for_helper(None).await.ok()));
+            }
+            (given, notices.join("\n"))
+        };
+        let own = |k: &str| (k.to_string(), false, Some(k.to_string()));
+        // The requirement may have been lifted since the files were written.
+        for tier in [Native, Docker, Learn] {
+            let (given, notices) = run(Some("https://gw.test"), Requirement::Off, tier).await;
+            assert_eq!(given, [own("vk-a"), own("vk-b")], "{tier:?}");
+            assert_eq!(notices, "");
+        }
+        let (given, notices) = run(Some("https://gw.test"), Requirement::Enforce, Off).await;
+        assert!(given.is_empty() && notices.contains("without a sandbox"), "{notices}");
+        // From before: nothing leads to the guard, and the developer is told.
+        let (given, notices) = run(None, Requirement::Enforce, Native).await;
+        assert!(given.is_empty() && notices.contains("ssai sync"), "{notices}");
+        let (given, notices) = run(None, Requirement::Observe, Native).await;
+        assert!(given.is_empty() && notices.is_empty(), "{notices}");
+    }
+
+    /// Each tool is asked about, and runs, in the workspace it was set up in,
+    /// whatever the other tools of the gateway use.
+    #[test]
+    fn two_tools_of_one_gateway_may_be_of_two_workspaces() {
+        let [one, two, k1, k2] = [1, 2, 11, 12].map(uuid::Uuid::from_u128);
+        let tool = |id: &str, workspace: uuid::Uuid, key: uuid::Uuid| {
+            let mut c = client(id);
+            c["workspace_id"] = workspace.to_string().into();
+            c["key_id"] = key.to_string().into();
+            c["usable_as_tool"] = true.into();
+            c
+        };
+        let mut w = ws(vec![tool("claude-code", one, k1), tool("opencode", two, k2), tool("crush", one, k1)]);
+        for key in [k1, k2] {
+            w["keys"][key.to_string()] = serde_json::json!({ "id": key, "name": "k", "plaintext": "sk-x", "forward_auth": false });
+        }
+        let w: crate::state::WorkspaceManifest = serde_json::from_value(w).unwrap();
+        let named = |i: usize| ParentKey::of(&w, &w.clients[i]).unwrap().named;
+        assert_eq!((named(0), named(1)), (Some(Named { workspace: one, key: k1 }), Some(Named { workspace: two, key: k2 })));
+        // A tool it may start is of its own workspace: another's has other rules.
+        let (tools, _) = tool_clients_of(&w, &w.clients[0], false);
+        assert_eq!(tools.iter().map(|t| t.client_id.as_str()).collect::<Vec<_>>(), ["crush"]);
+        assert_eq!(w.workspaces(|_| true).into_iter().collect::<Vec<_>>(), [one, two]);
+        assert_eq!(w.workspaces(|id| id == "opencode").into_iter().collect::<Vec<_>>(), [two]);
+    }
+
+    #[test]
+    fn a_command_that_names_no_tool_asks_which_workspace_only_when_there_are_several() {
+        let [one, two] = [1, 2].map(uuid::Uuid::from_u128);
+        let both = [(one, Some("Default".to_string())), (two, None)];
+        let pick = |workspace: Option<&str>, of: &[(uuid::Uuid, Option<String>)]| {
+            At { host: None, workspace: workspace.map(Into::into) }.pick("https://gw#t", of).map_err(|e| e.to_string())
+        };
+        assert_eq!(pick(None, &[]), Ok(None));
+        assert_eq!(pick(None, &both[..1]), Ok(Some(one)));
+        let several = pick(None, &both).unwrap_err();
+        assert!(several.contains("--workspace") && several.contains("Default") && several.contains(&two.to_string()), "{several}");
+        assert_eq!(pick(Some("default"), &both), Ok(Some(one)));
+        assert_eq!(pick(Some(&two.to_string()), &both), Ok(Some(two)));
+        // Named, it must be one of them, even when there is only one.
+        assert!(pick(Some("BYOK"), &both[..1]).unwrap_err().contains("Default"));
+    }
+
+    /// A project's own set-up does not hide the workspaces of the global one.
+    #[test]
+    fn a_workspace_named_is_found_in_the_project_or_beside_it() {
+        let [one, two, none] = [1, 2, 3].map(uuid::Uuid::from_u128);
+        let in_workspace = |id: uuid::Uuid| {
+            let mut c = client("opencode");
+            c["workspace_id"] = id.to_string().into();
+            manifest(serde_json::json!({ "hosts": { "https://gw.example#t": ws(vec![c]) } }))
+        };
+        let files = [in_workspace(one), in_workspace(two)];
+        let found = |workspace: Option<uuid::Uuid>| {
+            let at = At { host: None, workspace: workspace.map(|w| w.to_string()) };
+            find(&at, files.iter()).map(|f| f.map(|(i, _, id)| (i, id)))
+        };
+        assert_eq!(found(None).unwrap(), Some((0, Some(one))));
+        assert_eq!(found(Some(one)).unwrap(), Some((0, Some(one))));
+        assert_eq!(found(Some(two)).unwrap(), Some((1, Some(two))));
+        assert!(found(Some(none)).unwrap_err().to_string().contains(&one.to_string()));
+        assert!(find(&At { host: Some("https://other.example".into()), workspace: None }, files.iter()).unwrap().is_none());
     }
 
     #[test]

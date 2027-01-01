@@ -173,8 +173,50 @@ pub struct UpstreamEndpoint<'a> {
     /// The stored credential — an API key, or (for `azure_openai_entra`) the
     /// client-credentials document a token is minted from.
     pub api_key: &'a str,
+    /// The secret of a store that `api_key` was read from.
+    pub secret: Option<&'a crate::secret_store::credential::Secret>,
     /// How the request is addressed and authenticated.
     pub transport: UpstreamTransport,
+}
+
+/// The credential that replaces the endpoint's before anything is sent: a document that a
+/// token is made from, which the token endpoint declines and its secret store has
+/// replaced. The request itself has not left, so it is sent once.
+async fn replaced_document(endpoint: UpstreamEndpoint<'_>, auth_override: Option<&super::ForwardAuthContext>) -> Result<Option<std::sync::Arc<str>>, AppError> {
+    let Some(secret) = endpoint.secret.filter(|_| auth_override.is_none() && endpoint.transport.mints_token()) else { return Ok(None) };
+    // The token is kept: the request that follows takes it from there.
+    match endpoint.stored_credential_header_classified().await {
+        Ok(_) => Ok(None),
+        Err(failure) if failure.is_declined() => match secret.refused(endpoint.api_key).await {
+            Some(current) => Ok(Some(current)),
+            None => Err(failure.into()),
+        },
+        Err(failure) => Err(failure.into()),
+    }
+}
+
+/// The credential to send a request again with, when its answer says that the provider
+/// refused the one it carried. A credential of a secret store may have been replaced
+/// there: it is read again, and `None` unless the value differs. A provider that refuses
+/// a credential has done nothing with the request, so no work is done twice. No answer
+/// (`status` is `None`) says nothing of the kind: the provider may have done the work.
+///
+/// A future of a named type and no closure over the send: the forward's own future is
+/// spawned, and must be `Send`.
+async fn replaced_credential(
+    endpoint: UpstreamEndpoint<'_>,
+    auth_override: Option<&super::ForwardAuthContext>,
+    in_flight: Option<&InFlight>,
+    status: Option<reqwest::StatusCode>,
+) -> Option<std::sync::Arc<str>> {
+    let secret = endpoint.secret.filter(|_| auth_override.is_none())?;
+    if !matches!(status?.as_u16(), 401 | 403) {
+        return None;
+    }
+    if let Some(f) = in_flight {
+        f.idle();
+    }
+    secret.refused(endpoint.api_key).await
 }
 
 /// `api_key` is a live credential — and on the Entra transport it is the whole
@@ -618,6 +660,33 @@ impl UpstreamClient {
         gateway_headers: &[(&'static str, String)],
         in_flight: Option<&InFlight>,
     ) -> Result<reqwest::Response, AppError> {
+        let settled = replaced_document(endpoint, auth_override).await?;
+        let endpoint = UpstreamEndpoint { api_key: settled.as_deref().unwrap_or(endpoint.api_key), ..endpoint };
+        let answer = self.forward_once(endpoint, body.clone(), original_headers, api_version, endpoint_path, auth_override, upstream_model, is_streaming, gateway_headers, in_flight).await;
+        let status = answer.as_ref().ok().map(reqwest::Response::status);
+        match replaced_credential(endpoint, auth_override, in_flight, status).await {
+            Some(current) => {
+                let endpoint = UpstreamEndpoint { api_key: &current, ..endpoint };
+                self.forward_once(endpoint, body, original_headers, api_version, endpoint_path, auth_override, upstream_model, is_streaming, gateway_headers, in_flight).await
+            }
+            None => answer,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn forward_once(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        api_version: ApiVersion,
+        endpoint_path: Option<&str>,
+        auth_override: Option<&super::ForwardAuthContext>,
+        upstream_model: Option<&str>,
+        is_streaming: bool,
+        gateway_headers: &[(&'static str, String)],
+        in_flight: Option<&InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
         endpoint.admit_sign_in(Self::model_path(api_version, endpoint_path), true, auth_override)?;
         let url = match api_version {
             ApiVersion::GoogleGemini => {
@@ -765,6 +834,30 @@ impl UpstreamClient {
     /// [`Self::forward_media`], telling `in_flight` as [`Self::forward_sent`] does.
     #[expect(clippy::too_many_arguments)]
     async fn forward_media_sent(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        path: &str,
+        content_type: &str,
+        auth_override: Option<&super::ForwardAuthContext>,
+        in_flight: Option<&InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
+        let settled = replaced_document(endpoint, auth_override).await?;
+        let endpoint = UpstreamEndpoint { api_key: settled.as_deref().unwrap_or(endpoint.api_key), ..endpoint };
+        let answer = self.forward_media_once(endpoint, body.clone(), original_headers, path, content_type, auth_override, in_flight).await;
+        let status = answer.as_ref().ok().map(reqwest::Response::status);
+        match replaced_credential(endpoint, auth_override, in_flight, status).await {
+            Some(current) => {
+                let endpoint = UpstreamEndpoint { api_key: &current, ..endpoint };
+                self.forward_media_once(endpoint, body, original_headers, path, content_type, auth_override, in_flight).await
+            }
+            None => answer,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn forward_media_once(
         &self,
         endpoint: UpstreamEndpoint<'_>,
         body: Bytes,
@@ -935,6 +1028,30 @@ impl UpstreamClient {
     /// are forwarded as-is.
     #[expect(clippy::too_many_arguments)]
     pub async fn forward_catchall(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        method: reqwest::Method,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        path: &crate::config::ForwardPath,
+        content_type: &str,
+        auth_override: Option<&super::ForwardAuthContext>,
+    ) -> Result<reqwest::Response, AppError> {
+        let settled = replaced_document(endpoint, auth_override).await?;
+        let endpoint = UpstreamEndpoint { api_key: settled.as_deref().unwrap_or(endpoint.api_key), ..endpoint };
+        let answer = self.forward_catchall_once(endpoint, method.clone(), body.clone(), original_headers, path, content_type, auth_override).await;
+        let status = answer.as_ref().ok().map(reqwest::Response::status);
+        match replaced_credential(endpoint, auth_override, None, status).await {
+            Some(current) => {
+                let endpoint = UpstreamEndpoint { api_key: &current, ..endpoint };
+                self.forward_catchall_once(endpoint, method, body, original_headers, path, content_type, auth_override).await
+            }
+            None => answer,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn forward_catchall_once(
         &self,
         endpoint: UpstreamEndpoint<'_>,
         method: reqwest::Method,

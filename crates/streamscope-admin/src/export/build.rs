@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use streamscope_core::crypto::{ring, Ring};
 use streamscope_core::ids::WorkspaceId;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -22,12 +23,47 @@ use crate::routes::ApiError;
 /// own bound: a send never makes a download wait or be refused.
 static BUILDING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
-/// The key a destination's pseudonyms are made with, derived from the
-/// deployment's encryption key: it is stored nowhere, and differs between two
-/// destinations.
-pub fn pseudonym_key(destination: Uuid) -> Option<[u8; 32]> {
-    let secret = streamscope_core::crypto::get_encryption_key()?;
-    Some(hmac_sha256(&secret, &[b"streamscope export pseudonyms", destination.as_bytes()]))
+/// A new key for a destination's pseudonyms, as its row holds it. It is random: who
+/// learns the deployment's encryption key cannot work it out.
+pub fn new_pseudonym_key(ring: &Ring) -> Result<String, String> {
+    ring.seal(&hex::encode(rand::random::<[u8; 32]>()))
+}
+
+/// The key of a destination from before each had one of its own: derived from the
+/// deployment's encryption key, the one before a change under way.
+fn first_pseudonym_key(ring: &Ring, destination: Uuid) -> [u8; 32] {
+    hmac_sha256(ring.before_change(), &[b"streamscope export pseudonyms", destination.as_bytes()])
+}
+
+/// [`first_pseudonym_key`], as the destination's row holds it.
+pub fn sealed_first_pseudonym_key(ring: &Ring, destination: Uuid) -> Result<String, String> {
+    ring.seal(&hex::encode(first_pseudonym_key(ring, destination)))
+}
+
+/// The key a destination's pseudonyms are made with. A row from before the column
+/// has none until the admin API fills it ([`crate::reseal`]).
+pub async fn pseudonym_key(conn: &mut Scoped, destination: Uuid) -> Result<[u8; 32], ApiError> {
+    let ring = ring().ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    let stored: Option<String> = sqlx::query_scalar("SELECT encrypted_pseudonym_key FROM export_destinations WHERE id = $1")
+        .bind(destination)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("export: read the pseudonym key: {e}");
+            ApiError::internal("Failed to export session")
+        })?
+        .flatten();
+    let Some(stored) = stored else { return Ok(first_pseudonym_key(ring, destination)) };
+    opened_pseudonym_key(ring, &stored).ok_or_else(|| {
+        tracing::error!(%destination, "export: the pseudonym key does not open");
+        ApiError::internal("Failed to export session")
+    })
+}
+
+pub fn opened_pseudonym_key(ring: &Ring, stored: &str) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(ring.open(stored).ok()?, &mut key).ok()?;
+    Some(key)
 }
 
 /// Where a session is shown in the console, when the console's address is
@@ -116,14 +152,13 @@ impl ExportSource for Source<'_> {
 /// still running. Takes a connection only for its reads: a build waits its turn
 /// behind the others, and none is held meanwhile, nor while the document is made.
 pub async fn build(pool: &Db, wanted: Wanted<'_>) -> Result<(ExportTraceServiceRequest, Option<DateTime<Utc>>), ApiError> {
-    let key = pseudonym_key(wanted.destination_id)
-        .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
     let permit = BUILDING.clone().acquire_owned().await.map_err(|_| ApiError::internal("Failed to export session"))?;
     let permit = Arc::new(permit);
     let mut db = pool.tenant(wanted.tenant_id).await.map_err(|e| {
         tracing::error!("export: a connection: {e}");
         crate::routes::db_read_error(&e, "Failed to export session")
     })?;
+    let key = pseudonym_key(db.conn(), wanted.destination_id).await?;
     // A destination files a session under its workspace.
     let project: String = sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
         .bind(wanted.workspace_id)
@@ -147,4 +182,34 @@ pub async fn build(pool: &Db, wanted: Wanted<'_>) -> Result<(ExportTraceServiceR
         hold: wanted.hold,
     };
     off_the_runtime(permit, move || document(staged, told)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key an older row gets is the one that was derived at each send before it
+    /// was stored, at each step of a change of the encryption key, and it stays.
+    #[test]
+    fn a_pseudonym_key_outlives_the_encryption_key() {
+        let id = Uuid::from_u128(7);
+        let before = Ring::for_test([1; 32]);
+        let stored = sealed_first_pseudonym_key(&before, id).unwrap();
+        let key = first_pseudonym_key(&before, id);
+        assert_eq!(opened_pseudonym_key(&before, &stored), Some(key));
+        let swapped = Ring::for_test_swapped([2; 32], [1; 32]);
+        assert_eq!(opened_pseudonym_key(&swapped, &stored), Some(key));
+        for ring in [&Ring::for_test_staged([1; 32], [2; 32]), &swapped] {
+            assert_eq!(first_pseudonym_key(ring, id), key);
+        }
+        assert_ne!(first_pseudonym_key(&Ring::for_test([2; 32]), id), key);
+        assert_eq!(opened_pseudonym_key(&Ring::for_test([2; 32]), &stored), None);
+    }
+
+    #[test]
+    fn a_new_pseudonym_key_does_not_follow_from_the_encryption_key() {
+        let ring = Ring::for_test([1; 32]);
+        let [one, other] = [(); 2].map(|()| opened_pseudonym_key(&ring, &new_pseudonym_key(&ring).unwrap()).unwrap());
+        assert_ne!(one, other);
+    }
 }

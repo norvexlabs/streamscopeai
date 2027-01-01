@@ -43,6 +43,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
 - [Advanced topics](#advanced-topics)
   - [Single sign-on](#single-sign-on)
   - [A stored credential stays with its host](#a-stored-credential-stays-with-its-host)
+  - [Keep keys in your own secret store](#keep-keys-in-your-own-secret-store)
   - [Server connections and discovery](#server-connections-and-discovery)
   - [Aliases and presets](#aliases-and-presets)
   - [Response caching](#response-caching)
@@ -391,6 +392,7 @@ Allowing a private network there can let users or outside callers reach it.
 | A product your organizations send sessions to | **Session export** |
 | A chat server or a service your organizations send notifications to | **Notification channels** |
 | A token service | **Upstream token endpoints** |
+| A secret store of your company | **Secret stores** |
 | Private pages or client metadata | **Web fetch** or **Client metadata documents** |
 
 Each list starts empty. Public addresses pass this check. Cloud metadata is always blocked.
@@ -596,6 +598,7 @@ provider is what you grant to a workspace.
 | What you need | Where to go |
 |---|---|
 | A private server, cloud platform, replica or failed sync | [Server connections and discovery](#server-connections-and-discovery) |
+| A key that stays in your company's secret store | [Keep keys in your own secret store](#keep-keys-in-your-own-secret-store) |
 | One model name with different settings or several targets | [Aliases and presets](#aliases-and-presets) |
 | Reuse answers to repeated requests | [Response caching](#response-caching) |
 | Embeddings, audio, images or video | [Media endpoints](#2b-media-endpoints-embeddings-audio-images-video) |
@@ -974,6 +977,71 @@ change from `http` to `https` on the same host, needs nothing.
 | The single sign-on **Issuer URL** | the client secret |
 | An MCP server's address, when you filled in a secret value for it | the secret values |
 | An MCP server's sign-in addresses (issuer, token or revocation URL) | the client ID and secret; members connect again |
+
+### Keep keys in your own secret store
+
+**The idea.** If your company has a secret store, for example OpenBao, HashiCorp Vault, AWS Secrets Manager or Azure Key Vault,
+a key can stay there. In the console you write a **reference**: a text that says where the key is. The gateway reads the key in the
+store. It is never saved in Streamscope, and when somebody replaces it in the store, you change nothing here.
+
+**Example.** The API key of a provider is in the store `main`, at `acme/openai`, in the field `key`. In the **API key** of the
+provider you write:
+
+```
+secret://main/acme/openai#key
+```
+
+| Who | What they do |
+|---|---|
+| The operator of the deployment | Declares the stores, in a file ([Operator Guide](OPERATOR_GUIDE.md#secret-stores)) |
+| Platform super-admin | Allows an organization to use some secrets |
+| Tenant administrator | Writes references in the key fields |
+
+**Allow an organization to use secrets** (platform super-admin):
+
+1. At `/system`, open **Settings → Secret stores** and check that the store is in the list, with no **Declaration error**.
+   **Not read yet** is normal before the first use.
+2. Open the organization, then the tab **Secret stores**. Press **+ Add allowed secrets**.
+3. Choose the store and give the start of the path. `acme` allows `acme/openai` and `acme/teams/web`. It does not allow `acme2/openai`.
+   **Whole store** allows everything the gateway can read there: choose it only if all of the store belongs to this organization.
+
+**The administrators of an organization can obtain the values you allow.** They choose the address where a key is sent, and it can be an address
+of their own. Allow only secrets that they may know.
+
+**Use a secret** (tenant administrator):
+
+1. Open **Settings → Secret stores**. The page shows the secrets that you may use.
+2. Under **Check a reference**, write the reference and press **Check**. The answer says whether the value can be read. It never shows the value.
+   The admin service makes this check. Each gateway reads the store by itself.
+3. Write the reference in the key field and save. Under an empty key field, the console shows how a reference that you may use starts. After you
+   save, the page shows the reference, where a typed key would stay hidden.
+
+A reference works in these fields:
+
+| Page | Field |
+|---|---|
+| LLM servers | API key, also of one endpoint |
+| MCP servers | Secret values of the connection, and the client secret of the sign-in |
+| A2A agents | The credential |
+| Web search | The key of the search service |
+| Guardrail detectors | The key, or the service account key |
+| Single sign-on | The client secret of an organization |
+| Session export | The value of a header. The secret holds all of it, for example `Bearer` and the key |
+
+The reference must be the whole value. `Bearer secret://…` is refused. A user's own key cannot be a reference.
+
+| What you see | Why | What to do |
+|---|---|---|
+| "This organization may not use …" | The path is not in the allowed secrets | Ask the platform administrator |
+| The check says that the secret is not found | The path or the field is wrong, or the store hides what the gateway may not read | Compare with the store. Upper and lower case count |
+| The check says that the address is internal | The store is in a private network | The platform administrator adds it under **Settings → Egress → Secret stores** |
+| Requests are refused, and the check works | A gateway cannot reach the store, though the admin service can | Ask the operator |
+
+When a provider refuses a key, the gateway asks the store for a newer one and sends the request again, one time. So a key replaced in the store
+costs no failed request. A detector is the exception: it has little time to answer, so it takes the new key for the next text. If the store is down, the gateway uses the last value for 24 hours.
+
+A stored key [stays with its host](#a-stored-credential-stays-with-its-host): you enter it again when the address changes. A reference is not secret,
+so this protects it less: whoever changes the address can write the reference again.
 
 ### Server connections and discovery
 
@@ -3716,7 +3784,7 @@ Developers can [ask you](#access-requests) for what they do not have. They can n
 |---|---|
 | Tools started with `ssai run` | work |
 | Tools started without it, and extensions of an editor | refused, because of Enforce |
-| A provider key of the developer's own, set up by `ssai` (`vk-`) | not made any more |
+| Tools set up for the developer's own provider account (`ssai provision --byok`) | work, when they are started with `ssai run` |
 | Service accounts, yours and those of managers | do not change |
 | Keys that people made before | keep working, until you revoke them |
 
@@ -4155,8 +4223,8 @@ the rule is enabled — or once WebFetch is blocked.
 
 **What the model sees.** On `/mcp/web` each tool lists a title, a description saying when to use it
 and what comes back, read-only hints, and — for `web_search` — the shape of its result. `web_fetch`
-returns a page as text: a few header lines (its title, its address after redirects, its date and
-language when it states them), then its main content as markdown — headings, paragraphs, lists,
+returns a page as text: a few header lines (its title, its address when the site sent
+the request to another one, its date and language when it states them), then its main content as markdown — headings, paragraphs, lists,
 tables, code and links kept; navigation, menus, footers, cookie banners, scripts and, as far as the
 page itself shows, text it hides left out (the guardrail scans whatever is read); images never
 written.
@@ -4630,8 +4698,9 @@ text. A text that passes a limit is never shown as clean.
 gateway reads the first 58 KB or so. The details of the request say that the page was not read in full, in
 **Observe** and in **Block**. In **Block** with **Stop it**, the model does not get the page.
 
-**The time limit** of a classifier is its **Longest wait**, 2 seconds at the start. It never takes longer, however
-much text there is. A question has 5 seconds. The user's latest message is read first, then the newest texts. What is not read in time
+**The time limit** of a classifier is its **Longest wait**, 2 seconds at the start. A request never waits longer, however
+much text there is. A question has 5 seconds. A check that only records (**Observe**) has at least 30 seconds (less when the gateway is very busy), because nobody
+waits for it: the answer leaves at once, and the finding is added to the record of the request. The user's latest message is read first, then the newest texts. What is not read in time
 counts as not read, and **If there is no answer** decides.
 
 **The amount of text** depends on the type of the detector:
@@ -4650,6 +4719,7 @@ likely to hide an injection. At the start, it covers about 58 KB of text, enough
 | What you see | What to do |
 |---|---|
 | The details of a request say that a page that matters to you was not read in full | Raise **Parts of a fetched text**. Each page then takes a little longer. They say the same of a page that has no readable text |
+| In **Block**, long texts are often not read in time | Without a graphics card, a classifier reads only a short text in 2 seconds: about 10 KB. Keep **Observe**, raise the **Longest wait**, or run the classifier on a graphics card |
 | Each request of a long conversation is slow | A text that a detector had no time to finish is checked again with the next request. Raise the **Longest wait**, or use a faster service |
 | Long conversations are withheld when they reach a gateway for the first time | The gateway reads such a conversation in full. With **Stop it**, set a longer **Longest wait** |
 
@@ -6847,7 +6917,22 @@ Set it in the profile's **Sandbox** tab:
 3. In **Audit log**, choose the workspace, open **Badges** and click **Sandbox** twice, for the requests **without** it.
    Each request names the person and the tool. A request from a sandbox has the badge **Sandbox**, and its **Run** line
    names the sandbox. Requests of service accounts are listed too: they are never asked, and never refused.
-4. When no request of a person is in the list any more, choose **Enforce**.
+4. When no request of a person is in the list any more, choose **Enforce**. Requests with a pass-through key (`vk-`, BYOK)
+   stay in the list while you observe, also those of a sandboxed run: see below.
+5. Ask the developers who use BYOK to run `ssai sync` once more.
+
+**BYOK and the sandbox.** With BYOK, the key of the gateway is a part of the address in the tool's file, because the
+tool sends the person's own provider sign-in in the usual place. At Enforce, `ssai` writes another address in the file:
+`http://gateway.ssai.invalid/…`. It exists only inside a sandboxed run. There, `ssai` receives the request, puts the key
+of the run in the place of the pass-through key, and sends it to the address of your gateway. So:
+
+| What the developer does | What happens |
+|---|---|
+| starts the tool with `ssai run` | it works |
+| starts the tool without `ssai run` | the tool finds no server at this address |
+| has a file from before you chose Enforce | the gateway refuses the request, and `ssai run` says to run `ssai sync` |
+
+While you observe, the file keeps the address of the gateway, so that the tool still works without `ssai run`.
 
 To see each run on one row, open **Sessions**
 ([The runs of `ssai run`](#the-runs-of-ssai-run)).
@@ -6858,7 +6943,8 @@ To see each run on one row, open **Sessions**
 |---|---|---|
 | a person's gateway key (`sk-`), used directly | marked | refused |
 | an [app](#3c-apps-applications-your-people-already-sign-in-to) that sends each person's sign-in | marked | refused, and a new one cannot be created in the workspace |
-| a person's pass-through key (`vk-`) | marked | marked |
+| a person's pass-through key (`vk-`), used directly | marked | refused |
+| a tool set up with a pass-through key, in `ssai run` | marked | accepted, with the badge **Sandbox** |
 | a service account's key, or an app that acts on its own account | not asked | not asked |
 | an app where a person signs in to your MCP servers | not asked | not asked |
 
@@ -6950,7 +7036,7 @@ these too:
 
 | Marked as outside | What to do |
 |---|---|
-| a person's pass-through key (`vk-`), even in a sandboxed run: such a run has no key of its own | use a gateway key, or another workspace |
+| a person's pass-through key (`vk-`), even in a sandboxed run, while the workspace observes | choose **Enforce**, or use a gateway key |
 | an app that sends each person's sign-in (a web chat, for example): it cannot have a sandbox | give the app its own workspace |
 | the MCP requests of FreeHand and open-code-review, even in a sandboxed run | do not use this option on the MCP tools they need |
 | an MCP server that takes the developer's own `Authorization` header, from a tool other than Claude Code | give the server a credential of its own |

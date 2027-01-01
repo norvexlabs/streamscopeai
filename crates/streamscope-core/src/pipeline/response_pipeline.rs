@@ -777,6 +777,8 @@ pub struct SubstitutionForward {
     pub http_client: UpstreamClient,
     pub url: String,
     pub api_key: String,
+    /// The secret of a store that `api_key` was read from.
+    pub secret: Option<crate::secret_store::credential::Secret>,
     pub headers: HeaderMap,
     pub api_version: ApiVersion,
     /// Per-target chat-completions endpoint path override (None = default).
@@ -967,6 +969,7 @@ impl SubstitutionForward {
                 crate::proxy::client::UpstreamEndpoint {
                     url: &self.url,
                     api_key: &self.api_key,
+                    secret: self.secret.as_ref(),
                     transport: self.transport,
                 },
                 body,
@@ -1225,15 +1228,14 @@ impl ResponsePipeline {
         let ws_audit_tx = self.state.web_audit_tx.clone();
         let ws_search_clients = self.state.web_search_clients.clone();
         let ws_upstream_id = crate::web::builtin_upstream_id(self.meta.tenant_id);
-        // Decrypted backend credential for the synthetic builtin-web row.
-        // Staan reads it through `WebContext.credential`; SearXNG ignores it.
-        let ws_credential_owned: Option<String> = self
+        // The backend credential of the synthetic builtin-web row. Staan reads it
+        // through `WebContext.credential`; SearXNG ignores it.
+        let ws_credential_owned = self
             .tenant_config
             .mcp
             .upstream_servers
             .get(&ws_upstream_id)
-            .and_then(|u| u.encrypted_credential.as_deref())
-            .and_then(crate::web::decrypt_upstream_credential);
+            .and_then(|u| u.credential.clone());
         let ws_tenant_id = self.meta.tenant_id;
         let ws_workspace_id = self.meta.workspace_id;
         let ws_user_id = self.meta.user_id;
@@ -2160,7 +2162,7 @@ impl ResponsePipeline {
                     // the same round would collide on `(request_id, timestamp)`.
                     let ctx = crate::web::WebContext {
                         settings: &ws_settings_owned,
-                        credential: ws_credential_owned.as_deref(),
+                        credential: ws_credential_owned.as_ref(),
                         search_clients: &ws_search_clients,
                         audit_tx: ws_audit_tx.as_ref(),
                         request_id: crate::ids::mint_request_id(),
@@ -2681,28 +2683,19 @@ impl ResponsePipeline {
             // `forward` happens to resolve in the same poll — client is
             // gone, so the response would only land in an audit row no
             // one reads.
-            // Observe-mode overlap: classify this round's untrusted web text
-            // while the upstream re-forward is in flight, so the local
-            // inference is fully hidden behind the dominant re-forward cost
-            // (≈0 added critical-path latency). The verdict is recorded after
-            // the join; in observe mode the folded content is never mutated.
+            // The checks that only record read this round's pages beside the answer: its
+            // row waits for them, the client does not. An enforcing one's verdict was
+            // applied above.
+            self.meta.pages_read.start(&ws_observed, &guardrail_inputs, &self.meta.reader);
             local_state.left_between_attempts = false;
-            let forward_arm = async {
+            let forward_outcome = async {
                 tokio::select! {
                     biased;
                     () = cancel_token.cancelled() => None,
                     r = fwd.forward(new_body) => Some(r),
                 }
-            };
-            // The checks that observe only — an enforcing one's verdict was already
-            // applied serially above.
-            let guardrail_arm = crate::guardrail::run_checks(
-                &ws_observed,
-                &guardrail_inputs,
-                crate::guardrail::GuardrailSurface::WebFetch,
-                &self.meta.reader,
-            );
-            let (forward_outcome, guardrail_outcome) = tokio::join!(forward_arm, guardrail_arm);
+            }
+            .await;
             // On the row whether or not a block accumulator runs.
             if let Some(b) = fwd.take_adapted() {
                 local_state.badges.add(b);
@@ -2712,14 +2705,6 @@ impl ResponsePipeline {
                 && let Some(acc) = &mut accumulator
             {
                 acc.injection_blocks.extend(preset_blocks);
-            }
-            if let Some(g) = guardrail_outcome {
-                if let Some(acc) = &mut accumulator {
-                    for b in g.badges {
-                        acc.badges.add(b);
-                    }
-                }
-                local_state.response_guardrail_steps.extend(g.steps);
             }
             let next_resp = match forward_outcome {
                 Some(Ok(r)) => r,
@@ -3043,13 +3028,12 @@ impl ResponsePipeline {
             let ws_audit_tx = self.state.web_audit_tx.clone();
             let ws_search_clients = self.state.web_search_clients.clone();
             let ws_upstream_id = crate::web::builtin_upstream_id(self.meta.tenant_id);
-            let ws_credential_owned: Option<String> = self
+            let ws_credential_owned = self
                 .tenant_config
                 .mcp
                 .upstream_servers
                 .get(&ws_upstream_id)
-                .and_then(|u| u.encrypted_credential.as_deref())
-                .and_then(crate::web::decrypt_upstream_credential);
+                .and_then(|u| u.credential.clone());
 
             // A call's position in a round's response restarts at 0 each round;
             // a synthetic substitution id takes the calls of the earlier rounds
@@ -3315,7 +3299,7 @@ impl ResponsePipeline {
                     let sem = dispatch_semaphore.clone();
                     let ctx = crate::web::WebContext {
                         settings: &ws_settings_owned,
-                        credential: ws_credential_owned.as_deref(),
+                        credential: ws_credential_owned.as_ref(),
                         search_clients: &ws_search_clients,
                         audit_tx: ws_audit_tx.as_ref(),
                         request_id: crate::ids::mint_request_id(),
@@ -3694,38 +3678,22 @@ impl ResponsePipeline {
                         break 'rounds;
                     }
                 };
-                // Observe-mode overlap: classify this round's untrusted web text
-                // while the re-forward is in flight (≈0 added critical-path
-                // latency). Content is never mutated in observe mode.
+                // As in a stream: read beside the answer, for its row.
+                self.meta.pages_read.start(&ws_observed, &guardrail_inputs, &self.meta.reader);
                 // The forward says when a provider works on the round.
                 let in_flight = &self.meta.dispatch.in_flight;
-                let forward_arm = async {
+                let forward_outcome = async {
                     tokio::select! {
                         biased;
                         () = cancel_token.cancelled() => None,
                         r = fwd.forward_tracked(new_body, Some(in_flight)) => Some(r),
                     }
-                };
-                // The checks that observe only — an enforcing one's verdict was already
-                // applied serially above.
-                let guardrail_arm = crate::guardrail::run_checks(
-                    &ws_observed,
-                    &guardrail_inputs,
-                    crate::guardrail::GuardrailSurface::WebFetch,
-                    &self.meta.reader,
-                );
-                let (forward_outcome, guardrail_outcome) =
-                    tokio::join!(forward_arm, guardrail_arm);
+                }
+                .await;
                 if let Some(b) = fwd.take_adapted() {
                     sub_badges.add(b);
                 }
                 sub_injection_blocks.extend(fwd.take_preset_blocks());
-                if let Some(g) = guardrail_outcome {
-                    for b in g.badges {
-                        sub_badges.add(b);
-                    }
-                    sub_guardrail_steps.extend(g.steps);
-                }
                 let next_resp = match forward_outcome {
                     Some(Ok(r)) => r,
                     None => {
@@ -5740,6 +5708,7 @@ pub async fn finalize_audit(
         Some(judging) => Some(crate::pipeline::inbound_scan::Scan::judging(scan, judging)),
         None => scan,
     };
+    let scan = crate::pipeline::inbound_scan::Scan::reading(scan, &meta.pages_read);
     crate::proxy::late_row::send(state, audit, scan).await;
 }
 

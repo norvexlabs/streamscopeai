@@ -60,6 +60,23 @@ ingress:
     # TLS secret name pattern; one secret per hostname (<release>-<host>-tls).
 
 # ---------------------------------------------------------------------------
+# Secret stores: what the pods of the gateway and of the admin API need to read
+# them. The stores are declared with the input SECRET_STORES of the installer.
+# A store on another port than 443 also needs networkPolicy.extraEgress.
+# ---------------------------------------------------------------------------
+secretStores:
+  # Kubernetes Secrets for a store of kind `file` with the root
+  # /etc/streamscope/secrets: each is a directory there, and each of its keys a field.
+  #   - { name: acme, secretName: acme-provider-keys }   # secret://<store>/acme#openai
+  secrets: []
+  # Tokens of the pod's own identity, for a store with `sign_in: { method: workload }`:
+  # each is the file /run/secrets/tokens/<name>/token. Kubernetes replaces it.
+  #   - { name: main, audience: https://vault.example.com }
+  tokens: []
+  # An existing service account of this namespace. Empty: the namespace's default one.
+  serviceAccountName: ""
+
+# ---------------------------------------------------------------------------
 # Postgres. Two URLs, two roles (the contract Phase 1.1 proved):
 #   MIGRATION_DATABASE_URL — startup only, runs migrations (needs role/extension
 #                            create privilege; on managed PG a NON-superuser

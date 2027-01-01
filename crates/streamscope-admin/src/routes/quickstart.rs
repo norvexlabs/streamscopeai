@@ -1365,21 +1365,7 @@ pub(crate) async fn build_render_context(
         // A config around a key is refused as the key itself is: the web page
         // in every mode, since the config would carry a personal key.
         if let Some(maker) = KeyMaker::of(user) {
-            let forward_auth = match key.reuse_key_id {
-                // Its own mode wins; one that is no key of the caller is refused below.
-                Some(id) => sqlx::query_scalar("SELECT forward_auth FROM api_keys WHERE id = $1 AND user_id = $2")
-                    .bind(id)
-                    .bind(user.user_id)
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!("quickstart read the key to reuse: {e}");
-                        ApiError::internal("internal error")
-                    })?
-                    .unwrap_or(false),
-                None => key.forward_auth,
-            };
-            refuse_personal_key(tx, workspace_id, maker, forward_auth).await?;
+            refuse_personal_key(tx, workspace_id, maker).await?;
         }
 
         if key.external {

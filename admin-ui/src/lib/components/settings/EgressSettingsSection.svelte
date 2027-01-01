@@ -24,6 +24,7 @@
     { id: 'export', label: m.settings_egress_export(), hint: m.settings_egress_export_hint() },
     { id: 'notifications', label: m.settings_egress_notifications(), hint: m.settings_egress_notifications_hint() },
     { id: 'upstream_token', label: m.settings_egress_token(), hint: m.settings_egress_token_hint() },
+    { id: 'secret_store', label: m.settings_egress_secret_store(), hint: m.settings_egress_secret_store_hint() },
     { id: 'web', label: m.settings_egress_web(), hint: m.settings_egress_web_hint() },
     { id: 'cimd', label: m.settings_egress_cimd(), hint: m.settings_egress_cimd_hint() },
   ];

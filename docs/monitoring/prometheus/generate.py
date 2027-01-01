@@ -259,6 +259,13 @@ def gateway_alerts():
             description="{{ $value | humanize }} parts of the configuration could not be read by this gateway in 15 "
                         "minutes, and are not applied there."),
         rule_alert(
+            "StreamscopeSecretStoreFailing",
+            'sum by (job, instance) (streamscope_proxy_stored_secrets{state=~"last_value|unavailable"}) > 0',
+            for_="10m", severity="warning",
+            summary="Gateway {{ $labels.instance }} gets no answer from a secret store",
+            description="{{ $value | humanize }} secrets could not be read again. The gateway uses the last value of each for a "
+                        "day, then the requests that need it are refused."),
+        rule_alert(
             "StreamscopeGuardrailScansUnread",
             'sum by (job) (rate(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[5m]))\n/\n'
             f"sum by (job) (rate(streamscope_proxy_guardrail_scan_seconds_count[5m]))\n> {P.GUARDRAIL_UNREAD:g}\n"

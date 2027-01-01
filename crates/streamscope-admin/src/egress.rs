@@ -38,15 +38,24 @@ pub async fn refresh(db: &Db) -> Result<(), String> {
     let _one = ONE_AT_A_TIME.lock().await;
     let lists = match read(db).await {
         Ok(map) => streamscope_mcp_auth::egress::Lists::from_entries(&map)
+            .map(|lists| (lists, map))
             .map_err(|(surface, e)| format!("the stored lists do not parse ({}: {e})", surface.as_str())),
         Err(e) => Err(e.to_string()),
     };
     match lists {
-        Ok(lists) => {
+        Ok((lists, map)) => {
             if FAILING.swap(false, Ordering::Relaxed) {
                 tracing::info!("egress lists refresh: applying again");
             }
             streamscope_mcp_auth::egress::install(lists);
+            // The secret stores are asked from now on, and again when a list that
+            // refused one has changed.
+            static APPLIED: std::sync::Mutex<Option<BTreeMap<String, Vec<String>>>> = std::sync::Mutex::new(None);
+            let mut applied = APPLIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if applied.as_ref() != Some(&map) {
+                *applied = Some(map);
+                streamscope_core::secret_store::cells::cells().open();
+            }
             Ok(())
         }
         Err(e) => {

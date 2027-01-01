@@ -275,7 +275,7 @@ fn now_secs() -> u64 {
 }
 
 /// Build and RS256-sign the JWT-bearer assertion.
-fn sign_assertion(
+pub(crate) fn sign_assertion(
     sa: &GoogleServiceAccount,
     token_uri: &str,
     issued_at: u64,

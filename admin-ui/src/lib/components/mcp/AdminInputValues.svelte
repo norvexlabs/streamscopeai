@@ -4,6 +4,7 @@
    * non-secret value is shown and edited in place; a stored secret is never
    * shown — it reads "set" and can be replaced or cleared.
    */
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -17,9 +18,11 @@
     secrets: Record<string, SecretEdit>;
     /** Secret ids that already hold a stored value. */
     storedSecrets?: string[];
+    /** Of those, the ones that stay in a secret store: id → reference. */
+    references?: Record<string, string>;
   }
 
-  let { inputs, plain = $bindable(), secrets = $bindable(), storedSecrets = [] }: Props = $props();
+  let { inputs, plain = $bindable(), secrets = $bindable(), storedSecrets = [], references = {} }: Props = $props();
 
   // Every input gets its entry before it renders, so each field binds to a
   // value that exists: a stored secret starts as "keep", any other as empty.
@@ -55,6 +58,7 @@
               <button type="button" class="text-xs text-(--accent) hover:underline" data-testid="secret-replace" onclick={() => (secrets[d.id] = { action: 'replace', value: '' })}>{m.mcp_admin_value_replace()}</button>
               <button type="button" class="text-xs text-(--error-text) hover:underline" data-testid="secret-clear" onclick={() => (secrets[d.id] = { action: 'clear', value: '' })}>{m.common_clear()}</button>
             </div>
+            <SecretReferenceNote reference={references[d.id]} />
           {:else if s.action === 'clear'}
             <div class="flex items-center gap-2 mt-1 text-xs text-(--warning-text)">
               {m.mcp_admin_value_cleared()}
@@ -74,6 +78,7 @@
                 <button type="button" class="shrink-0 text-xs text-(--accent) hover:underline" onclick={() => (secrets[d.id] = { action: 'keep', value: '' })}>{m.mcp_admin_value_keep()}</button>
               {/if}
             </div>
+            <SecretReferenceNote typed={s.value} />
           {/if}
         {:else if plain[d.id] === undefined}
           <!-- filled in by the effect above before the next paint -->

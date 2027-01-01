@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use futures::StreamExt;
 
@@ -50,12 +51,12 @@ struct Made {
 }
 
 /// Ask `judge` the questions of `items`, all of the model `alias`, until
-/// `deadline`: each text once however many questions it has. Windows past
+/// `deadline`, `within` after it began: each text once however many questions it has. Windows past
 /// [`MOST_WINDOWS`] are not read, and their texts are read next time. A failure
 /// of the model stops the calls after it; a request it rejects fails alone
 /// ([`Miss::stops`]). A model that answered a call of this scan and had no time
-/// for another is not away: what it did not read is the round's budget.
-pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items: &[Item<'_>], deadline: tokio::time::Instant) -> Round {
+/// for another is not away: it ran out of time.
+pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items: &[Item<'_>], within: Duration, deadline: tokio::time::Instant) -> Round {
     let mut cut_short: Vec<Option<GuardrailError>> = vec![None; items.len()];
     // Whether every part of the text was, or is to be, read.
     let mut covered = vec![false; items.len()];
@@ -102,7 +103,7 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
         for (i, _) in asked {
             covered[*i] = !truncated && taken == windows.len();
             if taken < windows.len() {
-                note(&mut cut_short[*i], GuardrailError::RoundBudget);
+                note(&mut cut_short[*i], GuardrailError::TooMuchText);
             }
         }
         for some in asked.chunks(MOST_IN_A_CALL) {
@@ -117,15 +118,15 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
     let one = |call| async move {
         let (Some(judge), Some(alias), false) = (judge, alias, stopped.load(Ordering::Relaxed)) else {
             let first = first.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let read = Err(Miss { why: Some(first.unwrap_or(GuardrailError::RoundBudget)), stops: true });
+            let read = Err(Miss { why: Some(first.unwrap_or(GuardrailError::OutOfTime)), stops: true });
             return Made { read, by: Decision::default() };
         };
-        let mut made = send(judge, alias, call, deadline).await;
+        let mut made = send(judge, alias, call, within, deadline).await;
         match &mut made.read {
             Ok(_) => answered.store(true, Ordering::Relaxed),
             Err(Miss { why: Some(e), stops: true }) => {
                 if matches!(e, GuardrailError::Timeout(_)) && answered.load(Ordering::Relaxed) {
-                    *e = GuardrailError::RoundBudget;
+                    *e = GuardrailError::OutOfTime;
                 }
                 first.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| e.clone());
                 stopped.store(true, Ordering::Relaxed);
@@ -140,7 +141,7 @@ pub(super) async fn check(judge: Option<&dyn Judge>, alias: Option<&str>, items:
     for (call, made) in calls.iter().zip(made) {
         for (at, (i, _)) in call.asked.iter().enumerate() {
             let read = match &made.read {
-                Ok(read) => read.get(at).cloned().unwrap_or_else(|| Err(failure(&NoReading::Missing))),
+                Ok(read) => read.get(at).cloned().unwrap_or_else(|| Err(failure(&NoReading::Missing, within))),
                 Err(miss) => Err(miss.why.clone()),
             };
             match read {
@@ -188,10 +189,10 @@ fn verdict(said: Option<&Decisive>) -> Verdict {
 }
 
 /// One call, by the scan's deadline.
-async fn send(judge: &dyn Judge, alias: &str, call: &Call<'_>, deadline: tokio::time::Instant) -> Made {
+async fn send(judge: &dyn Judge, alias: &str, call: &Call<'_>, whole: Duration, deadline: tokio::time::Instant) -> Made {
     let within = deadline.saturating_duration_since(tokio::time::Instant::now());
     if within.is_zero() {
-        return Made { read: Err(Miss { why: Some(late()), stops: true }), by: Decision::default() };
+        return Made { read: Err(Miss { why: Some(late(whole)), stops: true }), by: Decision::default() };
     }
     let questions: Vec<&Wording> = call.asked.iter().map(|(_, question)| question.wording()).collect();
     let began = std::time::Instant::now();
@@ -199,11 +200,11 @@ async fn send(judge: &dyn Judge, alias: &str, call: &Call<'_>, deadline: tokio::
     let named = decided.readings.iter().flatten().flatten().find_map(|reading| reading.model.clone());
     let by = Decision::of(&decided, named, began.elapsed());
     let read = match decided.readings {
-        Ok(readings) => Ok(readings.into_iter().map(|read| read.map(|r| r.decisive).map_err(|why| failure(&why))).collect()),
+        Ok(readings) => Ok(readings.into_iter().map(|read| read.map(|r| r.decisive).map_err(|why| failure(&why, whole))).collect()),
         Err(why) => {
             // Only the text, or this request, is refused.
             let alone = matches!(&why, Undecided::NoAnswer(NoReading::TooLong | NoReading::Rejected(_)));
-            Err(Miss { why: refusal(&why), stops: !alone })
+            Err(Miss { why: refusal(&why, whole), stops: !alone })
         }
     };
     Made { read, by }
@@ -252,7 +253,7 @@ mod tests {
 
     async fn run_by(judge: &Scripted, items: &[(&str, &Question)], within: Duration) -> Round {
         let items: Vec<Item<'_>> = items.iter().map(|(text, question)| Item { text, kind: question.kind(), question: Some(question) }).collect();
-        check(Some(judge), Some("decider"), &items, tokio::time::Instant::now() + within).await
+        check(Some(judge), Some("decider"), &items, within, tokio::time::Instant::now() + within).await
     }
 
     async fn run(judge: &Scripted, items: &[(&str, &Question)]) -> Round {
@@ -310,7 +311,7 @@ mod tests {
         assert!(round.results[0].fully_scanned, "the first in order is the latest message");
         let last = round.results.len() - 1;
         assert!(!round.results[last].fully_scanned);
-        assert_eq!(reason(&round, last), Some("round_budget"));
+        assert_eq!(reason(&round, last), Some("too_much_text"));
         assert!(round.failure.is_none());
         assert!(round.results.iter().zip(&round.cut_short).all(|(r, cut)| r.fully_scanned == cut.is_none()));
     }
@@ -337,7 +338,7 @@ mod tests {
         assert_eq!(read(&[&longer]).await, each((false, None)));
         assert_eq!(calls(), 2 * MOST_WINDOWS);
         // What the first text leaves is the next one's; the rest is read next time.
-        assert_eq!(read(&[&long, &longer]).await, [each((true, None)), each((false, Some("round_budget")))].concat());
+        assert_eq!(read(&[&long, &longer]).await, [each((true, None)), each((false, Some("too_much_text")))].concat());
         assert_eq!(calls(), 2 * MOST_WINDOWS);
     }
 
@@ -374,7 +375,7 @@ mod tests {
     /// failure; one that answered nothing in time is away.
     #[tokio::test]
     async fn out_of_time_is_a_failure_only_of_a_model_that_answered_nothing() {
-        for (time, said, fails) in [(1000, "round_budget", false), (50, "timeout", true)] {
+        for (time, said, fails) in [(1000, "out_of_time", false), (50, "timeout", true)] {
             let judge = Scripted::after(Duration::from_millis(300), |_, _, _| Ok(0.0));
             let q = asked("Is it?", 0.5);
             let texts: Vec<String> = (0..MOST_WINDOWS).map(|i| i.to_string()).collect();
@@ -421,9 +422,9 @@ mod tests {
         let (good, bad) = (asked("Is it?", 0.5), asked(" ", 0.5));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let items = [Item { text: "x", kind: good.kind(), question: Some(&good) }, Item { text: "x", kind: bad.kind(), question: Some(&bad) }, Item { text: "x", kind: CheckKind::Question(Uuid::nil()), question: None }];
-        let none = check(Some(&*judge), None, &items, deadline).await;
+        let none = check(Some(&*judge), None, &items, Duration::from_secs(5), deadline).await;
         assert_eq!([0, 1, 2].map(|i| reason(&none, i)), [Some("no_model"), Some("settings"), Some("settings")]);
-        let nobody = check(None, Some("decider"), &items[..1], deadline).await;
+        let nobody = check(None, Some("decider"), &items[..1], Duration::from_secs(5), deadline).await;
         assert_eq!(reason(&nobody, 0), Some("no_access"));
         assert!(judge.asked().is_empty());
     }

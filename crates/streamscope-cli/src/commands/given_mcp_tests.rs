@@ -41,6 +41,14 @@ fn the_commands_are_printed_only_where_they_are_of_use() {
     assert!(servers(&required, true).unwrap().is_empty());
 }
 
+#[test]
+fn a_client_with_the_sandboxes_address_starts_only_in_one() {
+    let mut pass_through = bundle(&[("web", true)], false);
+    assert!(!sandbox_required(&pass_through));
+    pass_through.gateway_origin = Some("https://gw.example.com".into());
+    assert!(sandbox_required(&pass_through));
+}
+
 fn recorded(launch: &str, run_mcp: serde_json::Value) -> ManagedClient {
     serde_json::from_value(json!({
         "client_id": "claude-code", "template_index": 0, "mode": "gateway", "provider_id": null, "key_id": null,

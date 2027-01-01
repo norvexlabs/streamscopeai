@@ -1,6 +1,7 @@
 //! The wire: OTLP over HTTP, protobuf, to an address a tenant set.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -12,6 +13,7 @@ use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use streamscope_core::audit::AlertLevel;
+use streamscope_core::secret_store::credential::Credential;
 use streamscope_mcp_auth::ssrf::SsrfError;
 
 use super::queue::SecurityEvent;
@@ -32,6 +34,8 @@ const ID: usize = 8;
 pub enum SendError {
     #[error("the address is refused by the gateway's outbound rules (a private address must be on the platform's export egress list)")]
     Refused,
+    #[error("a header's value could not be read from its secret store")]
+    Secret,
     #[error("the address is not one the gateway can send to")]
     BadAddress,
     #[error("the product's name does not resolve")]
@@ -65,7 +69,44 @@ impl SendError {
 /// Where to send, ready to use.
 pub struct Target {
     pub url: String,
-    pub headers: HeaderMap,
+    /// Where each header's value comes from.
+    from: BTreeMap<String, Credential>,
+    /// The values as they were last read.
+    values: Mutex<BTreeMap<String, String>>,
+}
+
+impl Target {
+    /// Read each header's value, a short wait at most for one of a secret store.
+    pub async fn open(url: String, from: BTreeMap<String, Credential>) -> Result<Self, SendError> {
+        let mut values = BTreeMap::new();
+        for (name, value) in &from {
+            let value = value.get().await.map_err(|miss| {
+                tracing::warn!(header = name, "export: the value of a header cannot be used: {miss}");
+                SendError::Secret
+            })?;
+            values.insert(name.clone(), value.to_string());
+        }
+        headers(&values).map_err(|_| SendError::Headers)?;
+        Ok(Self { url, from, values: Mutex::new(values) })
+    }
+
+    fn values(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.values.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The destination refused what it was sent. True: a secret store gives another value
+    /// for a header, which is sent from now on.
+    async fn replaced(&self) -> bool {
+        let mut another = false;
+        for (name, value) in &self.from {
+            let used = self.values().get(name).cloned().unwrap_or_default();
+            if let Some(current) = value.refused(&used).await {
+                self.values().insert(name.clone(), current.to_string());
+                another = true;
+            }
+        }
+        another
+    }
 }
 
 /// The header names a tenant may not set: the request's own framing.
@@ -91,8 +132,18 @@ fn endpoint(url: &str, signal: &'static str) -> String {
     format!("{}/v1/{signal}", url.trim_end_matches('/'))
 }
 
-/// POST one protobuf body. The answer's body, on success.
+/// POST one protobuf body, once more when the destination refuses a credential that its
+/// secret store has replaced. The answer's body, on success.
 async fn post(target: &Target, signal: &'static str, body: Vec<u8>) -> Result<bytes::Bytes, SendError> {
+    let body = bytes::Bytes::from(body);
+    match post_once(target, signal, body.clone()).await {
+        Err(SendError::Status(401 | 403)) if target.replaced().await => post_once(target, signal, body).await,
+        answer => answer,
+    }
+}
+
+async fn post_once(target: &Target, signal: &'static str, body: bytes::Bytes) -> Result<bytes::Bytes, SendError> {
+    let headers = headers(&target.values()).map_err(|_| SendError::Headers)?;
     let url = endpoint(&target.url, signal);
     let clients = streamscope_core::extension_http::export_clients().map_err(|e| {
         tracing::error!("export: no HTTP client: {e}");
@@ -106,7 +157,7 @@ async fn post(target: &Target, signal: &'static str, body: Vec<u8>) -> Result<by
     let client = clients.for_endpoint(&url).map_err(|e| refused(&e))?;
     let sent = client
         .post(&url)
-        .headers(target.headers.clone())
+        .headers(headers)
         .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
         .timeout(TIMEOUT)
         .body(body)

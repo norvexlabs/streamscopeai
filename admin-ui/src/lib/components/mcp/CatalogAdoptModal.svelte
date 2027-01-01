@@ -11,6 +11,7 @@
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import OauthProviderGuide from '#lib/components/mcp/OauthProviderGuide.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { FILLER_HELP, FILLER_NAME } from '#lib/mcp/fillers.js';
@@ -319,6 +320,7 @@
         </FormField>
         <FormField label={m.mcp_adopt_client_secret()} for="{uid}-client-secret" hint={needed}>
           <TextInput id="{uid}-client-secret" mono bind:value={oauthClientSecret} type="password" autocomplete="off" />
+          <SecretReferenceNote typed={oauthClientSecret} />
         </FormField>
       </div>
     {/if}

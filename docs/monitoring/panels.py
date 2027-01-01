@@ -156,7 +156,8 @@ MCP_CAUSES = {"tool_error": "Tool error", "upstream": "Upstream", "timeout": "Ti
               "refused": "Refused", "cancelled": "Cancelled"}
 JOBS = {"retention": "Retention", "alerts": "Alerts", "agent": "Expert analysis", "model_autosync": "Model sync",
         "usage_janitor": "Usage clean-up", "export": "Export", "mcp_oauth_cleanup": "MCP sign-in clean-up",
-        "idp_keys": "Identity provider keys", "appliance_upgrade": "Appliance upgrade", "seed_sync": "Seed sync"}
+        "idp_keys": "Identity provider keys", "appliance_upgrade": "Appliance upgrade", "seed_sync": "Seed sync",
+        "reseal": "Encryption key change"}
 
 
 def tile(id, title, note, description, unit, expr, limit, *, service="gateway", total="", words=None, suffix="",

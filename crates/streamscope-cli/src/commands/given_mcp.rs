@@ -17,9 +17,11 @@ pub(crate) fn servers(cb: &ClientBundle, in_project: bool) -> Result<Servers> {
     given_servers(&cb.template, &placeholders).with_context(|| format!("render the MCP servers of {}", cb.label))
 }
 
-/// The workspace refuses a client started without `ssai run`.
+/// The client works only under `ssai run`: the workspace refuses it elsewhere,
+/// or its files hold the address only a sandbox answers
+/// ([`crate::gateway_address`]).
 pub(crate) fn sandbox_required(cb: &ClientBundle) -> bool {
-    matches!(cb.placeholders.get("run_keys_enforced"), Some(Value::Bool(true)))
+    cb.gateway_origin.is_some() || matches!(cb.placeholders.get("run_keys_enforced"), Some(Value::Bool(true)))
 }
 
 /// Whether the steps that add the servers by hand are of use: for a start

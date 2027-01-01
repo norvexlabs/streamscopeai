@@ -92,7 +92,7 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
             };
             any = true;
             println!("  {}:", place.label());
-            print_tools(ws, place.paths.project_root())?;
+            print_tools(entry.map_or(key.as_str(), String::as_str), ws, place.paths.project_root())?;
         }
         if !any {
             println!("  nothing provisioned yet — run: ssai provision");
@@ -104,16 +104,22 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
 
 /// One gateway's keys and tools in one place, each tool's files checked.
 /// `project` is the place's root when it is a project's.
-fn print_tools(ws: &WorkspaceManifest, project: Option<&std::path::Path>) -> Result<()> {
+fn print_tools(host: &str, ws: &WorkspaceManifest, project: Option<&std::path::Path>) -> Result<()> {
     for k in ws.keys.values() {
         let kind = if k.forward_auth { "BYOK vk-" } else { "gateway sk-" };
         println!("    {kind} key: {} ({})", k.name, k.id);
     }
     for client in &ws.clients {
         let mode = if client.mode == "byok" { "BYOK" } else { "gateway" };
+        // By name where the gateway said it, else by id.
+        let workspace = client.workspace_id.map(|id| {
+            let name = crate::state::recorded_access(host, id).map(|r| r.access.workspace_name).filter(|n| !n.is_empty());
+            format!(" in the workspace {}", name.map_or_else(|| id.to_string(), |n| crate::sandbox::trust::plain(&n)))
+        });
         println!(
-            "    {} [{mode}] (provisioned {})",
+            "    {} [{mode}]{} (provisioned {})",
             client.client_id,
+            workspace.unwrap_or_default(),
             client.last_provisioned.format("%Y-%m-%d %H:%M UTC")
         );
         // A config the client's own rules or pins override is not `ok`,

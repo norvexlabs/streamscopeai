@@ -9,6 +9,7 @@
 //! URL or protocol leaves the credential unusable until it is entered again,
 //! whatever order the writes land in.
 
+use crate::secret_store::credential::{Credential, Grants};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -59,6 +60,8 @@ pub enum CredentialMiss {
     NoEncryptionKey,
     /// Stored, and it did not open (another key, or a damaged value).
     Undecryptable,
+    /// It stays in a secret store, which gives none that can be used now.
+    Store,
 }
 
 impl CredentialMiss {
@@ -68,6 +71,7 @@ impl CredentialMiss {
             Self::OtherEndpoint => "the credential was entered for another classifier endpoint: enter it again",
             Self::NoEncryptionKey => "no ENCRYPTION_KEY to open the classifier credential with",
             Self::Undecryptable => "the classifier credential could not be decrypted",
+            Self::Store => "the secret store does not give the classifier's credential now",
         }
     }
 }
@@ -87,19 +91,31 @@ impl std::fmt::Debug for Opened {
     }
 }
 
-/// The credential the configured detector presents, opened. Cheap to clone.
+/// The credential the configured detector presents. Cheap to clone.
 #[derive(Clone)]
-pub struct VendorCredential(Arc<Result<Opened, CredentialMiss>>);
+pub struct VendorCredential(Arc<Inner>);
+
+enum Inner {
+    Held(Result<Opened, CredentialMiss>),
+    /// It stays in a secret store: what it is now is read at each use.
+    Stored {
+        protocol: ClassifierProtocol,
+        project_id: Option<String>,
+        reference: String,
+        credential: Credential,
+        sealed: [u8; 32],
+    },
+}
 
 impl Default for VendorCredential {
     fn default() -> Self {
-        Self(Arc::new(Err(CredentialMiss::Absent)))
+        Self(Arc::new(Inner::Held(Err(CredentialMiss::Absent))))
     }
 }
 
 impl PartialEq for VendorCredential {
     fn eq(&self, other: &Self) -> bool {
-        match (&*self.0, &*other.0) {
+        match (self.get(), other.get()) {
             (Ok(a), Ok(b)) => a.fingerprint == b.fingerprint,
             (Err(a), Err(b)) => a == b,
             _ => false,
@@ -109,7 +125,7 @@ impl PartialEq for VendorCredential {
 
 impl std::fmt::Debug for VendorCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &*self.0 {
+        match self.get() {
             Ok(o) => write!(f, "VendorCredential({:?})", o.secret),
             Err(m) => write!(f, "VendorCredential({m:?})"),
         }
@@ -117,55 +133,162 @@ impl std::fmt::Debug for VendorCredential {
 }
 
 impl VendorCredential {
-    /// Open `sealed` with `key`, for a detector that speaks `protocol` at `url`.
-    pub fn open(sealed: Option<&str>, key: Option<&[u8; 32]>, protocol: ClassifierProtocol, url: &str) -> Self {
-        Self(Arc::new(open_inner(sealed, key, protocol, url)))
+    /// Open `sealed` with `key`, for a detector that speaks `protocol` at `url`. What
+    /// is sealed can name a secret of a store that `grants` cover.
+    pub fn open(sealed: Option<&str>, key: Option<&crate::crypto::Ring>, protocol: ClassifierProtocol, url: &str, grants: &Grants) -> Self {
+        Self(Arc::new(open_inner(sealed, key, protocol, url, grants).unwrap_or_else(|miss| Inner::Held(Err(miss)))))
     }
 
-    /// The secret, or why there is none.
-    pub fn get(&self) -> Result<&Opened, CredentialMiss> {
-        self.0.as_ref().as_ref().map_err(|m| *m)
+    /// The secret now, or why there is none.
+    pub fn get(&self) -> Result<Opened, CredentialMiss> {
+        match &*self.0 {
+            Inner::Held(held) => held.clone(),
+            Inner::Stored { protocol, project_id, credential, sealed, .. } => {
+                let text = credential.open().map_err(|_| CredentialMiss::Store)?;
+                // A new value in the store is a new secret, like a new save.
+                let fingerprint = Sha256::new().chain_update(sealed).chain_update(text.as_bytes()).finalize().into();
+                let secret = secret(*protocol, &text, project_id.clone()).ok_or(CredentialMiss::Store)?;
+                Ok(Opened { secret, fingerprint })
+            }
+        }
+    }
+
+    /// The secret of a store that is stored in place of a value, and the project
+    /// entered beside it.
+    pub fn reference(&self) -> Option<(&str, Option<&str>)> {
+        match &*self.0 {
+            Inner::Held(_) => None,
+            Inner::Stored { reference, project_id, .. } => Some((reference, project_id.as_deref())),
+        }
+    }
+
+    /// Wait, a short time at most, for a secret of a store that was never read.
+    pub async fn ready(&self) {
+        if let Some(credential) = self.stored() {
+            // What it gives, or why it gives nothing, is what `get` answers next.
+            let _ = credential.get().await;
+        }
+    }
+
+    /// The secret of a store behind it, if it is one.
+    pub fn stored(&self) -> Option<&Credential> {
+        if let Inner::Stored { credential, .. } = &*self.0 { Some(credential) } else { None }
+    }
+
+    /// Read a secret of a store again now, for an administrator who tries the detector.
+    pub async fn fresh(&self) {
+        if let Inner::Stored { credential, .. } = &*self.0 {
+            // What it gives, or why it gives nothing, is what `get` answers next.
+            let _ = credential.fresh().await;
+        }
+    }
+
+    /// The vendor refused what [`Self::get`] gave: one of a secret store is read again,
+    /// for the texts after this one.
+    pub fn refused(&self) {
+        if let Inner::Stored { credential, .. } = &*self.0
+            && let Some(secret) = credential.secret()
+        {
+            secret.ask();
+        }
     }
 
     /// For tests: a credential holding `secret`.
     pub fn for_test(secret: VendorSecret) -> Self {
-        Self(Arc::new(Ok(Opened { secret, fingerprint: [0; 32] })))
+        Self(Arc::new(Inner::Held(Ok(Opened { secret, fingerprint: [0; 32] }))))
     }
 }
 
-fn open_inner(sealed: Option<&str>, key: Option<&[u8; 32]>, for_protocol: ClassifierProtocol, url: &str) -> Result<Opened, CredentialMiss> {
+/// The secret that `text` is for this protocol: a key, or a service account's document.
+fn secret(protocol: ClassifierProtocol, text: &str, project_id: Option<String>) -> Option<VendorSecret> {
+    Some(match protocol {
+        ClassifierProtocol::GoogleModelArmor => {
+            let client_email = crate::proxy::google_sa::parse_credential(text).ok()?.client_email;
+            VendorSecret::ServiceAccount { document: text.to_string(), client_email }
+        }
+        // The first two take no credential: `protocol_token` refuses them.
+        ClassifierProtocol::GuardrailCheck
+        | ClassifierProtocol::OpenaiModerations
+        | ClassifierProtocol::LakeraGuard
+        | ClassifierProtocol::AzurePromptShields
+        | ClassifierProtocol::AwsBedrockGuardrails => VendorSecret::ApiKey { key: text.to_string(), project_id },
+    })
+}
+
+/// The field, of an input and of the sealed document, that holds the secret itself.
+fn secret_field(protocol: ClassifierProtocol) -> &'static str {
+    if protocol == ClassifierProtocol::GoogleModelArmor { "service_account_json" } else { "api_key" }
+}
+
+/// The text given for the secret in a credential entered in the console.
+pub fn given_secret(protocol: ClassifierProtocol, input: &Value) -> Option<&str> {
+    input.get(secret_field(protocol)).and_then(Value::as_str).map(str::trim)
+}
+
+/// [`seal`] for a secret that stays in its store: `input` with `reference` for the
+/// secret. The rest of it is checked as [`parse_input`] does.
+pub fn seal_reference(
+    protocol: ClassifierProtocol,
+    url: &str,
+    input: &Value,
+    reference: &crate::secret_store::reference::SecretRef,
+    key: &crate::crypto::Ring,
+) -> Result<String, &'static str> {
+    let project_id = if protocol == ClassifierProtocol::GoogleModelArmor {
+        None
+    } else {
+        let mut rest = input.clone();
+        rest[secret_field(protocol)] = json!("x");
+        match parse_input(protocol, &rest)? {
+            VendorSecret::ApiKey { project_id, .. } => project_id,
+            VendorSecret::ServiceAccount { .. } => None,
+        }
+    };
+    let name = protocol_token(protocol).ok_or("this classifier protocol takes no credential")?;
+    let host = endpoint_host(url).ok_or("the classifier URL has no host")?;
+    let mut plain = json!({ "protocol": name, "host": host, REFERENCE_FIELD: reference.to_string() });
+    if let Some(project_id) = project_id {
+        plain["project_id"] = json!(project_id);
+    }
+    key.seal(&plain.to_string()).map_err(|_| "the credential could not be sealed")
+}
+
+/// Where the sealed document names a secret of a store, in place of the secret.
+pub const REFERENCE_FIELD: &str = "secret_ref";
+
+fn open_inner(
+    sealed: Option<&str>,
+    key: Option<&crate::crypto::Ring>,
+    protocol: ClassifierProtocol,
+    url: &str,
+    grants: &Grants,
+) -> Result<Inner, CredentialMiss> {
     let sealed = sealed.ok_or(CredentialMiss::Absent)?;
     let key = key.ok_or(CredentialMiss::NoEncryptionKey)?;
-    let plain = crate::crypto::decrypt(sealed, key).map_err(|_| {
+    let plain = key.open(sealed).map_err(|_| {
         tracing::warn!("the guardrail classifier credential did not decrypt");
         CredentialMiss::Undecryptable
     })?;
     let v: Value = serde_json::from_str(&plain).map_err(|_| CredentialMiss::Undecryptable)?;
     let field = |k: &str| v.get(k).and_then(Value::as_str);
-    let protocol = field("protocol").ok_or(CredentialMiss::Undecryptable)?;
+    let named = field("protocol").ok_or(CredentialMiss::Undecryptable)?;
     let host = field("host").ok_or(CredentialMiss::Undecryptable)?;
-    if Some(protocol) != protocol_token(for_protocol) || endpoint_host(url).as_deref() != Some(host) {
+    if Some(named) != protocol_token(protocol) || endpoint_host(url).as_deref() != Some(host) {
         return Err(CredentialMiss::OtherEndpoint);
     }
-    let secret = match for_protocol {
-        ClassifierProtocol::GoogleModelArmor => {
-            let document = field("service_account_json").ok_or(CredentialMiss::Undecryptable)?.to_string();
-            let client_email = crate::proxy::google_sa::parse_credential(&document)
-                .map_err(|_| CredentialMiss::Undecryptable)?
-                .client_email;
-            VendorSecret::ServiceAccount { document, client_email }
-        }
-        // The first two hold no sealed credential: `protocol_token` refused them above.
-        ClassifierProtocol::GuardrailCheck
-        | ClassifierProtocol::OpenaiModerations
-        | ClassifierProtocol::LakeraGuard
-        | ClassifierProtocol::AzurePromptShields
-        | ClassifierProtocol::AwsBedrockGuardrails => VendorSecret::ApiKey {
-            key: field("api_key").ok_or(CredentialMiss::Undecryptable)?.to_string(),
-            project_id: field("project_id").map(str::to_string),
-        },
-    };
-    Ok(Opened { secret, fingerprint: Sha256::digest(sealed.as_bytes()).into() })
+    let project_id = field("project_id").map(str::to_string);
+    let fingerprint = Sha256::digest(sealed.as_bytes()).into();
+    if let Some(reference) = field(REFERENCE_FIELD) {
+        let credential = match Credential::of(reference, grants) {
+            // The field holds a reference and nothing else.
+            Credential::Sealed(_) => return Err(CredentialMiss::Undecryptable),
+            credential => credential,
+        };
+        return Ok(Inner::Stored { protocol, project_id, reference: reference.to_string(), credential, sealed: fingerprint });
+    }
+    let text = field(secret_field(protocol));
+    let secret = text.and_then(|text| secret(protocol, text, project_id)).ok_or(CredentialMiss::Undecryptable)?;
+    Ok(Inner::Held(Ok(Opened { secret, fingerprint })))
 }
 
 /// The protocol's wire name, as sealed; `None` for a protocol that takes no
@@ -246,7 +369,7 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
 }
 
 /// Seal `secret` for `protocol` at `url` with `key`: the stored value.
-pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key: &[u8; 32]) -> Result<String, String> {
+pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key: &crate::crypto::Ring) -> Result<String, String> {
     let protocol = protocol_token(protocol).ok_or("this classifier protocol takes no credential")?;
     let host = endpoint_host(url).ok_or("the classifier URL has no host")?;
     let mut plain = json!({ "protocol": protocol, "host": host });
@@ -262,17 +385,38 @@ pub fn seal(protocol: ClassifierProtocol, url: &str, secret: &VendorSecret, key:
             o.insert("service_account_json".into(), json!(document));
         }
     }
-    crate::crypto::encrypt(&plain.to_string(), key)
+    key.seal(&plain.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const K: [u8; 32] = [7; 32];
+    const K: crate::crypto::Ring = crate::crypto::Ring::for_test([7; 32]);
 
     fn api_key(k: &str) -> VendorSecret {
         VendorSecret::ApiKey { key: k.to_string(), project_id: None }
+    }
+
+    /// The previous release looks for the secret under its own name and finds none, so it
+    /// never sends the reference as a key.
+    #[test]
+    fn a_reference_is_sealed_under_a_name_of_its_own() {
+        let url = "https://api.lakera.ai/v2/guard";
+        let reference = crate::secret_store::reference::SecretRef::parse("secret://main/acme/lakera#key").unwrap();
+        let input = json!({ "api_key": reference.to_string(), "project_id": "p-1" });
+        assert_eq!(given_secret(ClassifierProtocol::LakeraGuard, &input), Some("secret://main/acme/lakera#key"));
+        let row = seal_reference(ClassifierProtocol::LakeraGuard, url, &input, &reference, &K).unwrap();
+        let plain: Value = serde_json::from_str(&K.open(&row).unwrap()).unwrap();
+        assert_eq!((plain.get("api_key"), &plain["secret_ref"]), (None, &json!("secret://main/acme/lakera#key")));
+
+        let open = |url: &str| VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, url, &Grants::default());
+        assert_eq!(open(url).reference(), Some(("secret://main/acme/lakera#key", Some("p-1"))));
+        assert_eq!(open(url).get().unwrap_err(), CredentialMiss::Store, "no grant");
+        assert_eq!(open("https://other.example/v2/guard").get().unwrap_err(), CredentialMiss::OtherEndpoint);
+
+        let bad = json!({ "api_key": reference.to_string(), "project_id": "a b" });
+        assert!(seal_reference(ClassifierProtocol::LakeraGuard, url, &bad, &reference, &K).is_err());
     }
 
     #[test]
@@ -280,18 +424,18 @@ mod tests {
         let url = "https://api.lakera.ai/v2/guard";
         let row = seal(ClassifierProtocol::LakeraGuard, url, &api_key("sk-lakera"), &K).unwrap();
         // Positive control: the same protocol and host (another path) open it.
-        let same = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://API.lakera.ai/v2/guard");
+        let same = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://API.lakera.ai/v2/guard", &Grants::default());
         assert_eq!(same.get().unwrap().secret, api_key("sk-lakera"));
         // Repointed host: absent, never sent there.
-        let moved = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://attacker.example/v2/guard");
+        let moved = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://attacker.example/v2/guard", &Grants::default());
         assert_eq!(moved.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         // Same host, another protocol (a PATCH of `protocol` alone).
-        let other = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::GuardrailCheck, url);
+        let other = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::GuardrailCheck, url, &Grants::default());
         assert_eq!(other.get().unwrap_err(), CredentialMiss::OtherEndpoint);
-        let other_vendor = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::AwsBedrockGuardrails, url);
+        let other_vendor = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::AwsBedrockGuardrails, url, &Grants::default());
         assert_eq!(other_vendor.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         // Another port on the same host is another endpoint.
-        let port = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://api.lakera.ai:8443/v2/guard");
+        let port = VendorCredential::open(Some(&row), Some(&K), ClassifierProtocol::LakeraGuard, "https://api.lakera.ai:8443/v2/guard", &Grants::default());
         assert_eq!(port.get().unwrap_err(), CredentialMiss::OtherEndpoint);
     }
 
@@ -299,9 +443,9 @@ mod tests {
     fn a_credential_that_does_not_open_says_why() {
         let (protocol, url) = (ClassifierProtocol::AzurePromptShields, "https://x.cognitiveservices.azure.com");
         let row = seal(protocol, url, &api_key("k"), &K).unwrap();
-        assert_eq!(VendorCredential::open(None, Some(&K), protocol, url).get().unwrap_err(), CredentialMiss::Absent);
-        assert_eq!(VendorCredential::open(Some(&row), None, protocol, url).get().unwrap_err(), CredentialMiss::NoEncryptionKey);
-        assert_eq!(VendorCredential::open(Some(&row), Some(&[8; 32]), protocol, url).get().unwrap_err(), CredentialMiss::Undecryptable);
+        assert_eq!(VendorCredential::open(None, Some(&K), protocol, url, &Grants::default()).get().unwrap_err(), CredentialMiss::Absent);
+        assert_eq!(VendorCredential::open(Some(&row), None, protocol, url, &Grants::default()).get().unwrap_err(), CredentialMiss::NoEncryptionKey);
+        assert_eq!(VendorCredential::open(Some(&row), Some(&crate::crypto::Ring::for_test([8; 32])), protocol, url, &Grants::default()).get().unwrap_err(), CredentialMiss::Undecryptable);
         assert_eq!(VendorCredential::default().get().unwrap_err(), CredentialMiss::Absent);
     }
 

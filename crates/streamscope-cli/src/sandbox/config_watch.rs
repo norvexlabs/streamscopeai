@@ -696,6 +696,7 @@ mod tests {
     fn spec() -> LaunchSpec {
         LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),

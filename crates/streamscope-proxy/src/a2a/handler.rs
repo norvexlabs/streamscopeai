@@ -783,14 +783,14 @@ async fn list_tasks(
     headers: &[(&'static str, String)],
 ) -> Listed {
     let invalid_token = Denied::Unreadable("the page token is not valid");
-    let key = streamscope_core::crypto::get_encryption_key().ok_or(Denied::Unknown)?;
+    let key = streamscope_core::crypto::ring().ok_or(Denied::Unknown)?;
     let mut params = match &request.params {
         Value::Null => serde_json::json!({}),
         params => params.clone(),
     };
     let mut page = match named::take_page_token(&mut params).map_err(Denied::from)? {
         None => None,
-        Some(sealed) => Some(named::open_page_token(&sealed, &ownership.owner(), &key).ok_or(invalid_token)?),
+        Some(sealed) => Some(named::open_page_token(&sealed, &ownership.owner(), key).ok_or(invalid_token)?),
     };
     let mut upstream_ms = 0;
     let mut pages = 0;
@@ -840,7 +840,7 @@ async fn list_tasks(
             continue;
         }
         let next = match next {
-            Some(token) => Some(named::seal_page_token(&token, &ownership.owner(), &key).ok_or(Denied::Unlisted)?),
+            Some(token) => Some(named::seal_page_token(&token, &ownership.owner(), key).ok_or(Denied::Unlisted)?),
             None => None,
         };
         let page_size = result.get("pageSize").cloned();

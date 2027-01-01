@@ -2,6 +2,7 @@
   // Authentication → Settings: how people sign in (password or OIDC), the
   // provider, the URLs to register at it, which claims a sign-in reads, the
   // groups that give a console role, and the MCP OAuth consent. One form.
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
   import { adminApi } from '#lib/api-client.js';
@@ -209,6 +210,7 @@
             placeholder={stored?.oidc_client_secret_masked ? `--------  ${m.auth_oidc_secret_keep()}` : m.auth_oidc_secret_enter()}
             bind:value={draft.value.oidc_client_secret}
           />
+          <SecretReferenceNote reference={stored?.oidc_client_secret_reference} typed={draft.value.oidc_client_secret} />
         </FormField>
         <FormField label={m.auth_oidc_scopes()} for="oidc-scopes">
           <TextInput id="oidc-scopes" mono placeholder={DEFAULT_SCOPES} bind:value={draft.value.oidc_scopes} />

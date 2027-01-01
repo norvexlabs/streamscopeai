@@ -554,12 +554,12 @@ fn endpoint_bounds(registry: &Registry) -> std::collections::HashMap<Uuid, super
 }
 
 /// One endpoint a pass will ask, and what it takes to be let in.
-struct PollTarget<'a> {
+struct PollTarget {
     id: Uuid,
     url: String,
-    /// The owning server's stored credential, borrowed from the configuration
-    /// the pass reads — `None` when it has none to present.
-    credential: Option<Result<&'a str, crate::config::credentials::CredentialMiss>>,
+    /// The owning server's stored credential, as the configuration gives it
+    /// when the pass begins — `None` when it has none to present.
+    credential: Option<Result<std::sync::Arc<str>, crate::config::credentials::CredentialMiss>>,
 }
 
 /// What one pass asked, what answered, and why the rest did not.
@@ -629,7 +629,7 @@ impl std::fmt::Display for ReadFailure {
             CredentialState::Presented => f.write_str(" (the server's credential was presented)"),
             CredentialState::None => Ok(()),
             CredentialState::Unresolved(miss) => {
-                write!(f, " (no credential was presented: the server's is {})", miss.as_str())
+                write!(f, " (no credential was presented: the server's is {miss})")
             }
         }
     }
@@ -646,7 +646,7 @@ impl std::fmt::Display for ReadFailure {
 /// one would otherwise be refused on every read, and a refused read is
 /// indistinguishable from an idle engine: the bound they configured silently
 /// stops applying. An engine that wants no credential ignores the header.
-fn read_endpoints(registry: &Registry) -> Vec<PollTarget<'_>> {
+fn read_endpoints(registry: &Registry) -> Vec<PollTarget> {
     let mut seen: std::collections::HashMap<Uuid, PollTarget> = std::collections::HashMap::new();
     for cfg in registry.values() {
         for (server_id, endpoints) in &cfg.endpoints.servers {
@@ -659,7 +659,7 @@ fn read_endpoints(registry: &Registry) -> Vec<PollTarget<'_>> {
                     seen.entry(e.id).or_insert_with(|| PollTarget {
                         id: e.id,
                         url: e.url.clone(),
-                        credential,
+                        credential: credential.clone(),
                     });
                 }
             }
@@ -675,10 +675,10 @@ fn read_endpoints(registry: &Registry) -> Vec<PollTarget<'_>> {
 /// yet is still asked with its own key. Only the default transport ships one:
 /// every other transport mints or signs its credential per request from a
 /// document this path has no business replaying.
-fn server_credential<'a>(
-    cfg: &'a crate::config::TenantConfig,
+fn server_credential(
+    cfg: &crate::config::TenantConfig,
     server_id: &Uuid,
-) -> Option<Result<&'a str, crate::config::credentials::CredentialMiss>> {
+) -> Option<Result<std::sync::Arc<str>, crate::config::credentials::CredentialMiss>> {
     cfg.endpoints
         .read_credentials
         .get(server_id)
@@ -951,7 +951,7 @@ pub async fn poll_once(
     // back to the in-flight count and loses the cross-replica coordination this
     // whole path exists for.
     let readings = futures::future::join_all(targets.iter().map(|t| {
-        read_one(gate, client, t.id, &t.url, t.credential.transpose(), timeout)
+        read_one(gate, client, t.id, &t.url, t.credential.as_ref().map(|c| c.as_deref().map_err(|miss| *miss)).transpose(), timeout)
     }))
     .await;
 

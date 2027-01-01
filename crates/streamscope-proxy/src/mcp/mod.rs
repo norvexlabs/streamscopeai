@@ -32,6 +32,7 @@ pub mod run_code;
 pub mod sampling;
 mod screen;
 mod screen_lists;
+mod send;
 pub mod session;
 pub mod spec_oauth;
 pub mod sse_seq;

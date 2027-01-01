@@ -55,6 +55,8 @@ pub struct AuthConfigResponse {
     /// A fixed `****` when a secret is stored, `None` when none is — a
     /// presence flag, never any part of the value.
     pub oidc_client_secret_masked: Option<String>,
+    /// Where the secret is, when it stays in a secret store (`secret://…`).
+    pub oidc_client_secret_reference: Option<String>,
     pub oidc_scopes: String,
     /// IdP group whose members get console role `Admin` (OIDC mode).
     pub admin_group: Option<String>,
@@ -257,6 +259,7 @@ pub(crate) async fn get_auth_config(
             oidc_issuer_url: None,
             oidc_client_id: None,
             oidc_client_secret_masked: None,
+            oidc_client_secret_reference: None,
             oidc_scopes: "openid email profile".to_string(),
             admin_group: None,
             readonly_group: None,
@@ -302,6 +305,7 @@ pub(crate) async fn get_auth_config(
         oidc_issuer_url: r.oidc_issuer_url,
         oidc_client_id: r.oidc_client_id,
         oidc_client_secret_masked: masked,
+        oidc_client_secret_reference: crate::secret_refs::shown(r.encrypted_oidc_client_secret.as_deref()),
         oidc_scopes: r.oidc_scopes,
         admin_group: r.admin_group,
         readonly_group: r.readonly_group,
@@ -395,12 +399,8 @@ pub(crate) async fn update_auth_config(
         if secret.is_empty() {
             None
         } else {
-            let key = streamscope_core::crypto::get_encryption_key()
-                .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
-            Some(streamscope_core::crypto::encrypt(secret, &key).map_err(|e| {
-                tracing::error!("encrypt oidc secret: {e}");
-                ApiError::internal("failed to encrypt OIDC secret")
-            })?)
+            let grants = crate::secret_refs::grants_for(&mut tx, [secret.as_str()]).await?;
+            Some(crate::secret_refs::sealed_or_reference(secret, &grants)?)
         }
     } else {
         None

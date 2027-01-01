@@ -416,6 +416,9 @@ const UNREAD = new Map<string, (inputs: { reason: string }) => string>([
   ['incomplete_scan', m.guardrail_error_incomplete_scan],
   ['refused', m.guardrail_error_refused],
   // What fits depends on what else was read with it.
+  ['too_much_text', m.guardrail_error_too_much_text],
+  ['out_of_time', m.guardrail_error_round_budget],
+  // What an earlier release said of either.
   ['round_budget', m.guardrail_error_round_budget],
   ['credential', m.guardrail_error_credential],
   ['credential_refused', m.guardrail_error_credential_refused],

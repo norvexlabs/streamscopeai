@@ -269,7 +269,10 @@ impl VendorClassifier {
                 match tokio::time::timeout_at(deadline, google_token(document)).await {
                     Err(_) => return Err(expired()),
                     Ok(Ok(token)) => Some(token),
-                    Ok(Err(NoToken::Declined)) => return Err(GuardrailError::CredentialRefused(401).into()),
+                    Ok(Err(NoToken::Declined)) => {
+                        self.cfg.credential.refused();
+                        return Err(GuardrailError::CredentialRefused(401).into());
+                    }
                     Ok(Err(NoToken::Failed)) => {
                         return Err(GuardrailError::Transport("no Google access token could be obtained".to_string()).into());
                     }
@@ -302,6 +305,9 @@ impl VendorClassifier {
                 }
                 crate::http_body::CappedReadError::Transport(e) => GuardrailError::Transport(super::classifier::sanitize_reqwest(&e)),
             })?;
+            if matches!(status, 401 | 403) {
+                self.cfg.credential.refused();
+            }
             if !(200..300).contains(&status) {
                 return Err(refusal(self.cfg.protocol, status, &bytes));
             }

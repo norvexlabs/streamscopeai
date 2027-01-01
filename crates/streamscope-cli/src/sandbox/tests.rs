@@ -105,6 +105,7 @@ fn autos_lines_name_the_reason_and_the_way_to_the_docker_sandbox() {
 fn spec_env(env: &[(&str, &str)]) -> LaunchSpec {
     LaunchSpec {
         run_keys: None,
+        passes: vec![],
         opencode_servers: None,
         claude: Default::default(),
         forward: Vec::new(),
@@ -317,6 +318,7 @@ fn last<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
 fn a_ca_bundle_answers_every_trust_store_variable_unless_the_user_set_one() {
     let mut spec = LaunchSpec {
         run_keys: None,
+        passes: vec![],
         opencode_servers: None,
         claude: Default::default(),
         forward: Vec::new(),

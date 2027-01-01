@@ -542,6 +542,7 @@ fn passthrough_meta_base(
         // Set from the request phase; an orphaned response half has none.
         withheld_tools: Vec::new(),
         inbound_scan: None,
+        pages_read: Default::default(),
         user_words: None,
         // Set from the request phase too.
         reader: crate::guardrail::Reader::new(ctx.user.tenant(), ctx.user.user()),

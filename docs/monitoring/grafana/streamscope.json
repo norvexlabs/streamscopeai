@@ -6661,6 +6661,9 @@
                       "model_autosync": {
                         "text": "Model sync"
                       },
+                      "reseal": {
+                        "text": "Encryption key change"
+                      },
                       "retention": {
                         "text": "Retention"
                       },

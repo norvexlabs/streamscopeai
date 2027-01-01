@@ -153,11 +153,14 @@ Learn more: [Connect tools](docs/ADMIN_GUIDE.md#5-connect-tools-and-agents) ·
 - **Each organization is separate.** One installation can serve several companies: each has its own users, settings and
   data.
 - **People sign in as they do today**, with your company's sign-in, such as Entra ID, AD FS or Keycloak.
+- **Keys stay where your company keeps them.** The gateway can read them from your secret store, such as OpenBao, HashiCorp Vault or
+  Azure Key Vault.
 - **Applications can join too.** People go on using an application such as LibreChat, and the gateway knows who each
   request is from.
 
 Learn more: [Workspaces](docs/ADMIN_GUIDE.md#3-workspaces--governance--workspaces-page) ·
 [Single sign-on](docs/ADMIN_GUIDE.md#single-sign-on) ·
+[Secret stores](docs/ADMIN_GUIDE.md#keep-keys-in-your-own-secret-store) ·
 [Apps](docs/ADMIN_GUIDE.md#3c-apps-applications-your-people-already-sign-in-to)
 
 ## How it looks

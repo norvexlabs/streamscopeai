@@ -19,11 +19,15 @@ use utoipa_axum::routes;
 
 use crate::AdminState;
 use crate::db::Db;
+use crate::secret_refs;
 use crate::db::tenant::{Scoped, TenantConn, TenantId};
 use streamscope_core::api::sse::ApiVersion;
 use streamscope_core::config::model_map::{ModelKind, Provider, UpstreamFormat};
 use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
+use streamscope_core::config::credentials::CredentialMiss;
 use streamscope_core::credential_header::CredentialHeader;
+use streamscope_core::secret_store::credential::Credential;
+use streamscope_core::secret_store::reference::Stored;
 use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
 use streamscope_core::proxy::adaptive_concurrency::ItlTarget;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
@@ -102,6 +106,8 @@ pub struct ServerResponse {
     pub name: String,
     pub provider: String,
     pub has_credential: bool,
+    /// Where the credential is, when it stays in a secret store (`secret://…`).
+    pub credential_reference: Option<String>,
     /// When the credential stops working, as an administrator stated it.
     pub credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// True when a `byok = true` pass-through downstream is linked to this
@@ -308,6 +314,7 @@ impl From<ServerRow> for ServerResponse {
             name: row.name,
             provider: row.provider,
             has_credential: row.encrypted_key.is_some(),
+            credential_reference: secret_refs::shown(row.encrypted_key.as_deref()),
             credential_expires_at: row.credential_expires_at,
             byok: row.byok,
             upstream_url: row.upstream_url,
@@ -1070,6 +1077,10 @@ pub async fn create_server(
     super::first_access::refuse_no_provider(&req.workspace_ids, auto_sync || byok)?;
     super::first_access::require_workspaces(db.conn(), tenant_id, &req.workspace_ids).await?;
 
+    // BYOK upstreams store no credential — the client forwards its own.
+    let (encrypted_key, credential_nonce) =
+        stored_api_key(db.conn(), if byok { None } else { req.api_key.as_deref() }).await?;
+
     if !req.force {
         // Refresh the trusted-CA cache from the DB so a just-imported custom CA
         // applies to this request's probe + discovery on any replica.
@@ -1101,17 +1112,16 @@ pub async fn create_server(
         // with no model-listing endpoint (the probe target) are also skipped — else
         // a correct base URL would surface a spurious 404.
         if !byok && probe_is_worth_making(&req.provider, resolved_transport) {
-            let asked =
-                probe_upstream_liveness(&upstream_url, &upstream_api_format, req.api_key.as_deref(), chat_endpoint_path.as_deref(), resolved_transport);
-            let (held, answered) = db.released_for(&state.db, asked).await?;
+            let credential = secret_refs::credential_of(db.conn(), encrypted_key.as_deref()).await?;
+            let (held, answered) = db.released_for(&state.db, async {
+                let key = secret_refs::fresh(credential.as_ref()).await?;
+                probe_upstream_liveness(&upstream_url, &upstream_api_format, key.as_deref(), chat_endpoint_path.as_deref(), resolved_transport).await
+            }).await?;
             db = held;
             answered?;
         }
     }
 
-    // BYOK upstreams store no credential — the client forwards its own.
-    let (encrypted_key, credential_nonce) =
-        encrypt_api_key(if byok { None } else { req.api_key.as_deref() })?;
     if req.credential_expires_at.is_some() && encrypted_key.is_none() {
         return Err(expiry_of_no_credential());
     }
@@ -1532,6 +1542,8 @@ async fn apply_server_update(
         }
     }
 
+    let (encrypted_key, credential_nonce) = stored_api_key(db.conn(), if is_byok { None } else { req.api_key.as_deref() }).await?;
+
     if !req.force && !is_byok && probe_is_worth_making(&req.provider, resolved_transport) {
         // Check with the credential this server will ACTUALLY forward with: the
         // new one when the write rotates it, otherwise the stored one. Probing
@@ -1541,24 +1553,24 @@ async fn apply_server_update(
         // exactly the case this check exists to catch, reached from the one
         // form that does not show the key. Matches what adding an endpoint
         // already does.
-        let rotated = req.api_key.as_deref().filter(|k| !k.is_empty());
+        let presented = encrypted_key.as_deref().or(stored_encrypted_key.as_deref());
+        let credential = secret_refs::credential_of(db.conn(), presented).await?;
         // A stored credential that will not decrypt — a database restored under
         // a different `ENCRYPTION_KEY`, say — is nothing this check can
         // present, so it checks keyless rather than refusing the write. The
         // alternative is a 500 with no error code, which the console cannot
         // offer "Save anyway" for: an operator could not change a URL without
         // first rotating a key they had no reason to touch.
-        let carried = match rotated {
-            Some(_) => None,
-            None => decrypt_server_key(stored_encrypted_key.clone()).unwrap_or_else(|_| {
-                tracing::error!(server_id = %id, "stored credential will not decrypt — checking keyless");
-                None
-            }),
-        };
-        let probe_key = rotated.or(carried.as_deref());
-        let asked =
-            probe_upstream_liveness(&upstream_url, &upstream_api_format, probe_key, chat_endpoint_path.as_deref(), resolved_transport);
-        let (held, answered) = db.released_for(pool, asked).await?;
+        let (held, answered) = db.released_for(pool, async {
+            let key = match credential.as_ref().map(Credential::open) {
+                Some(Err(CredentialMiss::NoEncryptionKey | CredentialMiss::Undecryptable)) => {
+                    tracing::error!(server_id = %id, "stored credential will not decrypt — checking keyless");
+                    None
+                }
+                _ => secret_refs::fresh(credential.as_ref()).await?,
+            };
+            probe_upstream_liveness(&upstream_url, &upstream_api_format, key.as_deref(), chat_endpoint_path.as_deref(), resolved_transport).await
+        }).await?;
         db = held;
         answered?;
     }
@@ -1606,10 +1618,7 @@ async fn apply_server_update(
         .bind(mask.transport)
         .fetch_optional(&mut *tx)
         .await
-    } else if let Some(key) = &req.api_key
-        && !key.is_empty()
-    {
-        let (encrypted_key, credential_nonce) = encrypt_api_key(Some(key))?;
+    } else if encrypted_key.is_some() {
         sqlx::query_as::<_, ServerRow>(
             r#"UPDATE upstream_servers SET name = CASE WHEN $11 THEN $2 ELSE name END,
                       provider = CASE WHEN $12 THEN $3 ELSE provider END,
@@ -3497,24 +3506,6 @@ async fn delete_models(conn: &mut Scoped, ids: &[Uuid]) -> Result<super::downstr
     Ok(impact)
 }
 
-/// Decrypt an upstream server's stored API key (None when the server has no
-/// credential). Shared by the manual sync, the sync-now action, and the worker.
-pub(crate) fn decrypt_server_key(encrypted_key: Option<String>) -> Result<Option<String>, ApiError> {
-    match encrypted_key {
-        Some(encrypted) => {
-            let enc_key = streamscope_core::crypto::get_encryption_key()
-                .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
-            Ok(Some(streamscope_core::crypto::decrypt(&encrypted, &enc_key).map_err(
-                |e| {
-                    tracing::error!("decrypt upstream credential: {e}");
-                    ApiError::internal("failed to decrypt credential")
-                },
-            )?))
-        }
-        None => Ok(None),
-    }
-}
-
 #[derive(Serialize, ToSchema)]
 pub struct SyncNowResponse {
     pub added: u32,
@@ -3609,21 +3600,13 @@ pub async fn sync_now(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn encrypt_api_key(api_key: Option<&str>) -> Result<(Option<String>, Option<String>), ApiError> {
-    match api_key {
-        Some(key) if !key.is_empty() => {
-            let enc_key = streamscope_core::crypto::get_encryption_key().ok_or_else(|| {
-                tracing::error!("ENCRYPTION_KEY not set — refusing to store credential in plaintext");
-                ApiError::server_misconfigured("ENCRYPTION_KEY not configured")
-            })?;
-            let encrypted = streamscope_core::crypto::encrypt(key, &enc_key).map_err(|e| {
-                tracing::error!("failed to encrypt credential: {e}");
-                ApiError::internal("failed to encrypt credential")
-            })?;
-            Ok((Some(encrypted), Some("aes-256-gcm".to_string())))
-        }
-        _ => Ok((None, None)),
-    }
+/// What `encrypted_key` and `credential_nonce` keep for a given key.
+async fn stored_api_key(conn: &mut Scoped, api_key: Option<&str>) -> Result<(Option<String>, Option<String>), ApiError> {
+    let Some(key) = api_key.filter(|k| !k.is_empty()) else { return Ok((None, None)) };
+    let grants = secret_refs::grants_for(conn, [key]).await?;
+    let stored = secret_refs::sealed_or_reference(key, &grants)?;
+    let how = secret_refs::shown(Some(&stored)).map_or("aes-256-gcm", |_| "reference");
+    Ok((Some(stored), Some(how.to_string())))
 }
 
 /// Providers that publish no model-listing endpoint at all.
@@ -3863,8 +3846,11 @@ fn resolve_transport(req: TransportRequest<'_>) -> Result<String, ApiError> {
     // Validate a supplied credential document up front. Stored unvalidated, the
     // first failure would surface as an opaque upstream error on a user's request
     // rather than on the page that set it.
+    // One that stays in a secret store is not here to be read: the check of the save
+    // presents what the store gives.
     let supplied = api_key.filter(|k| !k.is_empty());
     if let Some(key) = supplied
+        && matches!(Stored::parse(key), Ok(Stored::Value(_)))
         && let Err(e) = validate_credential_document(transport, key)
     {
         return Err(ApiError::bad_request(format!(
@@ -4288,7 +4274,7 @@ async fn probe_minted_credential(
         return Ok(());
     };
     let endpoint =
-        streamscope_core::proxy::client::UpstreamEndpoint { url: base_url, api_key: key, transport };
+        streamscope_core::proxy::client::UpstreamEndpoint { url: base_url, api_key: key, secret: None, transport };
     endpoint.stored_credential_header_classified().await.map(|_| ()).map_err(|e| mint_failed(transport, &e))
 }
 
@@ -4350,6 +4336,7 @@ pub(super) async fn probe_upstream_liveness(
         let endpoint = streamscope_core::proxy::client::UpstreamEndpoint {
             url: base_url,
             api_key: k,
+            secret: None,
             transport,
         };
         req = match endpoint.stored_credential_header_classified().await {
@@ -4464,11 +4451,12 @@ pub(crate) fn summarize_probe_body(body: &str) -> String {
 /// which still carries the diagnosis — "provider returned 401: invalid api key".
 fn upstream_status_error(status: u16, body: &str) -> ApiError {
     let snippet = summarize_probe_body(body);
-    if snippet.is_empty() {
+    let error = if snippet.is_empty() {
         ApiError::bad_gateway(format!("provider returned {status}"))
     } else {
         ApiError::bad_gateway(format!("provider returned {status}: {snippet}"))
-    }
+    };
+    if matches!(status, 401 | 403) { error.code(super::ApiErrorCode::UpstreamCredentialRejected) } else { error }
 }
 
 /// Whether a flattened error chain points at an untrusted-certificate failure
@@ -4606,9 +4594,10 @@ async fn fetch_models_json(
         let endpoint = streamscope_core::proxy::client::UpstreamEndpoint {
             url: base_url,
             api_key: k,
+            secret: None,
             transport,
         };
-        req = match endpoint.stored_credential_header().await {
+        req = match endpoint.stored_credential_header_classified().await {
             Ok(Some((name, value))) => req.credential_header(name, &value),
             // Anthropic reaches this arm only on a transport that owns its URL
             // (Bedrock/Vertex), which serves a different list under a different
@@ -4616,11 +4605,12 @@ async fn fetch_models_json(
             // direct API, headers and pagination included.
             Ok(None) => req.bearer_credential(k),
             Err(e) => {
-                return Err(ApiError::bad_gateway(format!(
+                let error = ApiError::bad_gateway(format!(
                     "{} gave no token for this server's credential: {}",
                     transport_label(transport),
-                    credential_hint(&e)
-                )));
+                    credential_hint(e.error())
+                ));
+                return Err(if e.is_declined() { error.code(super::ApiErrorCode::UpstreamCredentialRejected) } else { error });
             }
         };
     }
@@ -6134,6 +6124,32 @@ mod transport_rule_tests {
         // nothing is ever checked against it.
         assert!(!probe_is_worth_making("chatgpt", UpstreamTransport::ChatgptCodex));
         assert!(!probe_is_worth_making("openai", UpstreamTransport::ChatgptCodex));
+    }
+
+    /// Its document is in the store, so only the store's answer can be checked. A text
+    /// that is neither is still refused.
+    #[test]
+    fn a_document_can_stay_in_a_secret_store() {
+        let vertex = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+        for (transport, provider, format, url) in [
+            ("google_vertex", "google_vertex", "chat_completions", vertex),
+            ("azure_openai_entra", "azure_openai", "responses", "https://r.openai.azure.com"),
+        ] {
+            let write = |key| {
+                resolve_transport(TransportRequest {
+                    requested: Some(transport),
+                    provider,
+                    upstream_api_format: format,
+                    chat_endpoint_path: None,
+                    upstream_url: Some(url),
+                    api_key: Some(key),
+                    byok: false,
+                    existing: None,
+                })
+            };
+            assert_eq!(write("secret://main/acme/cloud#document").unwrap(), transport);
+            assert!(write("sk-plain").is_err(), "{transport}");
+        }
     }
 
     const CHATGPT_URL: &str = "https://chatgpt.com/backend-api/codex";

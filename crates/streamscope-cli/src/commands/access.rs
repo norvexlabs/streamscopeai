@@ -8,8 +8,8 @@ use streamscope_client_templates::trust::TrustMode;
 use crate::api::{AccessItem, AccessItems, LimitLayer, PortalAccess, TrustedItems};
 use crate::sandbox::trust::plain;
 
-pub async fn run(host: Option<String>) -> Result<()> {
-    let target = super::run::workspace_target(host.as_deref()).await?;
+pub async fn run(at: super::run::At) -> Result<()> {
+    let target = super::run::workspace_target(&at).await?;
     let api = target.open().await?;
     let access = api.access(target.workspace_id).await?;
     print!("{}", text(&access));

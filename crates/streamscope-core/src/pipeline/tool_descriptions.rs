@@ -32,7 +32,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::inbound_scan::{InboundScan, Observing, Outcome};
+use super::inbound_scan::{beside_request, InboundScan, Observing, Outcome};
 use super::request::all_read;
 use crate::api::ApiRequest;
 use crate::api::domain::Tool;
@@ -44,7 +44,6 @@ use crate::guardrail::reported::{self, Described, Told};
 use crate::guardrail::tool_text::{of_tool, withhold_tool, ToolKind, ToolText};
 use crate::guardrail::{by_mode, DetectorCheck, Reader, Withheld, MOST_RESULTS};
 use crate::proxy::content::GuardrailStepDiff;
-use crate::proxy::request_memory::RequestMemory;
 
 /// What a step about a tool's description has as its `tool_use_id`, before the
 /// place of the definition in the request: two tools may share a name, which is
@@ -167,13 +166,19 @@ async fn screen_part(
     // The definitions' texts, those the scan makes of them, and the call that
     // carries them.
     let bytes = 3 * tools.iter().map(|t| (t.text.main.len() + t.text.extra.len()) as u64).sum::<u64>();
-    let reader = reader.clone();
+    let (reader, room) = match observing {
+        Observing::Beside { over_limit } if !enforces => {
+            let (reader, room) = beside_request(reader, bytes, over_limit);
+            (reader, Some(room))
+        }
+        _ => (reader.clone(), None),
+    };
     let mut reading = Box::pin(async move { reported::scan(&checks, &tools, &reader, conversation, asked_at).await });
     let at_once = std::future::poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
     let asked = at_once.is_pending();
-    let found = match (at_once, observing) {
+    let found = match (at_once, room) {
         (Poll::Ready(found), _) => found,
-        (Poll::Pending, Observing::Beside { over_limit }) if !enforces => {
+        (Poll::Pending, Some(room)) => {
             let rest = async move {
                 let found = reading.await;
                 Outcome {
@@ -185,7 +190,7 @@ async fn screen_part(
                 }
             };
             let started = Instant::now();
-            let beside = InboundScan::start(&RequestMemory::beside(over_limit), bytes, Vec::new(), rest).await.or_unread(unread);
+            let beside = InboundScan::start(room, Vec::new(), rest).await.or_unread(unread);
             return ToolsRead { beside: Some(beside), waited: started.elapsed(), ..Default::default() };
         }
         (Poll::Pending, _) => reading.await,

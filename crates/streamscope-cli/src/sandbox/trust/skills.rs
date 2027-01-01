@@ -95,14 +95,14 @@ struct Root {
     skills_dir: bool,
     /// Folders named `commands` in it hold skills.
     commands: bool,
-    not_loaded: &'static [&'static str],
+    not_loaded: Vec<&'static str>,
     managed: bool,
 }
 
 impl Root {
     fn skills(path: PathBuf) -> Self {
         let commands = path.file_name().is_some_and(|n| n == "commands");
-        Root { path, state: true, skills_dir: true, commands, not_loaded: &[], managed: false }
+        Root { path, state: true, skills_dir: true, commands, not_loaded: Vec::new(), managed: false }
     }
 }
 
@@ -189,9 +189,11 @@ fn roots(run: &Run, configs: &[super::local_mcp::Config]) -> Vec<Root> {
     let mut roots = Vec::new();
     let homes = &run.roots.homes;
     for client in &run.clients {
+        let left = client.loads.not_loaded.iter().copied().chain(super::local_mcp::switched_off(run, client, configs));
+        let left: Vec<&'static str> = left.collect();
         for dir in client.state_dirs.iter().chain(client.loads.more_state) {
             for (_, path) in homes.iter().flat_map(|home| home_places(client, dir, Some(home), run.var)) {
-                let (commands, not_loaded) = (client.loads.commands, client.loads.not_loaded);
+                let (commands, not_loaded) = (client.loads.commands, left.clone());
                 roots.push(Root { path, state: true, skills_dir: false, commands, not_loaded, managed: false });
             }
         }
@@ -219,7 +221,7 @@ fn roots(run: &Run, configs: &[super::local_mcp::Config]) -> Vec<Root> {
     }
     let commands = run.clients.iter().any(|c| c.loads.commands);
     for path in [&run.roots.project, &run.roots.cwd] {
-        roots.push(Root { path: path.clone(), state: false, skills_dir: false, commands, not_loaded: &[], managed: false });
+        roots.push(Root { path: path.clone(), state: false, skills_dir: false, commands, not_loaded: Vec::new(), managed: false });
     }
     roots
 }

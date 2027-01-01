@@ -21,6 +21,7 @@ use axum::http::Method;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use streamscope_core::secret_store::reference::SecretRef;
 use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -882,6 +883,11 @@ fn redact(v: &mut Value, address: bool) {
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
                 if is_redact_key(k) {
+                    // A reference says where a secret is and holds none: who changed
+                    // which one is what an auditor looks for.
+                    if val.as_str().is_some_and(|text| SecretRef::parse(text).is_ok()) {
+                        continue;
+                    }
                     *val = Value::String("[REDACTED]".into());
                 } else {
                     redact(val, address || is_address_key(k));

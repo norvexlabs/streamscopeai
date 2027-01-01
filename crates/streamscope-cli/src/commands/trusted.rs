@@ -10,7 +10,7 @@ use clap::Subcommand;
 use streamscope_client_templates::skill;
 
 use crate::commands::project_network::project_key;
-use crate::commands::run::{gateway_origins, WorkspaceTarget};
+use crate::commands::run::{gateway_origins, At, WorkspaceTarget};
 use crate::commands::session::{confirm_no, pick, Choice};
 use crate::sandbox::trust::{self, plain, store, FoundServer, FoundSkill, Item, Rules, Starts, Trust, Verdict, Why};
 
@@ -18,21 +18,21 @@ use crate::sandbox::trust::{self, plain, store, FoundServer, FoundSkill, Item, R
 pub enum SkillsCommand {
     /// The skills your clients can load here, and how each stands.
     List {
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Add a skill your workspace approves: written now, kept up to date by
     /// `ssai sync`.
     Add {
         name: String,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Remove a skill you added.
     Remove {
         name: String,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Trust a skill yourself, at the content it has now.
     Trust {
@@ -40,8 +40,8 @@ pub enum SkillsCommand {
         /// Do not ask.
         #[arg(long, short)]
         yes: bool,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
 }
 
@@ -50,8 +50,8 @@ pub enum McpCommand {
     /// The local MCP servers your clients are set up with here, and how each
     /// stands.
     List {
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
     /// Trust a server yourself, as it starts now.
     Trust {
@@ -59,8 +59,8 @@ pub enum McpCommand {
         /// Do not ask.
         #[arg(long, short)]
         yes: bool,
-        #[arg(long)]
-        host: Option<String>,
+        #[command(flatten)]
+        at: At,
     },
 }
 
@@ -127,9 +127,9 @@ fn agreed(question: &str, yes: bool) -> Result<()> {
 }
 
 pub async fn skills(command: Option<SkillsCommand>) -> Result<()> {
-    match command.unwrap_or(SkillsCommand::List { host: None }) {
-        SkillsCommand::List { host } => {
-            let here = here(&crate::commands::run::workspace_target(host.as_deref()).await?)?;
+    match command.unwrap_or(SkillsCommand::List { at: At::default() }) {
+        SkillsCommand::List { at } => {
+            let here = here(&crate::commands::run::workspace_target(&at).await?)?;
             let approved = here.approved.skills.unwrap_or_default().approved;
             let absent: Vec<_> = approved
                 .iter()
@@ -144,10 +144,10 @@ pub async fn skills(command: Option<SkillsCommand>) -> Result<()> {
                 println!("`ssai skills add <name>` adds one.");
             }
         }
-        SkillsCommand::Add { name, host } => choose(&name, host.as_deref(), true).await?,
-        SkillsCommand::Remove { name, host } => choose(&name, host.as_deref(), false).await?,
-        SkillsCommand::Trust { name, yes, host } => {
-            let here = here(&crate::commands::run::workspace_target(host.as_deref()).await?)?;
+        SkillsCommand::Add { name, at } => choose(&name, &at, true).await?,
+        SkillsCommand::Remove { name, at } => choose(&name, &at, false).await?,
+        SkillsCommand::Trust { name, yes, at } => {
+            let here = here(&crate::commands::run::workspace_target(&at).await?)?;
             let (skill, item) = named(&here.skills, &name, "skill", "ssai skills")?;
             may_be_trusted(item)?;
             let hash = skill.hash.as_ref().map_err(|why| anyhow::anyhow!("{} cannot be trusted: {}", plain(&name), plain(why)))?;
@@ -164,16 +164,16 @@ pub async fn skills(command: Option<SkillsCommand>) -> Result<()> {
     Ok(())
 }
 
-async fn choose(name: &str, host: Option<&str>, have: bool) -> Result<()> {
-    let target = crate::commands::run::workspace_target(host).await?;
+async fn choose(name: &str, at: &At, have: bool) -> Result<()> {
+    let target = crate::commands::run::workspace_target(at).await?;
     let setup = super::installed_skills::SetUp { gateway: &target.host_key, workspace: target.workspace_id, manifests: vec![target.manifest.clone()] };
     super::installed_skills::choose(&target.open().await?, &setup, name, have).await
 }
 
 pub async fn mcp(command: Option<McpCommand>) -> Result<()> {
-    match command.unwrap_or(McpCommand::List { host: None }) {
-        McpCommand::List { host } => {
-            let here = here(&crate::commands::run::workspace_target(host.as_deref()).await?)?;
+    match command.unwrap_or(McpCommand::List { at: At::default() }) {
+        McpCommand::List { at } => {
+            let here = here(&crate::commands::run::workspace_target(&at).await?)?;
             let approved = here.approved.local_mcp.unwrap_or_default().approved;
             let missing: Vec<&str> = approved
                 .iter()
@@ -182,8 +182,8 @@ pub async fn mcp(command: Option<McpCommand>) -> Result<()> {
                 .collect();
             print!("{}", list_text(here.servers.iter().map(|(_, i)| i), &missing, "local MCP server", "ssai mcp trust", "ssai request mcp"));
         }
-        McpCommand::Trust { name, yes, host } => {
-            let here = here(&crate::commands::run::workspace_target(host.as_deref()).await?)?;
+        McpCommand::Trust { name, yes, at } => {
+            let here = here(&crate::commands::run::workspace_target(&at).await?)?;
             let (server, item) = named(&here.servers, &name, "MCP server", "ssai mcp")?;
             may_be_trusted(item)?;
             let print = server.starts.fingerprint(server.project).with_context(|| format!("{} cannot be trusted: {}", plain(&name), item.reason()))?;

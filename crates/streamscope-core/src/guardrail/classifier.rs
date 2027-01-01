@@ -216,12 +216,17 @@ pub enum GuardrailError {
     /// The detector's URL could not be turned into a request URL.
     #[error("invalid classifier url: {0}")]
     InvalidUrl(String),
-    /// The round's budget was spent before this input was read whole: its
-    /// windows ([`MAX_ROUND_WINDOWS`]), or the time, by a classifier that
-    /// answered so. What fits depends on what else it reads, so it is read again on
-    /// the next request. Never a round's `failure`; only an input's cause.
-    #[error("the round's budget was spent before this input was read whole")]
-    RoundBudget,
+    /// The round had more text than one round reads ([`MAX_ROUND_WINDOWS`]), and
+    /// this input was not read whole. What fits depends on what else it reads, so it
+    /// is read again on the next request. Never a round's `failure`; only an input's
+    /// cause.
+    #[error("there was more text than one check reads")]
+    TooMuchText,
+    /// The detector answers, and its time ended before this input was read whole.
+    /// Read again and never a round's `failure`, as [`Self::TooMuchText`]: one that
+    /// answers is not away.
+    #[error("the time ended before this input was read whole")]
+    OutOfTime,
     /// The classifier answered, but could not read a part of this input: over
     /// its token limit, or an error on it. Never a round's `failure`.
     #[error("the classifier could not read a part of this input")]
@@ -259,7 +264,7 @@ impl GuardrailError {
     /// A cause that is no failure of the classifier — the round's budget, or
     /// a window it answered by refusing — so never a round's `failure`.
     pub fn is_soft(&self) -> bool {
-        matches!(self, Self::RoundBudget | Self::Refused)
+        matches!(self, Self::TooMuchText | Self::OutOfTime | Self::Refused)
     }
 
     pub fn reason_token(&self) -> &'static str {
@@ -268,7 +273,8 @@ impl GuardrailError {
             Self::Transport(_) => "transport",
             Self::Parse(_) => "parse",
             Self::InvalidUrl(_) => "invalid_url",
-            Self::RoundBudget => "round_budget",
+            Self::TooMuchText => "too_much_text",
+            Self::OutOfTime => "out_of_time",
             Self::Refused => "refused",
             Self::Credential(_) => "credential",
             Self::CredentialRefused(_) => "credential_refused",
@@ -630,6 +636,8 @@ pub(super) enum Who {
 pub(super) struct ByModel {
     pub alias: Option<String>,
     pub judge: Option<std::sync::Arc<dyn super::question::Judge>>,
+    /// How long this scan has in all, and when that ends.
+    pub within: Duration,
     pub deadline: tokio::time::Instant,
 }
 
@@ -651,7 +659,7 @@ impl Who {
     pub(super) fn late(&self) -> GuardrailError {
         match self {
             Self::Classifier(cfg) => GuardrailError::Timeout(cfg.timeout_ms),
-            Self::Model(_) => super::question::late(),
+            Self::Model(by) => super::question::late(by.within),
         }
     }
 }
@@ -726,7 +734,7 @@ async fn read<'a>(who: &Who, items: &[Item<'a>], surface: GuardrailSurface, read
 async fn ask(who: &Who, items: &[Item<'_>], surface: GuardrailSurface) -> Result<Round, GuardrailError> {
     let cfg = match who {
         Who::Classifier(cfg) => cfg.clone(),
-        Who::Model(by) => return Ok(super::decision::check(by.judge.as_deref(), by.alias.as_deref(), items, by.deadline).await),
+        Who::Model(by) => return Ok(super::decision::check(by.judge.as_deref(), by.alias.as_deref(), items, by.within, by.deadline).await),
     };
     let clients =
         crate::extension_http::classifier_clients().map_err(GuardrailError::Transport)?;
@@ -748,7 +756,7 @@ async fn ask(who: &Who, items: &[Item<'_>], surface: GuardrailSurface) -> Result
             classify_texts(&classifier, &texts, max_windows, round_windows).await
         }
         // Every other protocol is a hosted detector's: `is_vendor` and `vendor.rs` name each one.
-        _ => classify_texts(&vendor_detector(client, cfg)?, &texts, max_windows, round_windows).await,
+        _ => classify_texts(&vendor_detector(client, cfg).await?, &texts, max_windows, round_windows).await,
     };
     // A refusal by the guard inside the resolver reaches the client as a
     // generic connect error; name it.
@@ -763,8 +771,10 @@ async fn ask(who: &Who, items: &[Item<'_>], surface: GuardrailSurface) -> Result
 /// The hosted classifier `cfg` names, over `client`: its URL checked for the
 /// vendor's API and its credential opened for that endpoint — nothing is sent
 /// without both.
-fn vendor_detector(client: reqwest::Client, cfg: ClassifierConfig) -> Result<super::vendor::VendorClassifier, GuardrailError> {
+async fn vendor_detector(client: reqwest::Client, cfg: ClassifierConfig) -> Result<super::vendor::VendorClassifier, GuardrailError> {
     super::vendor::check_url(cfg.protocol, &cfg.url).map_err(|e| GuardrailError::InvalidUrl(e.to_string()))?;
+    // One named a moment ago may not be read yet. Late, it is a text not read.
+    let _ = tokio::time::timeout_at(cfg.deadline, cfg.credential.ready()).await;
     let opened = cfg.credential.get().map_err(GuardrailError::Credential)?.clone();
     Ok(super::vendor::VendorClassifier::new(client, cfg, opened))
 }
@@ -857,12 +867,13 @@ fn unread_long_text(cause: Option<GuardrailError>) -> String {
 /// [`probe_classifier`] for a hosted classifier: the vendor's own policy
 /// decides, so a threshold says nothing.
 async fn probe_vendor(cfg: ClassifierConfig, probe: &mut ClassifierProbe) {
-    let detector = crate::extension_http::classifier_clients()
-        .map_err(GuardrailError::Transport)
-        .and_then(|c| {
-            c.for_endpoint(&cfg.url).map_err(|e| GuardrailError::Transport(format!("endpoint refused by the SSRF guard: {e}")))
-        })
-        .and_then(|client| vendor_detector(client, cfg));
+    let client = crate::extension_http::classifier_clients().map_err(GuardrailError::Transport).and_then(|c| {
+        c.for_endpoint(&cfg.url).map_err(|e| GuardrailError::Transport(format!("endpoint refused by the SSRF guard: {e}")))
+    });
+    let detector = match client {
+        Ok(client) => vendor_detector(client, cfg).await,
+        Err(e) => Err(e),
+    };
     let detector = match detector {
         Ok(detector) => detector,
         Err(e) => {
@@ -961,7 +972,7 @@ pub async fn classify_texts(
             {
                 w.truncate(*grant);
                 *truncated = true;
-                note(cut, GuardrailError::RoundBudget);
+                note(cut, GuardrailError::TooMuchText);
             }
         }
     }

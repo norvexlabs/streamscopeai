@@ -403,6 +403,9 @@ def figures_gateway(t):
     unread = t.gained("streamscope_proxy_config_refused_bodies_total")
     t.trigger("StreamscopeConfigRefused", "configuration could not be read", f"{total(unread, '15m')}>0")
 
+    unanswered = t.gauge("streamscope_proxy_stored_secrets", ("state", "=~", "last_value|unavailable"))
+    t.trigger("StreamscopeSecretStoreFailing", "a secret store does not answer", f"min(//{unanswered},10m)>0")
+
     # Tools and guardrail
     mcp, method = "mcp_server_operation_duration_seconds", "mcp_method_name"
     f.by_label("mcp_time", t.cat.values(mcp, method), lambda v: t.percentile(mcp, 95, by=method),

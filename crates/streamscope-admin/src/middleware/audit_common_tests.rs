@@ -465,6 +465,21 @@ fn rclone_config_is_redacted_from_the_audit_row() {
 }
 
 #[test]
+fn a_reference_to_a_secret_is_recorded_and_a_secret_is_not() {
+    let mut body = json!({
+        "api_key": "secret://main/acme/openai#key",
+        "credential": "sk-live secret://main/acme/openai#key",
+        "client_secret": "secret://",
+        "secret_inputs": { "token": "secret://main/acme/jira" },
+    });
+    redact_in_place(&mut body);
+    assert_eq!(body["api_key"], "secret://main/acme/openai#key");
+    for key in ["credential", "client_secret", "secret_inputs"] {
+        assert_eq!(body[key], "[REDACTED]", "{key}");
+    }
+}
+
+#[test]
 fn redact_nested() {
     let mut v = json!({"upstream": {"name": "anthropic", "api_key": "sk-..."}});
     redact_in_place(&mut v);

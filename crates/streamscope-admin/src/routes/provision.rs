@@ -281,6 +281,7 @@ pub async fn bundle(
         });
     }
 
+    let workspace_name = super::client_access_profiles::workspace_name(&mut tx, member).await?;
     tx.commit().await.map_err(|e| {
         tracing::error!("provision bundle commit: {e}");
         ApiError::internal("internal error")
@@ -303,7 +304,7 @@ pub async fn bundle(
         minted_keys: ctx.minted_keys,
         minted_secrets: ctx.minted_secrets,
         clients,
-        client_access: access.into_wire(trust, requests),
+        client_access: access.into_wire(workspace_name, trust, requests),
     }))
 }
 
@@ -366,5 +367,6 @@ pub async fn client_access(
     let access = super::client_access_profiles::effective_client_access(db.conn(), member).await?;
     let trust = super::skills_mcp_profiles::effective_trust(db.conn(), member).await?;
     let requests = super::access_requests::own_requests(db.conn(), UserId::new(user.user_id), WorkspaceId::new(member.workspace_id())).await?;
-    Ok(Json(access.into_wire(trust, requests)))
+    let name = super::client_access_profiles::workspace_name(db.conn(), member).await?;
+    Ok(Json(access.into_wire(name, trust, requests)))
 }

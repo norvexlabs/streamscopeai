@@ -74,7 +74,8 @@ type Key = [u8; 32];
 
 #[derive(Clone)]
 enum Reading {
-    Underway,
+    /// By a reading only a row waits for ([`Reader::unhurried`]), or not.
+    Underway { unhurried: bool },
     Whole(Verdict, Option<Decision>),
     /// Not read, or not to its end.
     Unread,
@@ -254,12 +255,17 @@ fn key(reads: &Sha256, item: &Item<'_>) -> Key {
 }
 
 /// Whether `text` is a tool's result this user's call was flagged for by the
-/// same `kind` of check, sent back. One still being read is waited for until `deadline`.
+/// same `kind` of check, sent back. One still being read is waited for until `deadline`,
+/// by a reading that only a row waits for: what a check withholds is read before its
+/// client has it, so a request would wait here for what only records.
 async fn is_reported(reader: &Reader, text: &str, kind: CheckKind, deadline: tokio::time::Instant) -> bool {
     let Some(of_user) = TOOL_TEXTS.get(&reader.person()) else { return false };
     let held: Vec<Arc<ToolText>> = lock(&of_user).iter().filter(|t| t.is_in(text)).cloned().collect();
     if held.iter().any(|t| is_flagged(&t.flagged.borrow(), kind)) {
         return true;
+    }
+    if reader.is_waited_for() {
+        return false;
     }
     for t in held {
         let mut reading = t.flagged.subscribe();
@@ -281,8 +287,25 @@ struct Own(Vec<(Key, Slot)>);
 impl Own {
     fn settle(&mut self, at: usize, reading: Reading) {
         let (key, slot) = &self.0[at];
-        if matches!(reading, Reading::Unread) {
-            READINGS.invalidate(key);
+        // A hurried scan may have put its own reading in this one's place.
+        let kept = READINGS.get(key);
+        let is_kept = kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, slot));
+        match (&reading, kept) {
+            // The other one answered here meanwhile, and its answer stays.
+            (Reading::Unread, _) if matches!(*slot.borrow(), Reading::Whole(..)) => return,
+            (Reading::Unread, _) if is_kept => READINGS.invalidate(key),
+            (Reading::Whole(..), None) => READINGS.insert(*key, slot.clone()),
+            // Who waits for the hurried one has this answer, should that one have none.
+            (Reading::Whole(..), Some(other)) if !is_kept => {
+                other.send_if_modified(|held| {
+                    let open = matches!(held, Reading::Underway { .. });
+                    if open {
+                        *held = reading.clone();
+                    }
+                    open
+                });
+            }
+            _ => {}
         }
         slot.send_replace(reading);
     }
@@ -291,7 +314,7 @@ impl Own {
 impl Drop for Own {
     fn drop(&mut self) {
         for at in 0..self.0.len() {
-            if matches!(*self.0[at].1.borrow(), Reading::Underway) {
+            if matches!(*self.0[at].1.borrow(), Reading::Underway { .. }) {
                 self.settle(at, Reading::Unread);
             }
         }
@@ -307,7 +330,8 @@ enum From {
 
 /// Scan `items` through `read`, sending it only those not read before: each
 /// text once for each question, in order. What another scan is reading is waited for until this
-/// scan's deadline, and read here when that one could not.
+/// scan's deadline, and read here when that one could not, or may take longer than
+/// this scan has.
 pub(super) async fn read_once<'a, F>(
     who: &Who,
     items: &[Item<'a>],
@@ -329,9 +353,17 @@ where
             from.push(From::Sent(*at));
             continue;
         }
-        let entry = READINGS.entry(key).or_insert_with(|| Arc::new(watch::Sender::new(Reading::Underway)));
-        let fresh = entry.is_fresh();
-        let slot = entry.into_value();
+        let mine = || Arc::new(watch::Sender::new(Reading::Underway { unhurried: reader.is_unhurried() }));
+        let entry = READINGS.entry(key).or_insert_with(mine);
+        let mut fresh = entry.is_fresh();
+        let mut slot = entry.into_value();
+        // INVARIANT: what a request waits for never waits for a reading that only
+        // a row waits for.
+        if !fresh && !reader.is_unhurried() && matches!(*slot.borrow(), Reading::Underway { unhurried: true }) {
+            slot = mine();
+            READINGS.insert(key, slot.clone());
+            fresh = true;
+        }
         if fresh {
             placed.insert(key, sent.len());
             from.push(From::Sent(sent.len()));
@@ -367,14 +399,14 @@ where
     for (i, from) in from.iter().enumerate() {
         let From::Other(slot) = from else { continue };
         let mut waited = slot.subscribe();
-        let reading = tokio::time::timeout_at(who.deadline(), waited.wait_for(|r| !matches!(r, Reading::Underway))).await;
+        let reading = tokio::time::timeout_at(who.deadline(), waited.wait_for(|r| !matches!(r, Reading::Underway { .. }))).await;
         match reading {
             Ok(Ok(reading)) => match &*reading {
                 Reading::Whole(verdict, decision) => {
                     let result = ScanResult { verdict: verdict.clone(), fully_scanned: true, repeat: false, decision: decision.clone() };
                     others.insert(i, (result, None));
                 }
-                Reading::Underway | Reading::Unread => left.push(i),
+                Reading::Underway { .. } | Reading::Unread => left.push(i),
             },
             Ok(Err(_)) => left.push(i),
             Err(_) => {
@@ -440,14 +472,14 @@ impl HeldReading {
 
     /// A text that one detector of several reads.
     pub(crate) fn with(tenant: TenantId, cfg: &ClassifierConfig, text: &str) -> Self {
-        let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
+        let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway { unhurried: false }));
         READINGS.insert(key(&detector(tenant, cfg), &Item { text, kind: CheckKind::Classifier(cfg.detector), question: None }), slot.clone());
         Self(slot, GuardrailCategory::PromptInjection)
     }
 
     /// What the question of `check` is asked about a text, for `reader`.
     pub(crate) fn of_check(reader: &Reader, check: &super::DetectorCheck, text: &str) -> Self {
-        let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
+        let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway { unhurried: false }));
         let reads = reads(reader.tenant, &check.who(reader, tokio::time::Instant::now()));
         READINGS.insert(key(&reads, &Item { text, kind: check.kind(), question: Some(check.question().expect("a question's check")) }), slot.clone());
         Self(slot, GuardrailCategory::Policy)
@@ -515,7 +547,7 @@ mod tests {
                     decision: None,
                 })
                 .collect();
-            let cut_short = texts.iter().map(|t| t.contains("late").then_some(GuardrailError::RoundBudget)).collect();
+            let cut_short = texts.iter().map(|t| t.contains("late").then_some(GuardrailError::OutOfTime)).collect();
             Ok(Round { results, failure: None, cut_short })
         }
 
@@ -556,7 +588,7 @@ mod tests {
     /// The model `alias`, asked by `judge`.
     fn by(judge: &Arc<Scripted>, alias: &str) -> Who {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        Who::Model(ByModel { alias: Some(alias.into()), judge: Some(judge.clone()), deadline })
+        Who::Model(ByModel { alias: Some(alias.into()), judge: Some(judge.clone()), within: Duration::from_secs(5), deadline })
     }
 
     use GuardrailSurface::{Inbound, McpResult};
@@ -595,7 +627,7 @@ mod tests {
             let items = about("fine", &[&one]);
             let ask = |items: Vec<_>| {
                 let judge = judge.clone();
-                async move { Ok(crate::guardrail::decision::check(Some(&*judge), Some("decider"), &items, tokio::time::Instant::now() + Duration::from_secs(5)).await) }
+                async move { Ok(crate::guardrail::decision::check(Some(&*judge), Some("decider"), &items, Duration::from_secs(5), tokio::time::Instant::now() + Duration::from_secs(5)).await) }
             };
             read_once(&who, &items, Inbound, me, ask).await.unwrap().results.remove(0)
         };
@@ -685,13 +717,18 @@ mod tests {
         let whole = [result];
         let (_, model) = tokio::join!(slow.scan(&cfg, &whole, McpResult, me), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            quick.scan(&cfg, &[&wrapped], Inbound, me).await
+            // A request does not wait for what only a row waits for; the row does.
+            let start = tokio::time::Instant::now();
+            let request = quick.scan(&cfg, &[&wrapped], Inbound, me).await;
+            assert!(request.results[0].verdict.flagged && !request.results[0].repeat);
+            assert!(start.elapsed() < Duration::from_millis(80));
+            quick.scan(&cfg, &[&wrapped], Inbound, &me.beside()).await
         });
         assert!(model.results[0].repeat, "read first, and still the call's finding");
         // One given up is no finding, and keeps no one.
         let other = "another attack in a result of some length";
         drop(ToolReading::announce(me, other, [crate::guardrail::settings::fixture::INJECTION]));
-        assert!(!quick.scan(&cfg, &[other], Inbound, me).await.results[0].repeat);
+        assert!(!quick.scan(&cfg, &[other], Inbound, &me.unhurried()).await.results[0].repeat);
     }
 
     #[tokio::test]
@@ -700,7 +737,7 @@ mod tests {
         let d = Classifier { slow: Some(Duration::from_millis(80)), ..Default::default() };
         let (tool, model) = tokio::join!(d.scan(&cfg, &["an attack"], McpResult, me), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            d.scan(&cfg, &["an attack"], Inbound, me).await
+            d.scan(&cfg, &["an attack"], Inbound, &me.unhurried()).await
         });
         assert_eq!(d.seen(), 1);
         assert!(tool.results[0].verdict.flagged && model.results[0].verdict.flagged);
@@ -805,6 +842,48 @@ mod tests {
         assert!(gone.is_err());
         assert_eq!(quick.seen(), 1);
         assert!(out.results[0].verdict.flagged && !out.results[0].repeat, "nobody reported it");
+    }
+
+    /// An observing check has many seconds: the enforcing one beside it does not
+    /// lose its own short time waiting for it.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_what_only_a_row_waits_for() {
+        let (cfg, me) = (cfg("unhurried"), &someone());
+        let slow = Classifier { slow: Some(Duration::from_millis(150)), ..Default::default() };
+        let quick = Classifier::default();
+        let unhurried = me.unhurried();
+        let start = tokio::time::Instant::now();
+        let (row, ()) = tokio::join!(slow.scan(&cfg, &["an attack"], GuardrailSurface::ToolDescription, &unhurried), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let out = quick.scan(&cfg, &["an attack"], Inbound, me).await;
+            assert!(out.results[0].verdict.flagged && start.elapsed() < Duration::from_millis(120));
+            // What it read is there at once for the next, hurried or not.
+            quick.scan(&cfg, &["an attack"], Inbound, me).await;
+            quick.scan(&cfg, &["an attack"], GuardrailSurface::ToolDescription, &unhurried).await;
+            assert_eq!(quick.seen(), 1);
+        });
+        assert!(row.results[0].verdict.flagged);
+        // One that fails in the slow one's place leaves the slow one's answer to all.
+        let (_, late) = tokio::join!(slow.scan(&cfg, &["a second text"], GuardrailSurface::ToolDescription, &unhurried), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            read_once(&Who::Classifier(cfg.clone()), &plain(&["a second text"]), Inbound, me, async |_| Err(GuardrailError::Timeout(1))).await
+        });
+        assert!(late.is_err());
+        let failing = Classifier::default();
+        failing.scan(&cfg, &["a second text"], Inbound, me).await;
+        assert_eq!((slow.seen(), failing.seen()), (2, 0), "the slow one read it");
+        // So does one that gives up after the slow one has answered.
+        let (_, late) = tokio::join!(slow.scan(&cfg, &["a third text"], GuardrailSurface::ToolDescription, &unhurried), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            read_once(&Who::Classifier(cfg.clone()), &plain(&["a third text"]), Inbound, me, async |_| {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Err(GuardrailError::Timeout(1))
+            })
+            .await
+        });
+        assert!(late.is_err());
+        failing.scan(&cfg, &["a third text"], Inbound, me).await;
+        assert_eq!((slow.seen(), failing.seen()), (3, 0), "its answer is kept");
     }
 
     #[tokio::test]

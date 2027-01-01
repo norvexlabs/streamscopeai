@@ -54,6 +54,8 @@ pub struct WebSettingsResponse {
     /// `true` iff the synthetic `builtin-web` row carries a non-NULL
     /// `encrypted_credential`.
     pub has_credential: bool,
+    /// Where the credential is, when it stays in a secret store (`secret://…`).
+    pub credential_reference: Option<String>,
     /// The destination lists the Web tool attaches: an allow list narrows the
     /// URLs it considers to what it names, a block list removes what it names.
     pub destination_lists: Vec<super::client_access_profiles::AttachedDestinationList>,
@@ -154,8 +156,9 @@ pub async fn get_web_settings(
 ) -> Result<Json<WebSettingsResponse>, ApiError> {
     let settings = load_settings(db.conn()).await?;
     let has_credential = builtin_has_credential(db.conn()).await?;
+    let credential_reference = builtin_reference(db.conn()).await?;
     let destination_lists = super::destination_lists::web_attachments(db.conn()).await?;
-    Ok(Json(WebSettingsResponse { settings, has_credential, destination_lists }))
+    Ok(Json(WebSettingsResponse { settings, has_credential, credential_reference, destination_lists }))
 }
 
 // ---------------------------------------------------------------------------
@@ -249,7 +252,8 @@ pub async fn update_web_settings(
     );
 
     let has_credential = builtin_has_credential(db.conn()).await?;
-    Ok(Json(WebSettingsResponse { settings: current, has_credential, destination_lists }))
+    let credential_reference = builtin_reference(db.conn()).await?;
+    Ok(Json(WebSettingsResponse { settings: current, has_credential, credential_reference, destination_lists }))
 }
 
 /// Cross-field validation against the merged web settings shape. A set
@@ -450,6 +454,8 @@ pub async fn test_web(
     // Released before the outbound search: the request holds one connection
     // at a time, and the audit row below is written on the ingest door's own.
     drop(db);
+    // As the store gives it now, or why it gives nothing: the search then reads the same.
+    crate::secret_refs::fresh(credential.as_ref()).await?;
     let upstream_id = streamscope_core::web::builtin_upstream_id(streamscope_core::config::TenantId::from_config(tenant_id));
 
     // The test endpoint runs a single search end-to-end through the same
@@ -480,7 +486,7 @@ pub async fn test_web(
     let result = {
         let ctx = WebContext {
             settings: &settings,
-            credential: credential.as_deref(),
+            credential: credential.as_ref(),
             search_clients: &search_clients,
             audit_tx: Some(&audit_tx),
             request_id,
@@ -630,6 +636,20 @@ pub(super) async fn load_settings(
         .unwrap_or_default())
 }
 
+async fn builtin_reference(conn: &mut Scoped) -> Result<Option<String>, ApiError> {
+    let stored: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT convert_from(encrypted_credential, 'UTF8') FROM mcp_upstream_servers WHERE name = $1 AND built_in",
+    )
+    .bind(BUILTIN_WEB_UPSTREAM_NAME)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("read builtin-web credential reference: {e}");
+        ApiError::internal("failed to load settings")
+    })?;
+    Ok(crate::secret_refs::shown(stored.flatten().as_deref()))
+}
+
 async fn builtin_has_credential(
     conn: &mut Scoped,
 ) -> Result<bool, ApiError> {
@@ -650,7 +670,7 @@ async fn builtin_has_credential(
 
 async fn load_builtin_credential(
     conn: &mut Scoped,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<streamscope_core::secret_store::credential::Credential>, ApiError> {
     let row: Option<(Option<Vec<u8>>,)> = sqlx::query_as(
         "SELECT encrypted_credential FROM mcp_upstream_servers WHERE name = $1 AND built_in",
     )
@@ -664,11 +684,11 @@ async fn load_builtin_credential(
     let Some(bytes) = row.and_then(|(b,)| b) else {
         return Ok(None);
     };
-    let encoded = String::from_utf8(bytes).map_err(|e| {
-        tracing::error!("encrypted credential is not UTF-8 base64: {e}");
+    let stored = String::from_utf8(bytes).map_err(|e| {
+        tracing::error!("encrypted credential is not UTF-8 text: {e}");
         ApiError::internal("failed to load credential")
     })?;
-    Ok(streamscope_core::web::decrypt_upstream_credential(&encoded))
+    crate::secret_refs::credential(conn, &stored).await.map(Some)
 }
 
 async fn rotate_builtin_credential(
@@ -679,15 +699,8 @@ async fn rotate_builtin_credential(
     let new_value: Option<Vec<u8>> = if plain.is_empty() {
         None
     } else {
-        let key = streamscope_core::crypto::get_encryption_key().ok_or_else(|| {
-            tracing::error!("ENCRYPTION_KEY unset — refusing to store web credential");
-            ApiError::server_misconfigured("ENCRYPTION_KEY not configured")
-        })?;
-        let encrypted = streamscope_core::crypto::encrypt(plain, &key).map_err(|e| {
-            tracing::error!("encrypt web credential: {e}");
-            ApiError::internal("failed to encrypt credential")
-        })?;
-        Some(encrypted.into_bytes())
+        let grants = crate::secret_refs::grants_for(conn, [plain]).await?;
+        Some(crate::secret_refs::sealed_or_reference(plain, &grants)?.into_bytes())
     };
 
     let updated = sqlx::query(

@@ -8,6 +8,11 @@
 //!   enforces across every tenant for this purge ([`pressure_retention_days`]),
 //!   never below `admin_settings().db_size_min_retention_days`.
 //!
+//! And by the installer, before the last step of a change of `ENCRYPTION_KEY`:
+//!
+//! - `GET /api/v1/internal/encryption-key` — how many stored values still need the
+//!   previous key. Counts only.
+//!
 //! No `TenantConn` extractor for the purge response — platform-level under the
 //! SYSTEM tenant. Pattern mirrors `auth_config::get_tenant_oidc_config`.
 
@@ -15,11 +20,12 @@ use std::sync::Arc;
 
 use axum::Extension;
 use axum::extract::State;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::encryption_key::{EncryptionKeyStatus, encryption_key_status};
 use super::{ApiError, ApiErrorResponse};
 use crate::AdminState;
 use crate::db::tenant::{TenantConn, TenantId};
@@ -41,9 +47,29 @@ use crate::middleware::request_id::RequestId;
 pub fn router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/maintenance/platform-purge", post(post_platform_purge))
+        .route("/encryption-key", get(get_encryption_key))
         .route_layer(axum::middleware::from_fn(
             super::oidc_rp::internal_service_secret_mw,
         ))
+}
+
+// ---------------------------------------------------------------------------
+// encryption-key
+// ---------------------------------------------------------------------------
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/internal/encryption-key",
+    tag = "Platform",
+    responses(
+        (status = 200, description = "Where a change of the encryption key stands", body = EncryptionKeyStatus),
+        (status = 401, description = "Missing or invalid service secret", body = ApiErrorResponse),
+        (status = 500, description = "The stored values could not all be read", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = [])),
+)]
+pub(crate) async fn get_encryption_key(state: State<Arc<AdminState>>) -> Result<Json<EncryptionKeyStatus>, ApiError> {
+    encryption_key_status(state).await
 }
 
 // ---------------------------------------------------------------------------

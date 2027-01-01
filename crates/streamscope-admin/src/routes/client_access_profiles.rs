@@ -282,6 +282,9 @@ pub struct SandboxPolicy {
 /// `client-access` answer carry it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct WorkspaceClientAccess {
+    /// The workspace's name: a tool is set up in a workspace of its own, and a
+    /// person names it by this.
+    pub workspace_name: String,
     /// The ids of the client profiles the workspace is offered.
     pub clients: Vec<String>,
     pub sandbox: SandboxPolicy,
@@ -308,11 +311,20 @@ impl ClientAccess {
 
     pub fn into_wire(
         self,
+        workspace_name: String,
         (skills, local_mcp): (SkillTrust, LocalMcpTrust),
         requests: super::access_requests::OwnRequests,
     ) -> WorkspaceClientAccess {
-        WorkspaceClientAccess { clients: self.clients.into_iter().collect(), sandbox: self.sandbox, skills, local_mcp, requests }
+        WorkspaceClientAccess { workspace_name, clients: self.clients.into_iter().collect(), sandbox: self.sandbox, skills, local_mcp, requests }
     }
+}
+
+/// The name of the workspace `member` acts in.
+pub(crate) async fn workspace_name(conn: &mut crate::db::tenant::Scoped, member: MemberOf) -> Result<String, ApiError> {
+    sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1").bind(member.workspace_id()).fetch_one(&mut *conn).await.map_err(|e| {
+        tracing::error!("workspace name: {e}");
+        ApiError::internal("failed to read the workspace")
+    })
 }
 
 /// The refusal for a client the workspace is not offered.

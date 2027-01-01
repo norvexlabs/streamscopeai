@@ -187,9 +187,9 @@ pub(crate) async fn provision_inline_ai_key(conn: &mut Scoped, maker: &crate::ke
 
     // Encrypt before storing in system_settings (ENCRYPTION_KEY validated at
     // startup).
-    let enc_key = streamscope_core::crypto::get_encryption_key()
+    let enc_key = streamscope_core::crypto::ring()
         .expect("ENCRYPTION_KEY validated at startup");
-    let encrypted = streamscope_core::crypto::encrypt(&virtual_key, &enc_key)
+    let encrypted = enc_key.seal(&virtual_key)
         .map_err(|e| format!("encrypt inline-ai key: {e}"))?;
     let stored_value = serde_json::json!(encrypted);
 
@@ -217,6 +217,6 @@ pub async fn stored_inline_ai_key(conn: &mut Scoped) -> Option<String> {
             .ok()
             .flatten();
     let raw = stored?.0.as_str()?.to_string();
-    let enc_key = streamscope_core::crypto::get_encryption_key()?;
-    streamscope_core::crypto::decrypt(&raw, &enc_key).ok()
+    let enc_key = streamscope_core::crypto::ring()?;
+    enc_key.open(&raw).ok()
 }

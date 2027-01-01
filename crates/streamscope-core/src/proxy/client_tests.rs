@@ -68,7 +68,7 @@ async fn no_provider_is_said_to_work_while_a_retry_waits_or_a_refusal_is_read() 
     let flight = std::sync::Arc::new(InFlight::default());
     let (c, f) = (client.clone(), flight.clone());
     let call = tokio::spawn(async move {
-        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
         c.forward_with_retry_tracked(endpoint, Bytes::from_static(b"{}"), &HeaderMap::new(), ApiVersion::ChatCompletions, None, 1, None, None, false, &[], Some(&f))
             .await
             .map(|_| ())
@@ -96,7 +96,7 @@ async fn the_gateways_own_header_reaches_the_upstream_and_the_clients_does_not()
     // wrote into the client's header map, the allowlist would drop it too.
     let (url, mut heads) = capture_heads().await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let mut headers = HeaderMap::new();
     headers.insert("x-vllm-priority", "-100".parse().unwrap());
 
@@ -129,7 +129,7 @@ async fn the_gateways_own_header_reaches_the_upstream_and_the_clients_does_not()
 async fn anthropic_headers_follow_the_route_and_the_credential() {
     let (url, mut heads) = capture_heads().await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let mut headers = HeaderMap::new();
     headers.insert("anthropic-version", "2026-10-21".parse().unwrap());
     headers.insert("anthropic-beta", "fast-mode-2026-02-01, compact-2026-01-12".parse().unwrap());
@@ -182,7 +182,7 @@ async fn anthropic_headers_follow_the_route_and_the_credential() {
 async fn an_openai_account_header_travels_only_with_the_clients_own_credential() {
     let (url, mut heads) = capture_heads().await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let mut headers = HeaderMap::new();
     headers.insert("openai-organization", "org-caller".parse().unwrap());
     headers.insert("openai-project", "proj_caller".parse().unwrap());
@@ -221,7 +221,7 @@ async fn an_openai_account_header_travels_only_with_the_clients_own_credential()
 async fn no_forward_path_passes_an_engine_control_header() {
     let (url, mut heads) = capture_heads().await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let mut headers = HeaderMap::new();
     headers.insert("x-vllm-priority", "-100".parse().unwrap());
     headers.insert("x-data-parallel-rank", "0".parse().unwrap());
@@ -289,7 +289,7 @@ async fn a_provider_key_never_follows_a_redirect_to_another_host() {
     let send = |url: String| {
         let (client, headers) = (&client, &headers);
         async move {
-            let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+            let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
             client
                 .forward_with_retry(endpoint, Bytes::from_static(b"{}"), headers, ApiVersion::AnthropicMessages, None, 1, None, None, false, &[])
                 .await
@@ -329,7 +329,7 @@ async fn a_forwarded_download_follows_to_storage_without_the_key() {
     }))
     .await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &provider, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &provider, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let mut headers = HeaderMap::new();
     headers.insert("user-agent", "client/1".parse().unwrap());
     let path = crate::config::ForwardPath::parse("/v1/files/f1/content").unwrap();
@@ -393,7 +393,7 @@ async fn a_retried_refusal_keeps_the_upstreams_own_body() {
     const BODY: &str = r#"{"error":{"message":"the upstream's own words"}}"#;
     let url = always_refuses("429 Too Many Requests", BODY).await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let headers = HeaderMap::new();
 
     let llm = client
@@ -422,7 +422,7 @@ async fn a_forwarded_paths_refusal_is_an_error() {
     const BODY: &str = r#"{"error":{"message":"closed","account":"acct-1"}}"#;
     let url = always_refuses("422 Unprocessable Entity", BODY).await;
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     let refused = client
         .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &HeaderMap::new(), &crate::config::ForwardPath::parse("/v1/pooling").unwrap(), "application/json", 1, None)
         .await
@@ -505,7 +505,7 @@ async fn every_retrying_path_honours_retry_after() {
         // Each path's own wait: at least the ask, where it is retried.
         let floor = if attempts == 2 { Duration::from_secs(asked.parse().unwrap()) } else { Duration::ZERO };
         let started = std::time::Instant::now();
-        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
         let llm = client
             .forward_with_retry(endpoint, Bytes::from_static(b"{}"), &headers, ApiVersion::ChatCompletions, None, 1, None, None, false, &[])
             .await;
@@ -535,8 +535,8 @@ async fn every_retrying_path_honours_retry_after() {
 async fn only_a_request_that_cannot_be_built_is_not_retried() {
     let (url, accepted) = hangs_up().await;
     let headers = HeaderMap::new();
-    let unbuildable = UpstreamEndpoint { url: &url, api_key: "k\nwith-a-newline", transport: UpstreamTransport::Default };
-    let reachable = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let unbuildable = UpstreamEndpoint { url: &url, api_key: "k\nwith-a-newline", secret: None, transport: UpstreamTransport::Default };
+    let reachable = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     // A retry of the unbuildable request would sit out this backoff, so
     // finishing inside the deadline below is the proof it was not retried.
     let mut patient = UpstreamClient::new().unwrap();
@@ -598,7 +598,7 @@ async fn an_error_body_that_never_ends_is_not_waited_on() {
         }
     });
     let client = UpstreamClient::new().unwrap();
-    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let endpoint = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
 
     let started = std::time::Instant::now();
     let result = client
@@ -684,7 +684,7 @@ fn vertex_gemini_url_encodes_the_model_segment_the_same_way() {
 }
 
 fn sign_in_endpoint(url: &str) -> UpstreamEndpoint<'_> {
-    UpstreamEndpoint { url, api_key: "", transport: UpstreamTransport::ChatgptCodex }
+    UpstreamEndpoint { url, api_key: "", secret: None, transport: UpstreamTransport::ChatgptCodex }
 }
 
 /// The client's headers a sign-in backend reads beside its own request.
@@ -837,8 +837,55 @@ async fn a_sign_in_model_list_is_relayed_from_the_vendor_path_with_the_query() {
     ));
 
     // Only a sign-in backend's list is relayed, and only with the client's sign-in.
-    let default = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+    let default = UpstreamEndpoint { url: &url, api_key: "k", secret: None, transport: UpstreamTransport::Default };
     assert!(client.relay_model_list(default, &headers, None, Some(&own)).await.is_err());
     assert!(client.relay_model_list(vendor, &headers, None, None).await.is_err());
     assert!(heads.try_recv().is_err(), "a refused list request reached the upstream");
+}
+
+/// A provider that takes only `sk-new`, and how many requests it got.
+async fn takes_only_the_new_key(refusal: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = seen.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let key = request.headers()["authorization"].to_str().unwrap().to_string();
+        log.lock().unwrap().push(key.clone());
+        async move { axum::http::StatusCode::from_u16(if key == "Bearer sk-new" { 200 } else { refusal }).unwrap() }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, seen)
+}
+
+/// A key replaced in its secret store and withdrawn at the provider costs no request:
+/// each way of sending reads it again and sends once more. The same key is not sent twice,
+/// and an answer that is not about the key asks nothing.
+#[tokio::test]
+async fn a_refused_key_of_a_secret_store_is_read_again_and_sent_once_more() {
+    use crate::secret_store::cells::tests::secret_of_a_store;
+    crate::test_egress::install();
+    let client = UpstreamClient::new().unwrap();
+    let headers = HeaderMap::new();
+    let body = || Bytes::from_static(b"{}");
+    let path = crate::config::ForwardPath::parse("/v1/files").unwrap();
+    for (refusal, next, sent) in [
+        (401, "sk-new", &["Bearer sk-old", "Bearer sk-new"][..]),
+        (403, "sk-new", &["Bearer sk-old", "Bearer sk-new"]),
+        (401, "sk-old", &["Bearer sk-old"]),
+        (400, "sk-new", &["Bearer sk-old"]),
+    ] {
+        for way in ["model", "media", "forwarded"] {
+            let (url, seen) = takes_only_the_new_key(refusal).await;
+            let secret = secret_of_a_store("sk-old", next).await;
+            let endpoint = UpstreamEndpoint { url: &url, api_key: "sk-old", secret: Some(&secret), transport: UpstreamTransport::Default };
+            let answer = match way {
+                "model" => client.forward(endpoint, body(), &headers, ApiVersion::ChatCompletions, None, None, None, false, &[]).await,
+                "media" => client.forward_media(endpoint, body(), &headers, "/v1/embeddings", "application/json", None).await,
+                _ => client.forward_catchall(endpoint, reqwest::Method::POST, body(), &headers, &path, "application/json", None).await,
+            };
+            assert_eq!(*seen.lock().unwrap(), sent, "{way} {refusal} {next}");
+            assert_eq!(answer.unwrap().status().as_u16(), if sent.len() == 2 { 200 } else { refusal }, "{way}");
+        }
+    }
 }

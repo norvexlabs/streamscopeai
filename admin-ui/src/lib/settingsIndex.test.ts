@@ -117,10 +117,12 @@ describe('the index of the settings', () => {
 describe('the tabs of Settings', () => {
 	it('are_the_platform_s_for_its_operator_and_the_organisation_s_for_the_others', () => {
 		const ids = (isSystemTenant: boolean, isSuperAdmin: boolean) => settingsTabs({ isSystemTenant, isSuperAdmin }).map((t) => t.id);
-		expect(ids(true, true)).toEqual(['system', 'egress', 'storage', 'defaults']);
+		expect(ids(true, true)).toEqual(['system', 'egress', 'storage', 'defaults', 'secret-stores']);
 		expect(ids(true, false)).toEqual(['defaults']);
 		expect(ids(false, false)).not.toContain('system');
 		expect(ids(false, true)).not.toContain('system');
-		expect(ids(false, false)).toContain('cache');
+		// An organisation's Settings opens on its own values.
+		expect(ids(false, false)[0]).toBe('defaults');
+		expect(ids(false, false)).toEqual(expect.arrayContaining(['cache', 'secret-stores']));
 	});
 });

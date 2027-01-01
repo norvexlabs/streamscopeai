@@ -228,9 +228,9 @@ fn classify_loopback_error(
 }
 
 fn decrypt_credential(ciphertext: &str) -> Result<String, &'static str> {
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or("encryption_key_unset")?;
-    streamscope_core::crypto::decrypt(ciphertext, &key)
+    key.open(ciphertext)
         .map_err(|_| "credential_decrypt_failed")
 }
 

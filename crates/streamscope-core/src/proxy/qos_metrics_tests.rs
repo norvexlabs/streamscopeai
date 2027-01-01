@@ -635,18 +635,19 @@ fn a_read_that_failed_says_which_way_it_failed() {
 /// sync opens it. None of its models is routed: the endpoint table alone
 /// carries the credential. Returns the credential.
 fn server_with_credential(cfg: &mut crate::config::TenantConfig, server: Uuid) -> String {
-    const KEY: [u8; 32] = [9; 32];
+    const KEY: crate::crypto::Ring = crate::crypto::Ring::for_test([9; 32]);
     let plaintext = format!("key-{server}");
     cfg.endpoints.read_credentials.insert(
         server,
         crate::config::endpoints::ReadCredential {
-            encrypted: crate::crypto::encrypt(&plaintext, &KEY).unwrap(),
+            encrypted: KEY.seal(&plaintext).unwrap(),
             transport: crate::config::upstream_transport::UpstreamTransport::Default,
         },
     );
     cfg.credentials = crate::config::credentials::ServerCredentials::open(
         cfg.endpoints.read_credentials.iter().map(|(s, c)| (s.to_string(), c.encrypted.as_str())),
         Some(&KEY),
+        &Default::default(),
     );
     plaintext
 }
@@ -1007,8 +1008,8 @@ fn a_poll_carries_the_credential_of_the_server_it_is_reading() {
     let my_key = server_with_credential(&mut cfg, mine);
     let their_key = server_with_credential(&mut cfg, theirs);
 
-    assert_eq!(server_credential(&cfg, &mine), Some(Ok(my_key.as_str())));
-    assert_eq!(server_credential(&cfg, &theirs), Some(Ok(their_key.as_str())));
+    assert_eq!(server_credential(&cfg, &mine), Some(Ok(my_key.as_str().into())));
+    assert_eq!(server_credential(&cfg, &theirs), Some(Ok(their_key.as_str().into())));
     assert_eq!(server_credential(&cfg, &Uuid::new_v4()), None, "and none for a stranger");
 }
 
@@ -1057,10 +1058,10 @@ fn each_endpoint_is_asked_with_its_own_servers_credential() {
         targets
             .iter()
             .find(|t| t.id == id)
-            .map(|t| t.credential)
+            .map(|t| t.credential.clone())
     };
-    assert_eq!(key_for(my_ep), Some(Some(Ok(my_key.as_str()))));
-    assert_eq!(key_for(their_ep), Some(Some(Ok(their_key.as_str()))));
+    assert_eq!(key_for(my_ep), Some(Some(Ok(my_key.as_str().into()))));
+    assert_eq!(key_for(their_ep), Some(Some(Ok(their_key.as_str().into()))));
     assert_eq!(key_for(ungated), None, "an unread replica is not asked at all");
     assert_eq!(targets.len(), 2);
 }

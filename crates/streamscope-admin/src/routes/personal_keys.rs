@@ -48,18 +48,15 @@ impl KeyMaker {
         }
     }
 
-    /// Why this key is not given where no personal key is; `None` when it is.
-    fn refusal(self, forward_auth: bool) -> Option<&'static str> {
-        match (self, forward_auth) {
-            (Self::Ssai, false) => None,
-            // `vk-` passes the gateway outside a run as well.
-            (Self::Ssai, true) => Some(
-                "this workspace has no personal API keys, so a provider key of your own cannot be used in it: choose a provider the workspace offers",
-            ),
-            (Self::Person, _) => Some(
+    /// Why no key is given where no personal key is; `None` when one is: `ssai`'s,
+    /// a pass-through one as well, passes the gateway only from a run.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Ssai => None,
+            Self::Person => Some(
                 "this workspace has no personal API keys: run `ssai provision` on your machine, and `ssai` obtains the keys your tools need",
             ),
-            (Self::Manager, _) => Some(
+            Self::Manager => Some(
                 "this workspace has no personal API keys: its members run `ssai provision`, and `ssai` obtains the keys their tools need",
             ),
         }
@@ -84,7 +81,6 @@ pub(super) async fn refuse_personal_key(
     tx: &mut Scoped,
     workspace_id: Uuid,
     maker: KeyMaker,
-    forward_auth: bool,
 ) -> Result<(), ApiError> {
     // Held, the workspace is given no other profile.
     let role: Option<WorkspaceRole> = sqlx::query_scalar("SELECT role FROM workspaces WHERE id = $1 FOR SHARE")
@@ -108,7 +104,7 @@ pub(super) async fn refuse_personal_key(
     if !client_access::load_settings(tx, profile).await?.no_personal_keys {
         return Ok(());
     }
-    match maker.refusal(forward_auth) {
+    match maker.refusal() {
         None => Ok(()),
         Some(why) => Err(ApiError::forbidden(why).code(ApiErrorCode::NoPersonalKeys)),
     }
@@ -142,8 +138,7 @@ pub struct PersonalKey {
     pub email: String,
     pub workspace_id: Uuid,
     pub workspace_name: String,
-    /// A `vk-` key, which passes the person's own provider key through. It
-    /// works outside the sandbox even at `enforce`.
+    /// A `vk-` key, which passes the person's own provider key through.
     pub forward_auth: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -151,13 +146,13 @@ pub struct PersonalKey {
 
 /// The live keys of people (`$1` their workspaces) that `ssai` does not hold:
 /// it marks a key with its sign-in when it makes or reuses it, and at each run.
-/// A `vk-` key is one whoever made it. A service account's never is.
+/// A service account's never is.
 macro_rules! personal_keys_sql {
     () => {
         "FROM api_keys k \
            JOIN users u ON u.id = k.user_id AND u.auth_source IS DISTINCT FROM 'service' \
            JOIN workspaces w ON w.id = k.workspace_id \
-          WHERE k.workspace_id = ANY($1) AND (k.forward_auth OR k.cli_login_chain IS NULL) \
+          WHERE k.workspace_id = ANY($1) AND k.cli_login_chain IS NULL \
             AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > NOW())"
     };
 }
@@ -182,7 +177,7 @@ async fn workspace_ids(conn: &mut Scoped, profile_id: ProfileId) -> Result<Vec<U
     security(("bearer_auth" = []))
 )]
 /// The keys "No personal keys" leaves working until they are revoked: every
-/// live `vk-` key of a person, and every other one `ssai` does not hold.
+/// live key of a person that `ssai` does not hold.
 pub async fn list(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
@@ -265,16 +260,9 @@ mod tests {
     /// `ssai` obtains a key the gateway takes only from a run, and nobody
     /// anything else.
     #[test]
-    fn only_ssai_is_given_a_key_and_never_one_that_passes_outside_a_run() {
-        for (maker, forward_auth, given) in [
-            (KeyMaker::Ssai, false, true),
-            (KeyMaker::Ssai, true, false),
-            (KeyMaker::Person, false, false),
-            (KeyMaker::Person, true, false),
-            (KeyMaker::Manager, false, false),
-            (KeyMaker::Manager, true, false),
-        ] {
-            assert_eq!(maker.refusal(forward_auth).is_none(), given, "{maker:?} forward_auth={forward_auth}");
+    fn only_ssai_is_given_a_key() {
+        for (maker, given) in [(KeyMaker::Ssai, true), (KeyMaker::Person, false), (KeyMaker::Manager, false)] {
+            assert_eq!(maker.refusal().is_none(), given, "{maker:?}");
         }
     }
 

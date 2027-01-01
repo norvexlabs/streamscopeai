@@ -3,6 +3,10 @@
 //! resolver validates the connected IP, closing DNS rebinding), reading the
 //! platform's `a2a` egress list.
 
+use std::sync::Arc;
+
+use streamscope_core::config::credentials::CredentialMiss;
+use streamscope_core::secret_store::credential::Credential;
 use streamscope_core::config::a2a::{A2aAuthMode, A2aUpstreamAgent};
 use reqwest::header::HeaderValue;
 use streamscope_core::error::{AppError, AuthError};
@@ -131,38 +135,32 @@ pub struct UpstreamReply {
     pub latency_ms: u64,
 }
 
-/// Resolve the agent's upstream credential into an `(header, value)` pair.
-/// `None` for `no_auth`. Decryption failure is a hard error — never fall
+/// The header an agent is called with, and the credential in it.
+type Presented = ((String, HeaderValue), Arc<str>);
+
+/// Resolve the agent's upstream credential into its header.
+/// `None` for `no_auth`. A credential that cannot be read is a hard error — never fall
 /// back to an unauthenticated call against an agent that expects one.
-fn resolve_credential(agent: &A2aUpstreamAgent) -> Result<Option<(String, HeaderValue)>, AppError> {
+fn resolve_credential(agent: &A2aUpstreamAgent) -> Result<Option<Presented>, AppError> {
     match agent.auth_mode {
         A2aAuthMode::NoAuth => Ok(None),
         A2aAuthMode::ServiceAccount => {
-            let ciphertext = agent.encrypted_credential.as_deref().ok_or_else(|| {
+            let credential = agent.credential.as_ref().ok_or(CredentialMiss::Absent).and_then(Credential::open);
+            let plain = credential.map_err(|miss| {
+                tracing::error!(agent = %agent.slug, "a2a upstream credential {miss}");
                 AppError::Auth(AuthError::ServiceUnavailable(
                     "upstream agent credential unavailable".into(),
                 ))
             })?;
-            let key = streamscope_core::crypto::get_encryption_key().ok_or_else(|| {
-                AppError::Auth(AuthError::ServiceUnavailable(
-                    "encryption key not configured".into(),
-                ))
-            })?;
-            let plain = streamscope_core::crypto::decrypt(ciphertext, &key).map_err(|e| {
-                tracing::error!(agent = %agent.slug, "decrypt a2a upstream credential: {e}");
-                AppError::Auth(AuthError::ServiceUnavailable(
-                    "upstream agent credential unavailable".into(),
-                ))
-            })?;
-            credential_header(agent, plain).map(Some)
+            Ok(Some((credential_header(agent, &plain)?, plain)))
         }
     }
 }
 
 /// The header that carries the agent's credential.
-fn credential_header(agent: &A2aUpstreamAgent, plain: String) -> Result<(String, HeaderValue), AppError> {
+fn credential_header(agent: &A2aUpstreamAgent, plain: &str) -> Result<(String, HeaderValue), AppError> {
     let (name, value) = match agent.credential_header.as_deref() {
-        Some(header) => (header.to_string(), plain),
+        Some(header) => (header.to_string(), plain.to_string()),
         None => ("authorization".to_string(), format!("Bearer {plain}")),
     };
     let value = streamscope_core::credential_header::credential_value(&value).map_err(|_| {
@@ -170,6 +168,33 @@ fn credential_header(agent: &A2aUpstreamAgent, plain: String) -> Result<(String,
         AppError::Auth(AuthError::ServiceUnavailable("upstream agent credential unusable".into()))
     })?;
     Ok((name, value))
+}
+
+/// Send what `request` builds with the agent's credential. An agent that answers 401
+/// may have a new one in its secret store: it is read again, and the call is sent once
+/// more only if the value differs.
+async fn send_with_credential(
+    agent: &A2aUpstreamAgent,
+    phase: &'static str,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, AppError> {
+    let send = async |credential: Option<&(String, HeaderValue)>| {
+        let request = match credential {
+            Some((header, value)) => request().header(header, value),
+            None => request(),
+        };
+        request.send().await.map_err(|e| send_failure(agent, &e, phase))
+    };
+    let presented = resolve_credential(agent)?;
+    let answer = send(presented.as_ref().map(|(header, _)| header)).await?;
+    if answer.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(answer);
+    }
+    let (Some((_, used)), Some(credential)) = (&presented, &agent.credential) else { return Ok(answer) };
+    match credential.refused(used).await {
+        Some(current) => send(Some(&credential_header(agent, &current)?)).await,
+        None => Ok(answer),
+    }
 }
 
 /// What the upstream did with a streaming request.
@@ -218,25 +243,23 @@ pub(crate) async fn open_stream(
     body: bytes::Bytes,
     service_headers: &[(&str, String)],
 ) -> Result<StreamOpen, AppError> {
-    let credential = resolve_credential(agent)?;
     // Same SSRF guard, stream deadlines: the request/response client's short
     // total timeout would kill a legitimately long agent task mid-stream.
     let client = agent_client(agent, true).await?;
     let started = std::time::Instant::now();
 
-    let mut req = client
-        .post(&agent.agent_url)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream, application/json")
-        .body(body);
-    for (name, value) in service_headers {
-        req = req.header(*name, value);
-    }
-    if let Some((header, value)) = credential {
-        req = req.header(header, value);
-    }
-
-    let resp = req.send().await.map_err(|e| send_failure(agent, &e, "stream open"))?;
+    let request = || {
+        let mut req = client
+            .post(&agent.agent_url)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream, application/json")
+            .body(body.clone());
+        for (name, value) in service_headers {
+            req = req.header(*name, value);
+        }
+        req
+    };
+    let resp = send_with_credential(agent, "stream open", request).await?;
 
     let is_sse = resp
         .headers()
@@ -269,24 +292,22 @@ pub(crate) async fn forward_call(
     body: bytes::Bytes,
     service_headers: &[(&str, String)],
 ) -> Result<UpstreamReply, AppError> {
-    let credential = resolve_credential(agent)?;
     let client = agent_client(agent, false).await?;
     let started = std::time::Instant::now();
 
-    let mut req = client
-        .post(&agent.agent_url)
-        .timeout(REQUEST_TIMEOUT)
-        .header("content-type", "application/json")
-        .header("accept", "application/json")
-        .body(body);
-    for (name, value) in service_headers {
-        req = req.header(*name, value);
-    }
-    if let Some((header, value)) = credential {
-        req = req.header(header, value);
-    }
-
-    let resp = req.send().await.map_err(|e| send_failure(agent, &e, "call"))?;
+    let request = || {
+        let mut req = client
+            .post(&agent.agent_url)
+            .timeout(REQUEST_TIMEOUT)
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .body(body.clone());
+        for (name, value) in service_headers {
+            req = req.header(*name, value);
+        }
+        req
+    };
+    let resp = send_with_credential(agent, "call", request).await?;
     let status = resp.status().as_u16();
     let body = read_agent_body(resp, &agent.slug, "call").await?;
     Ok(UpstreamReply {
@@ -311,7 +332,7 @@ mod tests {
             agent_card: serde_json::json!({}),
             card_fetched_at: None,
             auth_mode: A2aAuthMode::ServiceAccount,
-            encrypted_credential: None,
+            credential: None,
             credential_header: credential_header.map(str::to_string),
             enabled: true,
         }
@@ -319,16 +340,16 @@ mod tests {
 
     #[test]
     fn a_non_ascii_credential_is_sent_as_its_bytes() {
-        let (name, value) = credential_header(&agent_with(Some("x-team")), "Qualité".into()).unwrap();
+        let (name, value) = credential_header(&agent_with(Some("x-team")), "Qualité").unwrap();
         assert_eq!((name.as_str(), value.as_bytes()), ("x-team", "Qualité".as_bytes()));
         assert!(value.is_sensitive());
-        let (name, value) = credential_header(&agent_with(None), "clé".into()).unwrap();
+        let (name, value) = credential_header(&agent_with(None), "clé").unwrap();
         assert_eq!((name.as_str(), value.as_bytes()), ("authorization", "Bearer clé".as_bytes()));
     }
 
     #[test]
     fn a_credential_no_header_can_carry_is_refused() {
-        assert!(credential_header(&agent_with(None), "a\r\nx-other: b".into()).is_err());
+        assert!(credential_header(&agent_with(None), "a\r\nx-other: b").is_err());
     }
 
     /// One HTTP/1.1 response on a fresh loopback port, written by hand so the

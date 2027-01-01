@@ -26,6 +26,15 @@
 //! those ports" — exactly the residual this interposer otherwise removes, so a race
 //! never drops below the baseline guarantee.
 
+//!
+//! **A shell's start files.** `bash -l` reads `~/.profile` and its kin, which the
+//! sandbox keeps to itself: they may hold secrets. Refused, bash writes an error
+//! before the output of every command, and a model takes a command that worked for
+//! one that failed. The same filter diverts the opens bash makes of a file it sources
+//! (`O_RDONLY` and no other flag, which nearly nothing else uses), and the supervisor
+//! answers that a start file the sandbox denies is not there. It opens nothing for
+//! anyone: every other call is resumed, and the sandbox decides.
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -50,6 +59,11 @@ const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
 // seccomp_data field offsets (arch-independent layout).
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+
+/// The lower half of a call's argument `i`, where its `int` is.
+const fn off_arg(i: u32) -> u32 {
+    16 + 8 * i + if cfg!(target_endian = "big") { 4 } else { 0 }
+}
 
 /// Linux `SECCOMP_IOCTL_NOTIF_*` numbers, derived from the `_IOC` encoding so
 /// they stay correct without hardcoding magic ints. `'!'` (0x21) is the seccomp
@@ -124,25 +138,52 @@ const fn audit_arch() -> Option<u32> {
     }
 }
 
-/// Build the filter: `connect` on the native arch → `USER_NOTIF`; everything
-/// else (and any other arch) → `ALLOW`. The denylist filter installed earlier
-/// handles the real syscall denials; this one only diverts `connect`.
+/// The calls that open a file: `(number, its path argument, its flags argument)`.
+const OPENS: &[(c_long, usize, usize)] = &[
+    (libc::SYS_openat, 1, 2),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_open, 0, 1),
+];
+
+/// The kernel's `O_LARGEFILE`, which a libc may add to every open (musl) or to none
+/// (glibc, where the constant is 0).
+const O_LARGEFILE: u32 = if cfg!(target_arch = "aarch64") { 0o400_000 } else { 0o100_000 };
+
+/// Build the filter: `connect`, and a plain open to read ([`OPENS`], its flags
+/// `O_RDONLY` alone, [`O_LARGEFILE`] or not), on the native arch → `USER_NOTIF`; everything else (and any
+/// other arch) → `ALLOW`. The denylist filter installed earlier handles the real
+/// syscall denials.
+///
+/// INVARIANT: the supervisor runs under this filter too, so it makes no such open
+/// itself: it would wait for its own answer. `std` opens with `O_CLOEXEC`.
 fn program() -> Option<Vec<SockFilter>> {
     let arch = audit_arch()?;
     let nr_connect = libc::SYS_connect as u32;
     let stmt = |code: u16, k: u32| SockFilter { code, jt: 0, jf: 0, k };
     let jump = |k: u32, jt: u8, jf: u8| SockFilter { code: BPF_JMP_JEQ_K, jt, jf, k };
-    Some(vec![
-        stmt(BPF_LD_W_ABS, OFF_ARCH),       // 0: A = arch
-        jump(arch, 0, 3),                   // 1: arch == native? else → ALLOW (5)
-        stmt(BPF_LD_W_ABS, OFF_NR),         // 2: A = nr
-        jump(nr_connect, 0, 1),             // 3: nr == connect? else → ALLOW (5)
-        stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF), // 4: connect → notify supervisor
-        stmt(BPF_RET_K, SECCOMP_RET_ALLOW), // 5: otherwise allow
-    ])
+    let mut program = vec![
+        stmt(BPF_LD_W_ABS, OFF_ARCH), // A = arch
+        jump(arch, 1, 0),             // not the native one → ALLOW
+        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        stmt(BPF_LD_W_ABS, OFF_NR), // A = nr
+        jump(nr_connect, 0, 1),     // connect → notify the supervisor
+        stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF),
+    ];
+    for (nr, _, flags) in OPENS {
+        program.extend([
+            jump(*nr as u32, 0, 5), // another call: to the next test, A still nr
+            stmt(BPF_LD_W_ABS, off_arg(*flags as u32)),
+            jump(libc::O_RDONLY as u32, 1, 0),
+            jump(libc::O_RDONLY as u32 | O_LARGEFILE, 0, 1),
+            stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF),
+            stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        ]);
+    }
+    program.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    Some(program)
 }
 
-/// Install the `connect`-diverting filter on THIS process (and, by inheritance,
+/// Install that filter on THIS process (and, by inheritance,
 /// every descendant) and return the notification listener fd. `None` if the
 /// kernel won't provide a listener — the caller then runs without the address
 /// pin (Landlock-net still pins the port). Requires `no_new_privs`, already set.
@@ -213,8 +254,8 @@ fn forward_signals(child: pid_t) {
 
 /// Supervise the listener until the agent (`child`) exits, then exit with its
 /// code. Permits only loopback connects to one of `ports`; denies the rest
-/// with `EPERM`. Never returns.
-pub fn supervise(notify_fd: c_int, ports: &[u16], child: pid_t) -> ! {
+/// with `EPERM`. `hidden`: the files it says are not there. Never returns.
+pub fn supervise(notify_fd: c_int, ports: &[u16], hidden: &[PathBuf], child: pid_t) -> ! {
     forward_signals(child);
     loop {
         let mut pfd = libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 };
@@ -223,7 +264,7 @@ pub fn supervise(notify_fd: c_int, ports: &[u16], child: pid_t) -> ! {
         // holder is gone, which can lag a lingering grandchild).
         let n = unsafe { libc::poll(&mut pfd, 1, 200) };
         if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            handle_one(notify_fd, ports);
+            handle_one(notify_fd, ports, hidden);
         }
 
         let mut status = 0;
@@ -246,7 +287,7 @@ fn exit_code(status: c_int) -> i32 {
 }
 
 /// Receive one notification, decide, and answer it.
-fn handle_one(fd: c_int, ports: &[u16]) {
+fn handle_one(fd: c_int, ports: &[u16], hidden: &[PathBuf]) {
     // SAFETY: zeroed `SeccompNotif` is a valid all-integer struct; the kernel
     // fills it on a successful RECV.
     let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
@@ -256,16 +297,15 @@ fn handle_one(fd: c_int, ports: &[u16]) {
         return;
     }
 
-    // Only `connect` reaches USER_NOTIF; for anything else, or when the address
-    // can't be inspected, fall back to allow (degrade to the Landlock-net port
-    // pin rather than break the agent).
-    let allow = if notif.data.nr == libc::SYS_connect as i32 {
-        match read_sockaddr(notif.pid, notif.data.args[1], notif.data.args[2] as usize) {
-            Some(buf) => is_loopback_allowed(&buf, ports),
-            None => true,
-        }
+    // What can't be inspected is resumed: Landlock still judges it (a connect by
+    // its port alone), and the agent keeps working.
+    let args = &notif.data.args;
+    let refused = if notif.data.nr == libc::SYS_connect as i32 {
+        let buf = read_sockaddr(notif.pid, args[1], args[2] as usize);
+        buf.is_some_and(|buf| !is_loopback_allowed(&buf, ports)).then_some(libc::EPERM)
     } else {
-        true
+        let path = OPENS.iter().find(|(nr, ..)| *nr == c_long::from(notif.data.nr)).map(|(_, path, _)| args[*path]);
+        path.is_some_and(|at| is_one_of(notif.pid, at, hidden)).then_some(libc::ENOENT)
     };
 
     // Confirm the notification is still live before answering. If the target
@@ -278,10 +318,9 @@ fn handle_one(fd: c_int, ports: &[u16]) {
         return;
     }
 
-    let resp = if allow {
-        SeccompNotifResp { id: notif.id, val: 0, error: 0, flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE }
-    } else {
-        SeccompNotifResp { id: notif.id, val: 0, error: -libc::EPERM, flags: 0 }
+    let resp = match refused {
+        None => SeccompNotifResp { id: notif.id, val: 0, error: 0, flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE },
+        Some(error) => SeccompNotifResp { id: notif.id, val: 0, error: -error, flags: 0 },
     };
     // Ignore the result: ENOENT just means the target already went away.
     unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND as _, &resp) };
@@ -298,6 +337,18 @@ fn read_sockaddr(pid: u32, uaddr: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; want];
     f.read_at(&mut buf, uaddr).ok()?;
     Some(buf)
+}
+
+/// Whether the path at `uaddr` in the process's memory is one of `files`, as it is
+/// written: a shell names its start files from `$HOME`.
+fn is_one_of(pid: u32, uaddr: u64, files: &[PathBuf]) -> bool {
+    let Some(longest) = files.iter().map(|f| f.as_os_str().len()).max() else { return false };
+    let Ok(memory) = std::fs::File::open(format!("/proc/{pid}/mem")) else { return false };
+    // The path's end included; shorter where the memory ends first.
+    let mut buf = vec![0u8; longest + 1];
+    let Ok(read) = memory.read_at(&mut buf, uaddr) else { return false };
+    let Some(end) = buf[..read].iter().position(|b| *b == 0) else { return false };
+    files.iter().any(|f| f.as_os_str().as_bytes() == &buf[..end])
 }
 
 /// True only for `127.0.0.1:<port>` (IPv4) or `[::1]:<port>` (IPv6) with
@@ -869,11 +920,56 @@ mod tests {
 
     #[test]
     fn program_builds_for_supported_arch() {
-        // On x86_64/aarch64 the filter is six instructions; elsewhere None.
-        if audit_arch().is_some() {
-            assert_eq!(program().unwrap().len(), 6);
-        } else {
-            assert!(program().is_none());
+        assert_eq!(program().is_some(), audit_arch().is_some());
+    }
+
+    /// Run a filter as the kernel does, on a call and its arguments.
+    fn verdict(program: &[SockFilter], arch: u32, nr: c_long, args: [u64; 6]) -> u32 {
+        let (mut at, mut a) = (0usize, 0u32);
+        loop {
+            let i = program[at];
+            at += 1;
+            match i.code {
+                BPF_LD_W_ABS => {
+                    a = match i.k {
+                        OFF_ARCH => arch,
+                        OFF_NR => nr as u32,
+                        arg => args[(arg as usize - 16) / 8] as u32,
+                    }
+                }
+                BPF_JMP_JEQ_K => at += usize::from(if a == i.k { i.jt } else { i.jf }),
+                _ => return i.k,
+            }
         }
+    }
+
+    #[test]
+    fn the_filter_diverts_connect_and_plain_opens_to_read_and_no_other_call() {
+        let (Some(program), Some(arch)) = (program(), audit_arch()) else { return };
+        for nr in 0..600 {
+            let nr = c_long::from(nr);
+            let flags = OPENS.iter().find(|(open, ..)| *open == nr).map(|(.., flags)| *flags);
+            for given in [libc::O_RDONLY, O_LARGEFILE as i32, O_LARGEFILE as i32 | libc::O_CLOEXEC, libc::O_CLOEXEC, libc::O_WRONLY, libc::O_RDONLY | libc::O_DIRECTORY] {
+                // Every other argument is another number: only the flags are read.
+                let mut args = [7u64; 6];
+                if let Some(flags) = flags {
+                    args[flags] = given as u64;
+                }
+                let diverted = nr == libc::SYS_connect || (flags.is_some() && [libc::O_RDONLY, O_LARGEFILE as i32].contains(&given));
+                let want = if diverted { SECCOMP_RET_USER_NOTIF } else { SECCOMP_RET_ALLOW };
+                assert_eq!(verdict(&program, arch, nr, args), want, "call {nr}, flags {given:#o}");
+                assert_eq!(verdict(&program, arch ^ 1, nr, args), SECCOMP_RET_ALLOW, "call {nr} of another architecture");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_in_a_process_is_matched_whole() {
+        let me = std::process::id();
+        let hidden = ["/home/u/.profile", "/home/u/.bash_profile"].map(PathBuf::from);
+        let is = |path: &std::ffi::CStr| is_one_of(me, path.as_ptr() as u64, &hidden);
+        assert!(is(c"/home/u/.profile") && is(c"/home/u/.bash_profile"));
+        assert!(!is(c"/home/u/.profile2") && !is(c"/home/u/.profil") && !is(c"/home/u/.bash_profile.old") && !is(c""));
+        assert!(!is_one_of(me, 0, &hidden) && !is_one_of(me, c"x".as_ptr() as u64, &[]));
     }
 }

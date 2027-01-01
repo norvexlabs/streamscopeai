@@ -1,5 +1,6 @@
 <script lang="ts">
   // A server's own settings: its form, its model discovery, its delete.
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
@@ -197,6 +198,7 @@
         help={m.llm_server_key_help()}
       >
         <TextInput id="srv-key" bind:value={form.api_key} type="password" disabled={saving} placeholder={m.llm_server_key_placeholder()} />
+        <SecretReferenceNote reference={server.credential_reference} typed={form.api_key} />
       </FormField>
       <FormField label={m.llm_server_expiry()} for="srv-expiry" help={m.llm_server_expiry_help()}>
         <DateInput id="srv-expiry" bind:value={form.expires_on} disabled={saving || (!server.has_credential && !form.api_key)} />

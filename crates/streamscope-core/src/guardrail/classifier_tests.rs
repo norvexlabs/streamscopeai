@@ -92,7 +92,8 @@ fn reason_token_is_stable_per_variant() {
     assert_eq!(GuardrailError::Transport("x".into()).reason_token(), "transport");
     assert_eq!(GuardrailError::Parse("x".into()).reason_token(), "parse");
     assert_eq!(GuardrailError::InvalidUrl("x".into()).reason_token(), "invalid_url");
-    assert_eq!(GuardrailError::RoundBudget.reason_token(), "round_budget");
+    assert_eq!(GuardrailError::TooMuchText.reason_token(), "too_much_text");
+    assert_eq!(GuardrailError::OutOfTime.reason_token(), "out_of_time");
     assert_eq!(GuardrailError::Refused.reason_token(), "refused");
     assert_eq!(GuardrailError::Settings.reason_token(), "settings");
 }
@@ -477,10 +478,10 @@ async fn every_batch_of_a_scan_ends_at_its_one_deadline() {
 
 #[test]
 fn a_failure_always_wins_over_the_round_budget() {
-    let mut slot = Some(GuardrailError::RoundBudget);
+    let mut slot = Some(GuardrailError::TooMuchText);
     note(&mut slot, GuardrailError::Timeout(2000));
     assert_matches!(slot, Some(GuardrailError::Timeout(2000)), "an outage is never reported as a budget");
-    note(&mut slot, GuardrailError::RoundBudget);
+    note(&mut slot, GuardrailError::OutOfTime);
     note(&mut slot, GuardrailError::Transport("x".into()));
     assert_matches!(slot, Some(GuardrailError::Timeout(2000)), "the first failure is kept");
 }

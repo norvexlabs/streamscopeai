@@ -35,12 +35,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use streamscope_core::audit::{AuditBadge, BadgeBuilder};
+use streamscope_core::pipeline::inbound_scan::beside;
 use streamscope_core::proxy::content::GuardrailStepDiff;
 use streamscope_core::guardrail::{
     CheckOutcome, Checkpoint, DetectorResult, DetectorResults, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, DetectorCheck, Reader,
     ToolReading, Unchecked, by_mode, run_checks, unread_notice,
 };
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::jsonrpc::{McpScope, UPSTREAM_ERROR, WholePage};
 
@@ -96,7 +98,8 @@ pub(super) enum Screening {
 
 /// A reading that runs, and what the row says of it should it not end.
 pub(super) struct Reading {
-    task: tokio::task::JoinHandle<Found>,
+    /// Stopped with its row: a reading given up asks the detector nothing more.
+    task: AbortOnDropHandle<Found>,
     /// What the detectors of each of its parts have said so far, and what they
     /// were to say.
     results: Vec<(DetectorResults, Vec<DetectorResult>)>,
@@ -124,7 +127,7 @@ impl Reading {
 impl Reading {
     /// `task`, with what its detectors `said` so far and what they were to say.
     pub(super) fn of(task: tokio::task::JoinHandle<Found>, said: DetectorResults, unread: Vec<DetectorResult>, detects: bool) -> Self {
-        Self { task, results: vec![(said, unread)], detects, settled: Default::default() }
+        Self { task: AbortOnDropHandle::new(task), results: vec![(said, unread)], detects, settled: Default::default() }
     }
 }
 
@@ -155,6 +158,10 @@ impl Screening {
     /// [`Self::said`], waited for until `due`: a process that stops writes its
     /// rows with what is known.
     pub(super) async fn said_by(self, due: &CancellationToken) -> Found {
+        self.said_until(due.cancelled()).await
+    }
+
+    async fn said_until(self, due: impl Future<Output = ()>) -> Found {
         match self {
             Self::Done(said) => said,
             Self::Underway(Reading { task, results, detects, settled }) => tokio::select! {
@@ -163,7 +170,7 @@ impl Screening {
                     tracing::error!(error = %e, "the guardrail's reading of an MCP answer did not finish");
                     Reading::cut(results, detects, settled, "transport")
                 }),
-                () = due.cancelled() => Reading::cut(results, detects, settled, "timeout"),
+                () = due => Reading::cut(results, detects, settled, "timeout"),
             },
         }
     }
@@ -262,7 +269,8 @@ impl Guard {
 
     /// Read `texts`: what is left to do, and which of them enforce withholds,
     /// each with what to say in its place. `twin`: another form a client may
-    /// send them back in. `behind` is held until they are read.
+    /// send them back in. `behind` is held until they are read, or counted in the
+    /// request memory.
     async fn read(&self, texts: &[Text], twin: Option<String>, behind: Option<Arc<WholePage>>) -> (Screening, Vec<(usize, String)>) {
         let inputs: Vec<GuardrailInput> = texts
             .iter()
@@ -295,9 +303,12 @@ impl Guard {
             let unread = checks.iter().flat_map(|check| check.unread_texts(inputs.len())).collect();
             let results = reader.results().clone();
             let detects = checks.iter().any(|check| check.question().is_none());
+            let bytes = 2 * inputs.iter().map(|input| input.classifiable.len() as u64).sum::<u64>();
+            let (reader, holds) = beside(&reader, bytes);
+            let behind = behind.filter(|_| !holds.is_held());
             let task = tokio::spawn(async move {
                 let outcome = run_checks(&checks, &inputs, GuardrailSurface::McpResult, &reader).await;
-                drop(behind);
+                drop((behind, holds));
                 outcome.map(|mut outcome| row(&checks, twin, &mut outcome, &reader)).unwrap_or_default()
             });
             Screening::Underway(Reading::of(task, results, unread, detects))
@@ -354,15 +365,19 @@ impl Screening {
                 badges.extend(more.0);
                 steps.extend(more.1);
                 let detects = [&one, &other].iter().any(|of| matches!(of, Self::Underway(reading) if reading.detects));
-                Self::Underway(Reading { task: tokio::spawn(both(one, other)), results, detects, settled: (badges, steps) })
+                Self::Underway(Reading { task: AbortOnDropHandle::new(tokio::spawn(both(one, other))), results, detects, settled: (badges, steps) })
             }
         }
     }
 }
 
 /// How many readings of one stream run at once, in observe: past it the stream
-/// waits for the oldest, so a server cannot flood the detector.
+/// waits for the oldest, so a server cannot flood the detector, and no longer than
+/// [`WAIT_FOR_THE_OLDEST`].
 const MOST_UNDERWAY: usize = 8;
+
+/// Longer, and the person waits for what only records.
+const WAIT_FOR_THE_OLDEST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many steps the row of one stream holds.
 const MOST_STEPS: usize = 32;
@@ -438,7 +453,7 @@ impl StreamScreen {
         self.underway.push_back(screening);
         while self.underway.len() > MOST_UNDERWAY || self.underway.front().is_some_and(|s| !s.is_underway()) {
             let Some(oldest) = self.underway.pop_front() else { break };
-            let said = oldest.said().await;
+            let said = oldest.said_until(tokio::time::sleep(WAIT_FOR_THE_OLDEST)).await;
             self.add(said);
         }
     }
@@ -717,7 +732,7 @@ pub(super) mod tests {
             problem_from: Some(0.9),
             revision: 1,
         };
-        GuardrailSettings::resolve(&policy, &Detectors::open(&[detector], &[], None))
+        GuardrailSettings::resolve(&policy, &Detectors::open(&[detector], &[], None, &Default::default()))
     }
 
     fn mcp_results(mode: CheckMode, on_error: GuardrailFailMode) -> GuardrailSettings {
@@ -888,7 +903,7 @@ pub(super) mod tests {
         };
         let checks = vec![row(CheckKind::Question(stored.id), mode)];
         let policy = settle(Some(&GuardrailProfileOwn { checks, ..Default::default() }), None, Place::Standalone);
-        GuardrailSettings::resolve(&policy, &Detectors::open(&[], &[stored], None))
+        GuardrailSettings::resolve(&policy, &Detectors::open(&[], &[stored], None, &Default::default()))
     }
 
     /// Says 0.9 of a text with "billing" in it and 0.1 of any other, in no time or
@@ -996,6 +1011,38 @@ pub(super) mod tests {
         let late = AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false };
         assert_eq!(settled().and(endless(false)).said_by(&due).await.badges, [error("before")]);
         assert_eq!(endless(true).and(settled()).said_by(&due).await.badges, [error("before"), late]);
+    }
+
+    /// Past [`MOST_UNDERWAY`] the stream waits for one reading, the oldest, and
+    /// not for as long as that one may take.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_waits_only_a_moment_for_the_oldest_reading() {
+        let observed = mcp_results(CheckMode::Observe, GuardrailFailMode::Closed);
+        let mut stream = StreamScreen::new(Guard::of(&observed, someone(), McpScope::ToolCall, false).unwrap());
+        let endless = || Screening::Underway(Reading::of(tokio::spawn(std::future::pending()), DetectorResults::default(), Vec::new(), true));
+        let start = tokio::time::Instant::now();
+        // The oldest asks the detector nothing more once it is given up.
+        let (asks, mut asking) = tokio::sync::oneshot::channel::<()>();
+        let oldest = tokio::spawn(async move {
+            let _asks = asks;
+            std::future::pending().await
+        });
+        stream.keep(Screening::Underway(Reading::of(oldest, DetectorResults::default(), Vec::new(), true))).await;
+        for _ in 1..MOST_UNDERWAY {
+            stream.keep(endless()).await;
+        }
+        assert!(asking.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO, "nobody waits while there is room");
+        stream.keep(endless()).await;
+        let waited = start.elapsed();
+        assert!(waited >= WAIT_FOR_THE_OLDEST && waited < 2 * WAIT_FOR_THE_OLDEST, "{waited:?}");
+        assert_eq!(stream.underway.len(), MOST_UNDERWAY, "only the oldest was given up");
+        let stopped = tokio::time::timeout(WAIT_FOR_THE_OLDEST, asking).await;
+        assert!(stopped.is_ok_and(|asked| asked.is_err()), "and it was stopped");
+        let due = CancellationToken::new();
+        due.cancel();
+        let late = AuditBadge::GuardrailError { reason: "timeout".into(), withheld: false };
+        assert_eq!(stream.said_by(&due).await.badges, [late], "and the row says it was not read");
     }
 
     /// A server's answer and a page the gateway's own server fetched have a

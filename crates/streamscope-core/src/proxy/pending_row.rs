@@ -406,7 +406,7 @@ pub(crate) mod tests {
         use crate::pipeline::inbound_scan::{InboundScan, Outcome};
         let (state, mut rx) = state(8);
         let (tell, told) = tokio::sync::oneshot::channel::<()>();
-        let scan = InboundScan::start(&[&crate::memory_budget::MemoryBudget::exactly(1 << 20)], 1, Vec::new(), async move {
+        let scan = InboundScan::start(crate::pipeline::inbound_scan::Room::of(&[&crate::memory_budget::MemoryBudget::exactly(1 << 20)], 1), Vec::new(), async move {
             let _ = told.await;
             let badge = AuditBadge::GuardrailError { reason: "found".to_string(), withheld: false };
             Outcome { badges: vec![badge], ..Default::default() }

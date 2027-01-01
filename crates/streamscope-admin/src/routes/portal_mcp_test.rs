@@ -336,7 +336,16 @@ pub async fn test_virtual_server(
         }
         // The headers the proxy would send for this user: the same resolver,
         // over the admin's values, the user's own and no client.
-        let auth = match resolve_for_user(&mut db, user.user_id, &route).await? {
+        let admin = crate::secret_refs::credentials(db.conn(), &route.encrypted_admin_inputs.0).await?;
+        let admin = if admin.values().any(|value| value.secret().is_some()) {
+            // A secret store may have to be waited for.
+            let (held, admin) = db.released_for(&state.db, crate::secret_refs::fresh_values(&admin)).await?;
+            db = held;
+            admin
+        } else {
+            crate::secret_refs::fresh_values(&admin).await
+        };
+        let auth = match resolve_for_user(&mut db, user.user_id, &route, admin).await? {
             Ok(auth) => auth,
             Err((status, msg)) => {
                 results.push(PortalMcpTestRouteResult {
@@ -700,11 +709,12 @@ fn guarded_test_client() -> Result<reqwest::Client, RpcError> {
 /// The headers for one route's upstream, for this user, with no client: the
 /// admin's values, the user's own, and the user's OAuth token on a per-user
 /// OAuth upstream. `Err((status, message))` is a route result, not a failure
-/// of the request.
+/// of the request. `admin`: the administrator's values, `None` when one cannot be read.
 async fn resolve_for_user(
     db: &mut TenantConn,
     user_id: Uuid,
     route: &RouteUpstreamRow,
+    admin: Option<HashMap<String, String>>,
 ) -> Result<Result<UpstreamAuth, (McpTestState, String)>, ApiError> {
     let tenant_id = db.tenant_uuid();
     let oauth = mcp_inputs::is_oauth(&route.auth_mode);
@@ -714,10 +724,7 @@ async fn resolve_for_user(
             "this server is not fully set up — ask your administrator".to_string(),
         ))
     };
-    let admin = mcp_inputs::decrypt_values(&route.encrypted_admin_inputs.0);
-    if admin.len() != route.encrypted_admin_inputs.0.len() {
-        return Ok(unavailable());
-    }
+    let Some(admin) = admin else { return Ok(unavailable()) };
     let user_ct: Option<sqlx::types::Json<HashMap<String, String>>> = sqlx::query_scalar(
         r#"SELECT encrypted_values FROM mcp_user_inputs
            WHERE tenant_id = $1 AND user_id = $2 AND upstream_server_id = $3"#,
@@ -789,8 +796,8 @@ async fn resolve_for_user(
                         .to_string(),
                 )));
             }
-            Some(c) => match streamscope_core::crypto::get_encryption_key()
-                .and_then(|key| streamscope_core::crypto::decrypt(&c.encrypted_access_token, &key).ok())
+            Some(c) => match streamscope_core::crypto::ring()
+                .and_then(|key| key.open(&c.encrypted_access_token).ok())
             {
                 Some(t) => t,
                 None => return Ok(connect_first()),

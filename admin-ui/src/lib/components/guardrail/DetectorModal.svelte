@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   /** The form of one detector, new or saved: a question to a decision model, or a
    *  classifier. */
@@ -125,11 +126,13 @@
             <FormField label={m.detector_key_file()} for="detector-key-file">
               <TextArea id="detector-key-file" bind:value={draft.classifier.serviceAccount} oninput={form.markDirty} mono rows={4} autocomplete="off" spellcheck={false}
                 placeholder={credentialSet ? m.detector_key_file_replace() : m.detector_key_file_paste()} />
+              <SecretReferenceNote reference={stored?.credential_reference} typed={draft.classifier.serviceAccount} />
             </FormField>
           {:else}
             <FormField label={m.common_api_key()} for="detector-api-key">
               <TextInput id="detector-api-key" type="password" bind:value={draft.classifier.apiKey} oninput={form.markDirty} mono autocomplete="off"
                 placeholder={credentialSet ? m.detector_api_key_replace() : ''} />
+              <SecretReferenceNote reference={stored?.credential_reference} typed={draft.classifier.apiKey} />
             </FormField>
             {#if vendor?.project}
               <FormField label={m.detector_project()} for="detector-project" help={m.detector_project_help()}>

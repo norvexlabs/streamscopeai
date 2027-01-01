@@ -24,9 +24,9 @@ sh streamscopeai.sh k8s install --values my-values.yaml     # upgrade / rollback
 `streamscopeai.sh` carries the installer, `ssai-stow`, and runs it with its arguments: `sh
 streamscopeai.sh k8s …` is `ssai-stow k8s …`. `ssai-stow k8s` drives the operator's own `helm` (≥ 3.14) and `kubectl`. It:
 
-- writes the Secret **`<release>-stowage`** — the generated secrets (`ENCRYPTION_KEY`,
-  `AUTH_SECRET` with its `AUTH_SECRET_NEXT` / `AUTH_SECRET_PREVIOUS` rotation slots and
-  `AUTH_SECRET_ACCEPTED`, whichever of the two holds a value,
+- writes the Secret **`<release>-stowage`** — the generated secrets (`ENCRYPTION_KEY` and
+  `AUTH_SECRET`, each with its `_NEXT` / `_PREVIOUS` rotation slots and `_ACCEPTED`, whichever of
+  the two holds a value,
   `INTERNAL_SERVICE_SECRET`, `EDGE_TOKEN`, `POSTGRES_PASSWORD`, `POSTGRES_APP_PASSWORD`) and every
   Kubernetes input (`SETUP_ADMIN_EMAIL`, `TENANT_NAME` / `TENANT_SLUG` / `TENANT_ADMIN_EMAIL`, and with
   `postgres.mode=external` `MIGRATION_DATABASE_URL` / `DATABASE_URL`) — plus a pull Secret
@@ -39,7 +39,8 @@ streamscopeai.sh k8s …` is `ssai-stow k8s …`. `ssai-stow k8s` drives the ope
 The templates read only that: every image is `<stowage.registry>/<repository>@<digest>`
 (`streamscope.image` in `_helpers.tpl`), every secret a per-key `secretKeyRef` of `stowage.secret`
 (never `envFrom`), and the chart refuses to render without the `stowage` block.
-`AUTH_SECRET_ACCEPTED` becomes admin-api's `AUTH_SECRET_SECONDARY`. The chart's own pods (a
+`AUTH_SECRET_ACCEPTED` becomes admin-api's `AUTH_SECRET_SECONDARY`, and admin-api and
+the gateway read `ENCRYPTION_KEY_NEXT` and `ENCRYPTION_KEY_PREVIOUS` under those names. The chart's own pods (a
 CloudNativePG cluster's are the operator's) add `stowage.sysctls`, the network settings
 `k8s install --unsafe-sysctls` sets (empty without it), to the `sysctls` their security context
 already carries; a name both set takes the installer's value.

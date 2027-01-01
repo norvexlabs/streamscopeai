@@ -13,7 +13,10 @@
 //! - an item is recorded as screened only when a row carries its verdict: a
 //!   scan dropped before that gives up its [`Claim`]s, and what it was the
 //!   first to say of a tool ([`Told`]);
-//! - the texts are read as the client sent them, copied before any edit.
+//! - the texts are read as the client sent them, copied before any edit;
+//! - what is read beside has the time of a reading nobody waits for
+//!   ([`Reader::unhurried`]), so a place that has to wait for it after all stops
+//!   at the detectors' own time.
 //!
 //! [`scan_inbound_request`]: super::request::scan_inbound_request
 
@@ -27,11 +30,14 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::audit::badge::{AuditBadge, BadgeBuilder, GuardrailAction};
 use crate::audit::AuditRecord;
 use crate::guardrail::call_check::{self, CallCheck, ProposedCall};
-use crate::guardrail::{DetectorAction, DetectorKind, DetectorResult, Reader, Unchecked};
+use crate::guardrail::{
+    run_checks, DetectorAction, DetectorCheck, DetectorKind, DetectorResult, DetectorResults, GuardrailInput, GuardrailSurface, Reader, Unchecked,
+};
 use crate::guardrail::reported::Told;
 use crate::guardrail::screened::{Claim, Screened};
 use crate::guardrail::{Withheld, INCOMPLETE_SCAN_REASON};
 use crate::memory_budget::{Hold, MemoryBudget};
+use crate::proxy::request_memory::RequestMemory;
 use crate::proxy::ProxyStatsTrait;
 use crate::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 
@@ -151,6 +157,8 @@ pub struct Scan {
     unread: Vec<DetectorResult>,
     /// The answer's tool calls, being judged.
     judging: Option<Judging>,
+    /// The pages fetched for the answer, being read.
+    pages: Vec<Pages>,
 }
 
 /// The tool calls of an answer that has left, judged beside its row.
@@ -207,6 +215,119 @@ enum Work {
     Done(Box<Outcome>),
 }
 
+/// Room in the request memory for `bytes` read beside an answer that does not wait
+/// for them, and who reads: unhurried where there is plenty, kept as long as it reads;
+/// else within the detectors' own time, each one's answer kept.
+pub fn beside(reader: &Reader, bytes: u64) -> (Reader, Room) {
+    let room = Room::of(&RequestMemory::beside(false), bytes);
+    (room.reader(&reader.beside(), RequestMemory::has_plenty_beside()), room)
+}
+
+/// The same, for a request that may be admitted over its limit.
+pub(crate) fn beside_request(reader: &Reader, bytes: u64, over_limit: bool) -> (Reader, Room) {
+    let room = Room::of(&RequestMemory::beside(over_limit), bytes);
+    (room.reader(reader, RequestMemory::has_plenty_beside()), room)
+}
+
+/// The memory a reading holds as long as it runs; empty where there was none.
+#[derive(Debug)]
+pub struct Room(Vec<Hold>);
+
+impl Room {
+    /// `bytes` in each of `budgets`, or nothing in any.
+    pub(crate) fn of(budgets: &[&MemoryBudget], bytes: u64) -> Self {
+        let mut holds: Vec<Hold> = budgets.iter().map(|budget| budget.hold()).collect();
+        if holds.iter_mut().all(|hold| hold.grow_if_free(bytes)) { Self(holds) } else { Self(Vec::new()) }
+    }
+
+    pub fn is_held(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// Who reads in it: `reader` where there is no room, one that only a row waits
+    /// for otherwise, and with more time while there is `plenty`.
+    fn reader(&self, reader: &Reader, plenty: bool) -> Reader {
+        match (self.is_held(), plenty) {
+            (false, _) => reader.clone(),
+            (true, false) => reader.beside(),
+            (true, true) => reader.unhurried(),
+        }
+    }
+}
+
+/// The pages the gateway fetched for an answer, read by the checks that only
+/// record. The answer does not wait for them: its row does.
+#[derive(Debug, Default)]
+pub struct PagesRead(Mutex<Vec<Pages>>);
+
+/// The pages of one round of fetches.
+#[derive(Debug)]
+struct Pages {
+    task: AbortOnDropHandle<(Vec<AuditBadge>, Vec<GuardrailStepDiff>)>,
+    /// What the detectors have said so far, and what they were to say.
+    said: DetectorResults,
+    unread: Vec<DetectorResult>,
+    /// Whether a classifier takes part: a badge says what one did not read.
+    classifier: bool,
+}
+
+impl PagesRead {
+    /// Read `pages` for `checks`.
+    pub fn start(&self, checks: &[DetectorCheck], pages: &[GuardrailInput], reader: &Reader) {
+        if checks.is_empty() || pages.is_empty() {
+            return;
+        }
+        // The texts, and the call that carries them.
+        let bytes = 2 * pages.iter().map(|page| page.classifiable.len() as u64).sum::<u64>();
+        let (reader, holds) = beside(&reader.apart(), bytes);
+        let said = reader.results().clone();
+        let unread = checks.iter().flat_map(|check| check.unread_texts(pages.len())).collect();
+        let classifier = checks.iter().any(|check| check.question().is_none());
+        let (checks, pages) = (checks.to_vec(), pages.to_vec());
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _until_read = holds;
+            let found = run_checks(&checks, &pages, GuardrailSurface::WebFetch, &reader).await.unwrap_or_default();
+            (found.badges, found.steps)
+        }));
+        let round = Pages { task, said, unread, classifier };
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(round);
+    }
+
+    fn take(&self) -> Vec<Pages> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Pages {
+    /// Put what was found on the row, waited for until `due`.
+    async fn write_on(self, record: &mut AuditRecord, due: &CancellationToken) {
+        let Self { task, said, unread, classifier } = self;
+        let cut = |reason: &str| {
+            let badge = AuditBadge::GuardrailError { reason: reason.to_string(), withheld: false };
+            (classifier.then_some(badge).into_iter().collect(), Vec::new())
+        };
+        let (badges, steps) = tokio::select! {
+            biased;
+            read = task => read.unwrap_or_else(|e| {
+                tracing::error!(error = %e, "the guardrail's reading of a web page did not finish");
+                cut("transport")
+            }),
+            () = due.cancelled() => cut("timeout"),
+        };
+        // Nothing is left to say of a reading that ended.
+        said.complete(unread);
+        record.detector_results.join(&said);
+        add_badges(record, badges);
+        if !steps.is_empty()
+            && let Ok(serde_json::Value::Array(steps)) = serde_json::to_value(steps)
+            && let Some(diff) = record.transform_diff.get_or_insert_with(|| serde_json::json!({})).as_object_mut()
+            && let Some(all) = diff.entry("guardrail_steps").or_insert_with(|| serde_json::json!([])).as_array_mut()
+        {
+            all.extend(steps);
+        }
+    }
+}
+
 impl std::fmt::Debug for InboundScan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InboundScan").finish_non_exhaustive()
@@ -214,34 +335,27 @@ impl std::fmt::Debug for InboundScan {
 }
 
 impl InboundScan {
-    /// Run `work` beside the request, its texts' `bytes` held in each of
-    /// `budgets` until it ends. Without room for them the request waits for it
-    /// here, and nothing is held beside it.
-    pub async fn start(
-        budgets: &[&MemoryBudget],
-        bytes: u64,
-        claims: Vec<Arc<Claim>>,
-        work: impl Future<Output = Outcome> + Send + 'static,
-    ) -> Self {
+    /// Run `work` beside the request, its texts held in `room` until it ends.
+    /// Without room the request waits for it here: `work` then reads within its
+    /// detectors' own time ([`beside_request`]).
+    pub async fn start(room: Room, claims: Vec<Arc<Claim>>, work: impl Future<Output = Outcome> + Send + 'static) -> Self {
         let claims = Claims(claims);
         let began = std::time::Instant::now();
-        let mut holds: Vec<Hold> = budgets.iter().map(|budget| budget.hold()).collect();
-        let work = if holds.iter_mut().all(|hold| hold.grow_if_free(bytes)) {
+        let work = if room.is_held() {
             Work::Underway(AbortOnDropHandle::new(tokio::spawn(async move {
-                let _until_read = holds;
+                let _until_read = room;
                 work.await
             })))
         } else {
-            drop(holds);
             Work::Done(Box::new(work.await))
         };
-        Self(Mutex::new(Some(Scan { began, works: vec![work], claims, told: Told::default(), of_a_turn: true, unread: Vec::new(), judging: None })))
+        Self(Mutex::new(Some(Scan { began, works: vec![work], claims, told: Told::default(), of_a_turn: true, unread: Vec::new(), judging: None, pages: Vec::new() })))
     }
 
     /// Nothing left to read: `told` alone waits for the row.
     pub fn of_told(told: Told) -> Self {
         let (began, claims) = (std::time::Instant::now(), Claims(Vec::new()));
-        Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true, unread: Vec::new(), judging: None })))
+        Self(Mutex::new(Some(Scan { began, works: Vec::new(), claims, told, of_a_turn: true, unread: Vec::new(), judging: None, pages: Vec::new() })))
     }
 
     /// The same, with what the row says of the texts when it leaves
@@ -298,9 +412,9 @@ impl Outcome {
 }
 
 impl Scan {
-    /// `scan`, if the request has one, and the tool calls of its answer.
-    pub fn judging(scan: Option<Self>, judging: Judging) -> Self {
-        let empty = || Self {
+    /// Nothing to wait for yet.
+    fn empty() -> Self {
+        Self {
             began: std::time::Instant::now(),
             works: Vec::new(),
             claims: Claims(Vec::new()),
@@ -308,8 +422,19 @@ impl Scan {
             of_a_turn: true,
             unread: Vec::new(),
             judging: None,
-        };
-        Self { judging: Some(judging), ..scan.unwrap_or_else(empty) }
+            pages: Vec::new(),
+        }
+    }
+
+    /// `scan`, if the request has one, and the tool calls of its answer.
+    pub fn judging(scan: Option<Self>, judging: Judging) -> Self {
+        Self { judging: Some(judging), ..scan.unwrap_or_else(Self::empty) }
+    }
+
+    /// `scan`, if the request has one, and the pages fetched for its answer.
+    pub fn reading(scan: Option<Self>, pages: &PagesRead) -> Option<Self> {
+        let pages = pages.take();
+        if pages.is_empty() { scan } else { Some(Self { pages, ..scan.unwrap_or_else(Self::empty) }) }
     }
 
     /// For the row of a request that failed: it says what was found but is no
@@ -325,7 +450,9 @@ impl Scan {
     /// Whether [`Self::write_on`] ends without waiting, not even for a task
     /// that has finished: a caller dropped at that wait would lose its row.
     pub fn is_done(&self) -> bool {
-        self.works.iter().all(|work| matches!(work, Work::Done(_))) && self.judging.as_ref().is_none_or(|j| j.task.is_none())
+        self.pages.is_empty()
+            && self.works.iter().all(|work| !matches!(work, Work::Underway(_)))
+            && self.judging.as_ref().is_none_or(|j| j.task.is_none())
     }
 
     /// Put what the scan found on its request's finished row, waiting for it
@@ -353,6 +480,9 @@ impl Scan {
         }
         if let Some(judging) = self.judging {
             record.detector_results.add_calls(judging.end(due).await);
+        }
+        for pages in self.pages {
+            pages.write_on(record, due).await;
         }
         // The steps quote the request, so they are on a row that logs it.
         if record.conversation_session_id.is_some()
@@ -435,21 +565,66 @@ mod tests {
         assert_eq!(edited.texts, [(0, "[x]".to_string())]);
     }
 
+    /// What a page's check says is on the row that waited for it, beside what an
+    /// enforcing one wrote there; a row that must leave says it was not read.
+    #[tokio::test]
+    async fn a_row_carries_what_was_found_in_the_pages_of_its_answer() {
+        let round = |read: tokio::sync::oneshot::Receiver<()>| Pages {
+            task: AbortOnDropHandle::new(tokio::spawn(async move {
+                let _ = read.await;
+                let badge = AuditBadge::GuardrailError { reason: "read".into(), withheld: false };
+                (vec![badge], vec![step(GuardrailStepOutcome::Flagged, true, None)])
+            })),
+            said: DetectorResults::default(),
+            unread: Vec::new(),
+            classifier: true,
+        };
+        let reasons = |record: &AuditRecord| -> Vec<String> {
+            let badges = serde_json::to_value(&record.badges).unwrap();
+            badges.as_array().into_iter().flatten().map(|b| b["reason"].as_str().unwrap().to_string()).collect()
+        };
+        let due = CancellationToken::new();
+        let (tell, read) = tokio::sync::oneshot::channel();
+        let pages = PagesRead::default();
+        pages.0.lock().unwrap().push(round(read));
+        let scan = Scan::reading(None, &pages).expect("the row waits for it");
+        assert!(!scan.is_done() && Scan::reading(None, &pages).is_none(), "on one row");
+        let [pages] = <[Pages; 1]>::try_from(scan.pages).unwrap();
+        tell.send(()).unwrap();
+        let mut record = AuditRecord { transform_diff: Some(serde_json::json!({ "guardrail_steps": [{}] })), ..Default::default() };
+        pages.write_on(&mut record, &due).await;
+        assert_eq!(reasons(&record), ["read"]);
+        assert_eq!(record.transform_diff.unwrap()["guardrail_steps"].as_array().unwrap().len(), 2, "beside the step there");
+
+        let (_never, read) = tokio::sync::oneshot::channel();
+        let mut record = AuditRecord::default();
+        due.cancel();
+        round(read).write_on(&mut record, &due).await;
+        assert_eq!(reasons(&record), ["timeout"]);
+    }
+
     #[tokio::test]
     async fn a_scan_holds_its_own_memory_until_it_has_read_or_is_waited_for() {
         let (all, over_limit) = (MemoryBudget::exactly(20 << 10), MemoryBudget::exactly(10 << 10));
+        let who = Reader::new(crate::config::TenantId::SYSTEM, crate::ids::UserId::new(uuid::Uuid::now_v7()));
+        let pace = |bytes, plenty| {
+            let who = Room::of(&[&all, &over_limit], bytes).reader(&who, plenty);
+            (who.is_waited_for(), who.is_unhurried())
+        };
+        assert_eq!([pace(5 << 10, true), pace(5 << 10, false)], [(false, true), (false, false)]);
+        assert_eq!(pace(11 << 10, true), (true, false), "without room the request waits for it");
         let (tell, told) = tokio::sync::oneshot::channel::<()>();
         let slow = async move {
             let _ = told.await;
             Outcome::default()
         };
-        let slow = InboundScan::start(&[&all, &over_limit], 8 << 10, Vec::new(), slow).await;
+        let slow = InboundScan::start(Room::of(&[&all, &over_limit], 8 << 10), Vec::new(), slow).await;
         tokio::task::yield_now().await;
         assert!(!over_limit.hold().grow_if_free(4 << 10) && !all.hold().grow_if_free(16 << 10), "its share is taken of both");
         let scan = slow.take().unwrap();
         assert!(!scan.is_done() && slow.take().is_none(), "it is on one row");
         // No room in one of them: the second is waited for, and holds nothing.
-        let second = InboundScan::start(&[&all, &over_limit], 8 << 10, Vec::new(), async { Outcome::default() }).await;
+        let second = InboundScan::start(Room::of(&[&all, &over_limit], 8 << 10), Vec::new(), async { Outcome::default() }).await;
         assert!(second.take().unwrap().is_done());
         assert!(all.hold().grow_if_free(12 << 10));
         assert_eq!((all.refusals(), over_limit.refusals()), ((0, 0), (0, 0)));

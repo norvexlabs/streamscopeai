@@ -23,6 +23,9 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.secretStores.serviceAccountName }}
+      serviceAccountName: {{ . }}
+      {{- end }}
       {{- include "streamscope.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- include "streamscope.podSecurityContext" (dict "root" . "ctx" .Values.podSecurityContext) | nindent 8 }}
@@ -67,6 +70,20 @@ spec:
                 secretKeyRef:
                   name: {{ include "streamscope.secretName" . }}
                   key: ENCRYPTION_KEY
+            # The keys that only decrypt while ENCRYPTION_KEY is changed: the
+            # staged next one, then the previous one after the swap. Apart, as only
+            # a pod past the swap encrypts the stored values again.
+            - name: ENCRYPTION_KEY_NEXT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "streamscope.secretName" . }}
+                  key: ENCRYPTION_KEY_NEXT
+            - name: ENCRYPTION_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "streamscope.secretName" . }}
+                  key: ENCRYPTION_KEY_PREVIOUS
+            {{- include "streamscope.secretStores.env" . | nindent 12 }}
             # No AUTH_SECRET here, and none to add back. The gateway verifies MCP
             # OAuth tokens against the per-tenant public keys admin-api puts on
             # the config snapshot, so it needs no signing secret — and because
@@ -109,6 +126,7 @@ spec:
               mountPath: /var/lib/streamscope
             - name: tmp
               mountPath: /tmp
+            {{- include "streamscope.secretStores.mounts" . | nindent 12 }}
       volumes:
         # Per-pod scratch: the outbox, which holds the replica's edge-instance
         # id. Ephemeral by design: a replaced pod is a new edge instance, and
@@ -118,6 +136,7 @@ spec:
         # readOnlyRootFilesystem → writable /tmp for incidental scratch.
         - name: tmp
           emptyDir: {}
+        {{- include "streamscope.secretStores.volumes" . | nindent 8 }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

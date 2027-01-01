@@ -1275,6 +1275,14 @@
         "chaîne de notification"
       ]
     },
+    "secret store": {
+      "use": "le coffre de secrets",
+      "refuse": [
+        "magasin de secrets",
+        "secret store",
+        "coffre-fort"
+      ]
+    },
     "signing secret": {
       "use": "le secret de signature",
       "refuse": [

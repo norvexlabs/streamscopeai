@@ -3,6 +3,7 @@ fn forward_to(url: String) -> super::SubstitutionForward {
         http_client: crate::proxy::client::UpstreamClient::new().unwrap(),
         url,
         api_key: "k".into(),
+        secret: None,
         headers: axum::http::HeaderMap::new(),
         api_version: crate::api::sse::ApiVersion::ChatCompletions,
         chat_endpoint_path: None,

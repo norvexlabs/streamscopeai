@@ -12,6 +12,7 @@
 //! check's own on-error decides; a check is never off because its detector is not
 //! understood.
 
+use crate::secret_store::credential::Grants;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,7 @@ pub fn protocol_named(name: &str) -> Option<ClassifierProtocol> {
 
 impl Classifier {
     /// The classifier `stored` describes, its credential opened with `key`.
-    pub fn open(stored: &StoredClassifier, key: Option<&[u8; 32]>) -> Self {
+    pub fn open(stored: &StoredClassifier, key: Option<&crate::crypto::Ring>, grants: &Grants) -> Self {
         let read = || {
             let protocol = protocol_named(&stored.protocol)?;
             // One of its own needs a limit, and a hosted one has none.
@@ -122,7 +123,7 @@ impl Classifier {
             max_windows,
             max_windows_content,
             problem_from: stored.problem_from,
-            credential: VendorCredential::open(stored.encrypted_credential.as_deref(), key, protocol, &stored.url),
+            credential: VendorCredential::open(stored.encrypted_credential.as_deref(), key, protocol, &stored.url, grants),
             unreadable: false,
         }
     }
@@ -196,9 +197,9 @@ pub struct Detectors {
 }
 
 impl Detectors {
-    pub fn open(classifiers: &[StoredClassifier], questions: &[StoredQuestion], key: Option<&[u8; 32]>) -> Self {
+    pub fn open(classifiers: &[StoredClassifier], questions: &[StoredQuestion], key: Option<&crate::crypto::Ring>, grants: &Grants) -> Self {
         Self {
-            classifiers: classifiers.iter().map(|row| Arc::new(Classifier::open(row, key))).collect(),
+            classifiers: classifiers.iter().map(|row| Arc::new(Classifier::open(row, key, grants))).collect(),
             questions: questions.iter().map(|row| Arc::new(Question::open(row))).collect(),
         }
     }
@@ -213,7 +214,7 @@ impl Detectors {
 
     #[cfg(test)]
     pub(crate) fn of(classifiers: Vec<Classifier>, questions: &[StoredQuestion]) -> Self {
-        Self { classifiers: classifiers.into_iter().map(Arc::new).collect(), ..Self::open(&[], questions, None) }
+        Self { classifiers: classifiers.into_iter().map(Arc::new).collect(), ..Self::open(&[], questions, None, &Grants::default()) }
     }
 }
 
@@ -251,7 +252,7 @@ mod tests {
     #[test]
     fn a_stored_detector_is_asked_as_it_says() {
         let row = StoredClassifier { model: Some("small".into()), ..stored("openai_moderations") };
-        let cfg = Classifier::open(&row, None).config();
+        let cfg = Classifier::open(&row, None, &Grants::default()).config();
         assert_eq!((cfg.detector, cfg.revision, cfg.detector_name.as_str()), (row.id, 3, "one"));
         assert_eq!((cfg.url.as_str(), cfg.model.as_deref()), ("http://c.test:8000", Some("small")));
         assert_eq!((cfg.protocol, cfg.threshold), (ClassifierProtocol::OpenaiModerations, 0.42));
@@ -262,7 +263,7 @@ mod tests {
     #[test]
     fn one_this_build_cannot_read_stays_and_answers_nothing() {
         let good = stored("guardrail_check");
-        assert!(Classifier::open(&good, None).is_readable());
+        assert!(Classifier::open(&good, None, &Grants::default()).is_readable());
         // The largest and the smallest that are read, and the first that are not.
         let edges = [
             (StoredClassifier { timeout_ms: 0, ..good.clone() }, true),
@@ -280,7 +281,7 @@ mod tests {
             (StoredClassifier { problem_from: None, ..stored("lakera_guard") }, true),
         ];
         for (row, readable) in edges {
-            let opened = Classifier::open(&row, None);
+            let opened = Classifier::open(&row, None, &Grants::default());
             assert_eq!(opened.is_readable(), readable, "{row:?}");
             assert_eq!(opened.id, row.id, "it is still that detector");
             assert_eq!(opened.config().unreadable, !readable);
@@ -290,7 +291,7 @@ mod tests {
     #[test]
     fn a_detector_that_is_not_there_answers_nothing() {
         let (row, asks) = (stored("guardrail_check"), crate::guardrail::settings::fixture::question(9));
-        let all = Detectors::open(std::slice::from_ref(&row), std::slice::from_ref(&asks), None);
+        let all = Detectors::open(std::slice::from_ref(&row), std::slice::from_ref(&asks), None, &Grants::default());
         assert!(all.classifier(row.id).is_readable() && all.question(asks.id).is_readable());
         // Each is looked for among its own kind.
         for gone in [asks.id, Uuid::from_u128(8)] {

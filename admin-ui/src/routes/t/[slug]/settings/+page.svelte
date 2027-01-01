@@ -16,6 +16,7 @@
   import BudgetSettingsSection from '#lib/components/settings/BudgetSettingsSection.svelte';
   import NotificationSettingsSection from '#lib/components/settings/NotificationSettingsSection.svelte';
   import AccountingSettingsSection from '#lib/components/settings/AccountingSettingsSection.svelte';
+  import SecretStoresSection from '#lib/components/settings/SecretStoresSection.svelte';
   import PlatformStorageSection from '#lib/components/settings/PlatformStorageSection.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { goto } from '$app/navigation';
@@ -71,6 +72,8 @@
       <AdvancedSettingsSection />
     {:else if active === 'egress'}
       <EgressSettingsSection />
+    {:else if active === 'secret-stores'}
+      <SecretStoresSection {isSystemTenant} />
     {:else if active === 'storage'}
       <PlatformStorageSection />
     {:else if active === 'defaults'}

@@ -21,6 +21,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use streamscope_core::secret_store::credential::Grants;
 use streamscope_core::config::ProfileKind;
 use streamscope_core::ids::{ProfileId, WorkspaceId};
 use utoipa::{IntoParams, ToSchema};
@@ -33,7 +34,7 @@ use super::{stored_secret, ActionImpact, ActionResponse, ApiError, ApiErrorCode,
 use crate::audit_store::exports::{self, ExportSession};
 use crate::conversation::export::{ExportLevel, SESSION_EXPORT_MAX_BYTES};
 use crate::db::tenant::{Scoped, TenantConn, TenantId};
-use crate::export::build::{build, Wanted};
+use crate::export::build::{self, build, Wanted};
 use crate::export::queue::{self, Request, Retry};
 use crate::export::rules::{parse_level, ExportRaiser, ExportSends, ExportTrigger, RaiserKind, TenantRules};
 use crate::export::{send, worker};
@@ -277,8 +278,17 @@ fn valid_url(raw: &str) -> Result<String, ApiError> {
     Ok(url.to_string())
 }
 
+/// The map as it is stored. It can hold references, each checked before.
+fn sealed_map(text: &str) -> Result<String, ApiError> {
+    let ring = streamscope_core::crypto::ring().ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    ring.seal(text).map_err(|e| {
+        tracing::error!("export: seal the headers: {e}");
+        ApiError::internal("failed to store the headers")
+    })
+}
+
 /// The headers, encrypted whole, and their names; none for an empty set.
-fn sealed(given: &BTreeMap<String, String>) -> Result<(Option<String>, Vec<String>), ApiError> {
+fn sealed(given: &BTreeMap<String, String>, grants: &Grants) -> Result<(Option<String>, Vec<String>), ApiError> {
     if given.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -286,9 +296,12 @@ fn sealed(given: &BTreeMap<String, String>) -> Result<(Option<String>, Vec<Strin
         return Err(invalid(format!("at most {MAX_HEADERS} headers, {} KiB together", MAX_HEADER_BYTES / 1024)));
     }
     send::headers(given).map_err(|name| invalid(format!("the header '{name}' is not one the gateway can send")))?;
+    for value in given.values() {
+        crate::secret_refs::reference_in(value, grants)?;
+    }
     let text = serde_json::to_string(given).map_err(|_| ApiError::internal("failed to store the headers"))?;
     let names = given.keys().map(|k| k.trim().to_string()).collect();
-    Ok((Some(super::mcp_inputs::encrypt_value(&text)?), names))
+    Ok((Some(sealed_map(&text)?), names))
 }
 
 /// What makes a rule one that can apply. `events` are the destinations that
@@ -391,11 +404,20 @@ pub async fn create_destination(
     Json(req): Json<CreateExportDestinationRequest>,
 ) -> Result<(StatusCode, Json<ExportDestination>), ApiError> {
     let (name, url) = (valid_name(&req.name)?, valid_url(&req.url)?);
-    let (headers, names) = sealed(&req.secret_headers.unwrap_or_default())?;
+    let grants = crate::secret_refs::grants(db.conn()).await?;
+    let (headers, names) = sealed(&req.secret_headers.unwrap_or_default(), &grants)?;
     let tenant_id = db.tenant_uuid();
+    let id = Uuid::new_v4();
+    let ring = streamscope_core::crypto::ring()
+        .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    let pseudonym_key = build::new_pseudonym_key(ring).map_err(|e| {
+        tracing::error!("export: seal the pseudonym key: {e}");
+        ApiError::internal("failed to create the destination")
+    })?;
     let row = sqlx::query_as(concat!(
-        "INSERT INTO export_destinations (tenant_id, name, url, encrypted_headers, header_names, enabled, accepts_events) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        "INSERT INTO export_destinations \
+         (tenant_id, name, url, encrypted_headers, header_names, enabled, accepts_events, id, encrypted_pseudonym_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
         destination_columns!()
     ))
     .bind(tenant_id)
@@ -405,6 +427,8 @@ pub async fn create_destination(
     .bind(names)
     .bind(req.enabled.unwrap_or(true))
     .bind(req.accepts_events.unwrap_or(false))
+    .bind(id)
+    .bind(pseudonym_key)
     .fetch_one(db.conn())
     .await
     .map_err(name_taken("failed to create the destination"))?;
@@ -433,15 +457,16 @@ pub async fn update_destination(
 ) -> Result<Json<ExportDestination>, ApiError> {
     let what = "failed to update the destination";
     let name = req.name.as_deref().map(valid_name).transpose()?;
-    let sealed = req.secret_headers.as_ref().map(sealed).transpose()?;
+    let grants = crate::secret_refs::grants(db.conn()).await?;
+    let sealed = req.secret_headers.as_ref().map(|given| sealed(given, &grants)).transpose()?;
     let mut tx = db.conn().begin().await.map_err(failed(what))?;
-    let stored: Option<(String, bool)> =
-        sqlx::query_as("SELECT url, encrypted_headers IS NOT NULL FROM export_destinations WHERE id = $1 FOR UPDATE")
+    let stored: Option<(String, bool, Option<String>)> =
+        sqlx::query_as("SELECT url, encrypted_headers IS NOT NULL, encrypted_pseudonym_key FROM export_destinations WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed(what))?;
-    let Some((stored_url, has_headers)) = stored else { return Err(no_destination()) };
+    let Some((stored_url, has_headers, pseudonym_key)) = stored else { return Err(no_destination()) };
     // The stored address is not checked again: one the platform no longer allows
     // must not keep the rest from being changed.
     let url = req.url.as_deref().filter(|u| u.trim() != stored_url).map(valid_url).transpose()?;
@@ -471,12 +496,23 @@ pub async fn update_destination(
             .await
             .map_err(failed(what))?;
     }
+    // A pseudonym key that no key opens would hold every delivery back for good.
+    let new_pseudonym_key = match (streamscope_core::crypto::ring(), pseudonym_key) {
+        (Some(ring), Some(stored)) if build::opened_pseudonym_key(ring, &stored).is_none() => {
+            Some(build::new_pseudonym_key(ring).map_err(|e| {
+                tracing::error!("export: seal the pseudonym key: {e}");
+                ApiError::internal(what)
+            })?)
+        }
+        _ => None,
+    };
     let (headers, names) = sealed.clone().unwrap_or_default();
     let row = sqlx::query_as(concat!(
         "UPDATE export_destinations SET name = COALESCE($2, name), url = COALESCE($3, url), \
              encrypted_headers = CASE WHEN $4 THEN $5 ELSE encrypted_headers END, \
              header_names = CASE WHEN $4 THEN $6 ELSE header_names END, \
              enabled = COALESCE($7, enabled), accepts_events = COALESCE($8, accepts_events), \
+             encrypted_pseudonym_key = COALESCE($9, encrypted_pseudonym_key), \
              retry_at = NULL, failures = 0, updated_at = now() \
          WHERE id = $1 RETURNING ",
         destination_columns!()
@@ -489,6 +525,7 @@ pub async fn update_destination(
     .bind(names)
     .bind(req.enabled)
     .bind(req.accepts_events)
+    .bind(new_pseudonym_key)
     .fetch_one(&mut *tx)
     .await
     .map_err(name_taken(what))?;
@@ -521,7 +558,7 @@ pub async fn delete_destination(mut db: TenantConn, Path(id): Path<Uuid>) -> Res
     Ok(Json(ActionResponse::ok().with_message("product deleted")))
 }
 
-async fn target_of(conn: &mut Scoped, id: Uuid) -> Result<(send::Target, bool, bool), ApiError> {
+async fn target_of(conn: &mut Scoped, id: Uuid) -> Result<(worker::Addressed, bool, bool), ApiError> {
     let row: Option<(String, Option<String>, bool, bool)> =
         sqlx::query_as("SELECT url, encrypted_headers, accepts_events, enabled FROM export_destinations WHERE id = $1")
             .bind(id)
@@ -529,7 +566,8 @@ async fn target_of(conn: &mut Scoped, id: Uuid) -> Result<(send::Target, bool, b
             .await
             .map_err(failed("failed to load the destination"))?;
     let (url, headers, events, enabled) = row.ok_or_else(no_destination)?;
-    Ok((worker::target(url, headers.as_deref()).map_err(send_failed)?, events, enabled))
+    let grants = crate::secret_refs::grants(conn).await?;
+    Ok((worker::target(url, headers.as_deref(), &grants).map_err(send_failed)?, events, enabled))
 }
 
 fn send_failed(e: send::SendError) -> ApiError {
@@ -557,6 +595,7 @@ pub async fn test_destination(
     let tenant = db.tenant_id();
     let (target, events, _) = target_of(db.conn(), id).await?;
     drop(db);
+    let target = target.open().await.map_err(send_failed)?;
     send::probe(&target, events).await.map_err(send_failed)?;
     let what = "failed to record the test";
     let mut db = state.db.tenant(tenant).await.map_err(failed(what))?;
@@ -1154,6 +1193,7 @@ pub async fn send_request(
     }
     let (level, reasons) = by_hand(&rules, &session, req.destination_id)?;
     drop(db);
+    let target = target.open().await.map_err(send_failed)?;
     let console = worker::console_of(&state.db, tenant_id).await;
     let wanted = Wanted {
         tenant_id,

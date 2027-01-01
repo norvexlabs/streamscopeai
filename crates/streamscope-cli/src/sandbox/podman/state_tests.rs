@@ -23,6 +23,7 @@ fn provisioned(dir: &Path, named: &str, format: TemplateFormat, theirs: &str, ou
 fn spec(command: &str, home_files: Vec<HomeFile>, tools: Vec<(&str, Vec<HomeFile>)>) -> LaunchSpec {
     LaunchSpec {
         run_keys: None,
+        passes: vec![],
         opencode_servers: None,
         claude: Default::default(),
         forward: Vec::new(),

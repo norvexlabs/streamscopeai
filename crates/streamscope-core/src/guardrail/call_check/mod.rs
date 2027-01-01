@@ -19,7 +19,7 @@ use futures::StreamExt;
 use tokio::sync::Semaphore;
 
 use super::classifier::GuardrailCategory;
-use super::question::{refusal, Decision, DetectorAction, DetectorResult, Question, Reader, Unchecked, MOST_IN_A_CALL, WITHIN};
+use super::question::{refusal, Decision, DetectorAction, DetectorResult, Question, Reader, Unchecked, MOST_IN_A_CALL, UNHURRIED};
 use super::settings::DetectorCheck;
 use crate::config::TenantId;
 use crate::decision::Wording;
@@ -115,7 +115,7 @@ async fn ask(checks: &[DetectorCheck], reader: &Reader, words: &str, call: &Prop
     let began = std::time::Instant::now();
     let questions: Vec<&Wording> = asked.iter().map(|question| question.wording()).collect();
     let (text, whole) = text::of(words, &call.tool, &call.arguments);
-    let decided = judge.ask(alias, &questions, &text, WITHIN).await;
+    let decided = judge.ask(alias, &questions, &text, UNHURRIED).await;
     let took = began.elapsed();
     let of = |at: usize| match &decided.readings {
         Ok(readings) => readings.get(at).cloned().unwrap_or(Err(crate::decision::NoReading::Missing)).map_err(crate::proxy::decide::Undecided::NoAnswer),
@@ -143,7 +143,7 @@ async fn ask(checks: &[DetectorCheck], reader: &Reader, words: &str, call: &Prop
                 }
                 Err(why) => {
                     tracing::debug!(question = %question.name(), ?why, "a tool call was not read");
-                    let result = DetectorResult { unchecked: Some(Unchecked::of(refusal(&why).as_ref())), ..empty };
+                    let result = DetectorResult { unchecked: Some(Unchecked::of(refusal(&why, UNHURRIED).as_ref())), ..empty };
                     Decision::of(&decided, None, took).onto(result)
                 }
             }

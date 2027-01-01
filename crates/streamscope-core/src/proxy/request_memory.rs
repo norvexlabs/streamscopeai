@@ -128,6 +128,10 @@ static OVER_LIMIT: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exact
 /// (`late_row`).
 static BESIDE: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 4));
 
+/// What the rows that wait for those readings may hold together
+/// ([`super::late_row`]): as much.
+pub(super) static WAITING_ROWS: LazyLock<Arc<MemoryBudget>> = LazyLock::new(|| Arc::new(MemoryBudget::exactly(GLOBAL.limit_bytes() / 4)));
+
 fn advertised_length(headers: &axum::http::HeaderMap) -> Option<u64> {
     headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -151,10 +155,22 @@ impl RequestMemory {
         &GLOBAL
     }
 
+    /// Whether a reading beside a request may take long: while half is free of what
+    /// such readings hold, and of what their rows do. A detector that stopped
+    /// answering would fill either, and then each request waits for its own scan, or
+    /// the rows of everyone leave without their results.
+    pub(crate) fn has_plenty_beside() -> bool {
+        half_free(&BESIDE) && half_free(&WAITING_ROWS)
+    }
+
     /// The budgets that what is read beside a request is counted in.
     pub(crate) fn beside(over_limit: bool) -> Vec<&'static MemoryBudget> {
         if over_limit { vec![&GLOBAL, &BESIDE, &OVER_LIMIT] } else { vec![&GLOBAL, &BESIDE] }
     }
+}
+
+fn half_free(budget: &MemoryBudget) -> bool {
+    budget.held_bytes() <= budget.limit_bytes() / 2
 }
 
 /// The largest model request body this process reads: `configured`
@@ -395,6 +411,14 @@ mod tests {
 
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
+
+    #[test]
+    fn there_is_plenty_up_to_half_of_a_budget() {
+        let budget = MemoryBudget::exactly(20 * KIB);
+        let mut hold = budget.hold();
+        assert!(hold.grow_if_free(10 * KIB) && half_free(&budget));
+        assert!(hold.grow_if_free(11 * KIB) && !half_free(&budget));
+    }
 
     fn headers(content_length: Option<u64>) -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();

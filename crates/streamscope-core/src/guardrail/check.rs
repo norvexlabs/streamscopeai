@@ -124,13 +124,13 @@ pub(super) async fn check(client: &reqwest::Client, cfg: &ClassifierConfig, text
                     answered = true;
                     for (&i, answer) in part.iter().zip(answers) {
                         (results[i], cut_short[i]) = read(answer, cfg);
-                        if stopped.is_none() && matches!(cut_short[i], Some(GuardrailError::RoundBudget)) {
-                            stopped = Some(GuardrailError::RoundBudget);
+                        if stopped.is_none() && matches!(cut_short[i], Some(GuardrailError::OutOfTime)) {
+                            stopped = Some(GuardrailError::OutOfTime);
                         }
                     }
                     continue;
                 }
-                Err(GuardrailError::Timeout(_)) if answered => stopped = Some(GuardrailError::RoundBudget),
+                Err(GuardrailError::Timeout(_)) if answered => stopped = Some(GuardrailError::OutOfTime),
                 Err(e) => stopped = Some(e),
             }
         }
@@ -233,7 +233,7 @@ fn read(answer: ItemAnswer, cfg: &ClassifierConfig) -> (ScanResult, Option<Guard
     let cut = match (&answer.status, &answer.reason) {
         (Status::Checked, _) | (Status::Unchecked, Some(Unchecked::TooLong)) => None,
         // It answers, so it is not away: these texts were more than the time.
-        (Status::Unchecked, Some(Unchecked::Timeout)) => Some(GuardrailError::RoundBudget),
+        (Status::Unchecked, Some(Unchecked::Timeout)) => Some(GuardrailError::OutOfTime),
         // It answers for the others: this text's own trouble, not an outage.
         (Status::Unchecked, Some(Unchecked::Error) | None) => Some(GuardrailError::Refused),
     };
@@ -432,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn each_unchecked_reason_says_whether_the_text_is_read_again() {
         for (reason, token) in [
-            (json!("timeout"), Some("round_budget")),
+            (json!("timeout"), Some("out_of_time")),
             (json!("error"), Some("refused")),
             (json!("a_later_reason"), Some("refused")),
             (Value::Null, Some("refused")),
@@ -540,7 +540,7 @@ mod tests {
         // every text is read again. Only the first is an outage.
         for (answer, cause) in [
             ((503, json!({})), "transport"),
-            ((200, json!({ "model": "m", "items": vec![json!({ "status": "unchecked", "reason": "timeout", "findings": [] }); 3] })), "round_budget"),
+            ((200, json!({ "model": "m", "items": vec![json!({ "status": "unchecked", "reason": "timeout", "findings": [] }); 3] })), "out_of_time"),
         ] {
             let (cfg, seen) = detector(Duration::ZERO, move |_| answer.clone()).await;
             let round = run(&cfg, &[&big, &big, &big, &big]).await;
@@ -557,7 +557,7 @@ mod tests {
     async fn time_spent_after_an_answer_is_no_outage() {
         let big = "x".repeat(MAX_TEXT_BYTES);
         // Each answer takes `delay`: the second would come after the deadline.
-        for (delay, timeout_ms, second, cause, outage) in [(3000, 5500, 200, "round_budget", false), (0, 30_000, 503, "transport", true)] {
+        for (delay, timeout_ms, second, cause, outage) in [(3000, 5500, 200, "out_of_time", false), (0, 30_000, 503, "transport", true)] {
             let answer = move |body: &Value| {
                 let sent = body["items"].as_array().unwrap().len();
                 (if sent == 3 { 200 } else { second }, json!({ "model": "m", "items": vec![json!({ "status": "checked", "findings": [] }); sent] }))

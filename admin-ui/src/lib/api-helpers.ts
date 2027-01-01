@@ -31,13 +31,13 @@ export function extractErrorCode(err: unknown): string | null {
 
 /** The refusals a server or endpoint write offers "Save anyway" for.
  *
- * Both are the reachability check reporting on the upstream rather than on the
- * request: nothing answered, or what answered refused the credential. Both are
- * an operator's to overrule — a provider may refuse the model list to a key
+ * Each is the reachability check reporting on what it met rather than on the
+ * request: nothing answered, what answered refused the credential, or the secret
+ * store gave none to present. Each is an operator's to overrule — a provider may refuse the model list to a key
  * that serves chat perfectly well. Stated once, because a surface that offers
  * the override and one that does not disagree about whether the write is even
  * possible. */
-const OVERRIDABLE_UPSTREAM_ERRORS = ['upstream_unreachable', 'upstream_credential_rejected'];
+const OVERRIDABLE_UPSTREAM_ERRORS = ['upstream_unreachable', 'upstream_credential_rejected', 'secret_unavailable'];
 
 export function isOverridableUpstreamError(code: string | null | undefined): boolean {
   return !!code && OVERRIDABLE_UPSTREAM_ERRORS.includes(code);

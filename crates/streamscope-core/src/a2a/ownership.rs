@@ -414,16 +414,16 @@ pub struct PageOwner {
 /// tasks, so its token may name one of another person's, and one guessed would read
 /// from there: it is closed to the caller, and opens for the same `owner` alone.
 /// `None` for one too long to come back.
-pub fn seal_page_token(token: &str, owner: &PageOwner, master: &[u8; 32]) -> Option<String> {
+pub fn seal_page_token(token: &str, owner: &PageOwner, master: &crate::crypto::Ring) -> Option<String> {
     if token.len() > MAX_PAGE_TOKEN_BYTES {
         return None;
     }
-    crate::crypto::encrypt(token, &page_key(owner, master)).ok()
+    master.derived(|key| page_key(owner, key)).seal(token).ok()
 }
 
 /// The agent's token in one [`seal_page_token`] gave to `owner`.
-pub fn open_page_token(sealed: &str, owner: &PageOwner, master: &[u8; 32]) -> Option<String> {
-    crate::crypto::decrypt(sealed, &page_key(owner, master)).ok()
+pub fn open_page_token(sealed: &str, owner: &PageOwner, master: &crate::crypto::Ring) -> Option<String> {
+    master.derived(|key| page_key(owner, key)).open(sealed).ok()
 }
 
 fn page_key(owner: &PageOwner, master: &[u8; 32]) -> [u8; 32] {
@@ -897,23 +897,27 @@ mod tests {
             workspace: WorkspaceId::new(id(3)),
             account: A2aAccount::new(id(4)),
         };
-        let sealed = seal_page_token("after task-7", &ids, &[7; 32]).unwrap();
+        let sealed = seal_page_token("after task-7", &ids, &crate::crypto::Ring::for_test([7; 32])).unwrap();
         assert!(!sealed.contains("task-7"));
-        assert_eq!(open_page_token(&sealed, &ids, &[7; 32]).as_deref(), Some("after task-7"));
+        assert_eq!(open_page_token(&sealed, &ids, &crate::crypto::Ring::for_test([7; 32])).as_deref(), Some("after task-7"));
         for other in [
             PageOwner { tenant: TenantId::from_credential(id(9)), ..ids },
             PageOwner { agent: A2aAgentId::new(id(9)), ..ids },
             PageOwner { workspace: WorkspaceId::new(id(9)), ..ids },
             PageOwner { account: A2aAccount::new(id(9)), ..ids },
         ] {
-            assert_eq!(open_page_token(&sealed, &other, &[7; 32]), None, "{other:?}");
+            assert_eq!(open_page_token(&sealed, &other, &crate::crypto::Ring::for_test([7; 32])), None, "{other:?}");
         }
-        assert_eq!(open_page_token("after task-7", &ids, &[7; 32]), None);
+        // A page asked for before the encryption key was changed, continued after.
+        let changed = crate::crypto::Ring::for_test_swapped([8; 32], [7; 32]);
+        assert_eq!(open_page_token(&sealed, &ids, &changed).as_deref(), Some("after task-7"));
+        assert_eq!(open_page_token(&sealed, &ids, &crate::crypto::Ring::for_test([8; 32])), None);
+        assert_eq!(open_page_token("after task-7", &ids, &crate::crypto::Ring::for_test([7; 32])), None);
         // The longest one given is read back.
         let longest = "x".repeat(MAX_PAGE_TOKEN_BYTES);
-        let sealed = seal_page_token(&longest, &ids, &[7; 32]).unwrap();
+        let sealed = seal_page_token(&longest, &ids, &crate::crypto::Ring::for_test([7; 32])).unwrap();
         let back = take_page_token(&mut json!({"pageToken": sealed})).unwrap().unwrap();
-        assert_eq!(open_page_token(&back, &ids, &[7; 32]), Some(longest.clone()));
-        assert_eq!(seal_page_token(&format!("{longest}x"), &ids, &[7; 32]), None);
+        assert_eq!(open_page_token(&back, &ids, &crate::crypto::Ring::for_test([7; 32])), Some(longest.clone()));
+        assert_eq!(seal_page_token(&format!("{longest}x"), &ids, &crate::crypto::Ring::for_test([7; 32])), None);
     }
 }

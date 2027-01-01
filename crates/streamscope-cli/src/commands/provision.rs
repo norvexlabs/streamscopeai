@@ -918,7 +918,10 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             // that group's client: it fails alone, its files untouched, and
             // the groups already written are recorded below.
             let bundle = match bundle {
-                Ok(bundle) => bundle,
+                Ok(mut bundle) => {
+                    crate::gateway_address::settle(&mut bundle, external_key.is_some() || crate::run_keys::ci_job());
+                    bundle
+                }
                 // A floor refusal is about the CLI, not the group: every later
                 // call is refused too, and the refusal is what updates the CLI.
                 Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => {
@@ -969,6 +972,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                         m.mode = group.mode.as_str().to_string();
                         m.provider_id = group.provider_id;
                         m.key_id = key_id;
+                        m.workspace_id = Some(workspace.id);
                         m.mcp_server_ids = group.mcp_server_ids.clone();
                         m.mcp_off_server_ids = group.mcp_off_ids.clone();
                         m.mcp_local_servers = managed_local(
@@ -992,7 +996,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 key: bundle.key.clone(),
                 plaintext,
                 group_sig,
-                etag: bundle.bundle_etag.clone(),
+                etag: crate::gateway_address::etag(&bundle).into_owned(),
                 managed,
             });
         }
@@ -1005,7 +1009,6 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         // failure keeps the next sync rewriting instead of no-opping.
         {
             let ws = job.manifest.hosts.entry(session.key.clone()).or_default();
-            ws.workspace_id = Some(workspace.id);
             // Refresh the egress allowlist from this run's rendered base URLs. All
             // clients under one host#slug share one gateway, so this set is stable
             // (normally one origin); replacing is correct.
@@ -1312,7 +1315,7 @@ pub(crate) fn provision_one(
             // else's either: a teammate's tool would find no key there.
             let holds = if p.outcome.contents.contains(key) {
                 "your gateway key"
-            } else if asks_for_a_run_key(&p.outcome.contents) {
+            } else if crate::run_keys::asks_for_a_run_key(&p.outcome.contents) {
                 "the command that asks ssai for your key"
             } else {
                 continue;
@@ -1339,8 +1342,8 @@ pub(crate) fn provision_one(
     }
     let local_entries =
         local_entries_written(cb, &placeholders, plaintext, paths, &pending, prev_local, &written_local)?;
-    if pending.iter().any(|p| asks_for_a_run_key(&p.outcome.contents)) {
-        warn_if_ssai_is_not_on_path();
+    if pending.iter().any(|p| crate::run_keys::asks_for_a_run_key(&p.outcome.contents)) {
+        crate::run_keys::warn_if_ssai_is_not_on_path();
     }
     let mut files: Vec<ManagedFile> = Vec::new();
     for p in pending {
@@ -1432,8 +1435,10 @@ pub(crate) fn provision_one(
     }
     Ok(Some(ManagedClient {
         client_id: cb.client_id.clone(),
+        workspace_id: None,
+        gateway_origin: cb.gateway_origin.clone(),
         template_index: cb.template_index,
-        // The orchestrator stamps the real mode/provider/key/MCP set after this
+        // The orchestrator stamps the real workspace/mode/provider/key/MCP set after this
         // returns (it owns the per-group context); these are placeholders.
         mode: "gateway".to_string(),
         provider_id: None,
@@ -2271,6 +2276,9 @@ pub(crate) fn disabled_by_admin(e: anyhow::Error, client: &str) -> anyhow::Error
 /// `ssai run` permits. `None` for a client without a `base_url` (MCP-only
 /// / curl) or an unparsable / non-tuple one.
 pub(crate) fn proxy_origin_of(cb: &ClientBundle) -> Option<String> {
+    if cb.gateway_origin.is_some() {
+        return cb.gateway_origin.clone();
+    }
     let Some(Value::String(base_url)) = cb.placeholders.get("base_url") else {
         return None;
     };
@@ -2346,8 +2354,9 @@ fn plan_managed(
         .map(|f| crate::state::owned_alone(&f.owned, &path, others))
         .unwrap_or_default();
 
-    let outcome = writer::merge_holding(format, existing.as_deref(), contents, &prev_owned, keyed_arrays, &[], held)
+    let mut outcome = writer::merge_holding(format, existing.as_deref(), contents, &prev_owned, keyed_arrays, &[], held)
         .with_context(|| format!("merge into {}", path.display()))?;
+    outcome.contents = crate::gateway_address::follow(contents, outcome.contents);
     // The YAML merge is value-level — make the one thing it can't preserve
     // visible at the point of impact instead of letting the user discover it
     // in a diff. Held until the file is written (or a dry run reports it): a
@@ -2854,16 +2863,13 @@ fn resolve_provider(
             .collect();
         return match m.len() {
             1 => Ok(m[0].id),
+            0 if candidates.is_empty() => bail!("{}", none_granted(want_byok, client_id)),
             0 => bail!("no {kind} provider matches {sel:?} for {client_id} — {kind}: {}", names()),
             _ => bail!("provider {sel:?} is ambiguous for {client_id} — use the id"),
         };
     }
     match candidates.len() {
-        0 if want_byok => bail!(
-            "no BYOK provider is granted to your workspace — ask your administrator for one by its name \
-             (ssai request model \"Anthropic Pass-through\"), or use --mode {client_id}=gateway"
-        ),
-        0 => bail!("no LLM provider is granted to your workspaces — ask your administrator for the model you need: ssai request model <name>"),
+        0 => bail!("{}", none_granted(want_byok, client_id)),
         1 => Ok(candidates[0].id),
         _ if let Some(had) = unattended => match candidates.iter().find(|p| Some(p.id) == had) {
             Some(kept) => Ok(kept.id),
@@ -2877,6 +2883,18 @@ fn resolve_provider(
             let idx = pick(&format!("Which {kind} provider for {client_id}?"), &labels)?;
             Ok(candidates[idx].id)
         }
+    }
+}
+
+/// A workspace with no provider of the kind asked for, whatever name was given.
+fn none_granted(byok: bool, client_id: &str) -> String {
+    if byok {
+        format!(
+            "no BYOK provider is granted to your workspace, or the one granted is turned off — ask your administrator for one \
+             by its name (ssai request model \"Anthropic Pass-through\"), or use --mode {client_id}=gateway"
+        )
+    } else {
+        "no LLM provider is granted to your workspaces — ask your administrator for the model you need: ssai request model <name>".into()
     }
 }
 
@@ -4351,35 +4369,6 @@ mod scope_split_tests {
     }
 }
 
-/// Whether a config asks `ssai run-key` for its key. Codex holds the command
-/// and its argument apart.
-fn asks_for_a_run_key(contents: &str) -> bool {
-    contents.contains("ssai") && contents.contains(crate::run_keys::COMMAND)
-}
-
-#[cfg(test)]
-#[test]
-fn a_config_that_asks_for_the_key_is_known_however_it_writes_the_command() {
-    assert!(asks_for_a_run_key(r#"{"apiKeyHelper": "ssai run-key claude-code --workspace w"}"#));
-    assert!(asks_for_a_run_key("command = \"ssai\"\nargs = [\"run-key\", \"codex\"]"));
-    assert!(!asks_for_a_run_key(r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "sk-x"}}"#));
-}
-
-/// Such a config names `ssai` alone, and a tool started directly finds it only
-/// on its `PATH` (`ssai run` adds it for its own). Said once.
-fn warn_if_ssai_is_not_on_path() {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    if crate::program::find("ssai").is_some() {
-        return;
-    }
-    SAID.call_once(|| {
-        let folder = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.display().to_string())).unwrap_or_default();
-        crate::ui::warn("", format_args!(
-            "ssai is not on your PATH, and your tools ask it for their key: one you start without `ssai run` gets none — add {folder} to your PATH"
-        ));
-    });
-}
-
 #[cfg(test)]
 #[path = "provision_splice_tests.rs"]
 mod splice_tests;
@@ -4479,6 +4468,8 @@ mod group_tests {
         let web = uuid::Uuid::new_v4();
         let mut ws = WorkspaceManifest {
             clients: vec![ManagedClient {
+                workspace_id: None,
+                gateway_origin: None,
                 client_id: "cursor".into(),
                 template_index: 0,
                 mode: "gateway".into(),

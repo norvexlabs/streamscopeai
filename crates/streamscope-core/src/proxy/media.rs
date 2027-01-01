@@ -1448,18 +1448,11 @@ pub async fn fwd_media_handler(
 
     // Authenticate using the path key.
     // The registry guard is released here, never held across an error audit.
-    let authenticated = auth::authenticate_forward(&key, &state.tenant_registry.load());
-    let ctx = match authenticated {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(key_prefix = %crate::auth::credential_prefix(&key, 6), "fwd media auth failed");
-            return Err(e);
-        }
-    };
+    let authenticated = super::authenticate_path_key(&state, &key);
 
     let request_id = crate::ids::mint_request_id();
     let decides = MediaEndpoint::from_path(&path) == Some(MediaEndpoint::Decisions);
-    let answer = media_handler_inner(state, headers, path, body, Some(fwd_auth), Some(ctx), request_id, None).await;
+    let answer = media_handler_inner(state, headers, path, body, Some(fwd_auth), Some(authenticated), request_id, None).await;
     if decides { Ok(super::decide::to_client(answer, request_id)) } else { answer }
 }
 
@@ -1482,7 +1475,7 @@ pub(super) async fn ask_in_process(
     headers.insert("x-app-id", axum::http::HeaderValue::from_static(crate::auth::AGENT_APP_ID));
     let path = endpoint.upstream_path().to_string();
     let answer =
-        media_handler_inner(state, headers, path, Body::from(body), None, Some(ctx), called.request_id, Some(called)).await?;
+        media_handler_inner(state, headers, path, Body::from(body), None, Some(Ok(ctx)), called.request_id, Some(called)).await?;
     axum::body::to_bytes(answer.into_body(), MAX_MEDIA_RESPONSE_SIZE)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read an answer held in memory: {e}")))
@@ -1500,7 +1493,7 @@ pub(super) async fn ask_as_a_client(
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
     let path = endpoint.upstream_path().to_string();
-    media_handler_inner(state, headers, path, Body::from(body.to_string()), None, Some(ctx), uuid::Uuid::now_v7(), None).await
+    media_handler_inner(state, headers, path, Body::from(body.to_string()), None, Some(Ok(ctx)), uuid::Uuid::now_v7(), None).await
 }
 
 /// Shared media handler implementation: auth -> rate limit -> route -> forward -> audit.
@@ -1512,7 +1505,7 @@ async fn media_handler_inner(
     path: String,
     body: Body,
     fwd_auth: Option<ForwardAuthContext>,
-    pre_authenticated: Option<TenantRequestCtx>,
+    pre_authenticated: Option<Result<TenantRequestCtx, AppError>>,
     request_id: uuid::Uuid,
     called: Option<&super::decide::Called>,
 ) -> Result<Response, AppError> {
@@ -1553,8 +1546,15 @@ async fn media_handler_inner(
     };
 
     // --- Auth --- the key and its tenant's configuration, from one registry load.
-    let ctx = if let Some(ctx) = pre_authenticated {
-        ctx
+    let ctx = if let Some(authenticated) = pre_authenticated {
+        match authenticated {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                send_media_error_audit(&state, &err_ctx, &e).await;
+                state.proxy_stats.inc_errors();
+                return Err(e);
+            }
+        }
     } else {
         let bearer = match auth::extract_api_token(&headers) {
             Ok(b) => b,
@@ -2518,16 +2518,9 @@ pub async fn fwd_catchall_handler(
 
     // Authenticate using the path key.
     // The registry guard is released here, never held across an error audit.
-    let authenticated = auth::authenticate_forward(&key, &state.tenant_registry.load());
-    let ctx = match authenticated {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(key_prefix = %crate::auth::credential_prefix(&key, 6), "fwd catchall auth failed");
-            return Err(e);
-        }
-    };
+    let authenticated = super::authenticate_path_key(&state, &key);
 
-    catchall_handler_inner(state, headers, path, method, body, Some(fwd_auth), Some(ctx)).await
+    catchall_handler_inner(state, headers, path, method, body, Some(fwd_auth), Some(authenticated)).await
 }
 
 /// Shared catch-all handler: auth -> policy check -> rate limit -> forward -> audit.
@@ -2538,7 +2531,7 @@ async fn catchall_handler_inner(
     method: axum::http::Method,
     body: Body,
     fwd_auth: Option<super::ForwardAuthContext>,
-    pre_authenticated: Option<TenantRequestCtx>,
+    pre_authenticated: Option<Result<TenantRequestCtx, AppError>>,
 ) -> Result<Response, AppError> {
     let request_id = crate::ids::mint_request_id();
     let request_started_at = std::time::Instant::now();
@@ -2577,8 +2570,15 @@ async fn catchall_handler_inner(
     };
 
     // --- Auth --- the key and its tenant's configuration, from one registry load.
-    let ctx = if let Some(ctx) = pre_authenticated {
-        ctx
+    let ctx = if let Some(authenticated) = pre_authenticated {
+        match authenticated {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                send_catchall_error_audit(&state, &err_ctx, &e).await;
+                state.proxy_stats.inc_errors();
+                return Err(e);
+            }
+        }
     } else {
         let bearer = match auth::extract_api_token(&headers) {
             Ok(b) => b,
@@ -2742,9 +2742,8 @@ async fn catchall_handler_inner(
                 .and_then(|eps| eps.first().map(|e| (e.id, e.url.clone())))
             {
                 Some((endpoint_id, url)) => {
-                    let api_key = super::routing::route_credential(target, &ctx.user, &ctx.config.credentials);
                     let server_id = target.upstream_server_id.clone();
-                    Ok((url, api_key, server_id, target.has_credential, target.transport, Some(endpoint_id)))
+                    super::routing::route_credential(target, &ctx.user, &ctx.config.credentials).map(|credential| (url, credential, server_id, target.has_credential, target.transport, Some(endpoint_id)))
                 }
                 None => Err(super::routing::no_serving_endpoint(target.upstream_model_id.as_deref())),
             },
@@ -2755,7 +2754,7 @@ async fn catchall_handler_inner(
                 // `fwd_auth` below, never a stored one.
                 Some(pt) => Ok((
                     pt.upstream_url.clone(),
-                    ctx.user.real_api_key.clone(),
+                    super::routing::RouteCredential { text: ctx.user.real_api_key.clone(), secret: None },
                     None,
                     false,
                     pt.transport,
@@ -2771,7 +2770,7 @@ async fn catchall_handler_inner(
         Some(backend) => Err(super::client::sign_in_unserved(backend, canonical_path.as_str())),
         None => Ok(r),
     });
-    let (upstream_url, upstream_api_key, upstream_server_id, target_has_stored_cred, transport, endpoint_id) =
+    let (upstream_url, credential, upstream_server_id, target_has_stored_cred, transport, endpoint_id) =
         match resolved {
             Ok(r) => r,
             Err(e) => {
@@ -2815,7 +2814,7 @@ async fn catchall_handler_inner(
         in_flight: Some(super::AttemptedUpstream::new(upstream_server_id.as_deref(), endpoint_id, &upstream_url)),
     };
     let upstream_resp = state.http_client.forward_catchall_with_retry(
-        crate::proxy::client::UpstreamEndpoint { url: &upstream_url, api_key: &upstream_api_key, transport },
+        crate::proxy::client::UpstreamEndpoint { url: &upstream_url, api_key: &credential.text, secret: credential.secret.as_ref(), transport },
         reqwest_method,
         prepared.bytes,
         &headers,

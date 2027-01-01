@@ -17,11 +17,13 @@
 //! ([`McpUpstreamServer::input_specs`]); the stored values are decrypted at
 //! most once per request and upstream through the request's [`InputsMemo`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, HeaderName};
+use streamscope_core::secret_store::credential::Credential;
 use streamscope_core::config::mcp::{McpAuthMode, McpUpstreamServer, McpUserInputs};
 use streamscope_core::mcp::header_inputs::{
     self, Filler, InputSpec, InputValues, ResolveError, UpstreamAuth,
@@ -119,39 +121,25 @@ fn is_oauth(upstream: &McpUpstreamServer) -> bool {
     upstream.auth_mode == McpAuthMode::PerUserOauth
 }
 
-/// Decrypt an id → ciphertext map. `None` when the encryption key is absent
-/// or any value does not decrypt; the error names the upstream and the id,
-/// never a value.
-fn decrypt_values(
+/// Open each stored value, by input id. `None` when one cannot be; the log names the
+/// upstream and the id, never a value.
+fn open_values<'a>(
     upstream: &McpUpstreamServer,
     filler: &'static str,
-    encrypted: &HashMap<String, String>,
+    stored: impl Iterator<Item = (&'a String, Cow<'a, Credential>)>,
     log: Log,
 ) -> Option<HashMap<String, String>> {
-    if encrypted.is_empty() {
-        return Some(HashMap::new());
-    }
-    let Some(key) = streamscope_core::crypto::get_encryption_key() else {
-        if log == Log::Warn {
-            tracing::warn!(upstream = %upstream.id, filler, "MCP: no encryption key to read stored inputs");
-        }
-        return None;
-    };
-    let mut out = HashMap::with_capacity(encrypted.len());
-    for (id, ciphertext) in encrypted {
-        match streamscope_core::crypto::decrypt(ciphertext, &key) {
-            Ok(v) => {
-                out.insert(id.clone(), v);
-            }
-            Err(_) => {
+    stored
+        .map(|(id, value)| match value.open() {
+            Ok(value) => Some((id.clone(), value.to_string())),
+            Err(miss) => {
                 if log == Log::Warn {
-                    tracing::warn!(upstream = %upstream.id, filler, input = %id, "MCP: a stored input does not decrypt");
+                    tracing::warn!(upstream = %upstream.id, filler, input = %id, "MCP: a stored input {miss}");
                 }
-                return None;
+                None
             }
-        }
-    }
-    Some(out)
+        })
+        .collect()
 }
 
 /// One upstream's stored values, decrypted: `None` for a set that did not
@@ -164,6 +152,41 @@ struct Decrypted {
     account: Option<McpAccount>,
     admin: Option<HashMap<String, String>>,
     user: Option<HashMap<String, String>>,
+}
+
+/// What the gateway stores of an account for one upstream, and what renews it.
+pub(super) struct StoredAccount<'a> {
+    pub tenant_id: streamscope_core::config::TenantId,
+    pub account: McpAccount,
+    pub inputs: Option<&'a McpUserInputs>,
+    pub credential: Option<&'a streamscope_core::config::mcp::McpUserCredential>,
+    pub oauth_state: &'a Arc<super::oauth::OauthState>,
+    pub rotation_sink: Option<&'a Arc<dyn super::oauth::RotationSink>>,
+}
+
+impl StoredAccount<'_> {
+    pub async fn auth(
+        &self,
+        upstream: &McpUpstreamServer,
+        memo: &InputsMemo,
+        client_inputs: &HeaderMap,
+    ) -> Result<UpstreamAuth, UpstreamError> {
+        first_reads(upstream).await;
+        let mut upstream_auth = memo.resolve(upstream, self.inputs, client_inputs)?;
+        if upstream.auth_mode == McpAuthMode::PerUserOauth {
+            let token = super::oauth::resolve_user_bearer(
+                self.oauth_state,
+                self.tenant_id,
+                self.account,
+                upstream,
+                self.credential,
+                self.rotation_sink,
+            )
+            .await?;
+            push_oauth_token(&mut upstream_auth, upstream, &token)?;
+        }
+        Ok(upstream_auth)
+    }
 }
 
 /// The stored values one request decrypted, by upstream — so an upstream the
@@ -223,6 +246,23 @@ impl InputsMemo {
         )
     }
 
+    /// The upstream did not accept what this request sent. True: a secret store gives
+    /// another value for one of the administrator's inputs than the one used, and the
+    /// next resolution takes it.
+    pub async fn admin_inputs_refused(&self, upstream: &McpUpstreamServer) -> bool {
+        let held = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(used) = held().get(&upstream.typed_id()).cloned() else { return false };
+        let mut replaced = false;
+        for (id, value) in &upstream.admin_inputs {
+            let Some(used) = used.admin.as_ref().and_then(|values| values.get(id)) else { continue };
+            replaced |= value.refused(used).await.is_some();
+        }
+        if replaced {
+            held().remove(&upstream.typed_id());
+        }
+        replaced
+    }
+
     /// The decrypted values for `upstream` and `user`. A set that did not
     /// decrypt is decrypted again on a logging pass, so its warning is still
     /// written by the request that calls the upstream.
@@ -254,8 +294,17 @@ impl InputsMemo {
     }
 }
 
+/// Wait, a short time at most, for the administrator's values that a secret store holds
+/// and that were never read: just after they were named.
+pub async fn first_reads(upstream: &McpUpstreamServer) {
+    for value in upstream.admin_inputs.values().filter(|value| value.secret().is_some()) {
+        // Without a value, the resolution says why.
+        let _ = value.get().await;
+    }
+}
+
 fn admin_values(upstream: &McpUpstreamServer, log: Log) -> Option<HashMap<String, String>> {
-    decrypt_values(upstream, "admin", &upstream.encrypted_admin_inputs, log)
+    open_values(upstream, "admin", upstream.admin_inputs.iter().map(|(id, value)| (id, Cow::Borrowed(value))), log)
 }
 
 fn user_values(
@@ -264,7 +313,11 @@ fn user_values(
     log: Log,
 ) -> Option<HashMap<String, String>> {
     match user {
-        Some(u) => decrypt_values(upstream, "user", &u.encrypted_values, log),
+        // A person's value is sealed whatever it holds: it never names a secret.
+        Some(u) => {
+            let sealed = u.encrypted_values.iter().map(|(id, value)| (id, Cow::Owned(Credential::Sealed(value.clone()))));
+            open_values(upstream, "user", sealed, log)
+        }
         None => Some(HashMap::new()),
     }
 }
@@ -445,15 +498,15 @@ pub(crate) mod test_support {
             transport: streamscope_core::config::mcp::McpTransport::StreamableHttp,
             auth_mode,
             cred_version: 1,
-            encrypted_credential: None,
+            credential: None,
             remote,
-            encrypted_admin_inputs: HashMap::new(),
+            admin_inputs: HashMap::new(),
             oauth_issuer_url: None,
             oauth_authorization_url: None,
             oauth_token_url: None,
             oauth_revocation_url: None,
             oauth_client_id: None,
-            encrypted_oauth_client_secret: None,
+            oauth_client_secret: None,
             oauth_default_scopes: vec![],
             enabled: true,
             connect_timeout_ms: 10_000,
@@ -467,8 +520,8 @@ pub(crate) mod test_support {
         unsafe {
             std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long");
         }
-        let key = streamscope_core::crypto::get_encryption_key().expect("ENCRYPTION_KEY is set");
-        streamscope_core::crypto::encrypt(plaintext, &key).unwrap()
+        let key = streamscope_core::crypto::ring().expect("ENCRYPTION_KEY is set");
+        key.seal(plaintext).unwrap()
     }
 }
 
@@ -526,7 +579,7 @@ mod tests {
             json!([one("X-Token", true, true), one("X-Org", true, false)]),
             json!({ "X-Token": "client", "X-Org": "admin" }),
         );
-        up.encrypted_admin_inputs.insert("X-Org".into(), sealed("acme"));
+        up.admin_inputs.insert("X-Org".into(), Credential::Sealed(sealed("acme")));
         let captured = capture_client_inputs(
             &inbound(&[
                 ("authorization", "Bearer sk-gateway-key"),
@@ -665,12 +718,12 @@ mod tests {
             resolve_inputs(&up, None, &HeaderMap::new()),
             Err(UpstreamError::CredentialUnavailable)
         );
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), sealed(" padded"));
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed(sealed(" padded")));
         assert_matches!(
             resolve_inputs(&up, None, &HeaderMap::new()),
             Err(UpstreamError::CredentialUnavailable)
         );
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), sealed("admin-secret-1"));
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed(sealed("admin-secret-1")));
         let auth = resolve_inputs(&up, None, &HeaderMap::new()).unwrap();
         assert_eq!(sent(&auth), vec![("x-api-key".to_string(), "admin-secret-1".to_string())]);
 
@@ -740,7 +793,7 @@ mod tests {
             json!([one("X-Jira-Url", true, false)]),
             json!({ "X-Jira-Url": "admin" }),
         );
-        with_url.encrypted_admin_inputs.insert("X-Jira-Url".into(), sealed("https://jira.example"));
+        with_url.admin_inputs.insert("X-Jira-Url".into(), Credential::Sealed(sealed("https://jira.example")));
         let mut auth = resolve_inputs(&with_url, None, &HeaderMap::new()).unwrap();
         push_oauth_token(&mut auth, &with_url, "oauth-access-token").unwrap();
         assert_eq!(
@@ -766,14 +819,14 @@ mod tests {
             json!([one("X-Api-Key", true, true), one("X-User-Key", true, true)]),
             json!({ "X-Api-Key": "admin", "X-User-Key": "user" }),
         );
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), sealed("admin-one"));
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed(sealed("admin-one")));
         let alice = user_inputs(&up, &[("X-User-Key", "alice-key")]);
         let memo = InputsMemo::default();
         let none = HeaderMap::new();
         assert_eq!(sent(&memo.resolve(&up, Some(&alice), &none).unwrap())[0].1, "admin-one");
 
         // The same version: the memo's values, not the ciphertext's.
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), sealed("admin-two"));
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed(sealed("admin-two")));
         assert_eq!(sent(&memo.resolve(&up, Some(&alice), &none).unwrap())[0].1, "admin-one");
         assert!(!memo.lacks_caller_inputs(&up, Some(&alice), &none));
         // Without the memo, every resolve decrypts.
@@ -799,11 +852,11 @@ mod tests {
             json!([one("X-Api-Key", true, true)]),
             json!({ "X-Api-Key": "admin" }),
         );
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), "not-a-ciphertext".into());
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed("not-a-ciphertext".into()));
         let memo = InputsMemo::default();
         let none = HeaderMap::new();
         assert_matches!(memo.resolve_quiet(&up, None, &none), Err(UpstreamError::CredentialUnavailable));
-        up.encrypted_admin_inputs.insert("X-Api-Key".into(), sealed("admin-one"));
+        up.admin_inputs.insert("X-Api-Key".into(), Credential::Sealed(sealed("admin-one")));
         assert_matches!(memo.resolve_quiet(&up, None, &none), Err(UpstreamError::CredentialUnavailable));
         assert_eq!(sent(&memo.resolve(&up, None, &none).unwrap())[0].1, "admin-one");
     }

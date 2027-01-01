@@ -71,6 +71,8 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 utoipa = { workspace = true }
 url = { workspace = true }
+# The file that declares the secret stores (`secret_store::declared`).
+yaml_serde = { workspace = true }
 percent-encoding = { workspace = true }
 # A fetched page's charset (BOM, `Content-Type`, `<meta charset>`).
 encoding_rs = { workspace = true }

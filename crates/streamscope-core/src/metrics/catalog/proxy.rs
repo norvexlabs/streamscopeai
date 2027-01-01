@@ -694,6 +694,20 @@ pub const PROXY_CONFIG_REFUSED_BODIES_TOTAL: Family = Family {
     canonical: "Envoy xDS: update_rejected",
     ..P
 };
+/// What a gateway has of a secret that a secret store holds: the value the store gave;
+/// the last value, while the store does not answer; none, for that reason; or none,
+/// because the store has no usable value under that name.
+pub const SECRET_STATES: [&str; 4] = ["current", "last_value", "unavailable", "missing"];
+
+pub const PROXY_STORED_SECRETS: Family = Family {
+    name: "streamscope_proxy_stored_secrets",
+    unit: "secrets",
+    help: "Secrets this gateway reads from secret stores, by what it has of each.",
+    labels: &[Label { name: "state", values: &SECRET_STATES }],
+    component: Audit,
+    canonical: "External Secrets Operator: externalsecret_status_condition",
+    ..P
+};
 pub const PROXY_CONFIG_RESTART_PENDING: Family = Family {
     name: "streamscope_proxy_config_restart_pending",
     help: "1 when the central setting overrides this gateway last received differ from those it loaded at start, so they take effect only on its next restart; 0 otherwise, and until it first receives them.",
@@ -1008,6 +1022,7 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_KNOWN_BODY_LOOKUPS_TOTAL,
     PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS,
     PROXY_CONFIG_REFUSED_BODIES_TOTAL,
+    PROXY_STORED_SECRETS,
     PROXY_CONFIG_RESTART_PENDING,
     PROXY_MCP_SESSIONS,
     PROXY_MCP_UPSTREAM_SESSIONS,

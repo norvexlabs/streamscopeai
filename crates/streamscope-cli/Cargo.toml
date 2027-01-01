@@ -53,6 +53,11 @@ toml = { workspace = true }
 # manifest and written into client configs, which do not all read it); the
 # same as `std::fs::canonicalize` elsewhere.
 dunce = "1"
+# The gateway's address inside a sandbox (`sandbox/pass.rs`): an HTTP/1.1 server
+# over the guard's own connections. Both are reqwest's already.
+http = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 url = { workspace = true }
 uuid = { workspace = true }
 
@@ -112,8 +117,6 @@ proptest = "1"
 # The stack probe the template parser (pest) reads: keep it the version pest
 # depends on, so the test measures what the parser measures.
 stacker = "0.1"
-# Builds the gateway answers the error decoders are tested on.
-http = "1"
 
 [lints]
 workspace = true

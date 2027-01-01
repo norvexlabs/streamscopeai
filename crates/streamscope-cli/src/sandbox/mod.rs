@@ -11,6 +11,7 @@ pub mod git_identity;
 pub mod doctor;
 pub mod guard;
 pub mod profiles;
+pub mod pass;
 mod pinned;
 pub mod protect;
 pub mod trust;
@@ -181,6 +182,8 @@ pub struct LaunchSpec {
     pub tool_clients: Vec<ToolClient>,
     /// The run's keys, where its workspace asks for a sandboxed run.
     pub run_keys: Option<std::sync::Arc<crate::run_keys::RunKeys>>,
+    /// Its pass-through keys ([`pass`]).
+    pub passes: Vec<pass::Pass>,
     /// The MCP servers OpenCode is given above its file for this run, sending
     /// the run's key ([`crate::run_keys::opencode_override`]). Put into the
     /// run's environment by [`give_opencode_servers`] once everything else that
@@ -1900,6 +1903,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         gateway: allow_targets(&spec.proxy_origins)?,
         destinations: spec.destinations.clone(),
         run_keys: spec.run_keys.clone(),
+        passes: spec.passes.clone(),
     };
     #[cfg(not(any(windows, target_os = "freebsd")))]
     let guard = guard::start(egress, verbose).await?;

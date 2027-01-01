@@ -31,6 +31,9 @@ spec:
     spec:
       # No pod here calls the Kubernetes API — don't hand it a usable SA token.
       automountServiceAccountToken: false
+      {{- with .Values.secretStores.serviceAccountName }}
+      serviceAccountName: {{ . }}
+      {{- end }}
       {{- include "streamscope.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- include "streamscope.podSecurityContext" (dict "root" . "ctx" .Values.podSecurityContext) | nindent 8 }}
@@ -67,6 +70,20 @@ spec:
                 secretKeyRef:
                   name: {{ include "streamscope.secretName" . }}
                   key: ENCRYPTION_KEY
+            # The keys that only decrypt while ENCRYPTION_KEY is changed: the
+            # staged next one, then the previous one after the swap. Apart, as only
+            # a pod past the swap encrypts the stored values again.
+            - name: ENCRYPTION_KEY_NEXT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "streamscope.secretName" . }}
+                  key: ENCRYPTION_KEY_NEXT
+            - name: ENCRYPTION_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "streamscope.secretName" . }}
+                  key: ENCRYPTION_KEY_PREVIOUS
+            {{- include "streamscope.secretStores.env" . | nindent 12 }}
             - name: AUTH_SECRET
               valueFrom:
                 secretKeyRef:
@@ -132,9 +149,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- include "streamscope.secretStores.mounts" . | nindent 12 }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- include "streamscope.secretStores.volumes" . | nindent 8 }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

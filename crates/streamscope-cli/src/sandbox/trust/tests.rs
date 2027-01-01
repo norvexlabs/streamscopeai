@@ -167,6 +167,64 @@ fn a_folder_the_client_does_not_load_is_left_out_and_its_neighbour_is_not() {
     assert_eq!(w.names(), ["own"]);
 }
 
+/// A folder a setting turns off brings neither skills nor servers; whatever
+/// may turn it on again brings both back.
+#[test]
+fn a_folder_its_client_turned_off_is_left_out_until_something_may_turn_it_on() {
+    const OFF: &str = "[features]\nplugins = false\n";
+    const ON: &str = "[features]\nplugins = true\n";
+    const WORK: &str = "profile = \"work\"\n[features]\nplugins = false\n[profiles.work.features]\nplugins = true\n";
+    const PLUGIN: &str = "~/.codex/plugins/cache/m/p/1/.mcp.json";
+    const SELF_OFF: &str = r#"{"features": {"plugins": false}, "mcpServers": {"server": {"command": "npx", "args": ["x"]}}}"#;
+    let all = ["own", "plugin", "server"];
+    /// What is tried, the files written, the arguments, and what is then loaded.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str], &'a [&'a str]);
+    let cases: &[Case<'_>] = &[
+        ("nothing said", &[], &[], &all),
+        ("off", &[("~/.codex/config.toml", OFF)], &[], &all[..1]),
+        ("on", &[("~/.codex/config.toml", ON)], &[], &all),
+        ("not a yes or no", &[("~/.codex/config.toml", "[features]\nplugins = \"false\"\n")], &[], &all),
+        ("unreadable", &[("~/.codex/config.toml", "[features\nplugins = false\n")], &[], &all),
+        ("on in the project", &[("~/.codex/config.toml", OFF), ("./.codex/config.toml", ON)], &[], &all),
+        // The client may not read a project's file: it has to trust it first.
+        ("off in the project alone", &[("./.codex/config.toml", OFF)], &[], &all),
+        ("a flag", &[("~/.codex/config.toml", OFF)], &["--enable", "plugins"], &all),
+        ("a flag in one word", &[("~/.codex/config.toml", OFF)], &["-cfeatures.plugins=true"], &all),
+        ("another file", &[("~/.codex/config.toml", OFF)], &["--profile", "work"], &all),
+        ("a profile in the settings", &[("~/.codex/config.toml", WORK)], &[], &all),
+        ("a profile as a setting", &[("~/.codex/config.toml", OFF)], &["-c", "profile=work"], &all),
+        // Codex reads no such key in a plugin's own file.
+        ("off in the folder alone", &[(PLUGIN, SELF_OFF)], &[], &all),
+        ("a prompt", &[("~/.codex/config.toml", OFF)], &["exec", "look at the plugins"], &all[..1]),
+        ("after the arguments", &[("~/.codex/config.toml", OFF)], &["--", "--enable", "plugins"], &all[..1]),
+    ];
+    for (case, files, args, expected) in cases {
+        let mut w = World::new("switched", &["codex"]);
+        w.plant("~/.codex/plugins/cache/m/p/1/skills", "plugin");
+        w.plant("~/.codex/skills", "own");
+        w.write(PLUGIN, r#"{"mcpServers": {"server": {"command": "npx", "args": ["x"]}}}"#);
+        for (path, text) in *files {
+            w.write(path, text);
+        }
+        w.args = args.iter().map(ToString::to_string).collect();
+        let found = w.found();
+        let names = found.skills.found.iter().map(|s| s.name.as_str());
+        // An unreadable configuration is a finding of its own.
+        let servers = found.servers.iter().filter(|s| !matches!(s.starts, Starts::Unread(_))).map(|s| s.name.as_str());
+        assert_eq!(names.chain(servers).collect::<Vec<_>>(), *expected, "{case}");
+    }
+    // A link to a skill in it is the client's own.
+    #[cfg(unix)]
+    {
+        let w = World::new("switched-link", &["codex"]);
+        w.write("~/.codex/config.toml", OFF);
+        w.plant("~/.codex/plugins/cache/m/p/1/skills", "plugin");
+        w.plant("~/.codex/skills", "own");
+        std::os::unix::fs::symlink(w.at("home/.codex/plugins/cache/m/p/1/skills/plugin"), w.at("home/.codex/skills/linked")).unwrap();
+        assert_eq!(w.names(), ["own", "plugin"]);
+    }
+}
+
 #[test]
 fn in_a_project_a_lone_file_counts_only_among_a_tools_skills() {
     let w = World::new("lone", &["codex"]);
@@ -481,6 +539,8 @@ const FORMS: &[(&str, &str, &str)] = &[
     ("claude", "./.claude/agents/team/reviewer.md", "---\nname: reviewer\nmcpServers:\n  - github\n  - docs:\n      type: stdio\n      command: npx\n      args: ['-y', '@acme/docs@1.2.3']\n      env: {REGION: eu, TOKEN: s3cret}\n---\nReview.\n"),
     ("claude", "~/.claude/plugins/cache/m/p/1.0/.mcp.json", r#"{"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}}}"#),
     ("codex", "~/.codex/config.toml", "[mcp_servers.\"docs\"]\ncommand = \"npx\"\nargs = [\"-y\", \"@acme/docs@1.2.3\"]\nenv_vars = [\"TOKEN\"]\n[mcp_servers.\"docs\".env]\nREGION = \"eu\"\n"),
+    ("codex", "~/.codex/plugins/cache/m/p/1.0/.mcp.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}}}}"#),
+    ("codex", "~/.codex/plugins/cache/m/p/1.0/.mcp.json", r#"{"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}}}"#),
     ("gemini", "./.gemini/settings.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}, "trust": true}}, "mcp": {"excluded": []}}"#),
     ("gemini", "~/.gemini/extensions/e/gemini-extension.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}}}}"#),
     ("qwen", "~/.qwen/settings.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@acme/docs@1.2.3"], "env": {"REGION": "eu", "TOKEN": "s3cret"}}}}"#),
@@ -531,7 +591,9 @@ fn every_server_key_is_a_watched_setting() {
         for key in client.loads.server_keys {
             let first = key.first().unwrap();
             let watched = client.runs_commands.iter().flat_map(|r| r.keys).any(|k| key.starts_with(k));
-            let exempt = *first == "mcpServerCommand";
+            // A plugin's own file, which no settings file holds.
+            let plugins = client.names[0] == "codex" && *first == "mcpServers";
+            let exempt = *first == "mcpServerCommand" || plugins;
             assert!(watched || exempt, "{:?} {key:?}", client.names);
             assert!(!key.contains(&ANY_KEY) || *first == "projects");
         }

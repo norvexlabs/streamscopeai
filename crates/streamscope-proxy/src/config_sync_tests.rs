@@ -6,6 +6,10 @@ use streamscope_core::config::new_tenant_registry;
 const TEST_SYSTEM_TENANT_STR: &str = "00000000-0000-0000-0000-000000000001";
 
 /// Helper to load the SYSTEM tenant config from the registry.
+fn apply_incremental(registry: &TenantRegistry, update: &IncrementalConfigUpdate) -> bool {
+    publish_update(registry, update, build_tenants(update))
+}
+
 fn load_system_config(registry: &TenantRegistry) -> Arc<streamscope_core::config::TenantConfig> {
     let map = registry.load();
     map.get(&TenantId::SYSTEM).cloned().unwrap()
@@ -76,6 +80,7 @@ pub(crate) fn mapping_json(overrides: serde_json::Value) -> serde_json::Value {
 fn make_response(model_mappings: Vec<EdgeModelMapping>) -> ConfigResponse {
     ConfigResponse {
         model_mappings,
+        secret_store_grants: Vec::new(),
         api_keys: vec![],
         apps: None,
         settings: HashMap::new(),
@@ -308,6 +313,7 @@ fn incremental_update_resets_setting_driven_fields_when_keys_absent() {
     let mut settings = HashMap::new();
     settings.insert("debug_mode".to_string(), serde_json::json!(true));
     let resp_with = ConfigResponse {
+        secret_store_grants: Vec::new(),
         model_mappings: vec![],
         api_keys: vec![],
         apps: None,
@@ -349,7 +355,7 @@ fn incremental_update_resets_setting_driven_fields_when_keys_absent() {
     };
     let mut updates = HashMap::new();
     updates.insert(tenant.to_string(), resp_with);
-    apply_incremental_update(&registry, &IncrementalConfigUpdate {
+    apply_incremental(&registry, &IncrementalConfigUpdate {
         updates,
         removed_tenants: vec![],
         log_level: None,
@@ -362,7 +368,7 @@ fn incremental_update_resets_setting_driven_fields_when_keys_absent() {
     // Second incremental: same tenant, but with the keys absent.
     let mut updates = HashMap::new();
     updates.insert(tenant.to_string(), make_response(vec![]));
-    apply_incremental_update(&registry, &IncrementalConfigUpdate {
+    apply_incremental(&registry, &IncrementalConfigUpdate {
         updates,
         removed_tenants: vec![],
         log_level: None,
@@ -378,8 +384,8 @@ fn incremental_update_resets_setting_driven_fields_when_keys_absent() {
 
 
 fn sealed(plaintext: &str) -> String {
-    let key = streamscope_core::crypto::get_encryption_key().expect("ENCRYPTION_KEY is set");
-    streamscope_core::crypto::encrypt(plaintext, &key).unwrap()
+    let key = streamscope_core::crypto::ring().expect("ENCRYPTION_KEY is set");
+    key.seal(plaintext).unwrap()
 }
 
 fn set_encryption_key() {
@@ -402,7 +408,7 @@ fn a_read_servers_credential_is_opened_without_a_routed_model() {
             transport: Default::default(),
         },
     );
-    assert_eq!(build_tenant_config(&resp).credentials.get(&server.to_string()), Ok("read-key"));
+    assert_eq!(build_tenant_config(&resp).credentials.get(&server.to_string()).as_deref(), Ok("read-key"));
 
     // The server stops being read: its credential leaves with it.
     resp.upstream_endpoints.read_credentials.clear();
@@ -510,7 +516,7 @@ async fn a_request_reads_its_key_and_the_config_it_routes_on_from_one_version() 
         egress: None,
     };
     let registry = new_tenant_registry();
-    apply_incremental_update(&registry, &update(0));
+    apply_incremental(&registry, &update(0));
 
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -567,7 +573,7 @@ async fn a_request_reads_its_key_and_the_config_it_routes_on_from_one_version() 
     read_past(0).await;
     let before = reads.load(Ordering::Relaxed);
     for version in 1..=40 {
-        apply_incremental_update(&registry, &update(version));
+        apply_incremental(&registry, &update(version));
         tokio::task::yield_now().await;
     }
     read_past(before + 1).await;
@@ -589,6 +595,7 @@ fn snapshot_resets_individual_key_after_removal() {
     let mut settings = HashMap::new();
     settings.insert("debug_mode".to_string(), serde_json::json!(true));
     let resp_with = ConfigResponse {
+        secret_store_grants: Vec::new(),
         model_mappings: vec![],
         api_keys: vec![],
         apps: None,
@@ -860,6 +867,7 @@ fn snapshot_applies_admin_settings() {
     settings.insert("content_logging_enabled".to_string(), serde_json::json!(true));
 
     let resp = ConfigResponse {
+        secret_store_grants: Vec::new(),
         model_mappings: vec![],
         api_keys: vec![],
         apps: None,
@@ -927,6 +935,7 @@ fn snapshot_settings_override_env_defaults() {
     settings.insert("debug_mode".to_string(), serde_json::json!(false));
 
     let resp = ConfigResponse {
+        secret_store_grants: Vec::new(),
         model_mappings: vec![],
         api_keys: vec![],
         apps: None,
@@ -1221,7 +1230,7 @@ fn edge_upstream(auth_mode: &str, remote: serde_json::Value) -> streamscope_edge
 fn upstream_ids(rows: Vec<streamscope_edge_api::config::EdgeMcpUpstreamServer>) -> Vec<uuid::Uuid> {
     let mut resp = make_response(vec![]);
     resp.mcp_upstream_servers = rows;
-    build_mcp_config(&resp).upstream_servers.keys().copied().collect()
+    build_mcp_config(&resp, &Grants::default()).upstream_servers.keys().copied().collect()
 }
 
 /// Both stored auth modes are read; any other value — a retired one
@@ -1251,7 +1260,7 @@ fn an_unreadable_remote_leaves_the_upstream_out() {
     );
     let mut resp = make_response(vec![]);
     resp.mcp_upstream_servers = vec![good.clone()];
-    let cfg = build_mcp_config(&resp);
+    let cfg = build_mcp_config(&resp, &Grants::default());
     assert_eq!(cfg.upstream_servers[&good.id].remote.headers[0].name, "X-Token");
 }
 
@@ -1263,9 +1272,9 @@ fn the_active_users_reach_the_snapshot_and_no_list_is_not_an_empty_one() {
     let mut resp = make_response(vec![]);
     for (sent, held) in [(None, None), (Some(vec![]), Some(0)), (Some(vec![user]), Some(1))] {
         resp.active_user_ids = sent;
-        assert_eq!(build_mcp_config(&resp).active_users.map(|users| users.len()), held);
+        assert_eq!(build_mcp_config(&resp, &Grants::default()).active_users.map(|users| users.len()), held);
     }
-    assert!(build_mcp_config(&resp).active_users.expect("a list").contains(&user));
+    assert!(build_mcp_config(&resp, &Grants::default()).active_users.expect("a list").contains(&user));
 }
 
 /// A user's inputs reach the snapshot; a row whose values are not an
@@ -1287,7 +1296,7 @@ fn a_users_inputs_reach_the_snapshot_unless_unreadable() {
         row(good_user, serde_json::json!({"X-Token": "c2VhbGVk"})),
         row(bad_user, serde_json::json!({"X-Token": 7})),
     ];
-    let cfg = build_mcp_config(&resp);
+    let cfg = build_mcp_config(&resp, &Grants::default());
     assert_eq!(cfg.user_inputs(streamscope_core::ids::McpAccount::new(good_user), streamscope_core::ids::UpstreamId::new(up.id)).unwrap().encrypted_values["X-Token"], "c2VhbGVk");
     assert!(cfg.user_inputs(streamscope_core::ids::McpAccount::new(bad_user), streamscope_core::ids::UpstreamId::new(up.id)).is_none());
 }

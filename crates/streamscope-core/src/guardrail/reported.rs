@@ -168,7 +168,7 @@ pub async fn scan(
     let inputs = &inputs;
     let one = |check| async move {
         let of = vec![check; inputs.len()];
-        let found = read_for(&of, inputs, GuardrailSurface::ToolDescription, reader, check.deadline_from(began)).await;
+        let found = read_for(&of, inputs, GuardrailSurface::ToolDescription, reader, check.deadline_from(began, reader)).await;
         found.map(|found| report(check, tools, reader, conversation, found)).unwrap_or_default()
     };
     let found = futures::future::join_all(checks.iter().map(one)).await;

@@ -223,6 +223,9 @@ pub enum UpstreamTokenError {
     /// RFC 6749 `invalid_grant`: the code or refresh token is invalid,
     /// expired, or revoked. The user must reconnect — retrying cannot help.
     InvalidGrant,
+    /// RFC 6749 `invalid_client`: the client secret was refused, and the code or refresh
+    /// token was not used. Redacted as [`Self::Failed`] is.
+    InvalidClient(String),
     /// Anything else. Already redacted and safe to surface to an operator,
     /// an audit record, or a user-visible redirect.
     Failed(String),
@@ -241,6 +244,7 @@ pub fn classify_token_error<RE>(
 where
     RE: std::error::Error + 'static,
 {
+    let invalid_client = matches!(&err, RequestTokenError::ServerResponse(resp) if *resp.error() == BasicErrorResponseType::InvalidClient);
     let detail = match err {
         RequestTokenError::ServerResponse(resp) => {
             if *resp.error() == BasicErrorResponseType::InvalidGrant {
@@ -255,7 +259,8 @@ where
         RequestTokenError::Parse(e, _raw) => format!("parse token response: {e}"),
         RequestTokenError::Other(s) => s,
     };
-    UpstreamTokenError::Failed(redact_oauth_secrets(&detail, secrets))
+    let detail = redact_oauth_secrets(&detail, secrets);
+    if invalid_client { UpstreamTokenError::InvalidClient(detail) } else { UpstreamTokenError::Failed(detail) }
 }
 
 #[cfg(test)]
@@ -330,6 +335,18 @@ mod tests {
             ),
             UpstreamTokenError::InvalidGrant
         );
+    }
+
+    #[test]
+    fn a_refused_client_is_told_apart_and_redacted() {
+        let resp: BasicErrorResponse =
+            serde_json::from_str(r#"{"error":"invalid_client","error_description":"bad secret sk_secret"}"#).expect("parses");
+        let UpstreamTokenError::InvalidClient(msg) =
+            classify_token_error::<std::io::Error>(RequestTokenError::ServerResponse(resp), &["sk_secret"])
+        else {
+            panic!("expected InvalidClient");
+        };
+        assert!(!msg.contains("sk_secret"), "{msg}");
     }
 
     /// A hostile IdP echoing our credentials back in `error_description` must

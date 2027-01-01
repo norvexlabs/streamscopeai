@@ -71,12 +71,15 @@ pub enum WorkerLock {
     /// for a moment, at a handoff, repeat spans under the same ids. Cadence is
     /// `EXPORT_INTERVAL_SECS`.
     Export,
+    /// Seals the stored credentials again while `ENCRYPTION_KEY` is changed (see
+    /// [`crate::reseal`]). Without a second key it runs once, at start.
+    Reseal,
 }
 
 impl WorkerLock {
     /// Every worker lock, in `WORKERS` order (each variant's index is its
     /// position here).
-    pub const ALL: [WorkerLock; 10] = [
+    pub const ALL: [WorkerLock; 11] = [
         Self::Retention,
         Self::Agent,
         Self::McpOauthCleanup,
@@ -87,6 +90,7 @@ impl WorkerLock {
         Self::SeedSync,
         Self::IdpKeys,
         Self::Export,
+        Self::Reseal,
     ];
 
     /// The advisory lock number. Never reuse one of the transaction locks
@@ -104,6 +108,7 @@ impl WorkerLock {
             Self::SeedSync => 737009,
             Self::IdpKeys => 737014,
             Self::Export => 737016,
+            Self::Reseal => 737019,
         }
     }
 
@@ -120,6 +125,7 @@ impl WorkerLock {
             Self::SeedSync => "seed_sync",
             Self::IdpKeys => "idp_keys",
             Self::Export => "export",
+            Self::Reseal => "reseal",
         }
     }
 
@@ -312,7 +318,8 @@ mod tests {
                 | WorkerLock::ApplianceUpgrade
                 | WorkerLock::SeedSync
                 | WorkerLock::IdpKeys
-                | WorkerLock::Export => {}
+                | WorkerLock::Export
+                | WorkerLock::Reseal => {}
             }
         }
         // Every worker lock has its own number, none a transaction lock's.

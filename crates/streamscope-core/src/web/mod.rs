@@ -143,21 +143,6 @@ pub fn builtin_upstream_id(tenant_id: crate::config::TenantId) -> uuid::Uuid {
     uuid::Uuid::new_v5(&NAMESPACE_WEB, tenant_id.uuid().as_bytes())
 }
 
-/// Decrypt a base64-encoded AES-256-GCM ciphertext produced by
-/// [`crate::crypto::encrypt`]. Returns `None` when `ENCRYPTION_KEY` is
-/// unset or decryption fails — both signal the credential is unusable
-/// and the caller should fall through as if no credential were configured.
-pub fn decrypt_upstream_credential(encrypted: &str) -> Option<String> {
-    let key = crate::crypto::get_encryption_key()?;
-    match crate::crypto::decrypt(encrypted, &key) {
-        Ok(plain) => Some(plain),
-        Err(e) => {
-            tracing::error!("decrypt web-search upstream credential: {e}");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

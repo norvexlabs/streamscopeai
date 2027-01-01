@@ -242,17 +242,10 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    // Decrypt the upstream's stored credential ahead of context construction
-    // so its plaintext lifetime is bound to this stack frame; Staan reads it
-    // via `ctx.credential`.
-    let credential = upstream
-        .encrypted_credential
-        .as_deref()
-        .and_then(web::decrypt_upstream_credential);
     if let Some(unknown) = unserved_tool(&id, &auth.web_settings, &name) {
         return unknown;
     }
-    let ctx = build_ctx(auth, upstream, credential.as_deref());
+    let ctx = build_ctx(auth, upstream);
 
     // Every failure of a call to a tool this server has is a tool execution
     // error (MCP: a result with `isError`, its text one the model can act on);
@@ -315,8 +308,7 @@ pub(crate) fn unknown_tool(id: RpcId, name: &str) -> JsonRpcResponse {
 
 fn build_ctx<'a>(
     auth: &'a AuthCtx,
-    upstream: &McpUpstreamServer,
-    credential: Option<&'a str>,
+    upstream: &'a McpUpstreamServer,
 ) -> web::service::WebContext<'a> {
     // request_id is distinct per call — retry-dedup at the audit layer would
     // be nice but correctness wins (a retried RPC against a stateful backend
@@ -325,7 +317,7 @@ fn build_ctx<'a>(
 
     web::service::WebContext {
         settings: &auth.web_settings,
-        credential,
+        credential: upstream.credential.as_ref(),
         search_clients: &auth.web_search_clients,
         audit_tx: Some(&auth.web_audit_tx),
         request_id,
@@ -593,6 +585,6 @@ pub(crate) mod tests {
     fn a_fetched_page_is_text_the_model_reads() {
         let ok = fetch_result(RpcId::Null, &a_fetched_page());
         let text = ok.result.as_ref().unwrap()["content"][0]["text"].as_str().unwrap().to_string();
-        assert_eq!(text, "Title: A\nURL: https://a.test/\n\n# A\n\nText.");
+        assert_eq!(text, "Title: A\n\n# A\n\nText.");
     }
 }

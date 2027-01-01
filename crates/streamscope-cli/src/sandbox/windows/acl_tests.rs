@@ -336,6 +336,8 @@ fn a_scan_finds_what_the_grant_misses_and_the_repair_reaches_it() {
     let mut ws = crate::state::WorkspaceManifest::default();
     ws.clients.push(crate::state::ManagedClient {
         client_id: "claude-code".into(),
+        workspace_id: None,
+        gateway_origin: None,
         template_index: 0,
         mode: "gateway".into(),
         provider_id: None,

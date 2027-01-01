@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::secret_store::credential::Credential;
+
 /// Authentication mode at the upstream agent. `per_user_oauth` / `byot`
 /// analogs of the MCP modes would be additive values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,12 +41,10 @@ pub struct A2aUpstreamAgent {
     pub card_fetched_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub auth_mode: A2aAuthMode,
-    /// AES-256-GCM ciphertext, base64-encoded (matches `crypto::encrypt`
-    /// output; same shape as MCP's `encrypted_credential`). Populated when
-    /// `auth_mode = ServiceAccount`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encrypted_credential: Option<String>,
-    /// Header carrying the decrypted credential upstream.
+    /// Set when `auth_mode = ServiceAccount`.
+    #[serde(skip)]
+    pub credential: Option<Credential>,
+    /// Header carrying the credential upstream.
     /// `None` = `Authorization: Bearer <credential>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_header: Option<String>,
@@ -104,7 +104,7 @@ mod tests {
             agent_card: serde_json::json!({"name": slug}),
             card_fetched_at: None,
             auth_mode: A2aAuthMode::NoAuth,
-            encrypted_credential: None,
+            credential: None,
             credential_header: None,
             enabled,
         }

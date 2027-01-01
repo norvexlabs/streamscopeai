@@ -127,14 +127,19 @@ fn a_service_accounts_key_is_never_asked() {
     }
 }
 
+/// A pass-through key is its person's like any other: what it is used for is
+/// decided by the workspace, not by who pays the provider.
 #[test]
-fn a_pass_through_key_is_marked_and_not_refused() {
-    let forward = UserContext { forward_auth: true, ..user(TENANT) };
-    for requirement in [SandboxRequirement::Observe, SandboxRequirement::Enforce] {
-        let registry = registry(requirement, &[("vk-dana", forward.clone())]);
-        let ctx = authenticate_forward("vk-dana", &registry).map(|c| c.user.provenance);
-        assert_eq!(ctx.unwrap(), Provenance::Unattested);
-    }
+fn a_pass_through_key_is_asked_what_its_workspace_asks() {
+    let with = |r| registry(r, &[("vk-dana", UserContext { forward_auth: true, ..user(TENANT) })]);
+    let seen = |r| authenticate_forward("vk-dana", &with(r)).map(|c| c.user.provenance);
+    assert_eq!(seen(SandboxRequirement::Off).unwrap(), Provenance::NotAsked);
+    assert_eq!(seen(SandboxRequirement::Observe).unwrap(), Provenance::Unattested);
+    assert_matches!(seen(SandboxRequirement::Enforce), Err(AppError::Auth(AuthError::AttestationRequired(_))));
+    // A service account's is not asked.
+    let service = UserContext { forward_auth: true, service_principal: true, ..user(TENANT) };
+    let ci = registry(SandboxRequirement::Enforce, &[("vk-ci", service)]);
+    assert_eq!(authenticate_forward("vk-ci", &ci).map(|c| c.user.provenance).unwrap(), Provenance::NotAsked);
 }
 
 #[test]
@@ -160,7 +165,6 @@ fn a_run_key_is_refused_once_its_parent_does_not_stand_behind_it() {
     for parent in [
         UserContext { user_id: uuid::Uuid::from_u128(9), ..user(TENANT) },
         UserContext { workspace_id: uuid::Uuid::from_u128(9), ..user(TENANT) },
-        UserContext { forward_auth: true, ..user(TENANT) },
         UserContext { inline_ai: true, ..user(TENANT) },
         UserContext { service_principal: true, ..user(TENANT) },
     ] {
@@ -203,14 +207,19 @@ fn a_run_key_passes_every_door_that_also_takes_a_token() {
     }
 }
 
-/// A run key stands in for an `sk-` key, so it opens no pass-through mount.
+/// A run key opens its parent's mount and no other.
 #[test]
-fn a_run_key_is_refused_on_the_pass_through_mount() {
-    let registry = registry(SandboxRequirement::Observe, &[(PARENT, user(TENANT))]);
-    assert_matches!(
-        authenticate_forward(&mint(&claims(), SECRET), &registry).map(|c| c.user.user_id),
-        Err(AppError::Auth(AuthError::InvalidKey(_)))
-    );
+fn a_run_key_opens_the_mount_of_its_parent_alone() {
+    let key = mint(&claims(), SECRET);
+    for forward_auth in [false, true] {
+        let registry = registry(SandboxRequirement::Enforce, &[(PARENT, UserContext { forward_auth, ..user(TENANT) })]);
+        let (own, other) = match forward_auth {
+            true => (authenticate_forward(&key, &registry), authenticate_proxy(&key, &registry)),
+            false => (authenticate_proxy(&key, &registry), authenticate_forward(&key, &registry)),
+        };
+        assert_matches!(own.map(|c| c.user.provenance), Ok(Provenance::Run(_)), "forward_auth={forward_auth}");
+        assert_matches!(other.map(|c| c.user.user_id), Err(AppError::Auth(AuthError::InvalidKey(_))), "forward_auth={forward_auth}");
+    }
 }
 
 /// Only a run has a session of its own; two runs never share one.

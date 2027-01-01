@@ -59,6 +59,9 @@ const CAUSES: Readonly<Record<string, typeof m.event_cause_none>> = {
 	transport: m.event_cause_transport,
 	parse: m.event_cause_parse,
 	invalid_url: m.event_cause_invalid_url,
+	out_of_time: m.event_cause_timeout,
+	too_much_text: m.event_cause_too_many,
+	// What an earlier release said of either.
 	round_budget: m.event_cause_round_budget,
 	refused: m.event_cause_refused,
 	incomplete_scan: m.event_cause_incomplete,

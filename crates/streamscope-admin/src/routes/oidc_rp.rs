@@ -42,7 +42,7 @@ use crate::oidc::flow::{self, FlowState, Plane};
 use crate::oidc::http::GuardedOidcHttpClient;
 use crate::oidc::identity::{oidc_email_assurance, VerifiedOidcIdentity};
 use crate::oidc::provider::{normalize_issuer, pinned_algs, ProviderCache};
-use crate::oidc::types::{claim_map, SsClient};
+use crate::oidc::types::{claim_map, SsClient, SsTokenResponse};
 use crate::oidc::OidcError;
 use crate::routes::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::AdminState;
@@ -308,7 +308,7 @@ pub async fn callback(
         return Err(OidcError::Flow("state mismatch".into()).into());
     }
 
-    let cfg = load_tenant_oidc(&state, &flow.tenant_slug).await?;
+    let mut cfg = load_tenant_oidc(&state, &flow.tenant_slug).await?;
 
     // Verify against the issuer the login STARTED with. A tenant reconfigured
     // mid-flow must not have an in-flight token checked against a provider it
@@ -326,22 +326,20 @@ pub async fn callback(
 
     let http = GuardedOidcHttpClient::new();
     let provider = PROVIDERS.get(&cfg.issuer).await?;
-    let client = build_client(&cfg, &provider.metadata, redirect_uri)?;
-
-    let token_response = client
-        .exchange_code(AuthorizationCode::new(req.code))
-        .map_err(|e| OidcError::Exchange(format!("token endpoint unavailable: {e}")))?
-        .set_pkce_verifier(PkceCodeVerifier::new(flow.code_verifier.clone()))
-        .request_async(&http)
-        .await
-        // Never `{:?}` a token error: its parse variant carries the raw
-        // response body, which can quote back the code and client secret.
-        .map_err(|e| match e {
-            openidconnect::RequestTokenError::Request(crate::oidc::http::OidcHttpError::Unreachable(e)) => {
-                OidcError::Unreachable(e)
-            }
-            e => OidcError::Exchange(e.to_string()),
-        })?;
+    let mut client = build_client(&cfg, &provider.metadata, redirect_uri.clone())?;
+    let mut answer = redeem(&client, &req.code, &flow.code_verifier, &http).await;
+    // The code was not used: the same is asked with the secret that replaces the refused
+    // one in its store.
+    if matches!(&answer, Err(Redeem::ClientRefused(_)))
+        && let Some(current) = crate::secret_refs::replaced(cfg.stored_secret.as_ref(), cfg.client_secret.as_deref()).await
+    {
+        cfg.client_secret = Some(current);
+        client = build_client(&cfg, &provider.metadata, redirect_uri)?;
+        answer = redeem(&client, &req.code, &flow.code_verifier, &http).await;
+    }
+    let token_response = answer.map_err(|e| match e {
+        Redeem::ClientRefused(e) | Redeem::Failed(e) => e,
+    })?;
 
     let id_token = token_response
         .extra_fields()
@@ -642,6 +640,8 @@ struct TenantOidc {
     issuer: String,
     client_id: String,
     client_secret: Option<String>,
+    /// Where the secret comes from, to ask again when the provider refuses it.
+    stored_secret: Option<streamscope_core::secret_store::credential::Credential>,
     scopes: Vec<String>,
     /// Ask the provider for `response_mode=form_post` rather than the default
     /// query return. The UI tier relays the POST into the same GET callback.
@@ -737,23 +737,20 @@ async fn load_tenant_oidc(state: &Arc<AdminState>, slug: &str) -> Result<TenantO
         return Err(OidcError::NotConfigured.into());
     }
 
-    let client_secret = match encrypted {
-        Some(enc) if !enc.is_empty() => {
-            let key = streamscope_core::crypto::get_encryption_key()
-                .ok_or(OidcError::EncryptionUnavailable)?;
-            Some(streamscope_core::crypto::decrypt(&enc, &key).map_err(|e| {
-                tracing::error!("decrypt oidc client secret: {e}");
-                ApiError::internal("internal error")
-            })?)
-        }
+    let stored_secret = match encrypted {
+        Some(stored) if !stored.is_empty() => Some(crate::secret_refs::credential(db.conn(), &stored).await?),
         _ => None,
     };
+    // Given back: a secret store may have to be waited for.
+    drop(db);
+    let client_secret = crate::secret_refs::value(stored_secret.as_ref()).await?;
 
     Ok(TenantOidc {
         tenant_id,
         issuer,
         client_id,
         client_secret,
+        stored_secret,
         scopes: scopes.split_whitespace().map(str::to_string).collect(),
         form_post: oidc_response_mode == crate::routes::auth_config::RESPONSE_MODE_FORM_POST,
         claims: ClaimMapping {
@@ -762,6 +759,35 @@ async fn load_tenant_oidc(state: &Arc<AdminState>, slug: &str) -> Result<TenantO
             allow_unverified_email: oidc_allow_unverified_email,
         },
     })
+}
+
+/// Why a code gave no tokens.
+enum Redeem {
+    /// `invalid_client`: the provider refused the client secret, and did not use the code.
+    ClientRefused(OidcError),
+    Failed(OidcError),
+}
+
+async fn redeem(client: &SsClient, code: &str, verifier: &str, http: &GuardedOidcHttpClient) -> Result<SsTokenResponse, Redeem> {
+    client
+        .exchange_code(AuthorizationCode::new(code.to_string()))
+        .map_err(|e| Redeem::Failed(OidcError::Exchange(format!("token endpoint unavailable: {e}"))))?
+        .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()))
+        .request_async(http)
+        .await
+        // Never `{:?}` a token error: its parse variant carries the raw
+        // response body, which can quote back the code and client secret.
+        .map_err(|e| match e {
+            openidconnect::RequestTokenError::Request(crate::oidc::http::OidcHttpError::Unreachable(e)) => {
+                Redeem::Failed(OidcError::Unreachable(e))
+            }
+            openidconnect::RequestTokenError::ServerResponse(answer)
+                if *answer.error() == openidconnect::core::CoreErrorResponseType::InvalidClient =>
+            {
+                Redeem::ClientRefused(OidcError::Exchange(openidconnect::RequestTokenError::<crate::oidc::http::OidcHttpError, _>::ServerResponse(answer).to_string()))
+            }
+            e => Redeem::Failed(OidcError::Exchange(e.to_string())),
+        })
 }
 
 fn build_client(

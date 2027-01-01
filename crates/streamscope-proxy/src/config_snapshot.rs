@@ -182,6 +182,7 @@ mod tests {
         tenants.insert(
             tenant_id.clone(),
             ConfigResponse {
+                secret_store_grants: Vec::new(),
                 model_mappings: vec![streamscope_edge_api::config::EdgeModelMapping {
                     id: String::new(),
                     tenant_id: tenant_id.clone(),

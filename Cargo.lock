@@ -4477,6 +4477,8 @@ dependencies = [
  "dunce",
  "hex",
  "http",
+ "hyper",
+ "hyper-util",
  "jsonc-parser",
  "landlock",
  "libc",
@@ -4574,6 +4576,7 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

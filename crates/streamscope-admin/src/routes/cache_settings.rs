@@ -294,6 +294,7 @@ fn truncate_upstream_message(body: &str) -> String {
 /// parameter to make a refusing model pass here would make the probe lie.
 async fn probe_one_target(
     row: &ProbeTargetRow,
+    credential: Option<&streamscope_core::secret_store::credential::Credential>,
     timeout: std::time::Duration,
 ) -> (bool, String, Option<String>, Option<i32>, u32) {
     // Structural refusals, decided from row data alone — no network call, no
@@ -340,17 +341,9 @@ async fn probe_one_target(
         );
     };
 
-    let api_key = match super::upstreams::decrypt_server_key(row.encrypted_key.clone()) {
+    let api_key = match crate::secret_refs::fresh(credential).await {
         Ok(k) => k.unwrap_or_default(),
-        Err(_) => {
-            return (
-                false,
-                "credential_unreadable".into(),
-                Some("This server's stored credential could not be decrypted.".into()),
-                None,
-                0,
-            );
-        }
+        Err(e) => return (false, "credential_unreadable".into(), Some(e.message), None, 0),
     };
 
     match streamscope_core::proxy::client::check_provider_url(base) {
@@ -404,6 +397,7 @@ async fn probe_one_target(
     let endpoint = streamscope_core::proxy::client::UpstreamEndpoint {
         url: base,
         api_key: &api_key,
+        secret: None,
         transport,
     };
     req = match endpoint.stored_credential_header().await {
@@ -626,6 +620,10 @@ pub async fn probe_embedding_alias(
     let timeout = settings.embedding_timeout();
     // No connection is held while the models answer.
     let tenant = db.tenant_id();
+    let mut credentials = Vec::with_capacity(candidates.len());
+    for row in &candidates {
+        credentials.push(crate::secret_refs::credential_of(db.conn(), row.encrypted_key.as_deref()).await?);
+    }
     drop(db);
 
     let mut targets = Vec::with_capacity(candidates.len());
@@ -633,8 +631,8 @@ pub async fn probe_embedding_alias(
     let mut classified = Vec::new();
     let mut all_ok = true;
 
-    for row in &candidates {
-        let (ok, code, message, dimensions, elapsed_ms) = probe_one_target(row, timeout).await;
+    for (row, credential) in candidates.iter().zip(&credentials) {
+        let (ok, code, message, dimensions, elapsed_ms) = probe_one_target(row, credential.as_ref(), timeout).await;
         // A call that answered only just inside the budget will not survive
         // ordinary variance, and a timeout at runtime is a silent downgrade to
         // exact-only matching.

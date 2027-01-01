@@ -28,6 +28,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
 
+use streamscope_core::secret_store::credential::Credential;
 use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::credential_header::CredentialHeader;
 
@@ -918,9 +919,17 @@ fn require_servers_key(facts: &ServerFacts, api_key: Option<&str>) -> Result<boo
     let Some(given) = api_key.filter(|k| !k.is_empty()) else {
         return Ok(false);
     };
-    let stored = super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?;
-    // Compared as digests, so the time taken says nothing about the key.
-    if stored.as_deref().map(hash_key) != Some(hash_key(given)) {
+    let stored = facts.encrypted_key.as_deref();
+    // A secret of a store is named again, not read: its reference is no secret.
+    let is_the_servers = match crate::secret_refs::shown(stored) {
+        Some(reference) => reference == given,
+        None => {
+            let opened = stored.map(|sealed| Credential::Sealed(sealed.to_string()).open().map_err(crate::secret_refs::no_value));
+            // Compared as digests, so the time taken says nothing about the key.
+            opened.transpose()?.as_deref().map(hash_key) == Some(hash_key(given))
+        }
+    };
+    if !is_the_servers {
         return Err(ApiError::bad_request(
             "This is not the server's key. To change the key, edit the server's settings first.",
         )
@@ -942,12 +951,12 @@ async fn require_endpoint_at_home(
 }
 
 /// Probe a new endpoint URL the way a server's own URL is probed on save.
-async fn probe_endpoint(facts: &ServerFacts, url: &str) -> Result<(), ApiError> {
+async fn probe_endpoint(facts: &ServerFacts, credential: Option<&Credential>, url: &str) -> Result<(), ApiError> {
     let transport = UpstreamTransport::from_str_relaxed(&facts.transport);
     if !super::upstreams::probe_is_worth_making(&facts.provider, transport) {
         return Ok(());
     }
-    let key = super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?;
+    let key = crate::secret_refs::fresh(credential).await?;
     super::upstreams::probe_upstream_liveness(
         url,
         &facts.upstream_api_format,
@@ -1033,7 +1042,8 @@ pub async fn create_endpoint(
     require_endpoint_at_home(db.conn(), server_id, &url, req.api_key.as_deref()).await?;
     if !req.force {
         crate::custom_ca::refresh_from_conn(db.conn()).await;
-        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, &url)).await?;
+        let credential = crate::secret_refs::credential_of(db.conn(), facts.encrypted_key.as_deref()).await?;
+        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, credential.as_ref(), &url)).await?;
         db = held;
         answered?;
     }
@@ -1167,7 +1177,8 @@ pub async fn patch_endpoint(
         && !req.force
     {
         crate::custom_ca::refresh_from_conn(db.conn()).await;
-        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, url)).await?;
+        let credential = crate::secret_refs::credential_of(db.conn(), facts.encrypted_key.as_deref()).await?;
+        let (held, answered) = db.released_for(&state.db, probe_endpoint(&facts, credential.as_ref(), url)).await?;
         db = held;
         answered?;
     }
@@ -1522,9 +1533,10 @@ pub async fn discover_endpoint(
             .into_iter()
             .collect();
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    let credential = crate::secret_refs::credential_of(db.conn(), facts.encrypted_key.as_deref()).await?;
     // No connection is held while the server answers.
     drop(db);
-    let key = super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?;
+    let key = crate::secret_refs::fresh(credential.as_ref()).await?;
     let answer = super::upstreams::call_discover_models(
         &facts.provider,
         &url,
@@ -1704,6 +1716,7 @@ pub async fn probe_engine(
     .await
     .map_err(db_error("failed to read the server's endpoints"))?;
     crate::custom_ca::refresh_from_conn(db.conn()).await;
+    let credential = crate::secret_refs::credential_of(db.conn(), facts.encrypted_key.as_deref()).await?;
     // No connection is held while the engines answer.
     let tenant = db.tenant_id();
     drop(db);
@@ -1712,7 +1725,7 @@ pub async fn probe_engine(
     // signs per request and fronts no engine publishing these gauges.
     let transport = UpstreamTransport::from_str_relaxed(&facts.transport);
     let credential = if transport == UpstreamTransport::Default {
-        super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?
+        crate::secret_refs::fresh(credential.as_ref()).await?
     } else {
         None
     };

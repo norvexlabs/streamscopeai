@@ -36,6 +36,7 @@ export interface PagePlace {
 export const SETTINGS_HOLD: Readonly<Record<ReturnType<typeof settingsTabs>[number]['id'], readonly Text[]>> = {
 	system: [m.settings_rt_edges, m.settings_rt_edge_config, m.settings_rt_cas, m.settings_rt_admin_api, m.settings_rt_secrets],
 	egress: [],
+	'secret-stores': [],
 	storage: [],
 	defaults: [m.settings_url_title, m.settings_url_proxy, m.settings_url_admin, m.settings_url_api],
 	budget: [

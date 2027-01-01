@@ -42,6 +42,11 @@ pub const MOST_IN_A_CALL: usize = 4;
 /// every call of it and every retry included.
 pub const WITHIN: Duration = Duration::from_secs(5);
 
+/// The time of a reading nobody waits for, when its detector's own is shorter: a
+/// detector's time says how long a person may wait, and a slow one reads a long text
+/// in many seconds ([`Reader::unhurried`]).
+pub const UNHURRIED: Duration = Duration::from_secs(30);
+
 /// Most results one request's row carries. Past it a finding takes the place of
 /// a result that is none.
 pub const MOST_RESULTS: usize = 256;
@@ -149,7 +154,7 @@ pub enum Unchecked {
     /// The detector, or one request's reading, does not take a text this long; or
     /// there is no text in it.
     TooLong,
-    /// The other texts of the request took what one request may read.
+    /// There was more to read than one request, or one answer, has read.
     TooMany,
     /// Too much was being read, or there was no memory to read it.
     Busy,
@@ -165,8 +170,8 @@ impl Unchecked {
     pub(super) fn of(e: Option<&GuardrailError>) -> Self {
         match e {
             None => Self::TooLong,
-            Some(GuardrailError::Timeout(_)) => Self::Timeout,
-            Some(GuardrailError::RoundBudget) => Self::TooMany,
+            Some(GuardrailError::Timeout(_) | GuardrailError::OutOfTime) => Self::Timeout,
+            Some(GuardrailError::TooMuchText) => Self::TooMany,
             Some(GuardrailError::NoModel) => Self::NoModel,
             Some(GuardrailError::NoAccess) => Self::NoAccess,
             Some(GuardrailError::RateLimited) => Self::RateLimited,
@@ -186,10 +191,11 @@ impl Unchecked {
 
 /// Why a question has no answer, for the guardrail; `None` for a text that is
 /// too long for the model, which is no failure of it.
-pub(super) fn failure(why: &NoReading) -> Option<GuardrailError> {
+/// `within`: the time it had.
+pub(super) fn failure(why: &NoReading, within: Duration) -> Option<GuardrailError> {
     Some(match why {
         NoReading::TooLong => return None,
-        NoReading::Late => late(),
+        NoReading::Late => late(within),
         // The model answers others: only this text is withheld, never the request.
         NoReading::Rejected(_) => GuardrailError::Refused,
         NoReading::Failed(what) | NoReading::Away(what) => GuardrailError::Transport(what.clone()),
@@ -198,18 +204,18 @@ pub(super) fn failure(why: &NoReading) -> Option<GuardrailError> {
     })
 }
 
-pub(super) fn late() -> GuardrailError {
-    GuardrailError::Timeout(u64::try_from(WITHIN.as_millis()).unwrap_or(u64::MAX))
+pub(super) fn late(within: Duration) -> GuardrailError {
+    GuardrailError::Timeout(u64::try_from(within.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Why a call answered no question.
-pub(super) fn refusal(why: &Undecided) -> Option<GuardrailError> {
+/// Why a call that had `within` answered no question.
+pub(super) fn refusal(why: &Undecided, within: Duration) -> Option<GuardrailError> {
     match why {
         Undecided::NoAccess => Some(GuardrailError::NoAccess),
         Undecided::NoModel | Undecided::NotADecisionModel | Undecided::NoRoute => Some(GuardrailError::NoModel),
         Undecided::OverRateLimit => Some(GuardrailError::RateLimited),
         Undecided::OverBudget => Some(GuardrailError::OverBudget),
-        Undecided::NoAnswer(why) => failure(why),
+        Undecided::NoAnswer(why) => failure(why, within),
     }
 }
 
@@ -563,12 +569,24 @@ pub struct Reader {
     /// `None`: no decision model can be asked, and a question reads nothing.
     judge: Option<Arc<dyn Judge>>,
     results: DetectorResults,
+    pace: Pace,
+}
+
+/// Who waits for a reading, and so how long it may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// A person, in the detectors' own time.
+    WaitedFor,
+    /// Only a row, in the detectors' own time.
+    Beside,
+    /// Only a row, for [`UNHURRIED`] at least.
+    Unhurried,
 }
 
 impl Reader {
     /// One with no decision model to ask.
     pub fn new(tenant: TenantId, user: UserId) -> Self {
-        Self { tenant, user, judge: None, results: DetectorResults::default() }
+        Self { tenant, user, judge: None, results: DetectorResults::default(), pace: Pace::WaitedFor }
     }
 
     /// The same, asking `judge` and putting what is said in `results`.
@@ -581,6 +599,33 @@ impl Reader {
     #[must_use]
     pub fn apart(&self) -> Self {
         Self { results: DetectorResults::default(), ..self.clone() }
+    }
+
+    /// The same, for a reading that only a row waits for: each detector has at least
+    /// [`UNHURRIED`]. INVARIANT: no answer, and no request on its way, waits for what
+    /// this one reads, and the texts it reads are counted in a memory budget.
+    #[must_use]
+    pub fn unhurried(&self) -> Self {
+        Self { pace: Pace::Unhurried, ..self.clone() }
+    }
+
+    /// The same, for a reading that only a row waits for, in each detector's own time.
+    #[must_use]
+    pub fn beside(&self) -> Self {
+        Self { pace: Pace::Beside, ..self.clone() }
+    }
+
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.pace == Pace::WaitedFor
+    }
+
+    pub(crate) fn is_unhurried(&self) -> bool {
+        self.pace == Pace::Unhurried
+    }
+
+    /// The time of a detector whose own is `own`.
+    pub(super) fn time(&self, own: Duration) -> Duration {
+        if self.is_unhurried() { own.max(UNHURRIED) } else { own }
     }
 
     /// Whose request it is, as a key of what is held for them.

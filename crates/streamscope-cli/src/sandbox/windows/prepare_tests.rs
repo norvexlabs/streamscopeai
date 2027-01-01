@@ -37,6 +37,7 @@ fn setup_in(profile: &Path, command: &str, env: &[(&str, &str)]) -> (PathBuf, La
     std::fs::create_dir_all(&root).unwrap();
     let spec = LaunchSpec {
         run_keys: None,
+        passes: vec![],
         opencode_servers: None,
         claude: Default::default(),
         forward: Vec::new(),

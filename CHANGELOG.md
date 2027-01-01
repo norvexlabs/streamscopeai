@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2027.1.2]
+
+### Before you upgrade
+
+- **BREAKING: the sandbox is now enforced for BYOK too.** In a workspace where the sandbox is at **Enforce**, a pass-through key (`vk-`)
+  used outside `ssai run` is refused. Before, it was accepted and marked. A developer who uses BYOK there runs `ssai update`, then `ssai sync`, once,
+  and starts the tool with `ssai run`. A workspace at **Observe** or **Off**, a service account and a CI job are not concerned.
+
+### Added
+
+- **BYOK works in a workspace with no personal API keys.** `ssai provision --byok` obtains the key, as it does for the other tools. Before, `ssai`
+  said that no BYOK provider matches.
+- **The key that encrypts your stored credentials can be changed.** Until now `ENCRYPTION_KEY` was permanent. `ssai-stow secrets rotate ENCRYPTION_KEY`
+  changes it in three steps, and everything stored is encrypted again with the new key: nobody enters a credential again. On Docker and the VM each step
+  restarts the gateway. The last step is refused while a credential still needs the old key. See **Changing `ENCRYPTION_KEY`** in the Operator Guide.
+- **A provider's key can stay in your company's secret store.** In the console, write where the key is instead of the key, for example
+  `secret://main/acme/openai#key`. The gateway reads it there, keeps it only in memory, and takes the new value when somebody replaces it. It works
+  for LLM, MCP and A2A credentials, web search, detectors, single sign-on and session exports. The operator declares the stores, and the platform administrator
+  chooses which secrets each organization may use. Supported: OpenBao, HashiCorp Vault, AWS Secrets Manager and Parameter Store, Google Secret Manager,
+  Azure Key Vault, 1Password, Infisical, Doppler, Akeyless, Delinea, CyberArk, and Kubernetes Secrets. OpenBao, Vault, Infisical, Conjur and Kubernetes Secrets were tested with
+  the real product, the others only against their published interface. An earlier release does not know references: after a return to one, what uses them is refused. See
+  **Secret stores** in the Operator Guide and **Keep keys in your own secret store** in the Admin Guide.
+
+### Fixed
+
+- **Each tool keeps its own workspace.** To set up one tool in another workspace no longer changes the workspace of the others, and `ssai sync`
+  no longer fails after it. `ssai status` shows the workspace of each tool.
+- **`ssai run codex` starts when plugins are off.** The skills and MCP servers of a folder that the tool's settings turn off are not checked any more.
+  They are checked again as soon as something can turn the folder on.
+- **The MCP servers of a Codex plugin are now checked before a run.** Those written with the key `mcpServers` were not seen.
+- **A check that only records now reads long texts.** In **Observe**, a classifier or a question has at least 30 seconds (less when the gateway is very busy), because nobody waits for it.
+  Before, a long web page or a slow model often gave "not checked". The answer no longer waits for a web page to be read.
+- **The address of a web page no longer counts as a prompt injection.** A classifier also read the address that the model had asked for, and a long coded
+  address looked like an attack. It now reads what the site wrote: the page, and an
+  address that the site redirects to. A fetched page no longer repeats to the model the address it asked for.
+- **The reason for "not checked" is exact**: there was too much text, or there was not enough time. Before, one sentence said both.
+- **A command that works no longer shows an error in the Linux sandbox.** A login shell wrote `.profile: Permission denied` before the output of each
+  command, and a small model then ran the same command again and again. The sandbox still does not let the tool read the file.
+- **A question no longer closes by itself.** In the console, to open a tab and quickly press an action there could close its question, for example
+  **Suspend tenant**, before you answered.
+
 ## [2027.1.1]
 
 ### Before you upgrade

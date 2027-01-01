@@ -503,7 +503,7 @@ pub async fn update_inputs(
     let ops = mcp_inputs::plan_value_patch(&u.remote, &specs, Filler::User, &body.inputs, &body.secret_inputs)
         .map_err(mcp_inputs::PatchRefusal::into_api)?;
     if !ops.is_empty() {
-        let (set, remove) = mcp_inputs::encrypt_ops(&ops)?;
+        let (set, remove) = mcp_inputs::encrypt_ops(&ops, &Default::default())?;
         sqlx::query(
             r#"INSERT INTO mcp_user_inputs (tenant_id, user_id, upstream_server_id, encrypted_values)
                VALUES ($1, $2, $3, $4::jsonb - $5::text[])
@@ -962,18 +962,8 @@ pub async fn complete_connection(
             ApiError::bad_request("This server isn't fully set up yet — ask your administrator to set its oauth_client_id.")
                 .code(ApiErrorCode::McpUpstreamOauthClientIncomplete)
         })?;
-    let client_secret = match upstream.encrypted_oauth_client_secret.as_deref() {
-        Some(ct) => {
-            let key = streamscope_core::crypto::get_encryption_key().ok_or_else(|| {
-                ApiError::server_misconfigured("ENCRYPTION_KEY not configured")
-            })?;
-            Some(streamscope_core::crypto::decrypt(ct, &key).map_err(|e| {
-                tracing::error!("decrypt oauth_client_secret: {e}");
-                ApiError::internal("failed to decrypt client secret")
-            })?)
-        }
-        None => None,
-    };
+    let stored_secret =
+        crate::secret_refs::credential_of(db.conn(), upstream.encrypted_oauth_client_secret.as_deref()).await?;
 
     // The exchange rides TLS to an operator-configured IdP that may sit behind
     // a private CA. The trusted-CA cache is per-replica and only the replica
@@ -982,15 +972,30 @@ pub async fn complete_connection(
     crate::custom_ca::refresh_from_conn(db.conn()).await;
 
     // Token exchange.
-    let asked = exchange_code_for_tokens(
-        token_url,
-        client_id,
-        client_secret.as_deref(),
-        &body.code,
-        &pending.code_verifier,
-        &pending.redirect_uri,
-    );
-    let (mut db, exchange) = db.released_for(&state.db, asked).await?;
+    let (mut db, exchange) = db.released_for(&state.db, async {
+        let client_secret = crate::secret_refs::value(stored_secret.as_ref()).await.map_err(|e| e.message)?;
+        let exchange = |secret| exchange_code_for_tokens(token_url, client_id, secret, &body.code, &pending.code_verifier, &pending.redirect_uri);
+        let mut answer = exchange(client_secret.as_deref()).await;
+        // The code was not used: the same is asked with the secret that replaces it.
+        if matches!(answer, Err(oauth_client::UpstreamTokenError::InvalidClient(_)))
+            && let Some(current) = crate::secret_refs::replaced(stored_secret.as_ref(), client_secret.as_deref()).await
+        {
+            answer = exchange(Some(&current)).await;
+        }
+        answer.map_err(|e| match e {
+            oauth_client::UpstreamTokenError::InvalidGrant => {
+                "the authorization code was rejected — please try connecting again".to_string()
+            }
+            oauth_client::UpstreamTokenError::InvalidClient(msg) | oauth_client::UpstreamTokenError::Failed(msg) => {
+                // Some providers do not say that it is the client secret: the next try
+                // takes a new one.
+                if let Some(secret) = stored_secret.as_ref().and_then(|secret| secret.secret()) {
+                    secret.ask();
+                }
+                msg
+            }
+        })
+    }).await?;
     let tokens = match exchange {
         Ok(t) => t,
         Err(detail) => {
@@ -1003,16 +1008,16 @@ pub async fn complete_connection(
     };
 
     // Encrypt + UPSERT.
-    let key = streamscope_core::crypto::get_encryption_key()
+    let key = streamscope_core::crypto::ring()
         .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
-    let encrypted_access = streamscope_core::crypto::encrypt(&tokens.access_token, &key)
+    let encrypted_access = key.seal(&tokens.access_token)
         .map_err(|e| {
             tracing::error!("encrypt access_token: {e}");
             ApiError::internal("failed to encrypt token")
         })?;
     let encrypted_refresh = match tokens.refresh_token.as_deref() {
         Some(rt) => Some(
-            streamscope_core::crypto::encrypt(rt, &key)
+            key.seal(rt)
                 .map_err(|e| {
                     tracing::error!("encrypt refresh_token: {e}");
                     ApiError::internal("failed to encrypt refresh token")
@@ -1171,7 +1176,8 @@ async fn exchange_code_for_tokens(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
-) -> Result<ExchangedTokens, String> {
+) -> Result<ExchangedTokens, oauth_client::UpstreamTokenError> {
+    use oauth_client::UpstreamTokenError::Failed;
     // SSRF defense-in-depth — see notes on `validate_outbound_urls` in mcp.rs.
     // The token URL is operator-curated on `mcp_upstream_servers` rows; this
     // catches IP-literal regressions if a row was inserted before that
@@ -1180,9 +1186,9 @@ async fn exchange_code_for_tokens(
     // deliver the code + client_secret to an internal target.
     let egress = super::mcp::MCP_EGRESS;
     streamscope_mcp_auth::ssrf::check_url_for(token_url, egress)
-        .map_err(|e| format!("the gateway cannot use the token URL: {e}"))?;
+        .map_err(|e| Failed(format!("the gateway cannot use the token URL: {e}")))?;
 
-    let client = oauth_client::upstream_token_client(client_id, client_secret, token_url)?;
+    let client = oauth_client::upstream_token_client(client_id, client_secret, token_url).map_err(Failed)?;
     // Built per call rather than process-cached: this runs once per user per
     // upstream, and a live custom-CA change must take effect without a
     // restart.
@@ -1194,32 +1200,26 @@ async fn exchange_code_for_tokens(
             crate::custom_ca::current().as_deref(),
             None, // the deadline rides the request, below
         )
-        .map_err(|e| format!("build guarded oauth client: {e}"))?,
+        .map_err(|e| Failed(format!("build guarded oauth client: {e}")))?,
         egress,
         Some(Duration::from_secs(15)),
     );
 
     // Anything an error message could echo — the IdP sees all of these.
     let secrets = [code, code_verifier, client_secret.unwrap_or("")];
-    let to_message = |e| match e {
-        oauth_client::UpstreamTokenError::InvalidGrant => {
-            "the authorization code was rejected — please try connecting again".to_string()
-        }
-        oauth_client::UpstreamTokenError::Failed(msg) => msg,
-    };
 
     let response = client
         .exchange_code(AuthorizationCode::new(code.to_string()))
         .set_pkce_verifier(PkceCodeVerifier::new(code_verifier.to_string()))
         .set_redirect_uri(Cow::Owned(
             RedirectUrl::new(redirect_uri.to_string())
-                .map_err(|e| format!("invalid redirect_uri: {e}"))?,
+                .map_err(|e| Failed(format!("invalid redirect_uri: {e}")))?,
         ))
         .request_async(&http)
         .await
-        .map_err(|e| to_message(oauth_client::classify_token_error(e, &secrets)))?;
+        .map_err(|e| oauth_client::classify_token_error(e, &secrets))?;
 
-    let tokens = oauth_client::into_tokens(response, &secrets).map_err(to_message)?;
+    let tokens = oauth_client::into_tokens(response, &secrets)?;
     Ok(ExchangedTokens {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
@@ -1303,19 +1303,19 @@ pub async fn revoke_connection(
         && let Some(url) = r.oauth_revocation_url.as_deref()
         && let (Some(rt_ct), Some(cid)) = (&r.refresh_ct, &r.oauth_client_id)
     {
-        let key = streamscope_core::crypto::get_encryption_key();
+        let key = streamscope_core::crypto::ring();
         if let Some(key) = key
-            && let Ok(refresh_token) = streamscope_core::crypto::decrypt(rt_ct, &key)
+            && let Ok(refresh_token) = key.open(rt_ct)
         {
-            let secret = r
-                .client_secret_ct
-                .as_deref()
-                .and_then(|ct| streamscope_core::crypto::decrypt(ct, &key).ok());
+            let secret = crate::secret_refs::credential_of(db.conn(), r.client_secret_ct.as_deref()).await?;
             // Fresh CA read for the same per-replica reason as the exchange.
             crate::custom_ca::refresh_from_conn(db.conn()).await;
             // Best effort: the local credential goes whatever the provider says.
-            let asked = call_revoke(url, cid, secret.as_deref(), &refresh_token);
-            let (held, revoked) = db.released_for(&state.db, asked).await?;
+            let (held, revoked) = db.released_for(&state.db, async {
+                // Asked for once, with no second try: with the secret as the store has it now.
+                let secret = crate::secret_refs::fresh(secret.as_ref()).await.ok().flatten();
+                call_revoke(url, cid, secret.as_deref(), &refresh_token).await
+            }).await?;
             db = held;
             if let Err(e) = revoked {
                 tracing::warn!(%upstream_id, "the provider did not revoke a disconnected account's token: {e}");

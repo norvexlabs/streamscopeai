@@ -28,7 +28,7 @@ use streamscope_core::guardrail::{
     checks::Checkpoint, GuardrailError, GuardrailFailMode, GuardrailSurface, Round, ScanResult, classify_with_shared_client,
 };
 
-use super::mcp::{encrypt_mcp_credential, is_valid_slug};
+use super::mcp::{is_valid_slug, stored_mcp_credential};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::AdminState;
 use crate::db::Db;
@@ -65,6 +65,8 @@ pub struct A2aAgentRow {
     pub card_fetched_at: Option<DateTime<Utc>>,
     pub auth_mode: String,
     pub has_credential: bool,
+    /// Where the credential is, when it stays in a secret store (`secret://…`).
+    pub credential_reference: Option<String>,
     pub credential_header: Option<String>,
     pub enabled: bool,
     /// What the cached card says of the agent, read out of `agent_card`.
@@ -170,6 +172,8 @@ async fn shown_one(state: &AdminState, db: TenantConn, row: A2aAgentRow) -> Resu
 const ROW_COLUMNS: &str = r#"id, name, description, slug, agent_url, card_url, agent_card,
         card_fetched_at, auth_mode,
         (encrypted_credential IS NOT NULL) AS has_credential,
+        CASE WHEN convert_from(encrypted_credential, 'UTF8') LIKE 'secret://%'
+             THEN convert_from(encrypted_credential, 'UTF8') END AS credential_reference,
         credential_header, enabled, created_at, updated_at"#;
 
 #[derive(Deserialize, ToSchema)]
@@ -333,9 +337,18 @@ async fn screen_card(mut db: TenantConn, pool: &Db, card: &serde_json::Value) ->
     crate::custom_ca::refresh_from_conn(db.conn()).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let asked = futures::future::join_all(
-        classifiers.iter().map(|(_, classifier)| classify_with_shared_client(classifier.clone(), &texts, GuardrailSurface::A2aAgent, None)),
-    );
+    let texts = &texts;
+    let asked = futures::future::join_all(classifiers.iter().map(|(_, classifier)| async move {
+        // Nothing else in this process may have read the detector's secret: it is waited
+        // for before the time of the scan starts, and kept for the next card.
+        if let Some(secret) = classifier.credential.stored() {
+            crate::secret_refs::held(secret.clone());
+        }
+        classifier.credential.ready().await;
+        let deadline = streamscope_core::guardrail::scan_deadline(classifier.timeout_ms);
+        let classifier = streamscope_core::guardrail::ClassifierConfig { deadline, ..(*classifier).clone() };
+        classify_with_shared_client(classifier, texts, GuardrailSurface::A2aAgent, None).await
+    }));
     let (db, rounds) = db.released_for(pool, asked).await?;
     for ((check, _), round) in classifiers.iter().zip(rounds) {
         match round.and_then(|round| card_round_outcome(round, &prose)) {
@@ -618,7 +631,7 @@ pub async fn create_a2a_agent(
     let (db, fetched) = db.released_for(&state.db, fetch_and_validate_card(&body.card_url)).await?;
     let fetched = fetched?;
     let mut db = screen_card(db, &state.db, &fetched.card).await?;
-    let encrypted_credential = encrypt_mcp_credential(body.credential.as_deref())?;
+    let encrypted_credential = stored_mcp_credential(db.conn(), body.credential.as_deref()).await?;
     let description = body
         .description
         .as_deref()
@@ -720,7 +733,7 @@ pub async fn update_a2a_agent(
             body.credential.as_deref().is_some_and(|c| !c.is_empty()),
         )?;
     }
-    let encrypted_credential = encrypt_mcp_credential(body.credential.as_deref())?;
+    let encrypted_credential = stored_mcp_credential(db.conn(), body.credential.as_deref()).await?;
     // Three-state: outer `None` leaves the column, `Some(None)` clears it. A
     // blank value clears too — a form's empty field means "none".
     let blank_is_clear = |v: &Option<Option<String>>| {
@@ -857,8 +870,8 @@ pub async fn refresh_a2a_agent_card(
         ))
         .code(e.code)
     })?;
-    let encrypted_credential = encrypt_mcp_credential(credential.as_deref())?;
     let mut db = screen_card(db, &state.db, &fetched.card).await?;
+    let encrypted_credential = stored_mcp_credential(db.conn(), credential.as_deref()).await?;
     let row = sqlx::query_as::<_, A2aAgentRow>(sqlx::AssertSqlSafe(format!(
         r#"UPDATE a2a_upstream_agents
            SET agent_card = $2, agent_url = $3, card_fetched_at = NOW(), updated_at = NOW(),
@@ -981,11 +994,11 @@ mod tests {
         assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![None, timeout()]), &with_empty).is_err());
         // A slot unread for its own reason (past the cap, the budget) is decided on, as is a flag.
         assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![None, timeout()]), &full).is_ok());
-        assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![Some(GuardrailError::RoundBudget), timeout()]), &full).is_ok());
+        assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![Some(GuardrailError::TooMuchText), timeout()]), &full).is_ok());
         assert!(card_round_outcome(round(vec![hit(), clean(false)], vec![None, timeout()]), &full).is_ok());
         // A classifier that answers that time ran out: the card is more than the
         // time, and is rejected for it.
-        let late = Round { results: vec![clean(true), clean(false)], failure: None, cut_short: vec![None, Some(GuardrailError::RoundBudget)] };
+        let late = Round { results: vec![clean(true), clean(false)], failure: None, cut_short: vec![None, Some(GuardrailError::OutOfTime)] };
         let (results, cut) = card_round_outcome(late, &full).expect("no outage");
         let msg = format!("{:?}", card_screen_decision(&full, &results, &cut).unwrap_err());
         assert!(msg.contains("/skills/0/description") && !msg.contains("did not answer"), "{msg}");

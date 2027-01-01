@@ -172,8 +172,8 @@ impl AgentConfig {
         }
 
         // Decrypt agent key (encrypted at rest). Requires ENCRYPTION_KEY.
-        let api_key = match streamscope_core::crypto::get_encryption_key() {
-            Some(enc_key) => match streamscope_core::crypto::decrypt(&raw_key, &enc_key) {
+        let api_key = match streamscope_core::crypto::ring() {
+            Some(enc_key) => match enc_key.open(&raw_key) {
                 Ok(decrypted) => decrypted,
                 Err(e) => {
                     tracing::error!("failed to decrypt agent API key: {e}");
@@ -467,9 +467,9 @@ pub async fn provision_agent_key(conn: &mut Scoped) -> Result<(), String> {
     .map_err(|e| format!("create agent key: {e}"))?;
 
     // Encrypt agent key before storing in system_settings (ENCRYPTION_KEY validated at startup).
-    let enc_key = streamscope_core::crypto::get_encryption_key()
+    let enc_key = streamscope_core::crypto::ring()
         .expect("ENCRYPTION_KEY validated at startup");
-    let encrypted = streamscope_core::crypto::encrypt(&virtual_key, &enc_key)
+    let encrypted = enc_key.seal(&virtual_key)
         .map_err(|e| format!("encrypt agent key: {e}"))?;
     let stored_value = serde_json::json!(encrypted);
 

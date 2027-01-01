@@ -10,6 +10,7 @@ fn access(local_profiles: bool) -> ClientAccess {
         entries: e.iter().map(|s| s.to_string()).collect(),
     };
     ClientAccess {
+        workspace_name: String::new(),
         clients: vec!["claude-code".into()],
         skills: Default::default(),
         local_mcp: Default::default(),

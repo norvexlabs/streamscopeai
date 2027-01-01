@@ -67,6 +67,7 @@ pub mod pricing;
 pub mod proxy;
 pub mod runtime;
 pub mod scripting;
+pub mod secret_store;
 pub mod settings;
 pub mod settings_catalog;
 #[cfg(test)]

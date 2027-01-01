@@ -314,6 +314,18 @@ pub fn notification_clients() -> Result<Arc<ExtensionClients>, String> {
     })
 }
 
+/// Process-wide client for the secret stores and what they sign in at, guarded by
+/// the `secret_store` egress allowlist and trusting the process's CA bundle like
+/// [`classifier_clients`].
+pub fn secret_store_clients() -> Result<Arc<ExtensionClients>, String> {
+    static HELD: HeldClients = RwLock::new(None);
+    held_for(&HELD, crate::tls::trusted_ca, |roots| {
+        ExtensionClients::build_for(Surface::SecretStore, "secret store", move || {
+            crate::tls::add_custom_roots(reqwest::Client::builder().tcp_nodelay(true), roots.as_deref())
+        })
+    })
+}
+
 /// The one client a process holds for a surface, with the CA bundle it trusts.
 type HeldClients = RwLock<Option<Held>>;
 type Held = (Option<Arc<str>>, Result<Arc<ExtensionClients>, String>);

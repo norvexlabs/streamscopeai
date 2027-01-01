@@ -33,7 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::run_keys::RUN_KEY_HOST;
 
 /// The longest request head read.
-const MAX_HEAD: usize = 8192;
+const MAX_HEAD: usize = 256 << 10;
 /// How long a name may take to resolve.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long one address may take to accept a connection, before the next is
@@ -52,6 +52,8 @@ pub struct EgressPolicy {
     /// The run's keys, for the client's key command: asked at
     /// [`RUN_KEY_HOST`]. `None`: the run has none, and the name answers 404.
     pub run_keys: Option<Arc<crate::run_keys::RunKeys>>,
+    /// The run's pass-through keys, served at [`crate::gateway_address::HOST`].
+    pub passes: Vec<super::pass::Pass>,
 }
 
 /// A destination the guard refused: `host:port` (an IPv6 host bracketed),
@@ -458,6 +460,18 @@ where
         return Ok(());
     }
 
+    // The gateway for a pass-through key, in either form a client asks a proxy
+    // for plain HTTP; before any policy too. TLS to the name is refused below.
+    if host.eq_ignore_ascii_case(crate::gateway_address::HOST) && port == 80 {
+        let once = matches!(request, Request::Forward { .. });
+        if !once {
+            client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.context("write 200")?;
+        }
+        let read = if once { head.into_bytes() } else { Vec::new() };
+        let (from, to) = tokio::io::split(client);
+        return super::pass::serve(tokio::io::join(std::io::Cursor::new(read).chain(from), to), &policy.passes, once).await;
+    }
+
     // The host is the confined process's text: never written raw to the
     // developer's terminal.
     let dial = match policy.decide(host, port, resolve).await {
@@ -713,6 +727,7 @@ mod tests {
                 block: DestinationSet::parse(block).unwrap(),
             },
             run_keys: None,
+            passes: vec![],
         }
     }
 
@@ -745,14 +760,14 @@ mod tests {
         assert_eq!(decide(&p, "gw.example", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
         assert_eq!(decide(&p, "GW.example.", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
         assert_eq!(decide(&p, "gw.example", 8443, &["203.0.113.5"]).await, BLOCKED, "another port is not the gateway");
-        let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default(), run_keys: None };
+        let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default(), run_keys: None, passes: vec![] };
         assert_eq!(decide(&v6, "::1", 8443, &[]).await, Ok(Dial::Gateway("::1".into(), 8443)), "a bracketed gateway host");
     }
 
     /// Continue asks for `127.0.0.1` where its configuration says `localhost`.
     #[tokio::test]
     async fn a_gateway_on_this_computer_answers_to_each_loopback_name_and_is_the_one_connected_to() {
-        let at = |host: &str| EgressPolicy { gateway: vec![(host.into(), 8080)], destinations: Policy::default(), run_keys: None };
+        let at = |host: &str| EgressPolicy { gateway: vec![(host.into(), 8080)], destinations: Policy::default(), run_keys: None, passes: vec![] };
         for name in ["localhost", "127.0.0.1", "::1", "LOCALHOST."] {
             assert_eq!(decide(&at("localhost"), name, 8080, &[]).await, Ok(Dial::Gateway("localhost".into(), 8080)), "{name}");
             assert_eq!(decide(&at("127.0.0.1"), name, 8080, &[]).await, Ok(Dial::Gateway("127.0.0.1".into(), 8080)), "{name}");
@@ -937,6 +952,7 @@ mod tests {
                     block: DestinationSet::default(),
                 },
                 run_keys: None,
+            passes: vec![],
             },
             false,
         )
@@ -977,6 +993,7 @@ mod tests {
                 block: DestinationSet::default(),
             },
             run_keys: None,
+            passes: vec![],
         };
         let guard = start_guard(policy).await;
         let mut s = TcpStream::connect(("127.0.0.1", guard.port)).await.unwrap();
@@ -1054,6 +1071,7 @@ mod tests {
                 block: DestinationSet::default(),
             },
             run_keys: None,
+            passes: vec![],
         };
         let dir = std::env::temp_dir().join(format!("ssai-guard-test-{}-{up_port}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1099,6 +1117,7 @@ mod tests {
         let connect = format!("CONNECT {RUN_KEY_HOST}:443 HTTP/1.1\r\n\r\n");
         let with = start(EgressPolicy {
             run_keys: Some(keys.clone()),
+            passes: vec![],
             ..Default::default()
         }, false)
         .await

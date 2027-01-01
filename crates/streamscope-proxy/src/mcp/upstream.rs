@@ -289,6 +289,9 @@ fn redact_with<'a>(raw: &str, secrets: impl Iterator<Item = &'a str>) -> String 
         .floor_char_boundary(raw.len().min(PRE_TRUNCATE))
         .min(raw.len());
     let mut s = raw[..pre_cut].to_string();
+    // The longest first: one that is a part of another would leave the rest of it.
+    let mut secrets: Vec<&str> = secrets.collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     for secret in secrets {
         s = redact_secret(&s, secret);
     }
@@ -1120,6 +1123,18 @@ mod tests {
             let out = redact_upstream_body(&format!("token={secret} refused"), &auth);
             assert_eq!(out, "token=<REDACTED> refused", "{secret}");
         }
+    }
+
+    /// A key replaced while a call runs: the upstream saw both.
+    #[test]
+    fn redact_strips_the_secret_sent_before_too() {
+        let [before, now] = ["key-before", "key-now-it-is"].map(|key| UpstreamAuth::bearer(key).unwrap());
+        let now = now.redacting_also(&before);
+        let out = redact_upstream_body("key-before expired, key-now-it-is has no access", &now);
+        assert_eq!(out, "<REDACTED> expired, <REDACTED> has no access");
+        assert_eq!(now.headers().len(), 1, "the one before is sent no more");
+        let [before, now] = ["service-key-2026", "service-key"].map(|key| UpstreamAuth::bearer(key).unwrap());
+        assert_eq!(redact_upstream_body("service-key-2026 expired", &now.redacting_also(&before)), "<REDACTED> expired");
     }
 
     /// From eight characters a secret is redacted wherever it appears, inside

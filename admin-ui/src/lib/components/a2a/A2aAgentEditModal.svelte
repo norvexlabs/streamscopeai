@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -130,6 +131,7 @@
           autocomplete="new-password"
           placeholder={editing?.has_credential ? m.a2a_credential_unchanged() : ''}
           mono />
+        <SecretReferenceNote reference={editing?.credential_reference} typed={form.credential} />
       </FormField>
       <FormField label={m.a2a_credential_header()} for="{uid}-header" help={m.a2a_credential_header_help()}>
         <TextInput id="{uid}-header" bind:value={form.credential_header} placeholder={m.a2a_credential_header_default()} mono />

@@ -77,6 +77,8 @@ const UPSTREAM_COLS: &str = r#"id, name, description, upstream_url, transport, a
     oauth_issuer_url, oauth_authorization_url, oauth_token_url,
     oauth_revocation_url, oauth_client_id,
     (encrypted_oauth_client_secret IS NOT NULL) AS has_oauth_client_secret,
+    CASE WHEN convert_from(encrypted_oauth_client_secret, 'UTF8') LIKE 'secret://%'
+         THEN convert_from(encrypted_oauth_client_secret, 'UTF8') END AS oauth_client_secret_reference,
     COALESCE(oauth_default_scopes, ARRAY[]::TEXT[]) AS oauth_default_scopes,
     built_in, created_at, updated_at"#;
 
@@ -103,6 +105,7 @@ struct UpstreamDbRow {
     oauth_revocation_url: Option<String>,
     oauth_client_id: Option<String>,
     has_oauth_client_secret: bool,
+    oauth_client_secret_reference: Option<String>,
     oauth_default_scopes: Vec<String>,
     built_in: bool,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -133,6 +136,9 @@ pub struct McpUpstreamServerRow {
     pub inputs: BTreeMap<String, String>,
     /// The secret admin-filled inputs that have a value (never the value).
     pub secret_input_ids: Vec<String>,
+    /// The secret admin-filled inputs whose value stays in a secret store: input id →
+    /// its `secret://` reference.
+    pub secret_references: BTreeMap<String, String>,
     /// The user-filled inputs a user must fill before the upstream is usable.
     pub required_user_input_ids: Vec<String>,
     /// The headers a client must send for this upstream, lowercased.
@@ -152,6 +158,8 @@ pub struct McpUpstreamServerRow {
     /// Presence-only signal for the encrypted client secret. `true` iff the
     /// underlying row has a non-NULL `encrypted_oauth_client_secret`.
     pub has_oauth_client_secret: bool,
+    /// Where that secret is, when it stays in a secret store (`secret://…`).
+    pub oauth_client_secret_reference: Option<String>,
     pub oauth_default_scopes: Vec<String>,
     /// `true` for synthetic gateway-managed rows (e.g. `builtin-web` for the
     /// built-in web-search virtual server). The admin UI surfaces a
@@ -255,6 +263,12 @@ impl From<UpstreamDbRow> for McpUpstreamServerRow {
             cred_version: r.cred_version,
             remote,
             inputs,
+            secret_references: r
+                .encrypted_admin_inputs
+                .0
+                .iter()
+                .filter_map(|(id, stored)| Some((id.clone(), crate::secret_refs::shown(Some(stored))?)))
+                .collect(),
             secret_input_ids,
             required_user_input_ids: r.required_user_input_ids,
             client_headers,
@@ -266,6 +280,7 @@ impl From<UpstreamDbRow> for McpUpstreamServerRow {
             oauth_revocation_url: r.oauth_revocation_url,
             oauth_client_id: r.oauth_client_id,
             has_oauth_client_secret: r.has_oauth_client_secret,
+            oauth_client_secret_reference: r.oauth_client_secret_reference,
             oauth_default_scopes: r.oauth_default_scopes,
             built_in: r.built_in,
             oauth_missing_fields,
@@ -682,6 +697,14 @@ pub(crate) async fn ensure_endpoint_oauth_grantable(
     Ok(())
 }
 
+/// [`encrypt_mcp_credential`] for a credential that may stay in a secret store: a
+/// `secret://` reference the organisation may use is kept as it is.
+pub(crate) async fn stored_mcp_credential(conn: &mut crate::db::tenant::Scoped, credential: Option<&str>) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(given) = credential.filter(|c| !c.is_empty()) else { return Ok(None) };
+    let grants = crate::secret_refs::grants_for(conn, [given]).await?;
+    Ok(Some(crate::secret_refs::sealed_or_reference(given, &grants)?.into_bytes()))
+}
+
 /// Encrypt the bearer-token plaintext for storage in
 /// `mcp_upstream_servers.encrypted_credential` (BYTEA holding base64 UTF-8
 /// bytes). Returns `Ok(None)` when no credential is supplied; returns
@@ -828,14 +851,15 @@ pub async fn create_mcp_upstream_server(
         &mcp_inputs::as_patch(&body.secret_inputs),
     )
     .map_err(mcp_inputs::PatchRefusal::into_api)?;
-    let (admin_values, _) = mcp_inputs::encrypt_ops(&ops)?;
+    let grants = mcp_inputs::grants_for_ops(db.conn(), &ops).await?;
+    let (admin_values, _) = mcp_inputs::encrypt_ops(&ops, &grants)?;
     mcp_inputs::require_filled(&specs, Filler::Admin, &admin_values)?;
     let required_user_input_ids = hi::required_user_input_ids(&specs);
 
     let enabled = body.enabled.unwrap_or(true);
     let connect_timeout_ms = body.connect_timeout_ms.unwrap_or(10_000);
     let request_timeout_ms = body.request_timeout_ms.unwrap_or(60_000);
-    let encrypted_oauth_client_secret = encrypt_mcp_credential(oauth_client_secret)?;
+    let encrypted_oauth_client_secret = stored_mcp_credential(db.conn(), oauth_client_secret).await?;
     // Normalize description so create + patch agree on the "empty means NULL"
     // semantics — keeps a single canonical row shape regardless of which
     // endpoint set the value.
@@ -1164,7 +1188,8 @@ pub async fn update_mcp_upstream_server(
     // a value afterwards.
     let ops = mcp_inputs::plan_value_patch(&remote, &specs, Filler::Admin, &body.inputs, &body.secret_inputs)
         .map_err(mcp_inputs::PatchRefusal::into_api)?;
-    let (set, remove) = mcp_inputs::encrypt_ops(&ops)?;
+    let grants = mcp_inputs::grants_for_ops(&mut tx, &ops).await?;
+    let (set, remove) = mcp_inputs::encrypt_ops(&ops, &grants)?;
     let mut admin_values: HashMap<String, String> = existing
         .encrypted_admin_inputs
         .0
@@ -1277,10 +1302,7 @@ pub async fn update_mcp_upstream_server(
         }
     }
 
-    let encrypted_oauth_client_secret = oauth_client_secret
-        .map(|plain| encrypt_mcp_credential(Some(plain)))
-        .transpose()?
-        .flatten();
+    let encrypted_oauth_client_secret = stored_mcp_credential(&mut tx, oauth_client_secret).await?;
 
     // Description-clear: empty string explicitly nulls the column. Absent
     // field preserves. The UI sends `form.description.trim()` verbatim so
@@ -1434,6 +1456,10 @@ pub(crate) fn upstream_unusable(
     if oauth && oauth_client_id.is_none_or(str::is_empty) {
         return Err("its OAuth client has no client ID; set it in the upstream's settings".into());
     }
+    // What a secret store holds is not read here, so it is not judged.
+    if encrypted_admin_inputs.values().any(|stored| crate::secret_refs::shown(Some(stored)).is_some()) {
+        return Ok(admin);
+    }
     match admin_test_auth(remote, oauth, &admin, log) {
         Err(b) if b.status == "unavailable" => Err(b.message),
         _ => Ok(admin),
@@ -1557,6 +1583,27 @@ pub async fn test_mcp_upstream_server(
         return Ok(Json(result));
     }
 
+    // The call may ride TLS to a server behind a private CA: read the trusted
+    // CAs fresh (only the replica that imported one refreshes its cache).
+    crate::custom_ca::refresh_from_conn(db.conn()).await;
+    let credentials = crate::secret_refs::credentials(db.conn(), &row.encrypted_admin_inputs.0).await?;
+    // The stores and the probe can take a while: the pooled connection goes back first.
+    drop(db);
+    // What an administrator tries is read from the secret stores as it is now.
+    let mut from_stores = HashMap::new();
+    for (id, stored) in &row.encrypted_admin_inputs.0 {
+        if crate::secret_refs::shown(Some(stored)).is_none() {
+            continue;
+        }
+        match crate::secret_refs::fresh(credentials.get(id)).await {
+            Ok(value) => from_stores.extend(value.map(|value| (id.clone(), value))),
+            Err(e) => {
+                result.status = "unavailable".into();
+                result.error = Some(format!("{id}: {}", e.message));
+                return Ok(Json(result));
+            }
+        }
+    }
     let auth = match upstream_unusable(
         &row.remote.0,
         &row.auth_mode,
@@ -1566,7 +1613,10 @@ pub async fn test_mcp_upstream_server(
         Log::Warn,
     ) {
         Err(reason) => Err(TestBlocked::unavailable(reason)),
-        Ok(admin) => admin_test_auth(&row.remote.0, mcp_inputs::is_oauth(&row.auth_mode), &admin, Log::Warn),
+        Ok(mut admin) => {
+            admin.extend(from_stores);
+            admin_test_auth(&row.remote.0, mcp_inputs::is_oauth(&row.auth_mode), &admin, Log::Warn)
+        }
     };
     let auth = match auth {
         Ok(auth) => auth,
@@ -1578,13 +1628,6 @@ pub async fn test_mcp_upstream_server(
             return Ok(Json(result));
         }
     };
-
-    // The call may ride TLS to a server behind a private CA: read the trusted
-    // CAs fresh (only the replica that imported one refreshes its cache).
-    crate::custom_ca::refresh_from_conn(db.conn()).await;
-    // The probe can take several upstream round trips: the pooled connection
-    // goes back before it, not after.
-    drop(db);
     let probe =
         super::portal_mcp_test::probe_upstream(&row.upstream_url, &auth, row.request_timeout_ms, "").await;
     result.status = probe.status.as_str().into();

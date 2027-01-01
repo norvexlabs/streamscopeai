@@ -179,7 +179,7 @@ pub const ADMIN_EDGE_INSTANCES: Family = Family {
 // ── Background workers ──────────────────────────────────────────────────────
 
 /// The background workers (`leader::WorkerLock`), by name.
-pub const WORKERS: [&str; 10] = [
+pub const WORKERS: [&str; 11] = [
     "retention",
     "agent",
     "mcp_oauth_cleanup",
@@ -190,6 +190,7 @@ pub const WORKERS: [&str; 10] = [
     "seed_sync",
     "idp_keys",
     "export",
+    "reseal",
 ];
 
 pub const ADMIN_WORKER_LAST_SUCCESS_TIMESTAMP_SECONDS: Family = Family {

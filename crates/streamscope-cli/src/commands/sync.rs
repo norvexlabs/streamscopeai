@@ -319,7 +319,8 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             println!("{label}:");
         }
         let session = &sessions[s.session];
-        let (gateway, workspace) = (s.entry_key.clone(), s.workspace_id);
+        let gateway = s.entry_key.clone();
+        let workspaces: BTreeSet<uuid::Uuid> = s.workspaces.values().copied().collect();
         // Before a key is created: the answer to the question above, or another
         // sync, may have left time for a record this one would write over.
         // Held until this place's record is saved.
@@ -336,17 +337,19 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // The tools' own files failing leaves the skills to be brought up to
         // date all the same.
         if !wrote.as_ref().is_err_and(refused) {
-            let setup = super::installed_skills::SetUp { gateway: &gateway, workspace, manifests: vec![skills_of] };
-            let delivered = match session.api.client_access(workspace).await {
-                Ok(access) => {
-                    let told = super::request::tell(&access.requests);
-                    super::request::mark_seen(&session.api, &told).await;
-                    super::installed_skills::deliver_trusted(&session.api, &setup, &access.skills).await
+            for workspace in workspaces {
+                let setup = super::installed_skills::SetUp { gateway: &gateway, workspace, manifests: vec![skills_of.clone()] };
+                let delivered = match session.api.client_access(workspace).await {
+                    Ok(access) => {
+                        let told = super::request::tell(&access.requests);
+                        super::request::mark_seen(&session.api, &told).await;
+                        super::installed_skills::deliver_trusted(&session.api, &setup, &access.skills).await
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = delivered {
+                    failed.push((format!("{label}: skills"), e));
                 }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = delivered {
-                failed.push((format!("{label}: skills"), e));
             }
         }
         match wrote {
@@ -477,7 +480,8 @@ struct Settled {
     session: usize,
     manifest: Manifest,
     entry_key: HostKey,
-    workspace_id: uuid::Uuid,
+    /// The workspace of each tool this run syncs.
+    workspaces: BTreeMap<String, uuid::Uuid>,
     selected: HashSet<String>,
     local_slugs: BTreeMap<uuid::Uuid, String>,
     withdrawn: Withdrawn,
@@ -498,12 +502,64 @@ struct Settled {
 struct TakenBack {
     /// The manifest as the run found it.
     manifest_before: Manifest,
-    workspace_id: uuid::Uuid,
+    /// The workspace of each tool this run syncs.
+    workspaces: BTreeMap<String, uuid::Uuid>,
     /// The slugs of the local MCP servers, by id.
     local_slugs: BTreeMap<uuid::Uuid, String>,
     plans: Vec<ClientPlan>,
     recorded_templates: Templates,
     withdrawn: Withdrawn,
+}
+
+/// What one workspace offers its tools now.
+struct Offers {
+    /// Its local MCP servers, slug by id; `None` when they could not be read.
+    local: Option<BTreeMap<uuid::Uuid, String>>,
+    /// Those it installs for everyone.
+    installed: Vec<uuid::Uuid>,
+    /// The gateway's MCP servers; `None` when they could not be read.
+    gateway: Option<BTreeSet<uuid::Uuid>>,
+    /// Those it gives to everyone.
+    given: Vec<uuid::Uuid>,
+}
+
+impl Offers {
+    /// A server an administrator revoked, disabled or deleted is dropped from
+    /// each synced client's selection before any bundle is asked for: the
+    /// gateway refuses a bundle naming one. A list that cannot be read leaves
+    /// what is offered UNKNOWN: the recorded servers are kept, nothing is
+    /// withdrawn, and the sync goes on. The ones the workspace installs, or
+    /// gives, for everyone join every selection. `has_local`: a tool of it has
+    /// a local server, so an unread list is worth saying.
+    async fn read(api: &crate::api::ApiClient, workspace: uuid::Uuid, has_local: bool) -> Result<Self> {
+        let (local, installed) = match api.mcp_local_servers(workspace).await {
+            Ok(list) => {
+                let installed = list.iter().filter(|s| s.installed).map(|s| s.id).collect();
+                (Some(list.into_iter().map(|s| (s.id, s.slug)).collect()), installed)
+            }
+            Err(e) if refused(&e) => return Err(e),
+            Err(e) => {
+                if has_local {
+                    crate::ui::warn(
+                        "",
+                        format_args!(
+                            "the local MCP servers of this workspace could not be read ({e:#}) — keeping the ones your tools have"
+                        ),
+                    );
+                }
+                (None, Vec::new())
+            }
+        };
+        let (gateway, given) = match api.mcp_virtual_servers(workspace).await {
+            Ok(list) => {
+                let given = list.iter().filter(|s| s.installed).map(|s| s.id).collect();
+                (Some(list.into_iter().map(|s| s.id).collect()), given)
+            }
+            Err(e) if refused(&e) => return Err(e),
+            Err(_) => (None, Vec::new()),
+        };
+        Ok(Self { local, installed, gateway, given })
+    }
 }
 
 /// Withdraw at once each local MCP server the selected tools of a place may no
@@ -523,55 +579,36 @@ async fn take_back(
         .get(entry_key)
         .cloned()
         .with_context(|| format!("nothing provisioned for {entry_key} yet — run: ssai provision"))?;
-    let workspace_id = ws
-        .workspace_id
-        .context("the local manifest records no workspace — run: ssai provision")?;
+    let mut workspaces: BTreeMap<String, uuid::Uuid> = BTreeMap::new();
+    for c in ws.clients.iter().filter(|c| selected.contains(&c.client_id)) {
+        let of = c.workspace_id.with_context(|| {
+            format!("no workspace is recorded for {} — run: ssai provision --client {}", c.client_id, c.client_id)
+        })?;
+        workspaces.insert(c.client_id.clone(), of);
+    }
 
-    // ----- Local MCP servers the workspace no longer offers -----
-    // A server an administrator revoked, disabled or deleted is dropped from
-    // each synced client's selection HERE, before any bundle is asked for:
-    // the gateway refuses a bundle naming one. A list that cannot be read
-    // leaves what is offered UNKNOWN: the recorded servers are kept, nothing
-    // is withdrawn, and the sync goes on.
-    // The ones the workspace installs for everyone join every selection.
-    let has_local = ws.clients.iter().any(|c| selected.contains(&c.client_id) && !c.mcp_local_servers.is_empty());
-    let mut installed: Vec<uuid::Uuid> = Vec::new();
-    let offered: Option<BTreeMap<uuid::Uuid, String>> = {
-        match api.mcp_local_servers(workspace_id).await {
-            Ok(list) => {
-                installed.extend(list.iter().filter(|s| s.installed).map(|s| s.id));
-                Some(list.into_iter().map(|s| (s.id, s.slug)).collect())
-            }
-            Err(e) if refused(&e) => return Err(e),
-            // No tool has one: nothing to keep, and nothing to say.
-            Err(_) if !has_local => None,
-            Err(e) => {
-                crate::ui::warn(
-                    "",
-                    format_args!(
-                        "the local MCP servers of this workspace could not be read ({e:#}) — keeping the ones your tools have"
-                    ),
-                );
-                None
-            }
+    // ----- What each tool's workspace offers now -----
+    let mut offers: BTreeMap<uuid::Uuid, Offers> = BTreeMap::new();
+    for of in workspaces.values() {
+        if !offers.contains_key(of) {
+            let has_local =
+                ws.clients.iter().any(|c| workspaces.get(&c.client_id) == Some(of) && !c.mcp_local_servers.is_empty());
+            offers.insert(*of, Offers::read(api, *of, has_local).await?);
         }
-    };
-    // The gateway's own servers the workspace gives to everyone join every selection
-    // too, and one it no longer offers leaves them: the gateway refuses a bundle that
-    // names it. A list that cannot be read changes no selection, and the sync goes on.
-    let (gateway_offered, given): (Option<BTreeSet<uuid::Uuid>>, Vec<uuid::Uuid>) =
-        match api.mcp_virtual_servers(workspace_id).await {
-            Ok(list) => {
-                let given = list.iter().filter(|s| s.installed).map(|s| s.id).collect();
-                (Some(list.into_iter().map(|s| s.id).collect()), given)
-            }
-            Err(e) if refused(&e) => return Err(e),
-            Err(_) => (None, Vec::new()),
-        };
-    let kept_local = super::provision::split_offered_local(&ws.clients, selected, offered.as_ref());
+    }
+    let offers_to = |client_id: &str| workspaces.get(client_id).and_then(|of| offers.get(of));
+    let kept_local: BTreeMap<String, Vec<uuid::Uuid>> = ws
+        .clients
+        .iter()
+        .flat_map(|c| {
+            let offered = offers_to(&c.client_id).and_then(|o| o.local.as_ref());
+            super::provision::split_offered_local(std::slice::from_ref(c), selected, offered)
+        })
+        .collect();
     // Slugs by id, for the lines and the record: what is offered, and what
     // was recorded.
-    let mut local_slugs: BTreeMap<uuid::Uuid, String> = offered.clone().unwrap_or_default();
+    let mut local_slugs: BTreeMap<uuid::Uuid, String> =
+        offers.values().filter_map(|o| o.local.clone()).flatten().collect();
     local_slugs.extend(ws.clients.iter().flat_map(|c| c.mcp_local_servers.iter().map(|s| (s.id, s.slug.clone()))));
 
     // ----- Reconstruct the provision-time groups (mode × provider) -----
@@ -590,7 +627,7 @@ async fn take_back(
         .collect();
 
     for plan in plans.iter_mut().filter(|p| selected.contains(&p.client_id)) {
-        let gone = super::provision::drop_not_offered(plan, gateway_offered.as_ref());
+        let gone = super::provision::drop_not_offered(plan, offers_to(&plan.client_id).and_then(|o| o.gateway.as_ref()));
         if gone > 0 {
             println!("{}: {gone} MCP server(s) are no longer offered to this workspace — left out", plan.client_id);
         }
@@ -602,11 +639,16 @@ async fn take_back(
     // a setup of MCP servers only, with nothing to write?). One whose
     // template cannot be read keeps its selection, and its bundle answers.
     let mut recorded_templates: Templates = BTreeMap::new();
-    for c in ws.clients.iter().filter(|c| {
-        selected.contains(&c.client_id)
-            && (!installed.is_empty() || !given.is_empty() || !c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
-    }) {
-        let profile = match api.client_profile(&c.client_id, workspace_id).await {
+    for c in &ws.clients {
+        let (Some(of), Some(offer)) = (workspaces.get(&c.client_id), offers_to(&c.client_id)) else { continue };
+        if offer.installed.is_empty()
+            && offer.given.is_empty()
+            && c.mcp_local_servers.is_empty()
+            && !(c.mcp_server_ids.is_empty() && c.provider_id.is_none())
+        {
+            continue;
+        }
+        let profile = match api.client_profile(&c.client_id, *of).await {
             Err(e) if refused(&e) => return Err(e),
             read => read.ok(),
         };
@@ -614,7 +656,7 @@ async fn take_back(
             && let Some(template) = profile.templates.get(c.template_index)
         {
             if let Some(plan) = plans.iter_mut().find(|p| p.client_id == c.client_id) {
-                super::provision::add_given(&mut plan.mcp_server_ids, &given, template);
+                super::provision::add_given(&mut plan.mcp_server_ids, &offer.given, template);
             }
             recorded_templates.insert(c.client_id.clone(), profile.templates);
         }
@@ -625,12 +667,14 @@ async fn take_back(
     // goes only to a template with a form for one. Each server that left — no
     // longer offered, or its client's setup no longer writing local servers —
     // is withdrawn now.
-    let offered_ids: Option<BTreeSet<uuid::Uuid>> = offered.as_ref().map(|o| o.keys().copied().collect());
     let mut withdrawals = Vec::new();
     for plan in plans.iter_mut().filter(|p| selected.contains(&p.client_id)) {
         let asked = plan.mcp_local_server_ids.len();
+        let offer = offers_to(&plan.client_id);
+        let offered_ids: Option<BTreeSet<uuid::Uuid>> =
+            offer.and_then(|o| o.local.as_ref()).map(|o| o.keys().copied().collect());
         if recorded_templates.contains_key(&plan.client_id) {
-            super::provision::add_installed(plan, &installed);
+            super::provision::add_installed(plan, offer.map_or(&[], |o| &o.installed));
             super::provision::keep_local_where_writable(std::slice::from_mut(plan), &local_slugs, |id| {
                 recorded_templates.get(id).map(Vec::as_slice)
             });
@@ -648,7 +692,7 @@ async fn take_back(
         withdrawals.push((plan.client_id.clone(), gone));
     }
     let withdrawn = withdraw(place, manifest, &manifest_before, entry_key, &withdrawals, run_stamp);
-    Ok(TakenBack { manifest_before, workspace_id, local_slugs, plans, recorded_templates, withdrawn })
+    Ok(TakenBack { manifest_before, workspaces, local_slugs, plans, recorded_templates, withdrawn })
 }
 
 /// Decide one place's sync. Changes nothing but what [`take_back`] withdraws.
@@ -668,7 +712,7 @@ async fn settle(
     let Chosen { place, mut manifest, entry_key, mut selected, beside } = chosen;
     let external = keys.external.as_deref();
     let api = &session.api;
-    let TakenBack { manifest_before, workspace_id, local_slugs, plans, recorded_templates, mut withdrawn } =
+    let TakenBack { manifest_before, mut workspaces, local_slugs, plans, recorded_templates, mut withdrawn } =
         take_back(session, &place, &mut manifest, &entry_key, &selected, run_stamp).await?;
     pass.withdrew |= withdrawn.changed;
     // With a record that cannot be saved, a key would be created and lost.
@@ -720,6 +764,34 @@ async fn settle(
             );
         }
     }
+    // The keys that work now, by workspace. One whose keys cannot be read (left,
+    // or deleted) fails its own tools, and the others are synced.
+    let mut live_keys: BTreeMap<uuid::Uuid, Vec<crate::api::QuickstartKey>> = BTreeMap::new();
+    if external.is_none()
+        && (!ws.keys.is_empty() || keys.device.hosts.get(&session.key).is_some_and(|l| !l.is_empty()))
+    {
+        for of in workspaces.values().copied().collect::<BTreeSet<_>>() {
+            match api.quickstart_keys(of).await {
+                Ok(list) => {
+                    live_keys.insert(of, list);
+                }
+                Err(e) if refused(&e) => return Err(e),
+                Err(e) => {
+                    let of_it: Vec<String> = workspaces.iter().filter(|(_, w)| **w == of).map(|(c, _)| c.clone()).collect();
+                    // Every tool of the place: the answer is the place's.
+                    if of_it.len() == workspaces.len() {
+                        return Err(e);
+                    }
+                    crate::ui::error("", format_args!("{}: {e:#}", of_it.join(", ")));
+                    for tool in of_it {
+                        workspaces.remove(&tool);
+                        selected.remove(&tool);
+                        withdrawn.failed.push(tool);
+                    }
+                }
+            }
+        }
+    }
     // The tools this run leaves out may be on that key too, and their next sync
     // must still know it.
     let keep_operators = ws
@@ -735,30 +807,22 @@ async fn settle(
              sync them in separate runs, or re-run ssai provision"
         );
     }
-    let live_keys = if external.is_none()
-        && (!ws.keys.is_empty() || keys.device.hosts.get(&session.key).is_some_and(|l| !l.is_empty()))
-    {
-        Some(api.quickstart_keys(workspace_id).await?)
-    } else {
-        None
-    };
-    let is_live = |id: uuid::Uuid, fa: bool| {
-        live_keys
-            .as_ref()
-            .is_some_and(|lk| lk.iter().any(|k| k.id == id && k.forward_auth == fa))
+    let is_live = |of: uuid::Uuid, id: uuid::Uuid, fa: bool| {
+        live_keys.get(&of).is_some_and(|lk| lk.iter().any(|k| k.id == id && k.forward_auth == fa))
     };
     let mut choices: HashMap<String, KeyChoice> = HashMap::new();
     let mut dead: Vec<(String, uuid::Uuid)> = Vec::new();
     let mut splitting: Vec<String> = Vec::new();
     if external.is_none() {
         for group in groups.iter().filter(|g| synced(g)) {
+            let Some(&workspace_id) = workspaces.get(&group.client_id) else { continue };
             let forward_auth = matches!(group.mode, Mode::Byok);
             let device = keys
                 .device
                 .find(&session.key, workspace_id, &group.client_id, group.mode.as_str(), group.provider_id)
-                .filter(|k| !keys.own_ttl && is_live(k.id, forward_auth))
+                .filter(|k| !keys.own_ttl && is_live(workspace_id, k.id, forward_auth))
                 .cloned();
-            let choice = super::provision::choose_key(&ws, group, |id| is_live(id, forward_auth), device);
+            let choice = super::provision::choose_key(&ws, group, |id| is_live(workspace_id, id, forward_auth), device);
             // Each tool replaces its own key, so a filtered run is fine: a tool
             // left out keeps the dead key until its own sync replaces it.
             if let KeyChoice::Mint { replaces: Some(old), old_live: false, .. } = &choice {
@@ -779,7 +843,7 @@ async fn settle(
         session: session_index,
         manifest,
         entry_key,
-        workspace_id,
+        workspaces,
         selected,
         local_slugs,
         withdrawn,
@@ -933,7 +997,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         place: Place { paths, .. },
         mut manifest,
         entry_key,
-        workspace_id,
+        workspaces,
         selected,
         local_slugs,
         withdrawn,
@@ -970,8 +1034,8 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
     let mut any_change = withdrawn.changed;
     // Refresh the egress allowlist (`ssai run`) from this run's base URLs.
     let mut proxy_origins: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    // What the workspace offers, as the last bundle answered.
-    let mut client_access: Option<crate::api::ClientAccess> = None;
+    // What each workspace offers, as its last bundle answered.
+    let mut client_access: BTreeMap<uuid::Uuid, crate::api::ClientAccess> = BTreeMap::new();
     // Clients the administrator no longer offers: left as they are.
     let mut disabled: Vec<String> = Vec::new();
     // A floor refusal ends the loop; what is written is still recorded below.
@@ -995,6 +1059,10 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
             seen.push((group.client_id.clone(), None, Default::default()));
             continue;
         }
+
+        let workspace_id = *workspaces
+            .get(&group.client_id)
+            .with_context(|| format!("no workspace was settled for {}", group.client_id))?;
 
         // Key for this group.
         let mut reused_plaintext: Option<String> = None;
@@ -1086,7 +1154,10 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         // group's clients — a client whose profile or MCP servers no longer
         // render must not take the others' convergence with it.
         let bundle = match bundle {
-            Ok(b) => b,
+            Ok(mut b) => {
+                crate::gateway_address::settle(&mut b, keys.external.is_some() || crate::run_keys::ci_job());
+                b
+            }
             Err(e) if crate::api::error_code(&e) == Some(crate::api::CLIENT_DISABLED) => {
                 disabled.extend(selected_here.iter().map(|p| p.client_id.clone()));
                 continue;
@@ -1106,7 +1177,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
             }
         };
 
-        client_access = Some(bundle.client_access.clone());
+        client_access.insert(workspace_id, bundle.client_access.clone());
         let plaintext = resolve_bundle_plaintext(
             &bundle,
             reused_plaintext,
@@ -1142,7 +1213,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
 
         // No-op detection for this group.
         let unchanged = ws.group_etags.get(&group_sig).map(String::as_str)
-            == Some(bundle.bundle_etag.as_str())
+            == Some(crate::gateway_address::etag(&bundle).as_ref())
             && (ws.external_key_sha256 == external_sha || keep_operators.is_some())
             && !key_changed;
         // Whether each client is on a sign-in pass-through is read from this
@@ -1199,6 +1270,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
                     m.mode = group.mode.as_str().to_string();
                     m.provider_id = group.provider_id;
                     m.key_id = key_id;
+                    m.workspace_id = Some(workspace_id);
                     m.mcp_server_ids = group.mcp_server_ids.clone();
                     m.mcp_off_server_ids = group.mcp_off_ids.clone();
                     m.mcp_local_servers = super::provision::managed_local(
@@ -1236,7 +1308,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         record_group(
             entry,
             bundle.key.as_ref(),
-            &bundle.bundle_etag,
+            &crate::gateway_address::etag(&bundle),
             plaintext.as_deref(),
             keys.external.as_deref(),
             &group_sig,
@@ -1256,7 +1328,7 @@ async fn write(settled: Settled, session: &ActiveSession, keys: &mut Keys, run_s
         if !proxy_origins.is_empty() {
             entry.proxy_origins = proxy_origins.into_iter().collect();
         }
-        if let Some(access) = client_access.take() {
+        for (workspace_id, access) in client_access {
             super::provision::record_access(&entry_key, workspace_id, access);
         }
         if keep_operators.is_some() {

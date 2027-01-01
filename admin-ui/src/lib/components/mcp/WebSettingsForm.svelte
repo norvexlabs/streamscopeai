@@ -1,6 +1,7 @@
 <script lang="ts">
   // What the built-in web tools use, as one form over several cards. It is made
   // once the stored values are read, so it holds no defaults of its own.
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import RichText from '#lib/components/RichText.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
@@ -59,6 +60,7 @@
 
   const draft = useDraft<WebSettingsValues>(untrack(() => webSettingsValues(stored)));
   let hasKey = $state(untrack(() => stored.has_credential));
+  let keyReference = $state(untrack(() => stored.credential_reference));
   let storedBackend = $state(untrack(() => stored.backend ?? ''));
   let replaceKey = $state(false);
   let saving = $state(false);
@@ -91,6 +93,7 @@
       return;
     }
     hasKey = data.has_credential;
+    keyReference = data.credential_reference;
     storedBackend = data.backend ?? '';
     replaceKey = false;
     draft.savedChanges(sent, webSettingsValues(data));
@@ -176,6 +179,7 @@
       {#if askKey}
         <FormField label={keyKept ? m.mcp_web_key_new() : m.mcp_web_key()} for="web-key" help={m.mcp_web_key_help()}>
           <TextInput id="web-key" type="password" mono bind:value={draft.value.credential} placeholder="stn_…" autocomplete="new-password" />
+          <SecretReferenceNote typed={draft.value.credential} />
         </FormField>
         {#if keyKept}
           <button type="button" class="text-xs text-(--accent) hover:underline" onclick={() => { replaceKey = false; draft.value.credential = ''; }}>{m.mcp_web_key_keep()}</button>
@@ -183,6 +187,7 @@
       {:else}
         <FormField label={m.mcp_web_key()} help={m.mcp_web_key_help()}>
           <p class="text-sm text-(--text-primary)">{m.mcp_web_key_stored()} <button type="button" class="ml-2 text-xs text-(--accent) hover:underline" onclick={() => (replaceKey = true)}>{m.mcp_web_key_replace()}</button></p>
+          <SecretReferenceNote reference={keyReference} />
         </FormField>
       {/if}
     {/if}

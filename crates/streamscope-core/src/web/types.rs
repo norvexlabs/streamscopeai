@@ -199,6 +199,12 @@ impl SearchResult {
     }
 }
 
+/// An address as it is compared with another: two spellings a URL parser reads
+/// as one are one. One it cannot read is only itself.
+fn same_address(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_string(), String::from)
+}
+
 impl FetchResult {
     /// The untrusted text the inline guardrail must score for this fetch. Same
     /// invariant (and same exhaustive-destructuring guard) as
@@ -207,6 +213,10 @@ impl FetchResult {
     /// header is free-form prose the origin server chooses, the final URL and
     /// every redirect hop are picked by the attacker's own `Location` headers,
     /// and every metadata field is the page's own text.
+    ///
+    /// **The address asked for is not the site's text** — the model wrote it —
+    /// so it is left out, wherever it comes back: a long coded address reads as
+    /// an attack to a classifier, whatever the page says.
     ///
     /// **The short fields come FIRST, the body last**: the scan reads a
     /// bounded head of this text, so on a page longer than that window a
@@ -232,29 +242,34 @@ impl FetchResult {
             published_at,
             extraction_notice: _, // gateway-written
         } = self;
-        let mut parts = vec![url.clone(), final_url.clone(), content_type.clone()];
-        parts.extend(redirect_chain.iter().cloned());
+        let asked = same_address(url);
+        let mut parts = vec![content_type.clone()];
+        parts.extend(redirect_chain.iter().chain([final_url]).filter(|hop| same_address(hop) != asked).cloned());
         parts.extend([title, description, site_name, language, published_at].into_iter().flatten().cloned());
         parts.push(extracted_text.clone());
         parts.join("\n")
     }
 
     /// What the model reads: a short header (the page's title, its final
-    /// URL, date and language, the gateway's notes), a blank line, then the
+    /// URL where that is not the one asked for, date and language, the gateway's notes), a blank line, then the
     /// page's text — never a JSON string, which would turn every newline of
     /// the markdown into `\n`. Every field here is in [`Self::classifiable`]
     /// or gateway-written; the title is escaped as the page's text is and the
     /// URL encoded as a link target is, so neither forms markdown (a
     /// `![x](…)` title would be an image a rendering client requests). A text
     /// body (plain text, markdown, JSON) is the site's own and passed as
-    /// served — markdown it holds is its markdown.
+    /// served — markdown it holds is its markdown. The address the model asked
+    /// for is in its own call, and said again here it would be read as the
+    /// site's text wherever the answer goes.
     pub fn model_text(&self) -> String {
         use super::extract::markdown::{encode_destination, escape_field};
         let mut head = Vec::new();
         if let Some(t) = &self.title {
             head.push(format!("Title: {}", escape_field(t)));
         }
-        head.push(format!("URL: {}", encode_destination(&self.final_url)));
+        if same_address(&self.final_url) != same_address(&self.url) {
+            head.push(format!("URL: {}", encode_destination(&self.final_url)));
+        }
         if let Some(d) = &self.published_at {
             head.push(format!("Published: {d}"));
         }
@@ -263,6 +278,11 @@ impl FetchResult {
         }
         head.extend(self.extraction_notice.iter().cloned());
         head.extend(self.notice.iter().cloned());
+        // INVARIANT: the first line is never the page's own, which could pass its
+        // text for this header.
+        if head.is_empty() {
+            head.push("The page gives no title.".to_string());
+        }
         format!("{}\n\n{}", head.join("\n"), self.extracted_text)
     }
 }
@@ -1124,7 +1144,6 @@ mod tests {
         let c = r.classifiable();
         for marker in [
             "PAYLOAD_BODY",
-            "PAYLOAD_URL",
             "PAYLOAD_FINAL",
             "PAYLOAD_CTYPE",
             "PAYLOAD_HOP",
@@ -1136,6 +1155,29 @@ mod tests {
         ] {
             assert!(c.contains(marker), "{marker} reaches the model unscanned:\n{c}");
         }
+    }
+
+    /// The model wrote the address it asked for; an address the site answers
+    /// with is the site's.
+    #[test]
+    fn only_an_address_the_site_chose_is_judged() {
+        let page = |url: &str, chain: &[&str], final_url: &str| {
+            let mut r = untrusted_page("BODY".into());
+            r.url = url.into();
+            r.redirect_chain = chain.iter().map(|hop| (*hop).into()).collect();
+            r.final_url = final_url.into();
+            r.classifiable().lines().filter(|l| l.contains("://")).map(String::from).collect::<Vec<_>>()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(page("https://a.test/x/ASKED", &[], "https://a.test/x/ASKED"), none);
+        assert_eq!(page("HTTPS://A.test", &[], "https://a.test/"), none, "one address, spelled twice");
+        // A redirect starts at the address asked for and names where it goes.
+        assert_eq!(page("https://a.test", &["https://a.test/", "https://b.test/HOP"], "https://c.test/FINAL"), [
+            "https://b.test/HOP",
+            "https://c.test/FINAL"
+        ]);
+        assert_eq!(page("https://a.test/x", &["https://a.test/x"], "https://a.test/x?IGNORE"), ["https://a.test/x?IGNORE"]);
+        assert_eq!(page("https://a.test/x", &[], "https://a.test/X"), ["https://a.test/X"], "a path is exact");
     }
 
     fn untrusted_page(body: String) -> FetchResult {
@@ -1171,7 +1213,7 @@ mod tests {
         let r = untrusted_page(format!("{}BODY_TAIL", "lorem ipsum ".repeat(50_000)));
         let c = r.classifiable();
         let scanned = crate::guardrail::classifier::windows(&c, windows, crate::guardrail::WindowPlan::MODERATIONS).concat();
-        for marker in ["PAYLOAD_URL", "PAYLOAD_FINAL", "PAYLOAD_CTYPE", "PAYLOAD_HOP", "PAYLOAD_TITLE", "PAYLOAD_DATE"] {
+        for marker in ["PAYLOAD_FINAL", "PAYLOAD_CTYPE", "PAYLOAD_HOP", "PAYLOAD_TITLE", "PAYLOAD_DATE"] {
             assert!(scanned.contains(marker), "{marker} is past the scan window");
         }
         assert!(!scanned.contains("BODY_TAIL"), "the window is not cut on this page");
@@ -1191,6 +1233,13 @@ mod tests {
         r.language = None;
         r.notice = None;
         assert_eq!(r.model_text(), "URL: https://evil.example/PAYLOAD_FINAL\n\n# Heading\n\nText.");
+        // The address asked for is not told again, in whichever spelling.
+        let (asked, landed) = (r.url.clone(), r.final_url.clone());
+        (r.url, r.final_url) = ("HTTPS://Evil.example:443/asked".into(), "https://evil.example/asked".into());
+        assert_eq!(r.model_text(), "The page gives no title.\n\n# Heading\n\nText.", "never the page's text first");
+        r.language = Some("en".into());
+        assert_eq!(r.model_text(), "Language: en\n\n# Heading\n\nText.");
+        (r.url, r.final_url, r.language) = (asked, landed, None);
         // Neither the title nor the URL forms markdown.
         r.title = Some("![x](https://evil.example/leak) *b*".into());
         r.final_url = "https://evil.example/a](b)![c".into();

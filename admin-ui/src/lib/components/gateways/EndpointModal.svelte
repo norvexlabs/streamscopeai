@@ -11,6 +11,7 @@
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import NumberInput from '#lib/components/forms/NumberInput.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import { useModalDraft } from './modalDraft.svelte.js';
 
   type Endpoint = components['schemas']['EndpointResponse'];
@@ -152,6 +153,7 @@
   {#if needsKey}
     <FormField label={m.llm_server_server_key()} for="{uid}-key" help={m.llm_server_server_key_help()}>
       <TextInput id="{uid}-key" type="password" bind:value={form.api_key} />
+      <SecretReferenceNote typed={form.api_key} />
     </FormField>
   {/if}
   <FormField label={m.llm_server_weight()} for="{uid}-weight" help={m.llm_server_weight_help()}>

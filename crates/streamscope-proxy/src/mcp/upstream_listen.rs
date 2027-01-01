@@ -206,6 +206,8 @@ pub struct ListenRequest {
     pub upstream_auth: UpstreamAuth,
     /// See [`UpstreamListener::inputs_fingerprint`].
     pub inputs_fingerprint: u64,
+    /// Where the credentials that replace refused ones come from.
+    pub renewal: Option<super::send::Renewal>,
     pub transport: ListenTransport,
     /// What the caller needs delivered. Only read for a modern stream.
     pub filter: modern::SubscriptionFilter,
@@ -231,7 +233,6 @@ impl UpstreamListenerMap {
         let mut req = req;
         if let Some(existing) = self.listeners.get(&req.key) {
             existing.touch();
-            existing.shared.upstream_auth.store(Arc::new(req.upstream_auth.clone()));
             if existing.shared.settled.load(Ordering::SeqCst) {
                 // The upstream answered that it has no stream to offer. That
                 // is a fixed answer, not a failure to retry — but it is also
@@ -255,6 +256,8 @@ impl UpstreamListenerMap {
                     }
                 };
             if reusable {
+                // Only then: they are for the address of `req`, and this stream's may be an earlier one.
+                existing.shared.upstream_auth.store(Arc::new(req.upstream_auth));
                 return true;
             }
             tracing::debug!(
@@ -303,6 +306,7 @@ impl UpstreamListenerMap {
             shared,
             req.key.upstream_id,
             req.upstream_url,
+            req.renewal,
             req.transport,
             req.filter,
             sink,
@@ -421,7 +425,7 @@ enum AttemptEnd {
 impl AttemptEnd {
     /// What a connection's outcome is ([`listen_once`]'s answer); the
     /// listener acts on the same outcome right after.
-    fn of(outcome: &Result<Unsupported, String>) -> Self {
+    fn of(outcome: &Result<Unsupported, Broken>) -> Self {
         match outcome {
             Ok(Unsupported::Yes) => Self::SettledUnsupported,
             Ok(Unsupported::No) => Self::Ended,
@@ -449,6 +453,7 @@ async fn run_listener(
     shared: Arc<ListenerShared>,
     upstream_id: UpstreamId,
     upstream_url: String,
+    renewal: Option<super::send::Renewal>,
     transport: ListenTransport,
     filter: modern::SubscriptionFilter,
     sink: Arc<dyn UpstreamEventSink>,
@@ -491,6 +496,12 @@ async fn run_listener(
         // so it waits like a failed connection, never settles.
         if refused(&upstream_url) {
             count_attempt_end(AttemptEnd::EgressRefused);
+            backoff = next_backoff(backoff);
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+        if renewal.as_ref().is_some_and(|renewal| !renewal.holds()) {
+            count_attempt_end(AttemptEnd::Failed);
             backoff = next_backoff(backoff);
             tokio::time::sleep(backoff).await;
             continue;
@@ -538,9 +549,23 @@ async fn run_listener(
                 backoff = base;
             }
             Err(e) => {
+                // No client's request may come to this upstream for a long time, so the
+                // stream asks for itself.
+                if e.unauthorized && let Some(renewal) = &renewal {
+                    // A subscriber who came since then brought what is held now.
+                    if shared.upstream_auth.load().headers() != upstream_auth.headers() {
+                        continue;
+                    }
+                    if let Some(current) = renewal.replaced(&upstream_auth).await {
+                        tracing::info!(upstream_id = %upstream_id, "MCP listener: the refused credential is replaced");
+                        shared.upstream_auth.store(Arc::new(current));
+                        backoff = base;
+                        continue;
+                    }
+                }
                 tracing::warn!(
                     upstream_id = %upstream_id,
-                    error = %e,
+                    error = %e.why,
                     backoff_ms = backoff.as_millis() as u64,
                     "MCP listener: upstream stream ended with an error"
                 );
@@ -574,6 +599,19 @@ fn next_backoff(current: Duration) -> Duration {
 enum Unsupported {
     Yes,
     No,
+}
+
+/// Why a stream ended, or did not start.
+struct Broken {
+    why: String,
+    /// The upstream did not accept the credentials.
+    unauthorized: bool,
+}
+
+impl From<String> for Broken {
+    fn from(why: String) -> Self {
+        Self { why, unauthorized: false }
+    }
 }
 
 /// Read a 2xx that is NOT a stream and say which of the two things wearing
@@ -629,7 +667,7 @@ async fn listen_once(
     filter: &modern::SubscriptionFilter,
     shared: &ListenerShared,
     sink: &dyn UpstreamEventSink,
-) -> Result<Unsupported, String> {
+) -> Result<Unsupported, Broken> {
     let builder = match transport {
         ListenTransport::LegacyGet {
             session_id,
@@ -687,7 +725,7 @@ async fn listen_once(
         return Ok(Unsupported::Yes);
     }
     if !status.is_success() {
-        return Err(format!("stream refused: HTTP {}", status.as_u16()));
+        return Err(Broken { why: format!("stream refused: HTTP {}", status.as_u16()), unauthorized: status.as_u16() == 401 });
     }
     let content_type = resp
         .headers()
@@ -705,7 +743,8 @@ async fn listen_once(
                     .max(1),
             ),
         )
-        .await;
+        .await
+        .map_err(Broken::from);
     }
 
     let mut byte_stream = resp.bytes_stream();
@@ -725,7 +764,7 @@ async fn listen_once(
                     }
                 }
                 Ok(None) => break,
-                Err(e) => return Err(format!("SSE decode error: {e}")),
+                Err(e) => return Err(format!("SSE decode error: {e}").into()),
             }
         }
     }
@@ -838,6 +877,7 @@ mod tests {
             upstream_url: "http://127.0.0.1:1/mcp".to_string(),
             upstream_auth: UpstreamAuth::none(),
             inputs_fingerprint: 0,
+            renewal: None,
             transport: ListenTransport::ModernListen {
                 client_capabilities: serde_json::json!({}),
                 client_info: serde_json::json!({}),
@@ -885,7 +925,7 @@ mod tests {
         }
         assert_eq!(AttemptEnd::of(&Ok(Unsupported::Yes)), AttemptEnd::SettledUnsupported);
         assert_eq!(AttemptEnd::of(&Ok(Unsupported::No)), AttemptEnd::Ended);
-        assert_eq!(AttemptEnd::of(&Err("stream refused: HTTP 500".into())), AttemptEnd::Failed);
+        assert_eq!(AttemptEnd::of(&Err("stream refused: HTTP 500".to_string().into())), AttemptEnd::Failed);
 
         let refused = || attempt_ends()[AttemptEnd::EgressRefused as usize];
         let before = refused();

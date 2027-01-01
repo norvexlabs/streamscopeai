@@ -261,7 +261,9 @@ describe('guardrail_error tooltip', () => {
 	it('tells what reads the same every time from what is read again', () => {
 		expect(tooltip('incomplete_scan')).toContain('did not read all');
 		expect(tooltip('incomplete_scan')).not.toContain('read again');
-		expect(tooltip('round_budget')).toContain('read again with the next request');
+		for (const reason of ['round_budget', 'out_of_time', 'too_much_text']) expect(tooltip(reason)).toContain('read again with the next request');
+		expect(tooltip('out_of_time')).toContain('no time left');
+		expect(tooltip('too_much_text')).not.toContain('time');
 		expect(tooltip('refused')).toContain('read again with the next request');
 	});
 

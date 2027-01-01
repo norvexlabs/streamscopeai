@@ -35,6 +35,7 @@ use super::types::{
 use super::url_filter::{FilterChain, FilterContext, UrlFilter, UrlVerdictRecord};
 use crate::audit::badge::AuditBadge;
 use crate::config::TenantId;
+use crate::secret_store::credential::Credential;
 use crate::metrics::catalog as c;
 
 /// The gateway surface a web call flows through. None of them screens its text
@@ -61,11 +62,17 @@ impl WebSurface {
     }
 }
 
+/// The search backend's key, now. `None` when it cannot be read: the search goes on as if
+/// none were set, and says so.
+async fn search_key(ctx: &WebContext<'_>) -> Option<Arc<str>> {
+    ctx.credential?.get().await.inspect_err(|miss| tracing::error!("the web search backend's key: {miss}")).ok()
+}
+
 /// Caller context — stable per-(tenant, request) data carried into audit.
 pub struct WebContext<'a> {
     pub settings: &'a WebSettings,
-    /// Decrypted backend credential. `None` for SearXNG.
-    pub credential: Option<&'a str>,
+    /// The backend's credential. `None` for SearXNG.
+    pub credential: Option<&'a Credential>,
     /// The SSRF-guarded client pair a search backend call picks from by its
     /// endpoint's origin (see [`crate::extension_http`]).
     pub search_clients: &'a crate::extension_http::ExtensionClients,
@@ -199,7 +206,8 @@ pub async fn search(
     effective_req.max_results = Some(effective_max);
 
     // Build backend; short-circuit with audit on failure.
-    let backend = match Backend::from_settings(ctx.settings, ctx.credential) {
+    let key = search_key(ctx).await;
+    let backend = match Backend::from_settings(ctx.settings, key.as_deref()) {
         Ok(b) => b,
         Err(e) => {
             emit_error(ctx, "search", &req.query, &e, request_args, started.elapsed().as_millis() as u64).await;
@@ -212,7 +220,17 @@ pub async fn search(
     // that an in-flight backend HTTP request is dropped (cancelling the
     // TCP connection at the reqwest level) the moment the substitution
     // agent loop's drop-guard fires.
-    let backend_fut = backend.search(ctx.search_clients, &effective_req);
+    let backend_fut = async {
+        let answer = backend.search(ctx.search_clients, &effective_req).await;
+        // A refused key searched nothing: once more, with the one that replaces it in its
+        // secret store.
+        if let (Err(WebError::UpstreamError { status: Some(401 | 403), .. }), Some(stored), Some(used)) = (&answer, ctx.credential, &key)
+            && let Some(current) = stored.refused(used).await
+        {
+            return Backend::from_settings(ctx.settings, Some(&current))?.search(ctx.search_clients, &effective_req).await;
+        }
+        answer
+    };
     let outcome = match select_with_cancel(ctx, backend_fut).await {
         Ok(o) => o,
         Err(e) => {

@@ -18,6 +18,7 @@
   import Skeleton from '#lib/components/Skeleton.svelte';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
+  import TenantSecretGrants from '#lib/components/secrets/TenantSecretGrants.svelte';
   import FormError from '#lib/components/forms/FormError.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
@@ -35,7 +36,7 @@
   type InviteRow = components['schemas']['InviteResponse'];
   type CreatedInvite = components['schemas']['InviteCreatedResponse'];
 
-  const TABS = ['overview', 'invites', 'admins'] as const;
+  const TABS = ['overview', 'invites', 'admins', 'secrets'] as const;
   type Tab = (typeof TABS)[number];
   const tab = useTabState<Tab>(TABS, 'overview');
 
@@ -220,6 +221,7 @@
     { id: 'overview', label: m.common_overview() },
     { id: 'invites', label: m.tenants_invites() },
     { id: 'admins', label: m.tenants_admins() },
+    ...(slug === 'system' ? [] : [{ id: 'secrets' as const, label: m.settings_tab_secret_stores() }]),
   ]}
   activeTab={tab.current}
   onTabChange={(t: Tab) => (tab.current = t)}
@@ -290,6 +292,14 @@
           </ListRow>
         {/each}
       </ListCard>
+    {:else if active === 'secrets'}
+      {#if tenant}
+        <TenantSecretGrants tenantId={tenant.id} tenantName={tenant.name} />
+      {:else if tenantFailure}
+        <ReadFailure title={m.tenants_load_one_failed()} error={tenantFailure} onretry={() => void loadTenant()} />
+      {:else}
+        <Skeleton variant="card" count={1} />
+      {/if}
     {:else}
       <ListCard
         loading={adminsLoading}

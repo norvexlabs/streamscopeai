@@ -210,6 +210,9 @@ pub struct LegacySseSession {
     /// request (a per-user OAuth rotation, a changed input), so reconnects
     /// pick them up without rebuilding the session.
     upstream_auth: arc_swap::ArcSwap<UpstreamAuth>,
+    /// The headers that the server refused (401) when the connection was opened. A call
+    /// says so at once while they are still the ones held.
+    refused_auth: arc_swap::ArcSwapOption<UpstreamAuth>,
     /// The session of the client the connection serves ([`Self::serve`]).
     client_session: arc_swap::ArcSwapOption<String>,
     pending: Pending,
@@ -245,6 +248,7 @@ impl LegacySseSession {
             key: key.clone(),
             messages_url,
             upstream_auth: auth_slot,
+            refused_auth: arc_swap::ArcSwapOption::empty(),
             client_session: arc_swap::ArcSwapOption::empty(),
             pending: Pending::default(),
             connection: Mutex::default(),
@@ -457,6 +461,9 @@ impl LegacySseSession {
             if let Some(url) = self.messages_url.load_full().as_ref() {
                 return Ok(url.clone());
             }
+            if self.refused_auth.load().as_ref().is_some_and(|refused| Arc::ptr_eq(refused, &self.upstream_auth.load())) {
+                return Err(UpstreamError::Http { status: 401, body: String::new(), jsonrpc_code: None, required_capabilities: None });
+            }
             if Instant::now() >= deadline {
                 return Err(UpstreamError::SessionLost(
                     "upstream never sent endpoint event".into(),
@@ -535,7 +542,7 @@ async fn run_drain(
 async fn drain_once(
     client: &reqwest::Client,
     upstream_url: &str,
-    upstream_auth: &UpstreamAuth,
+    upstream_auth: &Arc<UpstreamAuth>,
     session: &Arc<LegacySseSession>,
     sink: &dyn UpstreamEventSink,
 ) -> Result<(), String> {
@@ -547,6 +554,9 @@ async fn drain_once(
     let resp = builder.send().await.map_err(|e| e.without_url().to_string())?;
     let status = resp.status();
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            session.refused_auth.store(Some(upstream_auth.clone()));
+        }
         return Err(format!("GET failed: HTTP {}", status.as_u16()));
     }
     let mut byte_stream = resp.bytes_stream();
@@ -866,6 +876,7 @@ mod tests {
             client_session: arc_swap::ArcSwapOption::empty(),
             messages_url: arc_swap::ArcSwap::new(Arc::new(None)),
             upstream_auth: arc_swap::ArcSwap::new(Arc::new(UpstreamAuth::none())),
+            refused_auth: arc_swap::ArcSwapOption::empty(),
             pending: Pending::default(),
             connection: Mutex::default(),
             opening: tokio::sync::Mutex::default(),

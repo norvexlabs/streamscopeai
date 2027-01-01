@@ -547,6 +547,8 @@ pub struct RequestMeta {
     pub withheld_tools: Vec<crate::proxy::content::BlockedToolInfo>,
     /// The guardrail's check still reading the request, for its row to wait for.
     pub inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
+    /// The pages fetched for the answer, being read beside it.
+    pub pages_read: Arc<crate::pipeline::inbound_scan::PagesRead>,
     /// The user's latest words, kept only where the answer's tool calls are
     /// judged against them ([`crate::guardrail::call_check`]).
     pub user_words: Option<Arc<str>>,
@@ -1168,6 +1170,13 @@ pub async fn fwd_gemini_handler(
     fwd_proxy_with_key(state, key, req).await
 }
 
+/// Who the key of a pass-through address is. A refusal goes on to the handler
+/// behind the door, which records it as it records one of the header's keys.
+pub(crate) fn authenticate_path_key(state: &AppState, key: &str) -> Result<TenantRequestCtx, AppError> {
+    auth::authenticate_forward(key, &state.tenant_registry.load())
+        .inspect_err(|_| tracing::warn!(key_prefix = %auth::credential_prefix(key, 6), "pass-through auth failed"))
+}
+
 /// Shared BYOK forward-auth body: authenticate by the path `key`, preserve the
 /// client's credential (header or Gemini `?key=`) for upstream forwarding.
 async fn fwd_proxy_with_key(
@@ -1186,21 +1195,13 @@ async fn fwd_proxy_with_key(
 
     // Authenticate using the path key.
     // The registry guard is released here, never held across an error audit.
-    let authenticated = auth::authenticate_forward(&key, &state.tenant_registry.load());
-    let ctx = match authenticated {
-        Ok(c) => c,
-        Err(e) => {
-            let prefix = auth::credential_prefix(&key, 6);
-            tracing::warn!(key_prefix = %prefix, "fwd auth failed");
-            return Err(e);
-        }
-    };
+    let authenticated = authenticate_path_key(&state, &key);
 
     // No gateway credential from the query: BYOK authenticates from the path
     // key, and a `?key=` on this mount is the client's own UPSTREAM credential,
     // already captured above as `fwd_auth`. Offering it as a gateway credential
     // would try to authenticate a provider's key against our own key table.
-    proxy_handler_inner(state, headers, path, body, http_version, Some(fwd_auth), Some(ctx), None)
+    proxy_handler_inner(state, headers, path, body, http_version, Some(fwd_auth), Some(authenticated), None)
         .await
 }
 
@@ -1268,7 +1269,7 @@ async fn proxy_handler_inner(
     body: Body,
     http_version: axum::http::Version,
     fwd_auth: Option<ForwardAuthContext>,
-    pre_authenticated: Option<TenantRequestCtx>,
+    pre_authenticated: Option<Result<TenantRequestCtx, AppError>>,
     query_credential: Option<String>,
 ) -> Result<Response, AppError> {
     let withheld = std::sync::OnceLock::new();
@@ -1462,7 +1463,7 @@ async fn proxy_request(
     body: Body,
     http_version: axum::http::Version,
     fwd_auth: Option<ForwardAuthContext>,
-    pre_authenticated: Option<TenantRequestCtx>,
+    pre_authenticated: Option<Result<TenantRequestCtx, AppError>>,
     query_credential: Option<String>,
     withheld: &std::sync::OnceLock<axum::http::HeaderValue>,
 ) -> Result<Response, AppError> {
@@ -1525,8 +1526,15 @@ async fn proxy_request(
     // 1. Auth — the fwd handler's, or the header's. The key and its tenant's
     // configuration come from ONE registry load: from here, ONLY ctx.config.*
     // and ctx.user.* are read.
-    let ctx = if let Some(ctx) = pre_authenticated {
-        ctx
+    let ctx = if let Some(authenticated) = pre_authenticated {
+        match authenticated {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                send_error_audit(&state, &err_ctx, &e).await;
+                state.proxy_stats.inc_errors();
+                return Err(e);
+            }
+        }
     } else {
         let bearer = match auth::extract_api_token(&headers)
             .or_else(|missing| query_credential.ok_or(missing))
@@ -2321,6 +2329,7 @@ async fn proxy_request(
             sent_names,
             withheld_tools,
             inbound_scan: err_ctx.inbound_scan.clone(),
+            pages_read: Default::default(),
             user_words,
             reader,
         },
@@ -2917,6 +2926,7 @@ async fn proxy_request(
             http_client: state.http_client.clone(),
             url: actual_target.url.clone(),
             api_key: actual_target.api_key.clone(),
+            secret: actual_target.secret.clone(),
             headers: headers.clone(),
             api_version: upstream_api_version,
             chat_endpoint_path: actual_target.chat_endpoint_path.clone(),
@@ -3713,7 +3723,7 @@ pub async fn fwd_models_handler(
         let relayed = state
             .http_client
             .relay_model_list(
-                client::UpstreamEndpoint { url: &pt.upstream_url, api_key: "", transport: pt.transport },
+                client::UpstreamEndpoint { url: &pt.upstream_url, api_key: "", secret: None, transport: pt.transport },
                 req.headers(),
                 req.uri().query(),
                 fwd_auth.as_ref(),
@@ -3767,20 +3777,20 @@ pub async fn health_check(State(_state): State<Arc<AppState>>) -> impl IntoRespo
 /// config-loaded proxy serves from its config, buffering audit in its outbox,
 /// while admin is unreachable.
 pub async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.config_ready.load(std::sync::atomic::Ordering::Relaxed) {
-        (
+    let reason = if !state.config_ready.load(std::sync::atomic::Ordering::Relaxed) {
+        Some("awaiting config")
+    } else if !crate::secret_store::cells::cells().first_pass_ended() {
+        Some("reading the secret stores")
+    } else {
+        None
+    };
+    let Some(reason) = reason else {
+        return (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "status": "ready" })),
-        )
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "status": "not_ready",
-                "reason": "awaiting config",
-            })),
-        )
-    }
+        );
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "status": "not_ready", "reason": reason })))
 }
 
 #[cfg(test)]
@@ -4280,6 +4290,7 @@ pub(crate) mod tests {
             sent_names: Default::default(),
             withheld_tools: Vec::new(),
             inbound_scan: None,
+            pages_read: Default::default(),
             user_words: None,
             reader: crate::guardrail::Reader::new(crate::config::TenantId::from_credential(uuid::Uuid::nil()), crate::ids::UserId::new(uuid::Uuid::nil())),
         }

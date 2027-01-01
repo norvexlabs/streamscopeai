@@ -1156,6 +1156,29 @@
       "unit": "bodies"
     },
     {
+      "canonical": "External Secrets Operator: externalsecret_status_condition",
+      "component": "audit",
+      "help": "Secrets this gateway reads from secret stores, by what it has of each.",
+      "labels": [
+        {
+          "name": "state",
+          "values": [
+            "current",
+            "last_value",
+            "unavailable",
+            "missing"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_stored_secrets",
+      "page": "key",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "secrets"
+    },
+    {
       "canonical": "Prometheus: prometheus_config_last_reload_successful (inverted: a configuration not in force)",
       "component": "audit",
       "help": "1 when the central setting overrides this gateway last received differ from those it loaded at start, so they take effect only on its next restart; 0 otherwise, and until it first receives them.",
@@ -1784,7 +1807,8 @@
             "appliance_upgrade",
             "seed_sync",
             "idp_keys",
-            "export"
+            "export",
+            "reseal"
           ]
         }
       ],
@@ -1813,7 +1837,8 @@
             "appliance_upgrade",
             "seed_sync",
             "idp_keys",
-            "export"
+            "export",
+            "reseal"
           ]
         }
       ],

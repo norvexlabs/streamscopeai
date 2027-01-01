@@ -327,7 +327,7 @@ pub(crate) struct SyncServer {
     pub id: Uuid,
     pub name: String,
     provider: String,
-    api_key: Option<String>,
+    credential: Option<streamscope_core::secret_store::credential::Credential>,
     chat_endpoint_path: Option<String>,
     transport: UpstreamTransport,
     /// The server has had a successful sync (the worker's add-only switch).
@@ -354,13 +354,13 @@ pub(crate) async fn load_sync_server(
     let Some((name, provider, encrypted_key, chat_endpoint_path, transport, has_synced_ok)) = row else {
         return Ok(None);
     };
-    let api_key = super::upstreams::decrypt_server_key(encrypted_key).map_err(SyncError::Discovery)?;
+    let credential = crate::secret_refs::credential_of(conn, encrypted_key.as_deref()).await.map_err(SyncError::Discovery)?;
     let endpoints = load_endpoints(conn, server_id).await.map_err(SyncError::Db)?;
     Ok(Some(SyncServer {
         id: server_id,
         name,
         provider,
-        api_key,
+        credential,
         chat_endpoint_path,
         transport: UpstreamTransport::from_str_relaxed(&transport),
         has_synced_ok,
@@ -404,19 +404,23 @@ pub(crate) struct EndpointAnswer {
 /// one as not asked, since it still serves its models; [`nobody_answered`]
 /// says whether the sync can go on.
 pub(crate) async fn discover_all(server: &SyncServer) -> Vec<EndpointAnswer> {
+    let api_key = &crate::secret_refs::value(server.credential.as_ref()).await;
     let answers = futures::future::join_all(server.endpoints.iter().map(|e| async move {
         if !e.enabled {
             return Discovery::NotAsked;
         }
-        match call_discover_models(
-            &server.provider,
-            &e.url,
-            server.api_key.as_deref(),
-            server.chat_endpoint_path.as_deref(),
-            server.transport,
-        )
-        .await
+        let api_key = match api_key {
+            Ok(key) => key.as_deref(),
+            Err(e) => return Discovery::Failed(e.clone()),
+        };
+        let ask = |key| call_discover_models(&server.provider, &e.url, key, server.chat_endpoint_path.as_deref(), server.transport);
+        let mut answer = ask(api_key).await;
+        if matches!(&answer, Err(e) if e.code == crate::routes::ApiErrorCode::UpstreamCredentialRejected)
+            && let Some(current) = crate::secret_refs::replaced(server.credential.as_ref(), api_key).await
         {
+            answer = ask(Some(&current)).await;
+        }
+        match answer {
             Ok(list) => Discovery::Answered(list),
             Err(err) => Discovery::Failed(err),
         }

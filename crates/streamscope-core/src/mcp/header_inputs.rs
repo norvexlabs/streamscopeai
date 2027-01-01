@@ -1010,6 +1010,16 @@ impl UpstreamAuth {
         self.secrets.iter().map(String::as_str)
     }
 
+    /// The secrets of `before`, which was sent to the same upstream, are redacted too.
+    pub fn redacting_also(mut self, before: &Self) -> Self {
+        for secret in &before.secrets {
+            if !self.secrets.contains(secret) {
+                self.secrets.push(secret.clone());
+            }
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty()
     }

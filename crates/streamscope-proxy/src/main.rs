@@ -121,7 +121,7 @@ async fn run() -> anyhow::Result<()> {
     streamscope_core::proxy::request_memory::log_at_start();
 
     // Require encryption key at startup — fail fast if not set.
-    streamscope_core::crypto::require_encryption_key()
+    streamscope_core::crypto::require_ring()
         .map_err(|msg| anyhow::anyhow!(msg))?;
 
     // No JWT secret check here, and deliberately none to add: the data plane

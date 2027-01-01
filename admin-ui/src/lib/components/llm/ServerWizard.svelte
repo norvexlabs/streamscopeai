@@ -35,6 +35,8 @@
   import FormField from '#lib/components/forms/FormField.svelte';
   import ChipMultiSelect from '#lib/components/forms/ChipMultiSelect.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
+  import { isSecretReference } from '#lib/secretReference.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
@@ -304,6 +306,7 @@
             type="password"
             placeholder={isEntra ? '{"tenant_id":"…","client_id":"…","client_secret":"…"}' : m.llm_wizard_key_placeholder()}
           />
+          <SecretReferenceNote typed={form.api_key} />
         </FormField>
       {:else}
         <div class="flex items-center gap-2 text-xs text-(--text-secondary)">
@@ -375,7 +378,7 @@
         {@render row(m.common_provider(), `${providerLabel} · ${formatLabel}`, false)}
         {@render row(m.llm_wizard_first_endpoint(), form.upstream_url.trim() || seed.url || '--', true)}
         {@render row(m.common_transport(), UPSTREAM_TRANSPORTS.find((t) => t.value === form.transport)?.label ?? form.transport, false)}
-        {@render row(m.llm_wizard_authentication(), byok ? m.llm_wizard_auth_byok_keyless() : form.api_key ? m.llm_wizard_auth_managed() : m.llm_wizard_auth_managed_none(), false)}
+        {@render row(m.llm_wizard_authentication(), byok ? m.llm_wizard_auth_byok_keyless() : isSecretReference(form.api_key) ? form.api_key.trim() : form.api_key ? m.llm_wizard_auth_managed() : m.llm_wizard_auth_managed_none(), isSecretReference(form.api_key))}
       </dl>
     </div>
   {/if}

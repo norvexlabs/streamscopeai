@@ -185,7 +185,8 @@ pub fn apply_and_exec(policy: &SandboxPolicy, command: &str, args: &[String]) ->
             child => {
                 // Parent = the supervisor. Services connect notifications until
                 // the agent exits, then exits with its code. Never returns.
-                super::interposer::supervise(notify_fd, &policy.net_connect, child);
+                let hidden = home_dir().map(|home| hidden_start_files(&home, policy)).unwrap_or_default();
+                super::interposer::supervise(notify_fd, &policy.net_connect, &hidden, child);
             }
         }
     }
@@ -194,6 +195,21 @@ pub fn apply_and_exec(policy: &SandboxPolicy, command: &str, args: &[String]) ->
     // set, incl. HTTPS_PROXY) — it only returns on failure.
     let err = std::process::Command::new(command).args(args).exec();
     Err(err).with_context(|| format!("exec {command}"))
+}
+
+/// What bash reads by itself when it starts and ends (bash(1), FILES), by its name in
+/// the home folder. Other shells say nothing of one they may not read.
+const START_FILES: &[&str] = &[".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_logout"];
+
+/// The start files in `home` that are there and `policy` does not let the run read:
+/// bash is told that they are not there ([`super::interposer`]).
+fn hidden_start_files(home: &Path, policy: &SandboxPolicy) -> Vec<PathBuf> {
+    let granted = |file: &Path| {
+        // Landlock judges the file itself, wherever a link leads.
+        let real = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        policy.fs_rw.iter().chain(&policy.fs_ro).any(|dir| real.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone())))
+    };
+    START_FILES.iter().map(|name| home.join(name)).filter(|file| file.exists() && !granted(file)).collect()
 }
 
 /// Learn pass: enforce ONLY egress (Landlock-net port pin + the seccomp socket
@@ -801,6 +817,7 @@ mod learn_tests {
         let scratch = PathBuf::from("/home/u/.cache/streamscopeai/tmp/42-ab");
         let spec = LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -860,6 +877,7 @@ mod learn_tests {
             for command in agent.names {
                 let spec = LaunchSpec {
                     run_keys: None,
+                    passes: vec![],
                     opencode_servers: None,
                     claude: Default::default(),
                     forward: Vec::new(),
@@ -948,6 +966,7 @@ mod learn_tests {
         std::fs::create_dir_all(home.join("proj")).unwrap();
         let spec = LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -999,6 +1018,7 @@ mod learn_tests {
         }
         let spec = LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -1080,6 +1100,7 @@ mod learn_tests {
         };
         let spec = |tool_clients| LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -1140,6 +1161,7 @@ mod learn_tests {
         for command in ["codex", "opencode", "aider"] {
             let spec = LaunchSpec {
                 run_keys: None,
+                passes: vec![],
                 opencode_servers: None,
                 claude: Default::default(),
                 forward: Vec::new(),
@@ -1204,6 +1226,7 @@ mod learn_tests {
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".local/share/uv/python")).unwrap();
         let spec = |home: &Path| LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -1266,6 +1289,7 @@ mod learn_tests {
         std::fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: t").unwrap();
         let spec = LaunchSpec {
             run_keys: None,
+            passes: vec![],
             opencode_servers: None,
             claude: Default::default(),
             forward: Vec::new(),
@@ -1379,6 +1403,28 @@ mod learn_tests {
             "npm's global config is reachable: {dirs:?}"
         );
         std::fs::remove_dir_all(&home).ok();
+    }
+}
+
+#[cfg(test)]
+mod start_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_start_file_is_hidden_only_when_the_run_may_not_read_it() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("ssai-start-files-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("dots")).unwrap();
+        std::fs::write(home.join(".profile"), "").unwrap();
+        std::fs::write(home.join("dots/bashrc"), "").unwrap();
+        std::os::unix::fs::symlink(home.join("dots/bashrc"), home.join(".bashrc")).unwrap();
+        let hidden = |ro: &[&str]| {
+            let fs_ro = ro.iter().map(|p| home.join(p)).collect();
+            hidden_start_files(&home, &SandboxPolicy { fs_ro, net_connect: Vec::new(), fs_rw: Vec::new(), fs_deny: Vec::new(), learn_record: None })
+        };
+        assert_eq!(hidden(&[]), [".profile", ".bashrc"].map(|n| home.join(n)), "one that is not there is left to the kernel");
+        assert_eq!(hidden(&[".profile"]), [home.join(".bashrc")]);
+        assert_eq!(hidden(&["dots"]), [home.join(".profile")], "the file a link leads to is granted");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
 

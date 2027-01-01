@@ -23,7 +23,7 @@ use crate::db::tenant::Scoped;
 use crate::db::tenant::TenantId;
 use streamscope_edge_api::config::{
     ConfigResponse, EdgeA2aAgent, EdgeApiKey, EdgeMcpUpstreamServer, EdgeMcpUserCredential,
-    EdgeMcpUserInputs, EdgeMcpVirtualRoute, EdgeMcpVirtualServer, EdgeModelMapping, EdgeTransformProfile, EdgeTransformProgram,
+    EdgeMcpUserInputs, EdgeMcpVirtualRoute, EdgeMcpVirtualServer, EdgeModelMapping, EdgeSecretStoreGrant, EdgeTransformProfile, EdgeTransformProgram,
 };
 
 /// Every table [`build_tenant_body`] reads, the shared loaders it calls
@@ -58,6 +58,7 @@ pub const BODY_TABLES: &[&str] = &[
     "qos_classes",
     "route_policies",
     "route_qos_classes",
+    "secret_store_grants",
     "system_settings",
     "tenant_auth_configs",
     "tenants",
@@ -919,7 +920,17 @@ pub async fn build_tenant_body(
         "built config snapshot"
     );
 
+    let secret_store_grants: Vec<EdgeSecretStoreGrant> =
+        sqlx::query_as::<_, (String, String)>("SELECT store, prefix FROM secret_store_grants WHERE tenant_id = $1 ORDER BY store, prefix")
+            .bind(tenant_id.as_uuid())
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|(store, prefix)| EdgeSecretStoreGrant { store, prefix })
+            .collect();
+
     let mut body = ConfigResponse {
+        secret_store_grants,
         tenant_slug,
         model_mappings,
         api_keys,

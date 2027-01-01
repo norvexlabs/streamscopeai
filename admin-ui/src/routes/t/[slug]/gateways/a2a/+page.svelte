@@ -26,6 +26,7 @@
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import Switch from '#lib/components/forms/Switch.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import SecretReferenceNote from '#lib/components/secrets/SecretReferenceNote.svelte';
   import RowMenu from '#lib/components/menu/RowMenu.svelte';
   import Page from '#lib/components/page/Page.svelte';
   import type { PageProps } from './$types';
@@ -292,5 +293,6 @@
   <p class="text-sm text-(--text-secondary)">{moved?.message}</p>
   <FormField label={m.mcp_web_credential()} for="moved-credential">
     <TextInput id="moved-credential" type="password" autocomplete="new-password" bind:value={movedCredential} oninput={movedGuard.markDirty} />
+    <SecretReferenceNote typed={movedCredential} />
   </FormField>
 </FormModal>

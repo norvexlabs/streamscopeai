@@ -18,15 +18,16 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use streamscope_core::crypto::get_encryption_key;
+use streamscope_core::crypto::ring;
 use streamscope_core::decision::Answers;
 use streamscope_core::guardrail::checks::{CheckKind, Checkpoint};
 use streamscope_core::guardrail::detector::{protocol_named, DEFAULT_PROBLEM_FROM};
-use streamscope_core::guardrail::vendor_credential::{parse_input, seal};
+use streamscope_core::guardrail::vendor_credential::{given_secret, parse_input, seal, seal_reference};
 use streamscope_core::guardrail::{
     probe_classifier, vendor, CheckMode, Classifier, ClassifierProbe, ClassifierProtocol, CredentialMiss, DetectorKind,
     StoredClassifier, StoredQuestion, VendorCredential, VendorSecret, PII_NAME,
 };
+use streamscope_core::secret_store::credential::Grants;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -92,6 +93,8 @@ pub struct ClassifierSettings {
     /// secret: shown so a new key can be entered with it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_project_id: Option<String>,
+    /// Where the credential is, when it stays in a secret store (`secret://…`).
+    pub credential_reference: Option<String>,
     /// The score from which a text is a problem. `null` for a hosted classifier,
     /// which decides by the policy set at its vendor.
     #[schema(required)]
@@ -178,6 +181,8 @@ impl DetectorCredentialState {
             Ok(_) => Self::Set,
             Err(CredentialMiss::Absent) => Self::Absent,
             Err(CredentialMiss::OtherEndpoint) => Self::OtherEndpoint,
+            // Named, whatever the store says of it now: the check of the detector does.
+            Err(CredentialMiss::Store) => Self::Set,
             Err(CredentialMiss::NoEncryptionKey | CredentialMiss::Undecryptable) => Self::Unreadable,
         }
     }
@@ -575,12 +580,12 @@ async fn described(conn: &mut Scoped, tenant_id: TenantId, all: Vec<Stored>) -> 
     let ids: Vec<Uuid> = all.iter().map(Stored::id).collect();
     let uses = load_uses(conn, tenant_id, &ids).await?;
     let models = Models::load(conn, tenant_id, Area::Guardrail).await?;
-    let key = get_encryption_key();
+    let key = ring();
     Ok(all
         .into_iter()
         .map(|one| {
             let used_by = uses.iter().filter(|(id, _)| *id == one.id()).map(|(_, u)| u.clone()).collect();
-            shown(one, key.as_ref(), &models, used_by)
+            shown(one, key, &models, used_by)
         })
         .collect())
 }
@@ -589,7 +594,7 @@ async fn described_one(conn: &mut Scoped, tenant_id: TenantId, one: Stored) -> R
     described(conn, tenant_id, vec![one]).await?.pop().ok_or_else(no_detector)
 }
 
-fn shown(one: Stored, key: Option<&[u8; 32]>, models: &Models, used_by: Vec<DetectorUse>) -> DetectorResponse {
+fn shown(one: Stored, key: Option<&streamscope_core::crypto::Ring>, models: &Models, used_by: Vec<DetectorUse>) -> DetectorResponse {
     let kind = one.kind();
     match one {
         Stored::Classifier(stored) => {
@@ -610,22 +615,26 @@ fn shown(one: Stored, key: Option<&[u8; 32]>, models: &Models, used_by: Vec<Dete
     }
 }
 
-fn shown_classifier(stored: StoredClassifier, key: Option<&[u8; 32]>) -> ClassifierSettings {
+fn shown_classifier(stored: StoredClassifier, key: Option<&streamscope_core::crypto::Ring>) -> ClassifierSettings {
     let protocol = protocol_named(&stored.protocol);
-    let unreadable = !Classifier::open(&stored, key).is_readable();
+    // No grant is needed to show what is stored.
+    let none = Grants::default();
+    let unreadable = !Classifier::open(&stored, key, &none).is_readable();
     let sealed = stored.encrypted_credential.as_deref();
     // Of a type this version does not know, only that one is stored can be told.
-    let (credential_state, credential_project_id) = match protocol {
+    let (credential_state, credential_project_id, credential_reference) = match protocol {
         Some(protocol) => {
-            let credential = VendorCredential::open(sealed, key, protocol, &stored.url);
-            let project_id = match credential.get().map(|o| &o.secret) {
-                Ok(VendorSecret::ApiKey { project_id, .. }) => project_id.clone(),
-                Ok(VendorSecret::ServiceAccount { .. }) | Err(_) => None,
+            let credential = VendorCredential::open(sealed, key, protocol, &stored.url, &none);
+            let stays = credential.reference().map(|(reference, project)| (reference.to_string(), project.map(str::to_string)));
+            let (reference, project_id) = match (stays, credential.get().map(|o| o.secret)) {
+                (Some((reference, project_id)), _) => (Some(reference), project_id),
+                (None, Ok(VendorSecret::ApiKey { project_id, .. })) => (None, project_id),
+                (None, Ok(VendorSecret::ServiceAccount { .. }) | Err(_)) => (None, None),
             };
-            (DetectorCredentialState::of(&credential), project_id)
+            (DetectorCredentialState::of(&credential), project_id, reference)
         }
-        None if sealed.is_some() => (DetectorCredentialState::OtherEndpoint, None),
-        None => (DetectorCredentialState::Absent, None),
+        None if sealed.is_some() => (DetectorCredentialState::OtherEndpoint, None, None),
+        None => (DetectorCredentialState::Absent, None, None),
     };
     ClassifierSettings {
         protocol,
@@ -636,6 +645,7 @@ fn shown_classifier(stored: StoredClassifier, key: Option<&[u8; 32]>) -> Classif
         max_windows_content: stored.max_windows_content,
         credential_state,
         credential_project_id,
+        credential_reference,
         problem_from: stored.problem_from,
         unreadable,
     }
@@ -735,17 +745,23 @@ fn valid_timeout(timeout_ms: u32) -> Result<i64, ApiError> {
 }
 
 /// `input` sealed for `protocol` at the host of `url`.
-fn sealed(protocol: ClassifierProtocol, url: &str, input: &Value) -> Result<String, ApiError> {
+fn sealed(protocol: ClassifierProtocol, url: &str, input: &Value, grants: &Grants) -> Result<String, ApiError> {
+    if let Some(given) = given_secret(protocol, input)
+        && let Some(reference) = crate::secret_refs::reference_in(given, grants)?
+    {
+        let key = ring().ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+        return seal_reference(protocol, url, input, &reference, key).map_err(|reason| invalid(format!("credential: {reason}")));
+    }
     let secret = parse_input(protocol, input).map_err(|reason| invalid(format!("credential: {reason}")))?;
-    let key = get_encryption_key().ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
-    seal(protocol, url, &secret, &key).map_err(|_| {
+    let key = ring().ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    seal(protocol, url, &secret, key).map_err(|_| {
         tracing::error!("seal a classifier's credential failed");
         ApiError::internal("failed to store the credential")
     })
 }
 
 /// A new classifier, checked.
-fn new_classifier(name: String, body: CreateClassifier) -> Result<StoredClassifier, ApiError> {
+fn new_classifier(name: String, body: CreateClassifier, grants: &Grants) -> Result<StoredClassifier, ApiError> {
     let CreateClassifier { protocol, url, model, timeout_ms, max_windows, max_windows_content, problem_from, credential } = body;
     let credential = CredentialChange::from_body(credential)?;
     let url = valid_url(protocol, &url)?;
@@ -755,7 +771,7 @@ fn new_classifier(name: String, body: CreateClassifier) -> Result<StoredClassifi
         model: valid_model(protocol, model.as_deref())?,
         encrypted_credential: match credential {
             CredentialChange::Keep | CredentialChange::Clear => None,
-            CredentialChange::Set(input) => Some(sealed(protocol, &url, &input)?),
+            CredentialChange::Set(input) => Some(sealed(protocol, &url, &input, grants)?),
         },
         protocol: protocol_name(protocol),
         url,
@@ -772,21 +788,21 @@ fn asked(body: &QuestionBody) -> Result<AskedRow, ApiError> {
 }
 
 /// A new detector, checked; its id is the database's.
-fn new_detector(body: CreateDetectorRequest) -> Result<Stored, ApiError> {
+fn new_detector(body: CreateDetectorRequest, grants: &Grants) -> Result<Stored, ApiError> {
     let name = valid_name(&body.name)?;
     match (body.classifier, body.question) {
-        (Some(classifier), None) => new_classifier(name, classifier).map(Stored::Classifier),
+        (Some(classifier), None) => new_classifier(name, classifier, grants).map(Stored::Classifier),
         (None, Some(question)) => Ok(Stored::Question { id: Uuid::nil(), name, asked: asked(&question)? }),
         _ => Err(invalid("send classifier or question: a detector is one of the two")),
     }
 }
 
 /// `before` as `body` leaves it.
-fn patched(before: &Stored, body: UpdateDetectorRequest) -> Result<Stored, ApiError> {
+fn patched(before: &Stored, body: UpdateDetectorRequest, grants: &Grants) -> Result<Stored, ApiError> {
     let UpdateDetectorRequest { name, classifier, question } = body;
     let after = match (before, classifier, question) {
         (_, Some(_), Some(_)) => return Err(invalid("send classifier or question: a detector is one of the two")),
-        (Stored::Classifier(row), change, None) => Stored::Classifier(patched_classifier(row, change.unwrap_or_default())?),
+        (Stored::Classifier(row), change, None) => Stored::Classifier(patched_classifier(row, change.unwrap_or_default(), grants)?),
         (Stored::Question { id, name, .. }, None, Some(question)) => Stored::Question { id: *id, name: name.clone(), asked: asked(&question)? },
         (Stored::Question { .. }, None, None) => before.clone(),
         (Stored::Classifier(_), None, Some(_)) => return Err(invalid("question: this detector is a classifier; create another one")),
@@ -801,7 +817,7 @@ fn patched(before: &Stored, body: UpdateDetectorRequest) -> Result<Stored, ApiEr
 }
 
 /// `row` as `body` leaves it.
-fn patched_classifier(row: &StoredClassifier, body: UpdateClassifier) -> Result<StoredClassifier, ApiError> {
+fn patched_classifier(row: &StoredClassifier, body: UpdateClassifier, grants: &Grants) -> Result<StoredClassifier, ApiError> {
     let UpdateClassifier { protocol, url, model, timeout_ms, max_windows, max_windows_content, problem_from, credential } = body;
     let credential = CredentialChange::from_body(credential)?;
     let mut new = row.clone();
@@ -844,7 +860,7 @@ fn patched_classifier(row: &StoredClassifier, body: UpdateClassifier) -> Result<
         CredentialChange::Clear => new.encrypted_credential = None,
         CredentialChange::Set(input) => {
             let protocol = settled.ok_or_else(|| invalid("this version does not know the classifier's type: send protocol too"))?;
-            new.encrypted_credential = Some(sealed(protocol, &new.url, &input)?);
+            new.encrypted_credential = Some(sealed(protocol, &new.url, &input, grants)?);
         }
     }
     new.revision = row.revision.saturating_add(1);
@@ -1065,7 +1081,8 @@ pub async fn create_detector(
 ) -> Result<(StatusCode, Json<DetectorResponse>), ApiError> {
     let what = "failed to create the detector";
     let tenant_id = db.tenant_id();
-    let new = new_detector(body)?;
+    let grants = crate::secret_refs::grants(db.conn()).await?;
+    let new = new_detector(body, &grants)?;
     if let Some(model) = new.asks_own() {
         refuse_unusable(db.conn(), model).await?;
     }
@@ -1126,7 +1143,8 @@ pub async fn update_detector(
         tx.lock(GuardrailLock(tenant_id)).await?;
     }
     let before = load_held(&mut tx, tenant_id, id).await?;
-    let after = patched(&before, body)?;
+    let grants = crate::secret_refs::grants(&mut tx).await?;
+    let after = patched(&before, body, &grants)?;
     match (before.asks_own(), after.asks_own()) {
         (was, Some(model)) if was != Some(model) => refuse_unusable(&mut tx, model).await?,
         (Some(_), None) if default_model(&mut tx, tenant_id, Area::Guardrail).await?.is_none() => {
@@ -1218,8 +1236,10 @@ pub async fn test_detector(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<J
     // this replica, as every user-triggered outbound call here does.
     crate::custom_ca::refresh_from_conn(db.conn()).await;
     // Released before the outbound calls: one connection per request at a time.
+    let grants = crate::secret_refs::grants(db.conn()).await?;
     drop(db);
-    let classifier = Classifier::open(&stored, get_encryption_key().as_ref());
+    let classifier = Classifier::open(&stored, ring(), &grants);
+    classifier.config().credential.fresh().await;
     Ok(Json(probe_classifier(classifier.config()).await))
 }
 
@@ -1235,7 +1255,7 @@ pub fn detectors_router() -> OpenApiRouter<std::sync::Arc<crate::AdminState>> {
 #[cfg(test)]
 pub(crate) fn would_take(body: Value) -> Result<(), ApiError> {
     let body = serde_json::from_value(body).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    new_detector(body).map(drop)
+    new_detector(body, &Grants::default()).map(drop)
 }
 
 #[cfg(test)]
@@ -1267,7 +1287,7 @@ mod tests {
         let name = body.as_object_mut().unwrap().remove("name");
         let mut whole = json!({ "classifier": body });
         name.into_iter().for_each(|name| whole["name"] = name);
-        let after = patched(&Stored::Classifier(row.clone()), serde_json::from_value(whole).expect("the body parses"));
+        let after = patched(&Stored::Classifier(row.clone()), serde_json::from_value(whole).expect("the body parses"), &Grants::default());
         match after {
             Ok(Stored::Classifier(after)) => Ok(after),
             Ok(Stored::Question { .. }) => panic!("a classifier stays one"),
@@ -1425,7 +1445,7 @@ mod tests {
     #[test]
     fn a_detector_is_a_classifier_or_a_question_and_stays_one() {
         let question = || json!({ "instructions": " Is it rude? ", "answer": { "type": "noul", "problem_from": 0.85 } });
-        let new = |body: Value| new_detector(serde_json::from_value(body).expect("the body parses")).map_err(|e| e.code);
+        let new = |body: Value| new_detector(serde_json::from_value(body).expect("the body parses"), &Grants::default()).map_err(|e| e.code);
         let asks = new(json!({ "name": " Rude ", "question": question() })).unwrap();
         assert_eq!(asks.kind(), DetectorKind::Question);
         let classifier = new(json!({ "name": "Main", "classifier": { "url": OWN } })).unwrap();
@@ -1438,17 +1458,17 @@ mod tests {
             (&classifier, json!({ "question": question() })),
             (&asks, json!({ "question": question(), "classifier": {} })),
         ] {
-            let refused = patched(before, serde_json::from_value(body.clone()).unwrap()).map(|_| ()).map_err(|e| e.code);
+            let refused = patched(before, serde_json::from_value(body.clone()).unwrap(), &Grants::default()).map(|_| ()).map_err(|e| e.code);
             assert_eq!(refused, Err(ApiErrorCode::ValidationFailed), "{body}");
         }
         // A name from before a rule, sent back with the rest, does not keep it from being saved.
         for name in [PII_NAME.to_string(), "x".repeat(MAX_NAME + 1)] {
             let old = classifier.clone().named(name.clone());
-            let saved = |name: &str| patched(&old, serde_json::from_value(json!({ "name": name, "classifier": { "timeout_ms": 900 } })).unwrap());
+            let saved = |name: &str| patched(&old, serde_json::from_value(json!({ "name": name, "classifier": { "timeout_ms": 900 } })).unwrap(), &Grants::default());
             assert_eq!(saved(&name).unwrap().name(), name);
             assert!(saved(&format!("{name} ")).is_ok() && saved(&"y".repeat(MAX_NAME + 1)).is_err(), "a new one is judged");
         }
-        let renamed = patched(&asks, serde_json::from_value(json!({ "name": "Impolite" })).unwrap()).unwrap();
+        let renamed = patched(&asks, serde_json::from_value(json!({ "name": "Impolite" })).unwrap(), &Grants::default()).unwrap();
         let (was, is) = (audited(&asks), audited(&renamed));
         assert_eq!((&was["name"], &is["name"], &is["instructions"]), (&json!("Rude"), &json!("Impolite"), &was["instructions"]));
     }

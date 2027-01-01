@@ -9,6 +9,7 @@
 //! detectors ([`Detectors`]) and a profile's settled values ([`ProfilePolicy`]).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -96,6 +97,10 @@ pub(super) enum By {
     Question(Arc<Question>),
 }
 
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// A detector that is on for the texts of one place. The only thing a scan takes
 /// ([`super::run_checks`]). Cheap to clone.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,17 +175,17 @@ impl DetectorCheck {
         }
     }
 
-    /// When a scan that begins now ends.
-    pub fn deadline(&self) -> tokio::time::Instant {
-        self.deadline_from(tokio::time::Instant::now())
+    /// How long a scan of `reader`'s has: each detector has its own time.
+    fn time(&self, reader: &Reader) -> Duration {
+        reader.time(match &self.by {
+            By::Classifier(classifier) => Duration::from_millis(classifier.timeout_ms),
+            By::Question(_) => WITHIN,
+        })
     }
 
-    /// When a scan that began at `began` ends: each detector has its own time.
-    pub(crate) fn deadline_from(&self, began: tokio::time::Instant) -> tokio::time::Instant {
-        match &self.by {
-            By::Classifier(classifier) => scan_deadline_from(began, classifier.timeout_ms),
-            By::Question(_) => began + WITHIN,
-        }
+    /// When a scan of `reader`'s that began at `began` ends.
+    pub(crate) fn deadline_from(&self, began: tokio::time::Instant, reader: &Reader) -> tokio::time::Instant {
+        scan_deadline_from(began, millis(self.time(reader)))
     }
 
     /// Whether both ask the same classifier the same way, or the same decision
@@ -196,9 +201,11 @@ impl DetectorCheck {
     /// Who reads for it, in a scan of `reader`'s that ends at `deadline`.
     pub(super) fn who(&self, reader: &Reader, deadline: tokio::time::Instant) -> Who {
         match &self.by {
-            By::Classifier(classifier) => Who::Classifier(ClassifierConfig { deadline, ..classifier.config() }),
+            By::Classifier(classifier) => {
+                Who::Classifier(ClassifierConfig { deadline, timeout_ms: millis(self.time(reader)), ..classifier.config() })
+            }
             By::Question(question) => {
-                Who::Model(ByModel { alias: question.model().map(str::to_string), judge: reader.judge().cloned(), deadline })
+                Who::Model(ByModel { alias: question.model().map(str::to_string), judge: reader.judge().cloned(), within: self.time(reader), deadline })
             }
         }
     }
@@ -584,7 +591,7 @@ pub(crate) mod fixture {
             problem_from: Some(super::super::detector::DEFAULT_PROBLEM_FROM),
             revision: 1,
         };
-        Classifier::open(&row, None)
+        Classifier::open(&row, None, &Default::default())
     }
 
     /// Question `n`: it is "Question n", asks the model `decider` "Is it n?", and
@@ -685,7 +692,13 @@ mod tests {
         assert!(of(&one).enforces() && of(&one).withholds_unread() && !of(&two).enforces());
         assert!(!of(&one).asks_as(of(&two)) && of(&one).asks_as(&s.reads(AgentContent)[0]));
         let began = tokio::time::Instant::now();
-        assert_eq!([&one, &two].map(|c| (of(c).deadline_from(began) - began).as_millis()), [2000, 100]);
+        let times = |reader: &Reader| [&one, &two].map(|c| (of(c).deadline_from(began, reader) - began).as_millis());
+        let reader = Reader::new(crate::config::TenantId::from_credential(uuid::Uuid::nil()), crate::ids::UserId::new(uuid::Uuid::nil()));
+        assert_eq!(times(&reader), [2000, 100]);
+        // Nobody waits: the time a person may wait is no limit, and a longer one stays.
+        assert_eq!(times(&reader.unhurried()), [30_000, 30_000]);
+        let slow = fixture::only(&Classifier { timeout_ms: 40_000, ..fixture::at("http://slow.test") }, &[(INJECTION, WebPages, Observe, Open)]);
+        assert_eq!((slow.reads(WebPages)[0].deadline_from(began, &reader.unhurried()) - began).as_millis(), 40_000);
     }
 
     #[test]
@@ -747,7 +760,9 @@ mod tests {
         assert!(one.classifier().is_none() && classifier.classifier().is_some());
         assert_eq!((one.at(), one.name(), two.name()), (McpResults, "Question 1", "Question 2"));
         let began = tokio::time::Instant::now();
-        assert_eq!(one.deadline_from(began) - began, WITHIN);
+        let reader = Reader::new(crate::config::TenantId::from_credential(uuid::Uuid::nil()), crate::ids::UserId::new(uuid::Uuid::nil()));
+        assert_eq!(one.deadline_from(began, &reader) - began, WITHIN);
+        assert_eq!(one.deadline_from(began, &reader.unhurried()) - began, crate::guardrail::question::UNHURRIED);
     }
 
     /// What a later release, or a hand edit, leaves: the check must fail, never

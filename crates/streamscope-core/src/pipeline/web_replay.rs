@@ -441,7 +441,7 @@ fn fold_text(name: &str, input: &str, how: &str, body: &str) -> String {
 fn fate(
     call: &Value,
     result: &Value,
-    key: Option<&[u8; 32]>,
+    key: Option<&crate::crypto::Ring>,
     tenant_id: TenantId,
     user_id: UserId,
     bindings: &[InterceptBinding],
@@ -496,7 +496,7 @@ struct Standing {
 fn rebuild(
     blocks: &[ContentBlock],
     Standing { deferral_left, at_end }: Standing,
-    key: Option<&[u8; 32]>,
+    key: Option<&crate::crypto::Ring>,
     tenant_id: TenantId,
     user_id: UserId,
     bindings: &[InterceptBinding],
@@ -709,7 +709,7 @@ fn results_first(blocks: Vec<ContentBlock>) -> AnthropicMessage {
 /// the rule that made its blocks.
 pub fn restore(
     req: &mut MessagesRequest,
-    key: Option<&[u8; 32]>,
+    key: Option<&crate::crypto::Ring>,
     tenant_id: TenantId,
     user_id: UserId,
     bindings: &[InterceptBinding],
@@ -840,7 +840,7 @@ mod tests {
     use crate::web::replay_seal::seal_with;
     use serde_json::json;
 
-    const KEY: [u8; 32] = [3u8; 32];
+    const KEY: crate::crypto::Ring = crate::crypto::Ring::for_test([3u8; 32]);
     const T: TenantId = TenantId::from_credential(uuid::Uuid::from_u128(1));
     const U: UserId = UserId::new(uuid::Uuid::from_u128(2));
 
